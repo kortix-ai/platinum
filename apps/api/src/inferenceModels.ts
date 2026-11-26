@@ -11,8 +11,7 @@ import { cfgJson, cfgString } from './config';
 //
 // One fixed price per model, whichever upstream serves the request: the model
 // maker's standard list price (no peak/off-peak split), with zero data
-// retention guaranteed (owner's call, 2026-10-21). When no vendor sells at the
-// maker's list, the price is the first vendor's (Kimi K3.1 Pro), never below cost. What each upstream actually cost is recorded per request
+// retention guaranteed (owner's call, 2026-10-21). What each upstream actually cost is recorded per request
 // (upstreamCostMicros). Prices are µ$ per 1M tokens (whole numbers). Billing
 // rows carry them under the *_mtok size classes, whose divisor is 1M
 // (usageSource.ts USAGE_DIVISORS).
@@ -178,15 +177,14 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
       },
     ],
   },
-  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02). Morph
-  // serves it as morph-kimik31 (probed 2026-11-16: images read, efforts
-  // accepted). No vendor sells it below Moonshot's list ($2 / $0.20 / $10), and
-  // Morph's default tier is $2.50 / $0.29 / $14 (morphllm.com/kimi-k3-1-api,
-  // 2026-11-16). So the price is Morph's, not the maker's list: at list every
-  // Morph-served request would lose 25-40%. Zen does not serve K3.1; its
-  // fallback is Kimi K3, the previous version, at $3 / $0.30 / $15, a little
-  // above our price: a failover costs margin, never availability. Thinking is
-  // always on (no `none`); Moonshot's default output cap is 131,072.
+  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), at
+  // Moonshot's list, $2 / $0.20 / $10. Zen first: it serves kimi-k3.1-pro at
+  // exactly that (usage.cost on dev, 2026-11-26: 8,504 prompt tokens $0.017008,
+  // 7,680 of them cached $0.001536), so Zen-served Kimi is margin-neutral, like
+  // GLM on Zen. Morph second as morph-kimik31, at Morph's $2.50 / $0.29 / $14
+  // (morphllm.com/kimi-k3-1-api, 2026-11-16): a Morph failover costs margin,
+  // never availability. Thinking is always on (no `none`); Moonshot's default
+  // output cap is 131,072.
   {
     id: 'kimi-k3.1-pro',
     name: 'Kimi K3.1 Pro',
@@ -194,11 +192,10 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     maxOutputTokens: 131_072,
     vision: true,
     reasoningEfforts: ['low', 'high', 'max'],
-    price: price(2.5, 0.29, 14),
+    price: price(2, 0.2, 10),
     chain: [
+      { upstream: 'zen', cost: price(2, 0.2, 10) },
       { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
-      // Zen's public price for Kimi K3 (opencode.ai/docs/zen, 2026-11-16).
-      { upstream: 'zen', model: 'kimi-k3', cost: price(3, 0.3, 15) },
     ],
   },
   // ── Private: granted per org (the Kortix voice), absent for everyone else ──

@@ -11,10 +11,10 @@ Where the runner has a shell on the control-plane box (a local CP, the bench, th
 runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 
   inference.kimi_k31_pro_served    with the run's key: /v1/inference/models lists kimi-k3.1-pro
-                                   (1,048,576 context, image input, efforts low/high/max, $2.50 / $0.29 /
-                                   $14 per 1M), and one tiny completion answers 200 under the public id
-                                   with a positive usage.cost, whichever vendor served it (Morph first,
-                                   Zen's Kimi K3 behind it). One completion of at most 64 output tokens: under
+                                   (1,048,576 context, image input, efforts low/high/max, $2 / $0.20 /
+                                   $10 per 1M), and one tiny completion answers 200 under the public id
+                                   with a positive usage.cost, whichever vendor served it (Zen first,
+                                   Morph behind it). One completion of at most 64 output tokens: under
                                    $0.01 a run.
 """
 import base64
@@ -303,7 +303,7 @@ def kimi_k31_pro_served(ctx):
     if entry is None:
         raise Fail(f"{KIMI} is not in /v1/inference/models")
     want = {"context_length": 1_048_576, "reasoning_efforts": ["low", "high", "max"],
-            "pricing": {"input": 2.5, "cached_input": 0.29, "output": 14}}
+            "pricing": {"input": 2, "cached_input": 0.2, "output": 10}}
     got = {k: entry.get(k) for k in want}
     if got["pricing"]:
         got["pricing"] = {k: got["pricing"].get(k) for k in want["pricing"]}

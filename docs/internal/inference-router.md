@@ -45,7 +45,7 @@ never take a model down.
 |---|---|
 | `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
-| `kimi-k3.1-pro` | Morph (`morph-kimik31`) → Zen (`kimi-k3`, the previous version: Zen does not serve K3.1). Priced at Morph's $2.50 / $0.29 / $14, not Moonshot's $2 / $0.20 / $10 list: no vendor sells at list. A Zen failover costs $3 / $0.30 / $15. |
+| `kimi-k3.1-pro` | Zen → Morph (`morph-kimik31`). At Moonshot's $2 / $0.20 / $10 list, which is Zen's price (margin-neutral, like GLM on Zen). A Morph failover costs $2.50 / $0.29 / $14. |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
 | `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
 | transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
