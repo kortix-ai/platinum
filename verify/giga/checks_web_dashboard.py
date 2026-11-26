@@ -39,9 +39,17 @@ def stylesheets(body: str) -> list[str]:
     return out
 
 
-def missing_components(css: str) -> list[str]:
+# The Organization page on the Account page's grouped settings rows (#3751, app/dashboard/OrganizationTab.tsx):
+# the group head that carries an action (Members + Invite) and the usage meter. Neither rule existed before.
+SETTINGS_ROWS = (
+    ("group head", re.compile(r"\.dx-sgroup-head\b")),
+    ("usage meter", re.compile(r"\.dx-meter-track\b")),
+)
+
+
+def missing_components(css: str, components=COMPONENTS) -> list[str]:
     """The shared components whose rules the CSS does not carry; [] = all there."""
-    return [name for name, rule in COMPONENTS if not rule.search(css)]
+    return [name for name, rule in components if not rule.search(css)]
 
 
 @check("web.dashboard_components", "web", kind="correctness", cost="light")
@@ -55,7 +63,18 @@ def web_dashboard_components(ctx):
     return _assert_dashboard(ctx, origin)
 
 
-def _assert_dashboard(ctx, origin: str):
+@check("web.dashboard_settings_rows", "web", kind="correctness", cost="light")
+def web_dashboard_settings_rows(ctx):
+    """/dashboard answers 200 and ships the Organization page's settings-row and usage-meter styles."""
+    origin = web.web_origin(ctx.t.api)
+    if not origin:
+        with web._local_origin(ctx.note) as local:
+            ctx.note("dashboard served by this checkout: local next start (no public web on this target)")
+            return _assert_dashboard(ctx, local, SETTINGS_ROWS, "app/dashboard/shell.css")
+    return _assert_dashboard(ctx, origin, SETTINGS_ROWS, "app/dashboard/shell.css")
+
+
+def _assert_dashboard(ctx, origin: str, components=COMPONENTS, source="components/base, components/ui/ui.css"):
     t0 = time.perf_counter()
     code, hdrs, body, _ = web._fetch(f"{origin}/dashboard")
     if web._behind_sso(code, hdrs):
@@ -76,7 +95,7 @@ def _assert_dashboard(ctx, origin: str):
     ctx.metric("dashboard_stylesheets", len(sheets))
     if bad:
         raise Fail(f"/dashboard stylesheets that do not load: {bad[:4]}")
-    missing = missing_components("\n".join(css))
+    missing = missing_components("\n".join(css), components)
     if missing:
-        raise Fail(f"/dashboard ships no styles for {', '.join(missing)} (components/base, components/ui/ui.css): "
+        raise Fail(f"/dashboard ships no styles for {', '.join(missing)} ({source}): "
                    f"the shared components are missing from the build")
