@@ -58,8 +58,8 @@
     {
       "id": "verify/giga/checks_volume_view.py::volume.view.get_one_statement_answers_mounts_folders_usage",
       "kind": "giga",
-      "command": "the PR bench lane (Benchmaxxer / dynamic) on this head: giga run --check volume.view.get_one_statement_answers_mounts_folders_usage",
-      "result": "not_run",
+      "command": "load lane, Benchmaxxer / dynamic on head 013761cd9065 (lane git:2f809ad41): giga run --check volume.view.get_one_statement_answers_mounts_folders_usage",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -70,6 +70,13 @@
       "result": "pass",
       "detail": "locally on the merge of origin/main 2f9703c42: tsc --noEmit clean; volumeView, volumeBillingTriggerIndex, commits, volcache and volumes.shareDetachParked int suites pass against a scratch Postgres 16 with both migration lanes",
       "source": "cd apps/api && bunx tsc --noEmit && bun test src/vol/volumeView.int.test.ts (and each suite named in detail, one file at a time)"
+    },
+    {
+      "kind": "giga",
+      "commit": "013761cd9065ae403e0c8a9f52aa4a45acc48b25",
+      "result": "pass",
+      "detail": "load lane on this head: volume.view.get_one_statement_answers_mounts_folders_usage PASS, light 219/219, heavy and destructive 129/129, the change's own checks 36/36; lane timings within noise of 2f9703c42",
+      "source": "Benchmaxxer / dynamic status on 013761cd9065 (2026-11-26 08:59 UTC, lane 2f809ad41); the PR's lane report comment"
     }
   ],
   "not_measured": [
