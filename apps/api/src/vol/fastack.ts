@@ -67,7 +67,7 @@ export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: str
 /**
  * Every pending block, one row each (commit_id, sha, org_id, volume_id,
  * host_id, l2_node, created_at, lost_at): the per-commit rows unnested, and
- * the legacy per-block rows written before them (migration 0209).
+ * the legacy per-block rows written before them (migration 0210).
  */
 export const PENDING_ROWS = sql.raw('volume_pending_rows');
 
