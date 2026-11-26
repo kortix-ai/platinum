@@ -1098,8 +1098,8 @@ const eaDot = (x, y, l, z = EA_Z, rx = 3.4) => {
 // no internal grid lines. Geometry is verbatim from the design project.
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
 // finished face (see the padlock's keyhole). `z` is the cube height; a thinner
-// cell makes a slab (see the billing card).
-function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0) {
+// cell makes a slab (see the billing card). `cap` is the largest scale a piece may draw at.
+function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0, cap = 0.72) {
   const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -1137,7 +1137,7 @@ function eaVoxelSvg(cells, maxH, extra, z = EA_Z, reach = 0) {
   minY -= reach;
   const pad = 6;
   const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
-  const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
+  const s = Math.min(cap, (maxH || 118) / vh, 210 / vw);
   return h('svg', {
     width: Math.round(vw * s), height: Math.round(vh * s),
     viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
@@ -1274,19 +1274,29 @@ const EaArt = {
     const dot = eaDot(6, 0, 3, EA_Z, 3.6);
     return eaVoxelSvg(cells, 118, [dot]);
   },
-  // billing balance — a voxel wallet: two-cell-high body, the flap folded
-  // over its front half, a clasp over the front edge with the accent dot, and
-  // cards standing proud at the back. Half-height-ish cells (z = 8) keep it a
-  // wallet, not a crate. Tones come from the wrapper (see WALLET_TONES).
+  // billing balance — a small stack of three banknotes, the top one a tonal step brighter and engraved: an inner
+  // border, a "$" in a ring, a dot either side. Thin cells (z = 4.2) keep each note a sheet, and the middle note
+  // sits one cell along so the stack reads as stacked paper, not a block. Tones come from the wrapper (see
+  // WALLET_TONES).
   wallet: () => {
-    const cells = [];
-    for (let x = 0; x < 7; x++) for (let y = 0; y < 4; y++) for (let l = 0; l < 3; l++) cells.push({ x, y, l });
-    for (let x = 1; x < 5; x++) for (let l = 3; l < 5; l++) cells.push({ x, y: 0, l });
-    for (let x = 0; x < 7; x++) for (let y = 2; y < 4; y++) cells.push({ x, y, l: 3, p: 1 });
-    cells.push({ x: 3, y: 4, l: 2, p: 1 }, { x: 3, y: 4, l: 3, p: 1 });
-    // Top-face centre of the clasp's upper cube (3, 4, l = 3): (-13, 49 - 32 + 7).
-    const dot = h('ellipse', { key: 'dot', cx: -13, cy: 24, rx: 3.4, ry: 1.9, style: { fill: 'var(--ea-accent)' } });
-    return eaVoxelSvg(cells, 84, [dot], 8);
+    const Z = 4.2, X = 9, Y = 4;
+    const note = (ox, l, p = 0) => {
+      const out = [];
+      for (let x = 0; x < X; x++) for (let y = 0; y < Y; y++) out.push({ x: ox + x, y, l, p });
+      return out;
+    };
+    const cells = [...note(0, 0), ...note(1, 1), ...note(0, 2, 1)];
+    // The top face of level 2 as a plane: grid point (u, v) lands at (13(u - v), 7(u + v) - 3Z).
+    const ink = { fill: 'var(--ea-accent)' };
+    const engraving = h('g', { key: 'engraving', transform: `matrix(13 7 -13 7 0 ${-3 * Z})` },
+      h('rect', { x: 0.45, y: 0.45, width: X - 0.9, height: Y - 0.9, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 0.11, opacity: 0.55 } }),
+      h('ellipse', { cx: X / 2, cy: Y / 2, rx: 1.25, ry: 1.25, style: { fill: 'none', stroke: 'var(--ea-accent)', strokeWidth: 0.14 } }),
+      h('text', { x: X / 2, y: Y / 2 + 0.62, textAnchor: 'middle', style: { ...ink, font: '700 1.75px -apple-system, Inter, sans-serif' } }, '$'),
+      h('circle', { cx: 1.3, cy: Y / 2, r: 0.32, style: { ...ink, opacity: 0.6 } }),
+      h('circle', { cx: X - 1.3, cy: Y / 2, r: 0.32, style: { ...ink, opacity: 0.6 } }),
+    );
+    // Thin sheets read small at the shared 0.72 cap, so the stack draws at up to 0.9.
+    return eaVoxelSvg(cells, 140, [engraving], Z, 0, 0.9);
   },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the

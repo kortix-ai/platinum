@@ -1,0 +1,100 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "billing-balance-notes-art",
+ "pr": 3755,
+ "commit": "5d5032f20412a6024ee20f9bd835fba9b5a4cdb4",
+ "claim": "The Billing credit balance card draws a stack of 3 dollar notes engraved with a \"$\" (175x107 px) in place of the voxel wallet (107x84 px).",
+ "metrics": [
+  {
+   "name": "credit balance art drawn size",
+   "unit": "px (width)",
+   "before": 107,
+   "after": 175,
+   "n": 1,
+   "where": "local",
+   "source": "bun scratchpad/m.ts on app/dashboard/page.tsx: cuts eaVoxelSvg and EaArt.wallet out of the page, renders them with react-dom/server renderToStaticMarkup, reads the svg width. origin/main f8ede0eb7: 107x84; this head: 175x107"
+  },
+  {
+   "name": "\"$\" engravings in the credit balance art",
+   "unit": "glyphs",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "same render, count of dollar-sign text elements in the markup: origin/main f8ede0eb7 0, this head 1"
+  },
+  {
+   "name": "polygons in the credit balance art",
+   "unit": "polygons",
+   "before": 407,
+   "after": 407,
+   "n": 1,
+   "where": "local",
+   "source": "same render, count of <polygon in the markup: origin/main f8ede0eb7 407, this head 407"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_balance_art.py::web.balance_art",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.balance_art: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS 34.3 s (run 20261126T201100-29098b)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same lanesim run from an origin/main 1ce7652ce worktree with only checks_web_balance_art.py copied in (run 20261126T201143-674ea7): FAIL, none of the 22 scripts /dashboard loads carries the credit balance note engraving"
+  },
+  {
+   "id": "apps/web/test/balance-art.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/balance-art.test.ts (3 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with app/dashboard/page.tsx from origin/main f8ede0eb7: 0 pass, 3 fail. 0 bright top faces where 36 were expected, no dollar-sign text element in the markup, and width 107 where over 150 was expected"
+  },
+  {
+   "id": "verify/giga/test_web_balance_art.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_web_balance_art test_web_dashboard (11 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (581 pass, 0 fail across 104 files)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "5d5032f20412a6024ee20f9bd835fba9b5a4cdb4",
+   "result": "pass",
+   "detail": "lanesim run 20261126T201100-29098b on a next start build of this head: web.balance_art PASS, 1 pass 0 fail.",
+   "source": "verify/giga/giga.py run --target lanesim --check web.balance_art on worktree feat/billing-balance-notes-art, Next.js 16.4.6"
+  },
+  {
+   "kind": "ci",
+   "commit": "5d5032f20412a6024ee20f9bd835fba9b5a4cdb4",
+   "result": "pass",
+   "detail": "apps/web: bun test test 581 pass, 0 fail; bun run typecheck clean; eslint app/dashboard/page.tsx 0 errors. The rendered card was screenshotted in headless Chrome in both the purple and the out-of-credits red tones.",
+   "source": "worktree feat/billing-balance-notes-art on macOS, bun, Google Chrome headless"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the card on a signed-in dashboard",
+   "why": "the art was rendered from the page's own functions outside the app; the signed-in Billing page shows it once Development deploys main"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "a web-only change (apps/web, verify/giga): the lane bench runs on this head once it is pushed with ready-for-test"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. The card goes back to the voxel wallet. No data or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3755",
+  "apps/web/app/dashboard/page.tsx",
+  "apps/web/test/balance-art.test.ts"
+ ]
+}
