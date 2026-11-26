@@ -9,7 +9,9 @@
 //
 // A mount has at most one sync waiting: the host reads the newest head when
 // the sync runs, so a burst of commits costs one. A head that moves while a
-// sync runs queues the next. A mount whose own commit still waits for its
+// sync runs is caught when it reports (the head it applied is not head any
+// more), and a merge of the mount's own clean commit leaves it current
+// (markSubCurrent) rather than behind. A mount whose own commit still waits for its
 // merge is sent its sync when that merge lands, not on every head move
 // before it, and a head move that changed no file (the new head's index is
 // the old one's) sends none: the mounts that showed the old head are
@@ -69,9 +71,16 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
        AND m.last_commit_id IS DISTINCT FROM v.head_commit_id
+       -- One waiting or running: a running sync commits first, waits for
+       -- that commit's merge and only then reads head, so the merge of its
+       -- own commit (and any head move before it) is in what it applies. A
+       -- second one sent for that merge committed again, merged again and
+       -- was behind again, for good. A head move after its read is caught
+       -- when it reports (hostApi.ts volume.sync), and the minute reconcile
+       -- covers a sync whose host died with it.
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
-          WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.sync' AND c.status = 'pending'
+          WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.sync' AND c.status IN ('pending', 'in_progress')
             AND c.payload->>'mountId' = m.id)
        ${inFlight}
      LIMIT 500
@@ -101,28 +110,45 @@ export async function queueSyncs(cmds: Array<{ hostId: string; sandboxId: string
   for (const h of new Set(cmds.map((c) => c.hostId))) wakeHost(h);
 }
 
+/** One job of a merge batch, as markSubCurrent weighs it. */
+export type MergedJob = {
+  /** The subtree the job wrote ('' for the whole volume). */
+  subPath: string;
+  /** The mount whose side commit it merged, if a mount wrote it. */
+  mountId: string | null;
+  /** Head took the side commit's files as they were: no conflict copy, overwrite or skip. */
+  clean: boolean;
+};
+
 /**
- * A merge moved head from `oldHead` to `newHead` and every job of the batch
- * wrote under one of `changed` (each a job's sub_path, never ''). The live
- * sub_path drive mounts that showed `oldHead` and whose subtree is none of
- * those, nor inside or around one, show `newHead` as well: nothing in their
- * subtree differs. Called in completeMerge's transaction, under the volume
- * lock, so no other head move interleaves; the position predicate is in the
- * UPDATE itself, so a host report racing it either landed first (and the
- * row no longer matches) or lands after (and clears the column). Returns the
- * mounts marked.
+ * A merge moved head from `oldHead` to `newHead` with these jobs. A live
+ * drive mount that showed `oldHead` shows `newHead` as well when every job
+ * is either its own, merged clean, or wrote a subtree that is not its own,
+ * nor inside or around it: nothing it shows differs from head.
  *
- * A whole-volume job, or any other head move (a fast commit, a restore),
- * never calls this: every mount is behind then, as before.
+ * Its own clean job is a change it already holds. Synced for it, the mount
+ * committed again (a sync always commits first), that commit merged and
+ * moved head, and the mount was behind again: a lone drive mount on prod
+ * ran that loop every ~5 s, a sync and two commits each time, all day.
+ * Other mounts' subtrees are the sub_path case: 40 children each writing
+ * their own folder do not send each other 39 syncs.
+ *
+ * Called in completeMerge's transaction, under the volume lock, so no other
+ * head move interleaves; the position predicate is in the UPDATE itself, so
+ * a host report racing it either landed first (and the row no longer
+ * matches) or lands after (and clears the column). Returns the mounts
+ * marked. Any other head move (a fast commit, a restore) never calls this:
+ * every mount is behind then, as before.
  */
-export async function markSubCurrent(tx: any, volumeId: string, oldHead: string, newHead: string, changed: string[]): Promise<number> {
-  if (!changed.length || changed.some((p) => p === '')) return 0;
+export async function markSubCurrent(tx: any, volumeId: string, oldHead: string, newHead: string, jobs: MergedJob[]): Promise<number> {
+  if (!jobs.length) return 0;
   const rows = await tx.execute(sql`
     SELECT id, sub_path FROM volume_mounts
-     WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND sub_path <> '' AND pinned_commit_id IS NULL
+     WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND pinned_commit_id IS NULL
        AND COALESCE(sub_current_commit_id, mounted_commit_id) = ${oldHead}
   `) as Array<{ id: string; sub_path: string }>;
-  const ids = rows.filter((r) => !changed.some((c) => subPathsOverlap(r.sub_path, c))).map((r) => r.id);
+  const ids = rows.filter((r) => jobs.every((j) => (j.mountId === r.id && j.clean) || !subPathsOverlap(r.sub_path, j.subPath)))
+    .map((r) => r.id);
   if (!ids.length) return 0;
   // Locked in id order, as the heartbeat's volSave takes them (hostApi.ts
   // hostVolSave), so the two never wait on each other in a cycle.

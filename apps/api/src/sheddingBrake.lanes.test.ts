@@ -182,7 +182,7 @@ test('the in-memory internal host buckets are braked', () => {
   // A runaway agent otherwise sets its own retry rate against the control plane.
   // Every one of these is an in-process token bucket answered before any DB work.
   const n = HOSTS.split("return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);").length - 1;
-  expect(n, 'the five internal host buckets must still exist (sealing-advert, secrets-lease, tcp-bindings, egress-policies, runner-cache-binding)').toBe(5);
+  expect(n, 'the six internal host buckets must still exist (sealing-advert, secrets-lease, tcp-bindings, egress-policies, runner-cache-binding, runner-cache-git-source)').toBe(6);
   for (const m of HOSTS.matchAll(/return c\.json\(\{ error: 'rate limited', code: 'rate_limited' \}, 429\);/g)) {
     const before = HOSTS.slice(Math.max(0, m.index! - 500), m.index!);
     expect(before).toContain("await brakeShed('ratelimit')");

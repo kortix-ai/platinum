@@ -54,6 +54,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
+  // The flow sampler: which sandboxes are runner VMs, and their new destinations (runners/egressFlows.ts).
+  'POST /internal/hosts/:hostId/egress-flows',
   // The residential proxy URL for sandboxes on this host (residentialProxy.ts).
   'POST /internal/hosts/:hostId/residential-proxy',
   // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
@@ -106,6 +108,9 @@ const ALLOWED: Route[] = [
   // The host's runner cache (apps/runner-cache): which runner VM is at a guest
   // address on this host. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/runner-cache/binding',
+  // Its git warm cache: a repository's name and a contents:read token, for a
+  // repository whose runner VMs ran on this host. Pinned the same way.
+  'POST /internal/hosts/:hostId/runner-cache/git-source',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins

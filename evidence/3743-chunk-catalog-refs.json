@@ -93,5 +93,5 @@
       "why": "the effect is database write volume at prod scale; the lane's existing volume checks exercise the claim and report paths"
     }
   ],
-  "rollback": "git revert of the PR; migration 0206 only adds two tables, and volume_chunks is untouched until the runbook renames it"
+  "rollback": "git revert of the PR; migration 0209 only adds two tables, and volume_chunks is untouched until the runbook renames it"
 }

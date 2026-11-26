@@ -6,23 +6,57 @@
 // (a folder tree, the file browser served without a sandbox, and a rail with
 // its size, dates, bucket and live mounts). Block volumes add a Versions tab.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ToneBadge } from '@/components/tone-badge';
+import { reportPageError } from '@/lib/page-error';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { createPortal } from 'react-dom';
 import {
-  Box, Calendar, ChevronDown, ChevronRight, CircleCheck, Clock, CloudDownload, Code, Container, Copy, Database, Ellipsis, Eye,
-  File as FileIcon, FileArchive, FileAudio, FileCode, FileImage, FileJson, FileSpreadsheet, FileText, FileVideo, Folder, FolderOpen,
-  FolderPlus, FolderUp, Globe, HardDrive, History as HistoryIcon, Link as LinkIcon, MapPin, Pencil, Plug, Plus, RefreshCw, Share2,
-  SquareTerminal, Trash2, Upload, X,
-} from 'lucide-react';
+  Calendar,
+  CaretDown as ChevronDown,
+  CaretRight as ChevronRight,
+  Clock,
+  Code,
+  Package as Container,
+  CopySimple as Copy,
+  Database,
+  DotsThree as Ellipsis,
+  File as FileIcon,
+  FileArchive,
+  FileAudio,
+  FileCode,
+  FileImage,
+  FileCode as FileJson,
+  FileCsv as FileSpreadsheet,
+  FileText,
+  FileVideo,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  ArrowElbowLeftUp as FolderUp,
+  HardDrive,
+  ClockCounterClockwise as HistoryIcon,
+  Link as LinkIcon,
+  MapPin,
+  ArrowClockwise as RefreshCw,
+  TerminalWindow as SquareTerminal,
+  Trash as Trash2,
+  UploadSimple as Upload,
+} from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
+import { Dialog, DialogContent } from '@/components/ui/overlay';
+import { Field, Input } from '@/components/ui/field';
+import { Select as UiSelect } from '@/components/ui/select';
+import { Button as UiButton } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
 import { BusyLabel } from '@/components/busy-label';
 import { PlatinumSelect } from '@/components/platinum-select';
-import { ProviderLogo } from '@/components/provider-logos';
+import { AddIcon } from '@/components/add-icon';
 import { BucketFields, RailSection, SourceChip, SourceSection, type TestState } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, mountSnippet, normalizeVolPath, planBatches, previewKind, sandboxInitials, shortCommit, toneIndex, uploadPlan, volAncestors, volBase, volCrumbs,
-  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT, SOURCE_PROVIDERS,
-  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, sourceLabel, sourceProviderLabel, type SourceForm,
+  volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT,
+  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -32,8 +66,8 @@ const absTime = (d: any) => { try { return d ? new Date(d).toLocaleString() : ''
 const rethrow = (e: any): never => { throw new Error(volErrorText(e)); };
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const isShared = (v: any) => v?.type === 'sharedfs';
-/** One lucide icon at the dashboard's size and stroke. */
-const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, strokeWidth: 1.75, className: 'shrink-0 ' + cls, 'aria-hidden': true });
+/** One Phosphor icon at the dashboard's size. */
+const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, className: 'shrink-0 ' + cls, 'aria-hidden': true });
 
 async function copyText(text: string, toast: any, what = 'Copied') {
   try { await navigator.clipboard.writeText(text); toast.success(what); }
@@ -77,7 +111,7 @@ export function VolumeArt({ still = false }: { still?: boolean } = {}) {
 
 // ── small shared pieces ──────────────────────────────────────────────────────
 
-/** The square tile a volume's drive icon sits in, in the list and the page header. */
+/** The square tile a volume's drive icon sits in, in the page header. */
 const DriveTile = ({ size = 30 }: { size?: number }) => h('span', {
   className: 'grid place-items-center shrink-0 border border-zinc-800 bg-zinc-950 text-zinc-400', style: { width: size, height: size },
 }, ic(HardDrive, size >= 40 ? 20 : 15));
@@ -124,14 +158,14 @@ function ActionMenu({ items, label = 'more actions', size = 'sm' }: { items: Arr
     return () => { window.removeEventListener('scroll', place, true); window.removeEventListener('resize', place); window.removeEventListener('keydown', onKey); };
   }, [open, place]);
   return h('span', { className: 'relative inline-block align-middle', onClick: (e: any) => e.stopPropagation() },
-    h('button', {
+    h(UiButton, {
       ref: btn, type: 'button', onClick: () => setOpen((o) => !o), 'aria-label': label, 'aria-haspopup': 'menu', 'aria-expanded': open, title: 'more',
-      className: size === 'md' ? 'btn-secondary !px-2 inline-flex items-center' : 'icon-btn',
+      variant: size === 'md' ? 'secondary' : 'ghost', size: size === 'md' ? 'md' : 'sm', icon: true,
     }, ic(Ellipsis, 15)),
     open && typeof document !== 'undefined' && createPortal(h(React.Fragment, null,
       h('div', { className: 'fixed inset-0 z-[65]', onClick: () => setOpen(false) }),
       h('div', {
-        ref: menu, role: 'menu', className: 'fixed z-[66] min-w-[180px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl',
+        ref: menu, role: 'menu', className: 'fixed z-[66] min-w-[180px] bg-zinc-950 py-1 shadow-ring-md',
         style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
       },
         items.map((it, i) => !it
@@ -246,7 +280,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       try {
         const r = await fetchVolumes(api, { q });
         if (alive) setFound({ q, ...r });
-      } catch (e: any) { if (alive) setErr(volErrorText(e)); }
+      } catch (e: any) { if (alive) setErr(reportPageError(e, volErrorText(e))); }
     }, 300);
     return () => { alive = false; clearTimeout(t); };
   }, [api, q, serverSearch, listGen]);
@@ -271,7 +305,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       // The newest pages; the table sorts and searches them client-side.
       const r = await fetchVolumes(api, {});
       setVols(r.rows); setMore(r.cursor); setFound(null); setListGen(g => g + 1); setErr('');
-    } catch (e: any) { setErr(volErrorText(e)); setVols(v => v ?? []); }
+    } catch (e: any) { setErr(reportPageError(e, volErrorText(e))); setVols(v => v ?? []); }
     finally { setRefreshing(false); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
@@ -327,24 +361,24 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
       onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
     }),
-    view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
+    view.kind === 'new' && h(CreateVolumeWizard, { api, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     // The top bar already names the page: no breadcrumb or heading repeating it.
-    h('div', { className: 'flex flex-wrap items-center justify-end gap-3 mb-5' },
-      limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums mr-auto', title: 'volumes this organization can keep' },
-        `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
-      !empty && h('div', { className: 'w-full sm:w-[260px] order-last sm:order-none' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes' })),
+    // Search on the left, actions on the right (the list-page toolbar). The volume cap shows only where it bites:
+    // at the limit, New volume is disabled and its title says why.
+    h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
+      !empty && h('div', { className: 'w-full sm:w-[320px]' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search volumes…' })),
+      h('div', { className: 'flex-1 hidden sm:block' }),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
       // The empty state carries the one "New volume".
-      !empty && h('button', {
-        className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap,
+      !empty && h(UiButton, {
+        variant: 'accent', onClick: create, disabled: atCap,
         title: atCap ? `This organization has reached its ${limits.max_volumes}-volume limit` : undefined,
-      }, ic(Plus, 14), 'New volume'),
+      }, h(AddIcon), 'New volume'),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
-    h('div', { className: 'frame overflow-x-auto' },
+    h(Frame, { className: 'overflow-x-auto' },
       h('table', { className: 'w-full data-table table-fixed' },
         h('colgroup', null,
           h('col', null),
@@ -373,7 +407,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                         art: h(VolumeArt), delay: -1.1,
                         title: 'No volumes yet.',
                         hint: 'A volume is a folder every sandbox can mount at once. It grows as you write.',
-                        action: h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: create, disabled: atCap }, ic(Plus, 14), 'New volume'),
+                        action: h(UiButton, { variant: 'accent', onClick: create, disabled: atCap }, h(AddIcon), 'New volume'),
                       })
                     : h('span', { className: 'text-zinc-500' }, serverSearch && found?.q !== q ? 'searching…' : 'no matches')))
               : pg.slice.map((v: any) => {
@@ -383,9 +417,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                     key: v.id, onClick: open, tabIndex: 0, onKeyDown: (e: any) => { if (e.key === 'Enter') open(); },
                     className: 'group cursor-pointer hover:bg-zinc-900/40 focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-600',
                   },
-                    h('td', { className: 'min-w-0 !py-2.5' },
-                      h('div', { className: 'flex items-center gap-3 min-w-0' },
-                        h(DriveTile, null),
+                    h('td', { className: 'min-w-0' },
+                      h('div', { className: 'flex items-center gap-2 min-w-0' },
                         h('span', { className: 'truncate text-[14px] text-zinc-100', title: `${v.name} · ${v.id}` }, v.name),
                         h(SourceChip, { source: v.source }))),
                     h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
@@ -414,7 +447,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       h('span', null, serverSearch
         ? `Showing the first ${plural(found!.rows.length, 'match', 'matches')}.`
         : `Showing the newest ${plural(vols.length, 'volume')}${limits?.used_volumes != null ? ` of ${Number(limits.used_volumes).toLocaleString()}` : ''}. Search finds any volume.`),
-      h('button', { className: 'btn-ghost', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
+      h(UiButton, { variant: 'ghost', size: 'sm', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
     attachFor && h(AttachModal, {
       api, ui, volume: { id: attachFor.id, name: attachFor.name },
       onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); load(); },
@@ -440,7 +473,7 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
 
   const load = useCallback(async () => {
     try { setV(await api.get(volPath(volume), { quiet: true })); setErr(''); }
-    catch (e: any) { setErr(volErrorText(e)); }
+    catch (e: any) { setErr(reportPageError(e, volErrorText(e))); }
   }, [api, volume]);
   useEffect(() => { load(); }, [load, nonce]);
   // A mounted sandbox writes on its own; follow the volume while the page is
@@ -483,7 +516,7 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
         className: 'mt-0.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
       }, vid, ic(Copy, 11))));
   const actions = h(React.Fragment, null,
-    h('button', { className: 'btn-primary inline-flex items-center gap-1.5 mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
+    h(UiButton, { variant: 'primary', className: 'mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
     h(ActionMenu, {
       size: 'md', label: `actions for ${name}`,
       items: [
@@ -529,8 +562,8 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
       v && !shared && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } })),
     v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, nonce, onChanged: committed }),
-    h(RailSection, { icon: SquareTerminal, title: 'Mount in code', right: h('button', {
-      type: 'button', className: 'icon-btn !w-6 !h-6', onClick: () => copyText(mountSnippet(name), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy',
+    h(RailSection, { icon: SquareTerminal, title: 'Mount in code', right: h(UiButton, {
+      type: 'button', variant: 'ghost', size: 'sm', icon: true, onClick: () => copyText(mountSnippet(name), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy',
     }, ic(Copy, 12)) },
       h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(name))));
 
@@ -551,7 +584,6 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
 
   return h(ui.Drawer, { title, actions, onClose: onBack, width: 'min(1240px, 96vw)', flush: true },
     h('div', { className: 'flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto lg:overflow-hidden' },
-    err && h('div', { className: 'border-b border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-4 py-2' }, err),
     h('div', { className: 'flex flex-col flex-1 min-h-0' },
       h('div', { role: 'tablist', className: 'flex items-stretch gap-1 px-2 border-b border-zinc-900 shrink-0' },
         tabBtn('files', Folder, 'Files'),
@@ -633,19 +665,18 @@ function FolderTree({ api, vol, name, at, cwd, onPick, nonce }: any) {
 // ── create ───────────────────────────────────────────────────────────────────
 
 /**
- * New volume, guided: name it (and pick a region when there is a choice),
- * optionally sync a bucket, review and create. Beside the steps, a live
- * preview of the volume and the snippet that mounts it. The API picks the
- * type: shared (sharedfs) where a host serves shared volumes, block otherwise.
+ * New volume: one dialog, the shape the platform's other create dialogs take. A name (with its rules as help), the
+ * region when there is a choice, then where the data starts: empty, or synced from a bucket, whose fields open in
+ * place. Cancel and Create at the foot; Enter in the name creates an empty volume. The API picks the type: shared
+ * (sharedfs) where a host serves shared volumes, block otherwise.
  */
-function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
-  const { toast } = ui;
-  const [step, setStep] = useState(0);
+function CreateVolumeWizard({ api, onClose, onCreated }: any) {
   const [name, setName] = useState('');
+  const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  // The regions this org may create in (GET /v1/regions, as the template
-  // dialog uses). One region or none: no picker, the volume lands here.
+  // The regions this org may create in (GET /v1/regions, as the template dialog uses). One region or none: no
+  // picker, the volume lands in the default.
   const [regions, setRegions] = useState<any[]>([]);
   const [region, setRegion] = useState('');
   useEffect(() => {
@@ -653,156 +684,80 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
     api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
     return () => { active = false; };
   }, [api]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [busy, onClose]);
   const [fromBucket, setFromBucket] = useState(false);
   const [src, setSrc] = useState<SourceForm>(emptySourceForm());
-  const [test, setTest] = useState<TestState>({ state: 'idle' });
-  const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
+  const [, setTest] = useState<TestState>({ state: 'idle' });
+  const nameErr = volumeNameError(name.trim());
   const srcErr = fromBucket ? sourceFormError(src) : null;
-  const regionLabel = region ? (regions.find((r) => r.region === region)?.label || region) : 'Default region';
-  const shownName = name.trim() || 'my-volume';
+  const canCreate = !nameErr && !srcErr && !busy;
 
   const submit = async () => {
-    if (nameErr || srcErr || busy) return;
+    setTouched(true);
+    if (!canCreate) return;
     setBusy(true); setErr('');
-    // No type: the API makes a shared volume where a host serves them and a
-    // block one where none does (api/volumes.ts createFsType). Naming
-    // "sharedfs" here refused every create while shared volumes are off.
+    // No type: the API makes a shared volume where a host serves them and a block one where none does
+    // (api/volumes.ts createFsType). Naming "sharedfs" here refused every create while shared volumes are off.
     const body = { name: name.trim(), ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
     try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
-  const next = () => {
-    if (step === 0 && nameErr) return;
-    if (step === 1 && srcErr) return;
-    setStep((s) => Math.min(2, s + 1));
-  };
 
-  // A plain function, not a component: a component made here would remount
-  // (and drop the name field's focus) on every keystroke.
-  const step_ = ({ i, title, optional, summary, children }: any) => {
-    const done = step > i, cur = step === i;
-    return h('li', { key: i, className: 'relative grid grid-cols-[32px_1fr] gap-4 pb-8 last:pb-0' },
-      // the rail between nodes: lit once the step is done
-      i < 2 && h('span', { className: 'absolute left-[15px] top-9 bottom-0 w-px ' + (done ? 'bg-zinc-400' : 'bg-zinc-800'), 'aria-hidden': true }),
-      h('span', {
-        className: 'relative z-[1] grid place-items-center h-8 w-8 rounded-full border text-[12px] font-mono '
-          + (done ? 'border-zinc-300 bg-zinc-200 text-zinc-950' : cur ? 'border-zinc-300 text-zinc-100 bg-zinc-950' : 'border-zinc-700 text-zinc-500 bg-zinc-950'),
-        'aria-hidden': true,
-      }, done ? ic(CircleCheck, 15) : String(i + 1)),
-      h('div', { className: 'min-w-0' },
-        h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 min-h-8' },
-          h('h3', { className: 'text-[15px] font-medium ' + (cur || done ? 'text-zinc-100' : 'text-zinc-500') }, title),
-          optional && h('span', { className: 'text-[11px] text-zinc-500 border border-zinc-800 px-1.5' }, 'optional'),
-          done && summary && h('span', { className: 'ml-auto flex items-center gap-2 text-[12.5px] text-zinc-400 min-w-0' }, summary),
-          done && h('button', { type: 'button', className: 'btn-ghost text-[12px] inline-flex items-center gap-1 ' + (summary ? '' : 'ml-auto'), onClick: () => setStep(i), disabled: busy }, ic(Pencil, 12), 'Edit')),
-        cur && h('div', { className: 'mt-4' }, children)));
-  };
-
-  const nameStep = h(React.Fragment, null,
-    h('label', { htmlFor: 'vol-name', className: 'sr-only' }, 'Name'),
-    h('div', { className: 'flex items-center gap-3 h-14 px-4 border bg-zinc-950 ' + (name.trim() && nameErr ? 'border-amber-700/70' : 'border-zinc-700 focus-within:border-zinc-300') },
-      ic(HardDrive, 20, 'text-zinc-500'),
-      h('input', {
-        id: 'vol-name', value: name, onChange: (e: any) => setName(e.target.value), maxLength: 63, autoFocus: true,
-        onKeyDown: (e: any) => { if (e.key === 'Enter') next(); },
-        placeholder: 'datasets', spellCheck: false, autoComplete: 'off',
-        // The frame around it shows focus; the global input outline would draw a second box.
-        style: { outline: 'none' },
-        className: 'flex-1 min-w-0 bg-transparent font-mono text-[18px] text-zinc-100 placeholder:text-zinc-700',
-      }),
-      name.trim() && !nameErr && h('span', { className: 'flex items-center gap-1.5 text-[12px] text-emerald-300 shrink-0' }, ic(CircleCheck, 14), 'Valid')),
-    name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-2' }, nameErr) : null,
-    regions.length > 1 && h('div', { className: 'mt-5' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(Globe, 12, 'text-zinc-600'), 'Region'),
-      h('div', { role: 'radiogroup', 'aria-label': 'Volume region', className: 'grid grid-cols-1 sm:grid-cols-3 gap-2' },
-        [{ region: '', label: 'Default region' }, ...regions].map((r: any) => {
-          const on = region === r.region;
-          return h('button', {
-            key: r.region || 'default', type: 'button', role: 'radio', 'aria-checked': on, onClick: () => setRegion(r.region),
-            className: 'flex items-center gap-2 h-10 px-3 border text-left text-[12.5px] transition-colors '
-              + (on ? 'border-zinc-300 bg-zinc-900/60 text-zinc-100' : 'border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'),
-          }, ic(r.region ? MapPin : Globe, 14, on ? 'text-zinc-200' : 'text-zinc-600'), h('span', { className: 'truncate' }, r.label || r.region));
-        }))),
-    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!nameErr }, 'Continue')));
-
-  const dataCard = (on: boolean, pick: () => void, art: any, title: string, line: string) => h('button', {
-    type: 'button', role: 'radio', 'aria-checked': on, onClick: pick, disabled: busy,
-    className: 'relative flex flex-col items-start gap-3 p-4 border text-left transition-colors '
-      + (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
+  const choice = (on: boolean, pick: () => void, title: string, line: string) => h('button', {
+    type: 'button', role: 'radio', 'aria-checked': on, onClick: pick, disabled: busy, className: 'dx-choice',
   },
-    on && h(CircleCheck, { size: 14, strokeWidth: 2, className: 'absolute top-3 right-3 text-zinc-200', 'aria-hidden': true }),
-    h('span', { className: 'h-9 flex items-center gap-2 pr-6' }, art),
-    h('span', { className: 'text-[13.5px] text-zinc-100' }, title),
-    h('span', { className: 'text-[12px] text-zinc-500 -mt-2' }, line));
-  const bucketStep = h(React.Fragment, null,
-    h('div', { role: 'radiogroup', 'aria-label': 'Sync a bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
-      dataCard(!fromBucket, () => setFromBucket(false), ic(Box, 26, 'text-zinc-400'), 'Start empty', 'Write to it from any sandbox.'),
-      dataCard(fromBucket, () => setFromBucket(true),
-        h('span', { className: 'flex items-center gap-2' }, ...SOURCE_PROVIDERS.map((p) => h(ProviderLogo, { key: p.id, id: p.id, size: 20 }))),
-        'Sync an existing bucket', 'Import its objects; export changes back.')),
-    fromBucket && h('div', { className: 'mt-5' }, h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy, onTest: setTest })),
-    h('div', { className: 'mt-5' }, h('button', { className: 'btn-secondary', onClick: next, disabled: !!srcErr }, 'Continue')));
+    h('span', { className: 'dx-choice-dot', 'aria-hidden': true }),
+    h('span', { className: 'dx-choice-text' },
+      h('span', { className: 'dx-choice-title' }, title),
+      h('span', { className: 'dx-choice-line' }, line)));
 
-  const reviewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-3 py-2 border-b border-zinc-900 last:border-b-0 text-[12.5px]' },
-    ic(Icon, 14, 'text-zinc-600'), h('span', { className: 'text-zinc-500 w-24 shrink-0' }, k), h('span', { className: 'text-zinc-200 min-w-0 flex items-center gap-2' }, val));
-  const dataVal = fromBucket
-    ? h(React.Fragment, null, h(ProviderLogo, { id: src.provider, size: 14 }), h('span', { className: 'font-mono truncate' }, src.bucket.trim() ? sourceLabel({ bucket: src.bucket.trim(), prefix: src.prefix.trim() }) : sourceProviderLabel(src.provider)))
-    : h(React.Fragment, null, ic(Box, 13, 'text-zinc-500'), 'Empty');
-  const reviewStep = h(React.Fragment, null,
-    h('div', { className: 'border-y border-zinc-900' },
-      reviewRow(HardDrive, 'Name', h('span', { className: 'font-mono' }, name.trim())),
-      regions.length > 1 && reviewRow(Globe, 'Region', regionLabel),
-      reviewRow(Database, 'Data', dataVal),
-      fromBucket && reviewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : h('span', { className: 'text-zinc-400' }, 'Not tested; checked on create'))),
-    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-3' }),
-    h('div', { className: 'flex items-center gap-2 mt-5' },
-      h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: submit, disabled: busy || !!nameErr || !!srcErr },
-        ic(fromBucket ? CloudDownload : Plus, 14), h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' })),
-      h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel')));
+  return h(Dialog, { open: true, onOpenChange: (o: boolean) => { if (!o && !busy) onClose(); } },
+    h(DialogContent, {
+      title: 'Create volume',
+      description: 'Persistent storage you mount into any sandbox. It grows as it fills.',
+      className: 'dx-create-vol',
+      onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
+      actions: h(React.Fragment, null,
+        h(UiButton, { variant: 'ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+        h(UiButton, { variant: 'primary', onClick: submit, disabled: busy || (touched && !canCreate) },
+          h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' }))),
+    },
+      h(Field, {
+        id: 'vol-name', label: 'Name',
+        // The rule shows once, as help or as the error that names it: never both.
+        ...((touched || name.trim()) && nameErr
+          ? { error: nameErr }
+          : { help: 'Letters, numbers, dots, dashes or underscores. Sandboxes mount it by this name.' }),
+      },
+        h(Input, {
+          value: name, maxLength: 63, placeholder: 'datasets', spellCheck: false, autoComplete: 'off', disabled: busy,
+          className: 'font-mono',
+          onChange: (e: any) => setName(e.target.value),
+          onBlur: () => { if (name.trim()) setTouched(true); },
+          onKeyDown: (e: any) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } },
+        })),
 
-  const previewRow = (Icon: any, k: string, val: any) => h('div', { key: k, className: 'flex items-center gap-2.5 px-4 py-2.5 border-b border-zinc-900 text-[12.5px]' },
-    ic(Icon, 13, 'text-zinc-600'), h('span', { className: 'text-zinc-500' }, k), h('span', { className: 'ml-auto text-zinc-200 flex items-center gap-1.5 min-w-0 text-right' }, val));
-  const preview = h('aside', { className: 'frame lg:sticky lg:top-6 self-start w-full' },
-    h('div', { className: 'px-4 pt-4 pb-3 border-b border-zinc-900' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-3' }, ic(Eye, 12, 'text-zinc-600'), 'Preview'),
-      h('div', { className: 'flex items-center gap-3' },
-        h('span', { className: 'ea shrink-0 -my-3 -ml-3 scale-[0.6] origin-left w-[84px]' }, h(VolumeArt, { still: true })),
-        h('div', { className: 'min-w-0' },
-          h('div', { className: 'font-mono text-[15px] truncate ' + (name.trim() ? 'text-zinc-100' : 'text-zinc-600') }, shownName),
-          h('div', { className: 'font-mono text-[11px] text-zinc-600' }, 'vol_ id on create')))),
-    regions.length > 1 && previewRow(Globe, 'Region', regionLabel),
-    previewRow(Database, 'Data', dataVal),
-    fromBucket && previewRow(Plug, 'Connection', test.state === 'ok' ? h('span', { className: 'text-emerald-300' }, 'Tested') : test.state === 'error' ? h('span', { className: 'text-red-300' }, 'Failed') : 'Not tested'),
-    previewRow(Share2, 'Shared', 'Every sandbox, live'),
-    previewRow(Upload, 'Size', 'Grows as it fills'),
-    h('div', { className: 'px-4 py-3' },
-      h('div', { className: 'flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, ic(SquareTerminal, 12, 'text-zinc-600'), 'Mount it',
-        h('button', { type: 'button', className: 'icon-btn !w-6 !h-6 ml-auto', onClick: () => copyText(mountSnippet(shownName), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy' }, ic(Copy, 12))),
-      h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(shownName))));
+      regions.length > 1 && h(Field, { label: 'Region' },
+        h(UiSelect, {
+          value: region || 'default', onValueChange: (v: string) => setRegion(v === 'default' ? '' : v), disabled: busy,
+          options: [{ value: 'default', label: 'Default region' }, ...regions.map((r: any) => ({ value: r.region, label: r.label || r.region }))],
+        })),
 
-  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 sm:p-6 dlg-fade', onMouseDown: (e: any) => { if (e.target === e.currentTarget && !busy) onClose(); } },
-    h('div', { role: 'dialog', 'aria-modal': true, 'aria-label': 'Create a volume', className: 'modal-shell dlg-pop !max-w-[960px] w-full !max-h-[calc(100dvh-2rem)] overflow-y-auto p-5 sm:p-7' },
-    h('div', { className: 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-8 items-start' },
-      h('div', { className: 'min-w-0' },
-        h('div', { className: 'flex items-center gap-3 mb-7' },
-          h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100' }, 'Create a volume'),
-          h('button', { type: 'button', className: 'icon-btn ml-auto', onClick: onClose, disabled: busy, 'aria-label': 'close', title: 'close' }, ic(X, 16))),
-        h('ol', { className: 'relative' },
-          step_({ i: 0, title: 'Name it', children: nameStep, summary: h(React.Fragment, null, ic(HardDrive, 13, 'text-zinc-500'), h('span', { className: 'font-mono truncate' }, name.trim()), regions.length > 1 ? h('span', { className: 'text-zinc-500 truncate' }, '· ' + regionLabel) : null) }),
-          step_({ i: 1, title: 'Sync a bucket', optional: true, summary: dataVal, children: bucketStep }),
-          step_({ i: 2, title: 'Review and create', children: reviewStep }))),
-      h('div', { className: 'hidden lg:block' }, preview))));
+      h('div', { className: 'ui-field' },
+        h('span', { className: 'ui-label', id: 'vol-data-label' }, 'Data'),
+        h('div', { role: 'radiogroup', 'aria-labelledby': 'vol-data-label', className: 'dx-choices' },
+          choice(!fromBucket, () => setFromBucket(false), 'Start empty', 'Write to it from any sandbox.'),
+          choice(fromBucket, () => setFromBucket(true), 'Sync a bucket', 'Import its objects and export changes back.'))),
+
+      fromBucket && h('div', { className: 'dx-create-vol-bucket' },
+        h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy, onTest: setTest })),
+
+      h(InlineError, { msg: err, busy, alert: true, className: '' })));
 }
 
 // ── live mounts ──────────────────────────────────────────────────────────────
 
 const stateTone = (s: string) => s === 'mounted' ? 'b-run' : s === 'lost' || s === 'failed' ? 'b-err' : 'b-stop';
-const modeBadge = (m: any) => h('span', { className: 'badge ' + (m.read_only ? 'b-arch' : 'b-mut'), title: m.read_only ? 'read-only' : 'read/write' }, m.read_only ? 'RO' : 'RW');
+const modeBadge = (m: any) => h(ToneBadge, { cls: (m.read_only ? 'b-arch' : 'b-mut'), title: m.read_only ? 'read-only' : 'read/write' }, m.read_only ? 'RO' : 'RW');
 
 /**
  * Asks, then detaches one mount. A read/write mount commits its pending writes
@@ -836,8 +791,8 @@ function MountRowItem({ m, label, busy, onUnmount }: { m: any; label: string; bu
     h('div', { className: 'flex items-center gap-2 min-w-0' },
       h('span', { className: 'font-mono text-[12px] text-zinc-200 truncate', title: m.mount_path }, m.mount_path),
       modeBadge(m),
-      m.state !== 'mounted' && h('span', { className: 'badge ' + stateTone(m.state) }, m.state),
-      h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: onUnmount, disabled: busy || m.state === 'detaching' || m.state === 'unmounting' },
+      m.state !== 'mounted' && h(ToneBadge, { cls: stateTone(m.state) }, m.state),
+      h(UiButton, { variant: 'danger-ghost', size: 'sm', className: 'ml-auto shrink-0', onClick: onUnmount, disabled: busy || m.state === 'detaching' || m.state === 'unmounting' },
         busy ? 'Unmounting…' : 'Unmount')),
     h('div', { className: 'flex items-center gap-2 mt-0.5 text-[11px] text-zinc-500 min-w-0' },
       h('span', { className: 'font-mono truncate', title: label }, label),
@@ -938,7 +893,7 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
       // A folder that another writer removed, or that does not exist at the
       // pinned commit: fall back to the root instead of stranding the view.
       if (cwd !== '/' && (code === 'path_not_found' || code === 'not_a_directory')) { setCwd('/'); return; }
-      setErr(volErrorText(e)); setRows([]); setCursor(null);
+      setErr(reportPageError(e, volErrorText(e))); setRows([]); setCursor(null);
     }
   }, [fetchPage, cwd, at, setCwd]);
   useEffect(() => { setRows(null); load(); }, [load]);
@@ -1090,7 +1045,7 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
       title: `Rename or move ${entry.type === 'dir' ? 'folder' : 'file'}`,
       subtitle: entry.path,
       input: {
-        label: 'New path', defaultValue: entry.path,
+        label: 'New path', defaultValue: entry.path, placeholder: '/data/notes.txt',
         selection: (() => {
           const start = entry.path.length - volBase(entry.path).length;
           const dot = entry.type === 'dir' ? -1 : entry.path.lastIndexOf('.');
@@ -1129,8 +1084,8 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
     onChange: (e: any) => { fromInput(e.target.files); e.target.value = ''; },
   });
   // In the toolbar the labels show once there is room for them; the title keeps the name.
-  const btn = (Icon: any, label: string, fn: () => void, cls = 'btn-ghost', compact = false) => h('button', {
-    type: 'button', className: cls + ' text-[12px] inline-flex items-center gap-1.5 whitespace-nowrap', onClick: fn, disabled: busy, title: label, 'aria-label': label,
+  const btn = (Icon: any, label: string, fn: () => void, variant: 'ghost' | 'secondary' = 'ghost', compact = false) => h(UiButton, {
+    variant, size: variant === 'ghost' ? 'sm' : 'md', className: 'whitespace-nowrap', onClick: fn, disabled: busy, title: label, 'aria-label': label,
   }, ic(Icon, 13), h('span', { className: compact ? 'hidden 2xl:inline' : '' }, label));
   const pickFolder = () => dirInput.current?.click();
   const pickFiles = () => fileInput.current?.click();
@@ -1141,7 +1096,7 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
     // Pinned to an older commit: say so, and show the way back.
     at && h('div', { className: 'flex items-center gap-3 px-4 py-2 border-b border-zinc-900 text-[12px] bg-zinc-900/40' },
       h('span', { className: 'text-zinc-400' }, 'Viewing commit ', h('span', { className: 'font-mono text-zinc-200' }, shortCommit(at)), '. Files are read-only here.'),
-      h('button', { className: 'btn-ghost text-[12px] ml-auto', onClick: onLatest }, 'Back to latest')),
+      h(UiButton, { variant: 'ghost', size: 'sm', className: 'ml-auto', onClick: onLatest }, 'Back to latest')),
     h('div', { className: 'flex flex-wrap items-center gap-2 px-4 py-2 border-b border-zinc-900 min-h-[45px]' },
       h('nav', { className: 'flex items-center gap-0.5 text-[12.5px] font-mono whitespace-nowrap overflow-x-auto min-w-[140px] flex-1', 'aria-label': 'folder path' },
         crumbs.map((c, i) => {
@@ -1155,9 +1110,9 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
         })),
       h('div', { className: 'flex items-center gap-1 shrink-0 ml-auto' },
         !readOnly && h(React.Fragment, null,
-          btn(FolderPlus, 'New folder', newFolder, 'btn-ghost', true),
-          btn(FolderUp, 'Upload folder', pickFolder, 'btn-ghost', true),
-          btn(Upload, 'Upload files', pickFiles, 'btn-secondary', true)),
+          btn(FolderPlus, 'New folder', newFolder, 'ghost', true),
+          btn(FolderUp, 'Upload folder', pickFolder, 'ghost', true),
+          btn(Upload, 'Upload files', pickFiles, 'secondary', true)),
         h(IconBtn, { icon: 'refresh', label: 'refresh', onClick: load, disabled: busy })),
     ),
     prog && h('div', { className: 'px-4 py-2 border-b border-zinc-900 text-[12px] text-zinc-400', role: 'status', 'aria-live': 'polite' },
@@ -1169,7 +1124,6 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
           className: 'h-full bg-zinc-200 transition-[width] duration-200',
           style: { width: prog.phase === 'committing' ? '100%' : prog.total ? `${(prog.done / prog.total) * 100}%` : '100%', opacity: prog.phase === 'planning' ? 0.4 : 1 },
         }))),
-    err && h('div', { className: 'mx-4 mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
 
     empty
       // The empty folder is the drop target, said once and big.
@@ -1182,8 +1136,8 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
               ? h(React.Fragment, null, 'Drop files or a folder here, or write to ', h('code', { className: 'font-mono text-zinc-300' }, VOL_SUGGESTED_MOUNT), ' from any sandbox that mounts it.')
               : 'Drop files or a folder here.'),
           !readOnly && h('div', { className: 'flex flex-wrap justify-center items-center gap-2 mt-5' },
-            btn(FolderUp, 'Upload folder', pickFolder, 'btn-secondary'),
-            btn(Upload, 'Upload files', pickFiles, 'btn-secondary')))
+            btn(FolderUp, 'Upload folder', pickFolder, 'secondary'),
+            btn(Upload, 'Upload files', pickFiles, 'secondary')))
       : h('div', { className: 'flex-1 min-h-0 overflow-y-auto' },
           h('table', { className: 'w-full data-table table-fixed' },
             h('thead', { className: 'bg-zinc-950 text-zinc-500 sticky top-0 z-[1]' },
@@ -1220,7 +1174,7 @@ function FileBrowser({ api, ui, vol, name, at, head, shared, cwd, setCwd, onLate
                   }),
             ),
           ),
-          cursor && h('div', { className: 'p-3 text-center' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load more')),
+          cursor && h('div', { className: 'p-3 text-center' }, h(UiButton, { variant: 'secondary', onClick: more }, 'Load more')),
         ),
 
     drag && h('div', { className: 'absolute inset-2 z-10 border border-dashed border-zinc-400 bg-zinc-950/85 flex flex-col items-center justify-center gap-1 pointer-events-none' },
@@ -1259,8 +1213,8 @@ export function SandboxVolumes({ api, ui, sandbox }: { api: any; ui: any; sandbo
     h('div', { className: 'flex items-center gap-2 mb-1.5' },
       h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Volumes'),
       mounts && mounts.length > 0 && h('span', { className: 'text-[11px] text-zinc-600 tabular-nums' }, mounts.length),
-      h('button', {
-        className: 'btn-ghost text-[11px] ml-auto', onClick: () => setAttaching(true), disabled: !running,
+      h(UiButton, {
+        variant: 'ghost', size: 'sm', className: 'ml-auto', onClick: () => setAttaching(true), disabled: !running,
         title: running ? undefined : 'Start the sandbox to attach a volume',
       }, 'Attach volume')),
     mounts === null
@@ -1382,8 +1336,8 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
 
   const noOptions = options !== null && options.length === 0;
   const footer = h(React.Fragment, null,
-    h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !sbxId || !plan.body }, busy ? 'Mounting…' : 'Mount'));
+    h(UiButton, { variant: 'ghost', size: 'sm', onClick: onClose, disabled: busy }, 'Cancel'),
+    h(UiButton, { variant: 'primary', onClick: submit, disabled: busy || !sbxId || !plan.body }, busy ? 'Mounting…' : 'Mount'));
 
   return h(Modal, {
     title: volume ? `Mount ${volume.name}` : 'Attach volume',
@@ -1393,9 +1347,9 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
     h('div', { className: 'flex flex-col gap-4' },
       h('div', null,
         h('label', { className: labelCls }, volume ? 'Sandbox' : 'Volume'),
-        moreOptions && h('input', {
+        moreOptions && h(Input, {
           value: optQuery, onChange: (e: any) => setOptQuery(e.target.value), placeholder: 'search all volumes…',
-          'aria-label': 'search volumes', spellCheck: false, autoComplete: 'off', className: fieldCls + ' mb-2',
+          'aria-label': 'search volumes', spellCheck: false, autoComplete: 'off', className: 'w-full mb-2',
         }),
         options === null
           ? h('div', { className: 'skeleton', style: { height: 36 } })
@@ -1408,10 +1362,10 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
       h('div', null,
         h('label', { className: labelCls, htmlFor: 'attach-path' }, 'Mount path'),
         h('div', { className: 'flex items-center gap-1.5' },
-          h('input', {
+          h(Input, {
             id: 'attach-path', value: mountPath, onChange: (e: any) => setMountPath(e.target.value), onBlur: () => setTouched(true),
             onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
-            placeholder: VOL_SUGGESTED_MOUNT, spellCheck: false, autoComplete: 'off', autoFocus: true, className: fieldCls + ' font-mono',
+            placeholder: VOL_SUGGESTED_MOUNT, spellCheck: false, autoComplete: 'off', autoFocus: true, className: 'w-full',
           }),
           h('button', {
             type: 'button', 'aria-pressed': readOnly, onClick: () => setReadOnly(r => !r),
@@ -1421,10 +1375,10 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
           }, readOnly ? 'RO' : 'RW'))),
       h('div', null,
         h('label', { className: labelCls, htmlFor: 'attach-subdir' }, 'Subdir'),
-        h('input', {
+        h(Input, {
           id: 'attach-subdir', value: subdir, onChange: (e: any) => setSubdir(e.target.value),
           onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
-          placeholder: '/ (whole volume)', spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono',
+          placeholder: '/ (whole volume)', spellCheck: false, autoComplete: 'off', className: 'w-full',
           title: 'A folder inside the volume to mount instead of all of it',
         })),
       plan.error && options !== null && !noOptions && (touched || mountPath)
@@ -1471,18 +1425,18 @@ function FilePreview({ ui, vol, at, entry, onClose }: any) {
   return h(Modal, {
     title: name, subtitle: `${entry.path} · ${fmtVolBytes(entry.size)}${entry.mtime ? ' · modified ' + fmtDate(entry.mtime) : ''}`,
     onClose, wide: true,
-    footer: h(React.Fragment, null, download, h('button', { className: 'btn-primary', onClick: onClose }, 'Close')),
+    footer: h(React.Fragment, null, download, h(UiButton, { variant: 'primary', onClick: onClose }, 'Close')),
   },
     state === null
       ? h('div', { className: 'skeleton', style: { height: 240 } })
       : state.err
-        ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, state.err)
+        ? h(UiAlert, { variant: 'destructive' }, state.err)
         : state.img
-          ? h('div', { className: 'flex items-center justify-center bg-zinc-950 frame p-3', style: { minHeight: 200 } },
+          ? h(Frame, { className: 'flex items-center justify-center bg-zinc-950 p-3', style: { minHeight: 200 } },
               h('img', { src: state.img, alt: name, className: 'max-w-full', style: { maxHeight: '62vh', objectFit: 'contain' } }))
           : state.text != null
             ? h('div', null,
-                h('pre', { className: 'frame bg-zinc-950 text-zinc-300 text-[12px] leading-[1.55] font-mono p-3 overflow-auto whitespace-pre', style: { maxHeight: '62vh' } }, state.text || ' '),
+                h(Frame, { render: h('pre'), className: 'bg-zinc-950 text-zinc-300 text-[12px] leading-[1.55] font-mono p-3 overflow-auto whitespace-pre', style: { maxHeight: '62vh' } }, state.text || ' '),
                 truncated && h('div', { className: 'text-[11px] text-zinc-500 mt-2' }, `Showing the first ${fmtVolBytes(VOL_PREVIEW_TEXT_BYTES)}. Download the file to see all of it.`))
             : h('div', { className: 'py-10 text-center text-[12px] text-zinc-500' },
                 state.binary ? 'This file is binary. Download it to open it.' : 'No preview for this file type. Download it to open it.'),
@@ -1518,7 +1472,7 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
     try {
       const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 50 }), { quiet: true });
       setCommits(r?.commits || []); setCursor(r?.next_cursor || null); setErr('');
-    } catch (e: any) { setErr(volErrorText(e)); setCommits(c => c ?? []); }
+    } catch (e: any) { setErr(reportPageError(e, volErrorText(e))); setCommits(c => c ?? []); }
   }, [api, vol]);
   useEffect(() => { load(); }, [load, nonce, head]);
   const more = async () => {
@@ -1583,7 +1537,6 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
       h('div', { className: 'space-y-2' }, h('span', { className: 'skeleton skel-line block', style: { width: w } }), h('span', { className: 'skeleton skel-line block', style: { width: w * 0.6 } })))));
 
   return h('div', { className: 'flex-1 min-h-0 overflow-y-auto px-5 py-4' },
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     commits.length === 0 && !err
       ? h('div', { className: 'py-10 text-center text-[12px] text-zinc-500' }, 'No commits yet.')
       : h('ol', { className: 'relative' },
@@ -1607,8 +1560,8 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
                   h('button', { type: 'button', className: 'font-mono text-zinc-300 hover:text-zinc-100', onClick: () => onBrowse(target.id), title: `browse ${target.id}` }, commitName(target))),
                 who.via && h('span', { className: 'text-[12px] text-zinc-500' }, who.via),
                 who.detail && who.kind === 'sandbox' && h('span', { className: 'font-mono text-[11px] text-zinc-400 truncate max-w-[180px]', title: who.detail }, who.detail),
-                isHead && h('span', { className: 'badge b-run', title: 'the files the volume serves now' }, 'current'),
-                (c.tags || []).map((t: string) => h('span', { key: t, className: 'badge b-arch inline-flex items-center gap-1', style: { textTransform: 'none' }, title: `tag ${t}` },
+                isHead && h(ToneBadge, { cls: 'b-run', title: 'the files the volume serves now' }, 'current'),
+                (c.tags || []).map((t: string) => h(ToneBadge, { key: t, cls: 'b-arch inline-flex items-center gap-1', title: `tag ${t}` },
                   t, h('button', { type: 'button', className: 'text-zinc-500 hover:text-zinc-100 leading-none', onClick: () => untag(t), 'aria-label': `remove tag ${t}`, title: 'remove tag' }, '×'))),
                 h('span', { className: 'text-[12px] text-zinc-500 ml-auto whitespace-nowrap', title: absTime(c.created_at) }, fmtDate(c.created_at)),
               ),
@@ -1625,7 +1578,7 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
               replaced > 0 && h('div', { className: 'mt-1.5 text-[12px]' },
                 h('button', { type: 'button', className: 'text-amber-300/90 hover:text-amber-200', onClick: () => toggleSuperseded(c), 'aria-expanded': !!sup },
                   `Replaced ${plural(replaced, 'newer path')} from another writer`, h('span', { className: 'text-zinc-500 ml-1.5' }, sup ? 'hide' : 'show')),
-                sup && h('div', { className: 'mt-1.5 frame bg-zinc-950 max-h-48 overflow-y-auto' },
+                sup && h(Frame, { className: 'mt-1.5 bg-zinc-950 max-h-48 overflow-y-auto' },
                   sup === 'loading'
                     ? h('div', { className: 'p-2' }, h('span', { className: 'skeleton skel-line', style: { width: 180 } }))
                     : sup.err
@@ -1638,14 +1591,14 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
                           replaced > (sup as any[]).length && h('li', { className: 'px-2.5 py-1.5 text-zinc-500' }, `…and ${(replaced - (sup as any[]).length).toLocaleString()} more`)))),
               // Actions show on hover or focus with a pointer, and always on touch.
               h('div', { className: 'flex flex-wrap items-center gap-1 mt-1.5 -ml-2 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus-within:opacity-100' },
-                h('button', { className: 'btn-ghost text-[12px]', onClick: () => onBrowse(c.id) }, 'Browse files'),
-                h('button', { className: 'btn-ghost text-[12px]', onClick: () => tag(c) }, 'Tag'),
-                !isHead && h('button', { className: 'btn-ghost text-[12px]', onClick: () => restore(c) }, 'Restore'),
-                h('button', { className: 'btn-ghost text-[12px]', onClick: () => fork(c) }, 'Fork'),
+                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBrowse(c.id) }, 'Browse files'),
+                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => tag(c) }, 'Tag'),
+                !isHead && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => restore(c) }, 'Restore'),
+                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => fork(c) }, 'Fork'),
               ),
             );
           })),
-    cursor && h('div', { className: 'pl-7' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load older commits')),
+    cursor && h('div', { className: 'pl-7' }, h(UiButton, { variant: 'secondary', onClick: more }, 'Load older commits')),
   );
 }
 
@@ -1679,7 +1632,7 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
     h('span', { className: 'text-zinc-500 shrink-0' }, 'Sync'),
     h('span', { className: 'flex items-center gap-2 text-zinc-200' },
       h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
-      h('button', { className: 'btn-ghost text-[11px]', onClick: switchMode }, 'Switch')));
+      h(UiButton, { variant: 'ghost', size: 'sm', onClick: switchMode }, 'Switch')));
 }
 
 // ── drive versions ──────────────────────────────────────────────────────────
@@ -1699,7 +1652,7 @@ function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any
     try {
       const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 200 }), { quiet: true });
       setCommits(r?.commits || []); setCursor(r?.next_cursor || null); setErr('');
-    } catch (e: any) { setErr(volErrorText(e)); setCommits(c => c ?? []); }
+    } catch (e: any) { setErr(reportPageError(e, volErrorText(e))); setCommits(c => c ?? []); }
   }, [api, vol]);
   useEffect(() => { load(); }, [load, nonce, head]);
   const more = async () => {
@@ -1737,7 +1690,6 @@ function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any
   if (commits === null) return h('div', { className: 'p-5 space-y-5' },
     ...[220, 180, 240].map((w, i) => h('span', { key: i, className: 'skeleton skel-line block', style: { width: w } })));
   return h('div', { className: 'flex-1 min-h-0 overflow-y-auto px-5 py-4' },
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     h('ul', { className: 'divide-y divide-zinc-900' },
       versions.map((g, i) => {
         const current = g.top.id === head;
@@ -1745,7 +1697,7 @@ function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any
           h('div', { className: 'min-w-0 flex-1' },
             h('div', { className: 'flex items-center gap-2 text-[13px]' },
               h('span', { className: current ? 'text-zinc-100' : 'text-zinc-300' }, label(g.top.kind)),
-              current && h('span', { className: 'badge b-run' }, 'current'),
+              current && h(ToneBadge, { cls: 'b-run' }, 'current'),
               h('span', { className: 'text-[12px] text-zinc-500 ml-auto whitespace-nowrap', title: absTime(g.top.created_at) }, fmtDate(g.top.created_at))),
             h('div', { className: 'flex flex-wrap items-center gap-x-3 mt-0.5 text-[12px] text-zinc-500' },
               g.who.via && h('span', null, g.who.via, g.who.detail && g.who.kind === 'sandbox' ? h('span', { className: 'font-mono text-zinc-400 ml-1' }, g.who.detail) : null),
@@ -1753,8 +1705,8 @@ function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any
               g.saves > 1 && h('span', { className: 'tabular-nums text-zinc-600' }, `${g.saves} saves`),
               h('span', { className: 'tabular-nums' }, fmtVolBytes(g.top.logical_bytes ?? 0)))),
           h('div', { className: 'flex items-center justify-end gap-1.5 shrink-0 w-[150px] opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100' },
-            h('button', { className: 'btn-ghost text-[11px]', onClick: () => onBrowse(g.top.id) }, 'View files'),
-            !current && h('button', { className: 'btn-ghost text-[11px]', onClick: () => restore(g.top) }, 'Restore')));
+            h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBrowse(g.top.id) }, 'View files'),
+            !current && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => restore(g.top) }, 'Restore')));
       })),
-    cursor && h('div', { className: 'pt-3' }, h('button', { className: 'btn-ghost text-[12px]', onClick: more }, 'Older versions')));
+    cursor && h('div', { className: 'pt-3' }, h(UiButton, { variant: 'ghost', size: 'sm', onClick: more }, 'Older versions')));
 }

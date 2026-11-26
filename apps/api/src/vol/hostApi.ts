@@ -1519,6 +1519,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId), error: null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
           if (got[0]) notifyVol(appliedKey(got[0].v));
+          // A head that moved after the sync read it was not sent a sync of
+          // its own while this one ran (driveSync.ts enqueueStale): one goes
+          // now, if the mount is still behind.
+          if (got[0]) void scheduleMountSync(mountId);
         } else if (body.status === 'done' && r.partial) {
           // Out of budget part way (a big tree): the next one goes on now.
           void scheduleMountSync(mountId);

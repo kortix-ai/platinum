@@ -69,3 +69,175 @@ export const PYTHON_CACHE: Array<{ version: string; release: string; sha256: Rec
 export const archNames = (arch: Arch) => arch === 'x64'
   ? { node: 'x64', bun: 'x64', go: 'amd64', gnu: 'x86_64', temurin: 'x64', javaEnv: 'X64' }
   : { node: 'arm64', bun: 'aarch64', go: 'arm64', gnu: 'aarch64', temurin: 'aarch64', javaEnv: 'ARM64' };
+
+// ── refreshed versions (the rebuild pipeline, pipeline.ts) ───────────────────
+//
+// What a rebuild bakes: the image's own tools, the tool-cache Nodes and Gos,
+// and the Actions runner, each looked up fresh by latestVersions(). A refresh
+// stays on the pinned line (Node 22, Go 1.25, Bun 1, ...): a new major is a
+// deliberate change made above, not something a scheduled job slips into
+// every workflow. Every lookup that fails keeps the pin, so a vendor being
+// down delays a bump instead of failing the build.
+//
+// Integrity is unchanged by a refresh: Bun, Go, gh and Supabase are checked
+// against their vendor's checksum file for whatever version is chosen, Node
+// against its SHASUMS256.txt when it is not the pinned version, and the
+// runner against the sha256 GitHub records for the release asset (taken from
+// the same release the version comes from, per architecture).
+
+export type ToolVersions = {
+  node: string; bun: string; go: string; gh: string; supabase: string; playwright: string;
+  /** null: the runner pinned in options.ts. `flavor`: whose releases the version is from. */
+  runner: { flavor: string; version: string; sha256: Partial<Record<Arch, string>> } | null;
+  /** Tool-cache Nodes and Gos next to the image's own (setup-node, setup-go). Absent: TOOLCHAIN's. */
+  nodeCache?: string[];
+  goCache?: string[];
+};
+
+/** The pins: what the recipe builds when nothing is refreshed. */
+export const PINNED: ToolVersions = { ...TOOLS, runner: null };
+
+const SEMVER = /^\d+\.\d+\.\d+$/;
+const semverDesc = (a: string, b: string) => {
+  const [x, y] = [a, b].map((v) => v.split('.').map(Number));
+  return (y![0]! - x![0]!) || (y![1]! - x![1]!) || (y![2]! - x![2]!);
+};
+const majorOf = (v: string) => v.split('.')[0]!;
+const minorOf = (v: string) => v.split('.').slice(0, 2).join('.');
+
+// Floating versions in setup-* steps resolve to one exact release and are
+// found in the tool cache only if that release is there:
+// - setup-go `stable` / `oldstable` resolve to the newest patch of the two
+//   supported Go releases (go.dev/dl), then look for exactly that version.
+// - setup-node `latest` / `current` / `node` resolve to the newest release
+//   (nodejs.org/dist/index.json); `lts/*` resolves to the newest LTS major
+//   and then takes any version of that major in the cache.
+// So a rebuild keeps the newest patch of each cached line, plus the newest
+// LTS major and the newest release. A pin that has fallen behind by one patch
+// makes every such job download the toolchain.
+
+/** Newest patch of each Go minor in `stable` (go.dev's supported releases), newest first, at most `count` minors. */
+export function goCacheVersions(stable: readonly string[], count = 2): string[] {
+  const byMinor = new Map<string, string>();
+  for (const v of stable.filter((v) => SEMVER.test(v)).sort(semverDesc)) if (!byMinor.has(minorOf(v))) byMinor.set(minorOf(v), v);
+  return [...byMinor.values()].slice(0, count);
+}
+
+/**
+ * The tool-cache Nodes: the newest patch of each line in `lines`, of the
+ * newest LTS major and of the newest major, leaving out `own`'s major (the
+ * image's Node, cached on its own). `index` is nodejs.org's index.json.
+ */
+export function nodeCacheVersions(index: ReadonlyArray<{ version: string; lts?: string | false | null }>, lines: readonly string[], own: string): string[] {
+  const rel = index.map((x) => ({ v: x.version.replace(/^v/, ''), lts: !!x.lts })).filter((x) => SEMVER.test(x.v)).sort((a, b) => semverDesc(a.v, b.v));
+  const newest = new Map<string, string>();
+  for (const x of rel) if (!newest.has(majorOf(x.v))) newest.set(majorOf(x.v), x.v);
+  const want = new Set(lines.map(majorOf));
+  const lts = rel.find((x) => x.lts);
+  if (lts) want.add(majorOf(lts.v));
+  if (rel[0]) want.add(majorOf(rel[0].v));
+  want.delete(majorOf(own));
+  return [...want].map((m) => newest.get(m)).filter((v): v is string => !!v).sort(semverDesc);
+}
+
+type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
+
+const sameLine = (pin: string, v: string, depth: number) =>
+  pin.split('.').slice(0, depth).join('.') === v.split('.').slice(0, depth).join('.');
+
+async function getJson<T>(f: Fetch, url: string): Promise<T> {
+  let last: unknown;
+  // The network is flaky; three tries with a short backoff.
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await f(url, { headers: { accept: 'application/json', 'user-agent': 'platinum-runner-images' }, signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+      return await r.json() as T;
+    } catch (e) {
+      last = e;
+      await new Promise((res) => setTimeout(res, 300 * 2 ** i));
+    }
+  }
+  throw last;
+}
+
+type GhRelease = { tag_name: string; assets?: Array<{ name: string; digest?: string | null }> };
+
+/** Where each runner flavour's releases come from (options.ts has their download URLs). */
+export const RUNNER_RELEASES: Record<string, string> = {
+  upstream: 'actions/runner',
+  falcondev: 'falcondev-oss/github-actions-runner',
+};
+
+/**
+ * The newest version of each tool on its pinned line, and the newest Actions
+ * runner of `flavor`. Returns what it chose and a note for every tool it
+ * could not look up (kept at the pin), plus one when actions/runner has a
+ * release the flavour has not caught up with yet (GitHub stops sending jobs
+ * to a runner that falls too far behind, so that wants a person's eyes).
+ */
+export async function latestVersions(f: Fetch = fetch, pin: ToolVersions = PINNED, flavor = 'falcondev'): Promise<{ versions: ToolVersions; notes: string[] }> {
+  const notes: string[] = [];
+  const v: ToolVersions = { ...pin };
+  const tryOne = async (tool: string, fn: () => Promise<void>) => {
+    try { await fn(); } catch (e) {
+      const kept = (pin as Record<string, unknown>)[tool];
+      notes.push(`${tool}: kept ${kept ? JSON.stringify(kept) : 'the pin'} (${String(e).slice(0, 120)})`);
+    }
+  };
+  const ghLatest = async (repo: string) => getJson<GhRelease>(f, `https://api.github.com/repos/${repo}/releases/latest`);
+  const onMajor = (tool: 'bun' | 'gh' | 'supabase' | 'playwright', t: string) => {
+    if (!SEMVER.test(t) || !sameLine(pin[tool], t, 1)) throw new Error(`latest ${t} is off the pinned major`);
+    v[tool] = t;
+  };
+  let upstreamRunner: string | null = null;
+  await Promise.all([
+    tryOne('node', async () => {
+      const list = await getJson<Array<{ version: string; lts?: string | false }>>(f, 'https://nodejs.org/dist/index.json');
+      const hit = list.map((x) => x.version.replace(/^v/, '')).find((x) => SEMVER.test(x) && sameLine(pin.node, x, 1));
+      if (!hit) throw new Error('no release on the pinned major');
+      v.node = hit;
+      const cache = nodeCacheVersions(list, pin.nodeCache ?? TOOLCHAIN.nodeCache, hit);
+      if (cache.length) v.nodeCache = cache;
+    }),
+    tryOne('go', async () => {
+      const list = await getJson<Array<{ version: string; stable: boolean }>>(f, 'https://go.dev/dl/?mode=json');
+      const stable = list.filter((x) => x.stable).map((x) => x.version.replace(/^go/, ''));
+      // The tool-cache Gos first: go.dev lists only the two supported
+      // releases, which the image's own Go line may have left.
+      const cache = goCacheVersions(stable);
+      if (cache.length) v.goCache = cache;
+      const hit = stable.find((x) => SEMVER.test(x) && sameLine(pin.go, x, 2));
+      if (!hit) throw new Error('no stable release on the pinned minor');
+      v.go = hit;
+    }),
+    tryOne('bun', async () => onMajor('bun', (await ghLatest('oven-sh/bun')).tag_name.replace(/^bun-v/, ''))),
+    tryOne('gh', async () => onMajor('gh', (await ghLatest('cli/cli')).tag_name.replace(/^v/, ''))),
+    tryOne('supabase', async () => onMajor('supabase', (await ghLatest('supabase/cli')).tag_name.replace(/^v/, ''))),
+    tryOne('playwright', async () => onMajor('playwright', (await getJson<{ version: string }>(f, 'https://registry.npmjs.org/playwright/latest')).version)),
+    tryOne('runner', async () => {
+      const repo = RUNNER_RELEASES[flavor];
+      if (!repo) throw new Error(`no release source for the ${flavor} runner`);
+      const rel = await ghLatest(repo);
+      const t = rel.tag_name.replace(/^v/, '');
+      if (!SEMVER.test(t) || !sameLine('2.0.0', t, 1)) throw new Error(`latest ${t} is off the 2.x line`);
+      const sha256: Partial<Record<Arch, string>> = {};
+      for (const arch of ['x64', 'arm64'] as const) {
+        const d = rel.assets?.find((a) => a.name === `actions-runner-linux-${arch}-${t}.tar.gz`)?.digest ?? '';
+        const m = /^sha256:([0-9a-f]{64})$/.exec(d);
+        if (m) sha256[arch] = m[1];
+      }
+      if (!sha256.x64) throw new Error(`release ${t} has no x64 asset digest`);
+      v.runner = { flavor, version: t, sha256 };
+    }),
+    // actions/runner itself, for the note below: a fork lags it.
+    flavor === 'upstream' ? Promise.resolve() : ghLatest(RUNNER_RELEASES.upstream!)
+      .then((r) => { upstreamRunner = r.tag_name.replace(/^v/, ''); }).catch(() => {}),
+  ]);
+  const ours = v.runner?.version ?? null;
+  const up = upstreamRunner as string | null;
+  if (up && ours && SEMVER.test(up) && semverDesc(up, ours) < 0) {
+    notes.push(`runner: actions/runner ${up} is out; the ${flavor} runner is at ${ours}`);
+  }
+  return { versions: v, notes };
+}

@@ -201,3 +201,49 @@ describe('run-job.sh: a warm template\'s images and pnpm store', () => {
     expect(own).not.toContain('/opt/ci/warm/pnpm-store');
   });
 });
+
+describe('run-job.sh: the caches beside actions/cache', () => {
+  test('switches after the JIT config turn a cache on for this script only; the ESLint cache points at the runner cache', async () => {
+    const v = vm({ scripts: ['run-job.eslint.sh', 'eslint-cache.cjs'] });
+    const c = fakeCache();
+    const url = `http://127.0.0.1:${c.port}/`;
+    const r = await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_ESLINT_CACHE=safe\nCI_ACTION_CACHE=1;touch /x\nPT_TESTS_URL=https://api.example.test', env: { CI_RUNNER_CACHE_URL: url } });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).toContain('NODE_OPTIONS=--require /opt/ci/eslint-cache.cjs\n');
+    expect(r.runnerEnv).toContain(`CI_ESLINT_CACHE_URL=${url}eslint/v1\n`);
+    // The switches never reach the runner's own environment, nor the agent settings file.
+    expect(r.environ).not.toContain('CI_ESLINT_CACHE');
+    expect(r.environ).not.toContain('CI_ACTION_CACHE');
+    expect(read(v.root, 'opt/platinum/agent.env')).toBe('PT_TESTS_URL=https://api.example.test\n');
+  });
+
+  test('no runner cache: a switch on changes nothing', async () => {
+    const v = vm({ scripts: ['run-job.eslint.sh', 'eslint-cache.cjs', 'run-job.actions.sh'] });
+    const r = await runJob(v.root, '', { jit: 'ENCODED-JIT\nCI_ESLINT_CACHE=safe\nCI_ACTION_CACHE=1' });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).not.toContain('NODE_OPTIONS');
+    expect(r.runnerEnv).not.toContain('ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE');
+    expect(existsSync(join(v.root, 'var/lib/ci/actions'))).toBe(false);
+  });
+
+  test.skipIf(!Bun.which('jq'))('a template\'s Docker Hub mirror comes out unless the controller hands it in; then it is that one', async () => {
+    const mirrored = '{"registry-mirrors":["https://mirror.example.com"],"max-concurrent-downloads":10}\n';
+    const toml = '[registry."docker.io"]\n  mirrors = ["mirror.example.com"]\n';
+    const setup = () => {
+      const v = vm();
+      mkdirSync(join(v.root, 'etc/docker'), { recursive: true });
+      mkdirSync(join(v.root, 'home/runner/.docker/buildx'), { recursive: true });
+      writeFileSync(join(v.root, 'etc/docker/daemon.json'), mirrored);
+      writeFileSync(join(v.root, 'home/runner/.docker/buildx/buildkitd.default.toml'), toml);
+      return v;
+    };
+    const off = setup();
+    expect((await runJob(off.root, '')).code).toBe(0);
+    expect(JSON.parse(read(off.root, 'etc/docker/daemon.json'))).toEqual({ 'max-concurrent-downloads': 10 });
+    expect(read(off.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe('[registry."docker.io"]\n');
+    const on = setup();
+    expect((await runJob(on.root, '', { jit: 'ENCODED-JIT\nCI_DOCKER_MIRROR=https://other.example.com/' })).code).toBe(0);
+    expect(JSON.parse(read(on.root, 'etc/docker/daemon.json'))['registry-mirrors']).toEqual(['https://other.example.com']);
+    expect(read(on.root, 'home/runner/.docker/buildx/buildkitd.default.toml')).toBe(toml);
+  });
+});

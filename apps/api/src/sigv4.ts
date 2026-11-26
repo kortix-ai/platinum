@@ -85,7 +85,14 @@ function canonicalHeaders(req: Request, signedHeaders: string, must: string[]): 
     prev = n;
     // Host is the request's own: a Fetch Request does not carry it as a header,
     // and Bun.serve's does. Either way it is what the client dialed and signed.
-    const v = n === 'host' ? (h.get('host') ?? new URL(req.url).host) : h.get(n);
+    // A signed "content-length: 0" on a request with no body: an HTTP/1.1
+    // proxy drops it on the way (Go's net/http sends no Content-Length for
+    // an empty GET, HEAD or DELETE), and some clients sign it on every
+    // request. With neither Content-Length nor Transfer-Encoding the body is
+    // empty, so 0 is the length the client signed or the signature fails.
+    const v = n === 'host' ? (h.get('host') ?? new URL(req.url).host)
+      : n === 'content-length' && !h.has('content-length') && !h.has('transfer-encoding') ? '0'
+      : h.get(n);
     if (v === null) return null;
     out += `${n}:${v.trim().replace(/\s+/g, ' ')}\n`;
   }

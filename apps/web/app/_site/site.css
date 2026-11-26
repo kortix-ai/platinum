@@ -42,7 +42,7 @@
 .landing-root .pt-site-nav { display: none; align-items: stretch; height: 100%; gap: 2px; flex: 1 1 auto; min-width: 0; }
 .landing-root .pt-site-link, .landing-root .pt-site-signin, .landing-root .pt-site-menu-btn,
 .landing-root .pt-site-sheet-links a, .landing-root .pt-site-prod-name {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
 }
 .landing-root .pt-site-link {
   position: relative; display: inline-flex; align-items: center; gap: 6px; height: 100%; padding: 0 10px;

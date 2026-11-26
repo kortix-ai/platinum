@@ -3,8 +3,9 @@ package client2
 // The volume's byte quota on this mount. Growing a file (a write past its
 // end, a truncate or fallocate up) consumes bytes from a budget metad grants
 // this client (metad/quota.go, OQuota); a write never asks metad on its own.
-// When the budget is spent the write asks for more, once per grant, and
-// fails ENOSPC when metad has none to give: the volume is full.
+// When the budget is spent the write asks for more, and fails ENOSPC only
+// when metad has none to give and other mounts hold none unused: the
+// volume is full (budget other mounts hold is waited for, consume).
 //
 //   - A volume without a quota costs one atomic load per growing write: the
 //     client stops counting and asks again every quotaProbe, so a quota set
@@ -14,7 +15,7 @@ package client2
 //     worth, between minGrant and maxGrant; metad gives more while the
 //     volume is far from its quota) and renewed when three quarters are
 //     spent, or at a grantRenew tick when it would lapse before the next;
-//     an idle mount renews at the next tick asking for nothing, which hands
+//     a mount idle for a whole tick renews asking for nothing, which hands
 //     its unused budget back to the other mounts.
 //   - Shrinking a file (truncate down, unlink) gives nothing back to this
 //     mount's budget: metad's count drops, and the next grant sees it.
@@ -37,6 +38,10 @@ var (
 	maxGrant   int64 = 1 << 30
 	grantRenew       = 10 * time.Second
 	quotaProbe       = 10 * time.Second
+	// quotaWait: the longest a write waits for budget other mounts hold
+	// unused to come back (an idle mount hands it back within two ticks,
+	// a busy one's grant shrinks to its rate at its next renewal)
+	quotaWait = 3 * grantRenew
 )
 
 type quota struct {
@@ -52,65 +57,102 @@ type quota struct {
 	max, vused  int64       // the volume's quota and logical bytes, as of the last grant
 	ahead       atomic.Bool // a renewal ahead of need is in flight
 	refusals    atomic.Int64
-	openGrowth  atomic.Int64 // growth let through with no grant (metad unreachable)
+	waits       atomic.Int64  // waits for budget other mounts held (consume)
+	every, wait time.Duration // grantRenew and quotaWait as of New
+	openGrowth  atomic.Int64  // growth let through with no grant (metad unreachable)
 }
 
 // consume takes n bytes of growth from the budget: nil, or ENOSPC.
+//
+// ENOSPC only when the volume has no room for n: metad's answer gave less
+// than n and the budget other clients hold unused (Held) cannot make up the
+// rest. A shortfall Held covers is waited out (up to quotaWait): their
+// renewals hand idle budget back. A grant another write of this mount took
+// first is asked for again.
 func (c *Client) consume(n int64) error {
 	q := &c.q
 	if n <= 0 || q.off.Load() {
 		return nil
 	}
-	take := func() bool {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if q.used+n <= q.limit && time.Now().Before(q.exp) {
+	if q.take(c, n) {
+		return nil
+	}
+	deadline := time.Now().Add(q.wait)
+	back := 20 * time.Millisecond
+	for {
+		got, granted, held, err := c.renew(n, false)
+		if err != nil {
+			// metad away: let the write through, counted
+			q.mu.Lock()
 			q.used += n
-			// three quarters spent: the next grant is asked for now, off
-			// the write path, so a steady writer never waits for one
-			if (q.limit-q.used)*4 < q.limit-q.lastUsed && q.ahead.CompareAndSwap(false, true) {
-				go func() {
-					defer q.ahead.Store(false)
-					c.quotaRenew(0)
-				}()
-			}
-			return true
+			q.mu.Unlock()
+			q.openGrowth.Add(n)
+			return nil
 		}
-		return false
+		if got || q.off.Load() {
+			return nil
+		}
+		if granted < n && granted+held < n || time.Now().After(deadline) {
+			q.refusals.Add(1)
+			return syscall.ENOSPC
+		}
+		if granted < n {
+			// the room is held by other mounts: wait for it to come back
+			q.waits.Add(1)
+			time.Sleep(back)
+			back = min(2*back, time.Second)
+		}
+		// else metad gave n, and this mount's other writes spent it
+		// before this one could: ask again
 	}
-	if take() {
-		return nil
-	}
-	if err := c.quotaRenew(n); err != nil {
-		// metad away: let the write through, counted
-		q.mu.Lock()
-		q.used += n
-		q.mu.Unlock()
-		q.openGrowth.Add(n)
-		return nil
-	}
-	if q.off.Load() || take() {
-		return nil
-	}
-	q.refusals.Add(1)
-	return syscall.ENOSPC
 }
 
-// quotaRenew asks metad for a new grant covering need more bytes (0: the
-// periodic renewal).
-func (c *Client) quotaRenew(need int64) error {
+// take consumes n from the current grant if it covers it; at three
+// quarters spent the next grant is asked for now, off the write path, so a
+// steady writer never waits for one.
+func (q *quota) take(c *Client, n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.used+n > q.limit || !time.Now().Before(q.exp) {
+		return false
+	}
+	q.used += n
+	if (q.limit-q.used)*4 < q.limit-q.lastUsed && q.ahead.CompareAndSwap(false, true) {
+		go func() {
+			defer q.ahead.Store(false)
+			c.renew(0, false)
+		}()
+	}
+	return true
+}
+
+// quotaRenew asks metad for a new grant (the periodic renewal).
+func (c *Client) quotaRenew(handBack bool) error {
+	_, _, _, err := c.renew(0, handBack)
+	return err
+}
+
+// renew asks metad for a new grant covering need more bytes, and takes
+// them from it at once (got) so no other write of this mount spends them
+// first. need 0: a renewal ahead of need or a periodic one; handBack: the
+// mount was idle a whole tick, so it asks for nothing and its unused budget
+// goes back to the other mounts. granted: the bytes past this mount's
+// consumed counter metad's answer gave; held: what other clients hold
+// unused (wire2.Quota.Held).
+func (c *Client) renew(need int64, handBack bool) (got bool, granted, held int64, err error) {
 	q := &c.q
 	q.rmu.Lock()
 	defer q.rmu.Unlock()
 	q.mu.Lock()
 	used, rate := q.used, q.used-q.lastUsed
 	if need > 0 && q.used+need <= q.limit && time.Now().Before(q.exp) {
+		q.used += need // another write renewed meanwhile
 		q.mu.Unlock()
-		return nil // another write renewed meanwhile
+		return true, need, 0, nil
 	}
 	q.mu.Unlock()
 	want := min(max(2*rate, minGrant), maxGrant)
-	if need == 0 && rate == 0 {
+	if need == 0 && (rate == 0 || handBack) {
 		want = 0 // idle: hand the unused budget back
 	}
 	want = max(want, need)
@@ -118,17 +160,17 @@ func (c *Client) quotaRenew(need int64) error {
 	r, errno := c.call(wire2.Req{Op: wire2.OQuota, QUsed: used, QWant: want})
 	if errno == syscall.EINVAL {
 		q.off.Store(true) // a metad without quotas
-		return nil
+		return false, 0, 0, nil
 	}
 	if errno != 0 {
-		return errors.New("quota: " + errno.Error())
+		return false, 0, 0, errors.New("quota: " + errno.Error())
 	}
 	if r.Quota == nil || r.Quota.Max <= 0 {
 		q.off.Store(true)
 		q.mu.Lock()
 		q.max = 0
 		q.mu.Unlock()
-		return nil
+		return false, 0, 0, nil
 	}
 	ttl := time.Duration(r.Quota.TTLMs) * time.Millisecond
 	q.mu.Lock()
@@ -136,54 +178,63 @@ func (c *Client) quotaRenew(need int64) error {
 	// the grant runs from metad's commit, after sent: expire it early
 	q.exp = sent.Add(ttl - ttl/6)
 	q.max, q.vused = r.Quota.Max, r.Quota.Used
+	if need > 0 && q.used+need <= q.limit {
+		q.used += need
+		got = true
+	}
 	q.mu.Unlock()
 	q.off.Store(false)
-	return nil
+	return got, r.Quota.Grant - used, r.Quota.Held, nil
 }
 
 // quotaLoop: renew the grant while the volume has a quota, probe for one
 // while it has none.
 func (c *Client) quotaLoop() {
-	c.quotaRenew(0)
+	c.quotaRenew(false)
 	last := time.Now()
-	t := time.NewTicker(grantRenew)
+	t := time.NewTicker(c.q.every)
 	defer t.Stop()
+	var tickUsed int64
 	for {
 		select {
 		case <-c.stop:
 			return
 		case <-t.C:
 		}
+		c.q.mu.Lock()
+		idle := c.q.used == tickUsed // nothing consumed since the last tick
+		tickUsed = c.q.used
+		c.q.mu.Unlock()
 		if c.q.off.Load() && time.Since(last) < quotaProbe {
 			continue
 		}
-		if !c.q.off.Load() && !c.q.renewDue() {
+		if !c.q.off.Load() && !c.q.renewDue(idle) {
 			continue
 		}
 		last = time.Now()
-		if err := c.quotaRenew(0); err != nil {
+		if err := c.quotaRenew(idle); err != nil {
 			c.vlogf("quota renew: %v", err)
 		}
 	}
 }
 
 // renewDue: the periodic renewal is needed at this tick: the grant would
-// lapse before the next one, or this mount went idle holding budget it
-// can hand back. A grant that runs to the next tick waits for it (or for
-// consume's renewal at three quarters spent): every renewal is a commit
-// of the volume's grants on metad.
-func (q *quota) renewDue() bool {
+// lapse before the next one, or this mount went idle (nothing consumed
+// since the last tick) holding budget it can hand back. A grant that runs
+// to the next tick waits for it (or for take's renewal at three quarters
+// spent): every renewal is a commit of the volume's grants on metad.
+func (q *quota) renewDue(idle bool) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if time.Until(q.exp) <= grantRenew+grantRenew/5 {
+	if time.Until(q.exp) <= q.every+q.every/5 {
 		return true
 	}
-	return q.used == q.lastUsed && q.limit > q.used
+	return idle && q.limit > q.used
 }
 
 // QuotaChanged: the volume's quota was just set: ask metad now.
 func (c *Client) QuotaChanged() {
-	if err := c.quotaRenew(0); err != nil {
+	if err := c.quotaRenew(false); err != nil {
 		c.vlogf("quota renew: %v", err)
 	}
 }
@@ -193,7 +244,7 @@ func (c *Client) quotaStats() map[string]any {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return map[string]any{"on": !q.off.Load(), "max": q.max, "volume_used": q.vused, "consumed": q.used,
-		"limit": q.limit, "refusals": q.refusals.Load(), "ungranted_growth": q.openGrowth.Load()}
+		"limit": q.limit, "refusals": q.refusals.Load(), "waits": q.waits.Load(), "ungranted_growth": q.openGrowth.Load()}
 }
 
 // ioErrno: the errno a data-path error answers the application: ENOSPC

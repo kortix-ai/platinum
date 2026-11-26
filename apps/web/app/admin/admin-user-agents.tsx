@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect, useState, type ComponentType, type FormEvent } from 'react';
-import { Copy, RefreshCw, Search } from 'lucide-react';
+import { CopySimple as Copy, ArrowClockwise as RefreshCw, MagnifyingGlass as Search } from '@phosphor-icons/react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/field';
 
 interface UserAgentRow {
   fingerprint: string;
@@ -83,10 +85,10 @@ function RawUserAgent({ raw }: { raw: string }) {
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className="btn-ghost" onClick={() => void copy()} aria-label="Copy full User-Agent">
+        <Button variant="ghost" size="sm" onClick={() => void copy()} aria-label="Copy full User-Agent">
           <Copy className="h-3 w-3" strokeWidth={1.5} />
           <span>Copy</span>
-        </button>
+        </Button>
         {copyStatus && <span role="status" className="text-[11px] text-zinc-500">{copyStatus}</span>}
       </div>
       <pre
@@ -155,25 +157,23 @@ export default function UserAgentsView({ token, apiJSON, Pager }: UserAgentsView
             <span className="label">Search raw User-Agent</span>
             <span className="search-wrap block">
               <Search aria-hidden="true" />
-              <input
+              <Input
                 type="search"
-                className="input"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Literal substring, case-insensitive"
               />
             </span>
           </label>
-          <button type="submit" className="btn-secondary">Search</button>
-          <button
-            type="button"
-            className="btn-secondary"
+          <Button type="submit" variant="secondary">Search</Button>
+          <Button
+            variant="secondary"
             disabled={loading}
             onClick={() => setQuery((previous) => ({ ...previous, revision: previous.revision + 1 }))}
           >
             <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
             Refresh
-          </button>
+          </Button>
         </form>
         <label className="flex items-start gap-2 text-xs text-zinc-300">
           <input

@@ -21,6 +21,9 @@
 // synthesise a rung's numbers, and never print a grid of blanks.
 
 import React, { useEffect, useState } from 'react';
+import { Badge } from '@/components/ui/feedback';
+import { Check, Circle, CreditCard, Cpu, Cube, Envelope, HardDrive, Lock, Memory, Stack, Wallet } from '@phosphor-icons/react';
+import { Frame } from '@/components/ui/data';
 import type { OrgApi } from './OrganizationTab';
 
 // ── server shapes (mirror TierStatus in apps/api/src/tierUpgrade.ts) ───────
@@ -128,19 +131,12 @@ function errText(e: unknown): string {
   return s || 'unavailable';
 }
 
-// ── icons — vendored Lucide paths (MIT, https://lucide.dev) ────────────────
-// Inline so the dashboard bundles no icon runtime; same 24×24 viewBox and
-// stroke weight as the `Ico` set in page.tsx, rendered small. Neutral tone
-// only: an icon here labels a number, it never carries meaning by colour.
-const svg = (size: number, children: React.ReactNode) => (
-  <svg
-    viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8}
-    strokeLinecap="round" strokeLinejoin="round" width={size} height={size} aria-hidden="true"
-  >
-    {children}
-  </svg>
-);
-
+// ── icons: Phosphor, the site's one icon set. Neutral tone only: an icon here labels a number, it never carries
+// meaning by colour. `Icon.cpu(14)` keeps the old call shape.
+const ph = (C: React.ComponentType<{ size?: number; 'aria-hidden'?: boolean }>, d: number) => {
+  function PlanIcon(s = d) { return <C size={s} aria-hidden />; }
+  return PlanIcon;
+};
 
 // What a tier is called on screen. The keys are config names (limits.tiers),
 // and the bottom rung's key is 'free' — a name for its CEILINGS, not a price:
@@ -154,61 +150,17 @@ export function tierLabel(tier: string | null | undefined): string {
 }
 
 const Icon = {
-  // cpu
-  cpu: (s = 14) => svg(s, <>
-    <rect x="4" y="4" width="16" height="16" rx="2" />
-    <rect x="9" y="9" width="6" height="6" rx="1" />
-    <path d="M9 2v2" /><path d="M15 2v2" /><path d="M9 20v2" /><path d="M15 20v2" />
-    <path d="M2 9h2" /><path d="M2 15h2" /><path d="M20 9h2" /><path d="M20 15h2" />
-  </>),
-  // memory-stick
-  ram: (s = 14) => svg(s, <>
-    <path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z" />
-    <path d="M2 15h20" />
-    <path d="M6 19v-3" /><path d="M10 19v-3" /><path d="M14 19v-3" /><path d="M18 19v-3" />
-  </>),
-  // hard-drive
-  disk: (s = 14) => svg(s, <>
-    <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-    <path d="M22 12H2" />
-    <path d="M6 16h.01" /><path d="M10 16h.01" />
-  </>),
-  // box
-  box: (s = 14) => svg(s, <>
-    <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-    <path d="m3.3 7 8.7 5 8.7-5" />
-    <path d="M12 22V12" />
-  </>),
-  // layers
-  layers: (s = 14) => svg(s, <>
-    <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
-    <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
-    <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
-  </>),
-  // check
-  check: (s = 12) => svg(s, <path d="M20 6 9 17l-5-5" />),
-  // lock
-  lock: (s = 12) => svg(s, <>
-    <rect x="3" y="11" width="18" height="11" rx="2" />
-    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-  </>),
-  // circle
-  circle: (s = 12) => svg(s, <circle cx="12" cy="12" r="9" />),
-  // mail
-  mail: (s = 12) => svg(s, <>
-    <rect x="2" y="4" width="20" height="16" rx="2" />
-    <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-  </>),
-  // credit-card
-  card: (s = 12) => svg(s, <>
-    <rect x="2" y="5" width="20" height="14" rx="2" />
-    <path d="M2 10h20" />
-  </>),
-  // wallet
-  wallet: (s = 12) => svg(s, <>
-    <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" />
-    <path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
-  </>),
+  cpu: ph(Cpu, 14),
+  ram: ph(Memory, 14),
+  disk: ph(HardDrive, 14),
+  box: ph(Cube, 14),
+  layers: ph(Stack, 14),
+  check: ph(Check, 12),
+  lock: ph(Lock, 12),
+  circle: ph(Circle, 12),
+  mail: ph(Envelope, 12),
+  card: ph(CreditCard, 12),
+  wallet: ph(Wallet, 12),
 };
 
 // ── small presentational pieces ────────────────────────────────────────────
@@ -218,11 +170,11 @@ type Stat = { icon: React.ReactNode; value: string; unit: string };
 // reads as a spec strip rather than a row of buttons.
 function StatChip({ icon, value, unit }: Stat) {
   return (
-    <span className="frame inline-flex items-center gap-1.5 px-2 py-1">
+    <Frame render={<span />} className="inline-flex items-center gap-1.5 px-2 py-1">
       <span className="text-zinc-600">{icon}</span>
       <span className="text-[12px] text-zinc-200 tabular-nums">{value}</span>
       <span className="text-[11px] text-zinc-500">{unit}</span>
-    </span>
+    </Frame>
   );
 }
 
@@ -239,7 +191,7 @@ function StatRow({ label, stats }: { label: string; stats: Stat[] }) {
 }
 
 function PlanFrame({ children }: { children: React.ReactNode }) {
-  return <div className="frame p-4 mb-4 bg-zinc-950/40">{children}</div>;
+  return <Frame className="p-4 mb-4 bg-zinc-950/40">{children}</Frame>;
 }
 
 function PlanLabel() {
@@ -278,7 +230,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   );
 
   if (!status) return (
-    <div className="frame p-4 mb-4 bg-zinc-950/40 fade-in">
+    <Frame className="p-4 mb-4 bg-zinc-950/40 fade-in">
       <span className="skeleton skel-line block" style={{ width: '40px', marginBottom: '0.6rem' }} />
       <span className="skeleton skel-value block" style={{ width: '90px', marginBottom: '0.9rem' }} />
       <div className="space-y-1.5">
@@ -291,7 +243,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
           </div>
         ))}
       </div>
-    </div>
+    </Frame>
   );
 
   const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
@@ -324,7 +276,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
         <PlanLabel />
         <div className="flex items-center gap-2">
           <span className="text-2xl text-zinc-100 leading-none">{tierLabel(currentTier)}</span>
-          {showProgress && <span className="badge b-mut">automatic</span>}
+          {showProgress && <Badge>automatic</Badge>}
         </div>
       </div>
 
@@ -360,7 +312,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
           {rungs.length > 0 && (
             <div className="mt-4 pt-4 border-t border-zinc-900">
               <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">tiers</div>
-              <div className="frame overflow-x-auto">
+              <Frame className="overflow-x-auto">
                 <table className="w-full border-collapse text-left">
                   <thead>
                     <tr className="border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-600">
@@ -408,7 +360,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
                     })}
                   </tbody>
                 </table>
-              </div>
+              </Frame>
             </div>
           )}
 

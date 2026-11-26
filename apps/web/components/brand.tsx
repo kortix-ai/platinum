@@ -31,7 +31,7 @@ export const BRAND_COLORS = {
 
 export const BRAND_FONTS = {
   // Headlines, labels, buttons, numbers, code, the wordmark.
-  mono: "var(--font-jetbrains), var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace",
+  mono: "var(--font-obel), var(--font-mono), ui-monospace, Menlo, monospace",
   // Sentences and body copy.
   sans: "var(--font-inter), Inter, ui-sans-serif, system-ui, -apple-system, sans-serif",
 } as const;
@@ -41,7 +41,7 @@ export function PtMark({ size = 12, style }: { size?: number; style?: CSSPropert
   return <span aria-hidden style={{ width: size, height: size, flexShrink: 0, display: 'block', background: 'currentColor', ...style }} />;
 }
 
-/** PLATINUM in JetBrains Mono 400, tracked 0.22em. */
+/** PLATINUM in Obel Mono 400, tracked 0.22em. */
 export function PtWordmark({ size = 12, suffix, style }: { size?: number; suffix?: string; style?: CSSProperties }) {
   return (
     <span

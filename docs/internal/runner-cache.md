@@ -110,6 +110,28 @@ saves), and a shared chunk namespace needs per-tenant reference accounting
 before cache bytes can go in. Sharing entries across hosts through the
 existing bucket is the follow-up below.
 
+## The other caches
+
+Next to actions/cache the same process serves four caches the runner image's
+scripts use. Each answers only a runner VM, by the same binding (no runtime
+token: the VM asks before its job starts, or from tools that send no header),
+and is keyed by `(org, GitHub repository id)` like every entry above.
+
+| Prefix | Script in the VM | What it holds |
+|---|---|---|
+| `/git/v1` | `run-job.git.sh` | one bare mirror per tenant, as a manifest and packs; checkout borrows it as an alternate |
+| `/actions/v1` | `run-job.actions.sh` | public action tarballs (shared), a per-tenant manifest of what its jobs used, and the runner's report |
+| `/releases/v1` | `run-job.actions.sh`, `release-redirect.cjs` | public release assets of the listed repositories; a miss is a 302 to GitHub |
+| `/eslint/v1` | `run-job.eslint.sh`, `eslint-cache.cjs` | per-ref lint result files, written under the same trusted-event rules as actions/cache |
+
+The git mirror is fetched with a token the control plane mints for that one
+repository (`POST /internal/hosts/self/runner-cache/git-source`, contents:read),
+and only for a repository whose runner VMs ran on this host in the last day.
+Which VMs use which cache is the control plane's `runners.caches` (every cache
+off by default; `runners/caches.ts`), sent to `run-job.sh` after the JIT config.
+A host can take one off with `PT_RUNNER_CACHE_{GIT,ACTIONS,RELEASES,ESLINT}=0`.
+The git cache needs `git`, the action cache `git` and `tar` on the host.
+
 ## Runtime token check (before turning it on)
 
 Decode one real `ACTIONS_RUNTIME_TOKEN` per event type and pin
@@ -131,8 +153,7 @@ is enabled.
 
 ## Follow-ups
 
-- Controller: nothing new to pass (the binding is the sandbox's placement);
-  release a reaped VM's upload leases at once instead of at lease expiry.
+- Controller: release a reaped VM's upload leases at once instead of at lease expiry.
 - Shared tier: committed entries copied to the region's bucket so a key saved
   on one host restores on another (spillover across hosts), and a read-through
   local copy.

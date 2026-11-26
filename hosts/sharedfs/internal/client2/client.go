@@ -412,6 +412,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Record != "" {
 		c.rec = newRecorder()
 	}
+	c.q.every, c.q.wait = grantRenew, quotaWait // read once, here: tests change them between clients
 	// a chunk request waits out a metad restart for as long as a publish
 	// under a lease waits for its batch (journal.go: 4 x ReqTimeout)
 	c.st.attempt, c.st.outage = cfg.ReqTimeout, putMax(c)

@@ -31,6 +31,25 @@ dbTest('the minute reaper finds deleted sandboxes in sandboxes_deleted_id_idx, n
   expect(plan).toContain('sandboxes_deleted_id_idx');
 });
 
+dbTest('the minute reaper\'s usual pass reads recent deletes on their own, then only their mounts', async () => {
+  // vol/gc.ts reapDeletedSandboxMounts outside its hourly full pass, verbatim.
+  // Prod 2026-11-25: walking ~7,500 open mounts and probing sandboxes for each took 1.2-1.4 s a minute.
+  const plan = await planOf(`
+      WITH gone AS MATERIALIZED (
+        SELECT s.id FROM sandboxes s
+         WHERE s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes' AND s.deleted_at > now() - interval '3 hours'
+           AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour'))
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM gone g
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'`);
+  // The deletes come from an index on deleted rows, in a CTE of their own:
+  // prod's statistics pick sandboxes_deleted_at_idx for the range; on these
+  // empty tables either deleted-row index costs the same.
+  expect(plan).toContain('"Subplan Name":"CTE gone"');
+  expect(plan).toMatch(/"Subplan Name":"CTE gone".*?"Index Name":"sandboxes_deleted_(at|id)_idx"/);
+});
+
 dbTest('a read of one audit action over the last hour reads that action only (audit_events_action_created_idx)', async () => {
   // capacitySampler.ts loadCapacityPlans, verbatim; admin.ts capacity.json and billing.ts filter the same way.
   const plan = await planOf(`

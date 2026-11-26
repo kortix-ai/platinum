@@ -60,7 +60,7 @@ test('every card is the one layout, and it keeps the brand rules', () => {
   const card = src('lib/og-card.tsx');
   assert.doesNotMatch(card, /borderRadius|boxShadow|-gradient\(|filter:/, 'no radius, glow or wash');
   assert.doesNotMatch(card, /fetch\(/, 'nothing is fetched while a card renders');
-  for (const face of ['JetBrainsMono-Regular', 'JetBrainsMono-Medium', 'Inter-Regular', 'Inter-Medium']) {
+  for (const face of ['ObelMono-Regular', 'ObelMono-Medium', 'Inter-Regular', 'Inter-Medium']) {
     assert.match(card, new RegExp(`'${face}\\.ttf'`));
     const bytes = readFileSync(join(WEB, 'app/fonts/og', `${face}.ttf`));
     assert.deepEqual([...bytes.subarray(0, 4)], [0, 1, 0, 0], `${face}.ttf is a TrueType font`);

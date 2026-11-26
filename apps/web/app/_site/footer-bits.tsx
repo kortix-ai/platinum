@@ -7,7 +7,7 @@
 // follows prefers-color-scheme).
 
 import { useEffect, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { Moon, Sun } from '@phosphor-icons/react';
 
 type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const WORDS: Record<Level, string> = {

@@ -25,9 +25,9 @@
 //              the VM stopped and the org suspended; elsewhere a flag is a
 //              heuristic and nothing is stopped by it (abuseResponse.ts).
 //   suspended  a suspended org's live runner VMs are stopped.
-//   egress     connections to a mining pool (blocklist.ts), as a producer
-//              reports them (abuseResponse.ts onEgressSample), stop the job
-//              and suspend the org on any tier.
+//   egress     connections to a mining pool (blocklist.ts), as the hosts'
+//              flow samplers report them (egressFlows.ts, abuseResponse.ts
+//              onEgressSample), stop the job and suspend the org on any tier.
 //
 // The guard runs on the region leader every GUARD_MS. Its sample history is
 // in memory: a new leader starts it empty and needs one detection window
