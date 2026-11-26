@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
-import { upstreamSession } from '../inferenceModels';
+import { inferenceModel, upstreamSession } from '../inferenceModels';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
@@ -190,30 +190,38 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
 
-// kimi-k3.1-pro at µ$/1M 2_500_000 in, 290_000 cached, 14_000_000 out.
-const KIMI_COST = (600 * 2.5 + 400 * 0.29 + 200 * 14) / 1e6;
+// kimi-k3.1-pro at µ$/1M 3_000_000 in, 350_000 cached, 16_000_000 out.
+const KIMI_COST = (600 * 3 + 400 * 0.35 + 200 * 16) / 1e6;
 
-test('Kimi K3.1 Pro: Morph serves it as morph-kimik31; on a Morph 5xx Zen serves it under its public id; the caller pays Morph\'s price', async () => {
+test('Kimi K3.1 Pro: Zen serves it under its public id; on a Zen 5xx Morph serves morph-kimik31; the caller pays one price above both', async () => {
   const res = await chat({ model: 'kimi-k3.1-pro' });
   expect(res.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-kimik31']]);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['zen', 'kimi-k3.1-pro']]);
   const j = await res.json() as any;
   expect(j.model).toBe('kimi-k3.1-pro');
   expect(j.usage.cost).toBeCloseTo(KIMI_COST, 12);
 
-  hits = []; plan.morph = 503;
+  hits = []; plan.zen = 503;
   const failed = await chat({ model: 'kimi-k3.1-pro' });
   expect(failed.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-kimik31'], ['zen', 'kimi-k3.1-pro']]);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['zen', 'kimi-k3.1-pro'], ['morph', 'morph-kimik31']]);
   const f = await failed.json() as any;
   expect(f.model).toBe('kimi-k3.1-pro');
   expect(f.usage.cost).toBeCloseTo(KIMI_COST, 12);
 });
 
-test('/models lists Kimi K3.1 Pro: 1M context, images, thinking always on, Morph\'s price', async () => {
+test('Kimi K3.1 Pro is priced above what either vendor charges, so every request earns margin', () => {
+  const kimi = inferenceModel('kimi-k3.1-pro')!;
+  for (const step of kimi.chain) {
+    if (step.upstream === 'openrouter' || step.upstream === 'self') throw new Error(`unexpected step ${step.upstream}`);
+    for (const k of ['input', 'cachedInput', 'output'] as const) expect(kimi.price[k]).toBeGreaterThan(step.cost[k]);
+  }
+});
+
+test('/models lists Kimi K3.1 Pro: 1M context, images, thinking always on, $3 / $0.35 / $16', async () => {
   const j = await (await app.request('/v1/inference/models')).json() as any;
   expect(j.data.find((m: any) => m.id === 'kimi-k3.1-pro')).toMatchObject({ name: 'Kimi K3.1 Pro', owned_by: 'platinum',
-    context_length: 1_048_576, max_output_tokens: 131_072, pricing: { input: 2.5, cached_input: 0.29, output: 14 },
+    context_length: 1_048_576, max_output_tokens: 131_072, pricing: { input: 3, cached_input: 0.35, output: 16 },
     modalities: { input: ['text', 'image'], output: ['text'] }, reasoning_efforts: ['low', 'high', 'max'], zdr: true, data_collection: 'deny' });
 });
 

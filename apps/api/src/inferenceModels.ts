@@ -124,13 +124,14 @@ const VOICE_FAILOVER_MS = 2_500;
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), first:
   // the preferred model (owner's call, 2026-11-26), so Kortix's platform
-  // default takes it. Morph first as morph-kimik31, sold at Morph's own price,
-  // $2.50 / $0.29 / $14 (owner's call, 2026-11-26: the one model not at its
-  // maker's list, Moonshot's $2 / $0.20 / $10). Zen second, at that list
-  // (usage.cost on dev, 2026-11-26: 8,504 prompt tokens $0.017008, 7,680 of them
-  // cached $0.001536). Morph-served is margin-neutral; a Zen failover earns
-  // about 29%. Thinking is always on (no `none`); Moonshot's default output cap
-  // is 131,072.
+  // default takes it. Sold at $3 / $0.35 / $16, above both vendors (owner's
+  // call, 2026-11-26: the one model not at its maker's list, Moonshot's $2 /
+  // $0.20 / $10), so every request earns margin whichever vendor serves it.
+  // Zen first, at that list (usage.cost on dev, 2026-11-26: 8,504 prompt tokens
+  // $0.017008, 7,680 of them cached $0.001536): 33% / 43% / 38%. Morph second as
+  // morph-kimik31 at Morph's $2.50 / $0.29 / $14 (morphllm.com, 2026-11-26):
+  // 17% / 17% / 13%. Thinking is always on (no `none`); Moonshot's default
+  // output cap is 131,072.
   {
     id: 'kimi-k3.1-pro',
     name: 'Kimi K3.1 Pro',
@@ -138,10 +139,10 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     maxOutputTokens: 131_072,
     vision: true,
     reasoningEfforts: ['low', 'high', 'max'],
-    price: price(2.5, 0.29, 14),
+    price: price(3, 0.35, 16),
     chain: [
-      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
       { upstream: 'zen', cost: price(2, 0.2, 10) },
+      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
     ],
   },
   {
