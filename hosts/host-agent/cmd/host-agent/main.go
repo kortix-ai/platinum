@@ -3306,6 +3306,12 @@ func handle(ctx context.Context, c hostCommand) {
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
 	case "sandbox.snapshot":
+		// When this command reached the host: a capture that began after it holds
+		// everything the caller wrote before asking (snapshot_share.go).
+		arrived := c.receivedAt
+		if arrived.IsZero() {
+			arrived = time.Now()
+		}
 		var p struct {
 			SandboxID    string   `json:"sandboxId"`
 			SnapshotID   string   `json:"snapshotId"`
@@ -3314,16 +3320,13 @@ func handle(ctx context.Context, c hostCommand) {
 			ClearSSHKeys bool     `json:"clearSshKeys,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		// Per-source mutex: parallel /fork calls each post their own
-		// sandbox.snapshot command. Without serialization here, two
-		// concurrent ch-remote pause calls collide and CH returns
-		// "InvalidStateTransition(Paused, Paused)". Keep the critical
-		// section to the pause→snapshot→resume cycle inside snapshotVM
-		// — a single VM can only be paused by one caller at a time.
-		mu, release := snapTemplateLock("snap:" + p.SandboxID)
-		mu.Lock()
-		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
-		release() // unlock + reap the per-sandbox map entry
+		// Per-source mutex inside takeSnapshot: parallel /fork calls each post
+		// their own sandbox.snapshot command, and two concurrent ch-remote pause
+		// calls collide ("InvalidStateTransition(Paused, Paused)"). A command
+		// that waited there while a capture began shares that capture instead
+		// of pausing the VM again (snapshot_share.go).
+		res, err := takeSnapshot(snapshotRequest{SandboxID: p.SandboxID, SnapshotID: p.SnapshotID,
+			ScrubEnv: p.ScrubEnv, ClearTmp: p.ClearTmp, ClearSSHKeys: p.ClearSSHKeys}, arrived)
 		if err != nil {
 			errMsg = err.Error()
 		} else {

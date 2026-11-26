@@ -175,16 +175,24 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.WriteFile(filepath.Join(snapDir, "snap-meta.json"), snapMetaB, 0644); err != nil {
 		return nil, fmt.Errorf("write snap-meta: %w", err)
 	}
-	// Compute snapshot size + a sha256 over its bytes (config.json || state.json
-	// || memory-ranges, in lexical order so the hash is reproducible). The CP
-	// signs (sandbox_id, snapshot_id, manifest_hash, size, ts) with Ed25519 so
-	// /restore can reject a tampered or DB-forged snapshot before booting it.
-	// allocated is what the snapshot holds on disk (stat blocks), next to the
-	// logical size: the rootfs is sparse, so the logical size overstates it by
-	// tens of GB. Billing prices snapshot storage on this figure. It counts
-	// reflink-shared extents in full; the filesystem does not say which are
-	// shared.
-	var size, allocated int64
+	size, allocated, manifestHash, err := snapshotDirSummary(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	took := time.Since(start)
+	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d allocated=%d hash=%s)", sandboxID, snapshotID, took, size, allocated, manifestHash[:16])
+	return map[string]any{"path": snapDir, "sizeBytes": size, "allocatedBytes": allocated, "tookMs": took.Milliseconds(), "manifestHash": manifestHash}, nil
+}
+
+// snapshotDirSummary computes a snapshot's size + a sha256 over its bytes
+// (config.json || state.json || memory-ranges, in lexical order so the hash is
+// reproducible). The CP signs (sandbox_id, snapshot_id, manifest_hash, size, ts)
+// with Ed25519 so /restore can reject a tampered or DB-forged snapshot before
+// booting it. allocated is what the snapshot holds on disk (stat blocks), next
+// to the logical size: the rootfs is sparse, so the logical size overstates it
+// by tens of GB. Billing prices snapshot storage on this figure. It counts
+// reflink-shared extents in full; the filesystem does not say which are shared.
+func snapshotDirSummary(snapDir string) (size, allocated int64, manifestHash string, err error) {
 	hasher := sha256.New()
 	var paths []string
 	filepath.Walk(snapDir, func(p string, info os.FileInfo, err error) error {
@@ -208,7 +216,7 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	for _, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
-			return nil, fmt.Errorf("manifest hash open %s: %w", p, err)
+			return 0, 0, "", fmt.Errorf("manifest hash open %s: %w", p, err)
 		}
 		// Domain-separate per-file: write the basename + 0-byte before the bytes
 		// so two files with identical content but different names hash differently.
@@ -216,14 +224,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 		hasher.Write([]byte{0})
 		if _, err := io.Copy(hasher, f); err != nil {
 			f.Close()
-			return nil, fmt.Errorf("manifest hash read %s: %w", p, err)
+			return 0, 0, "", fmt.Errorf("manifest hash read %s: %w", p, err)
 		}
 		f.Close()
 	}
-	manifestHash := hex.EncodeToString(hasher.Sum(nil))
-	took := time.Since(start)
-	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d allocated=%d hash=%s)", sandboxID, snapshotID, took, size, allocated, manifestHash[:16])
-	return map[string]any{"path": snapDir, "sizeBytes": size, "allocatedBytes": allocated, "tookMs": took.Milliseconds(), "manifestHash": manifestHash}, nil
+	return size, allocated, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 // restoreVM stops any current VM for sandboxID, then starts a fresh CH from the snapshot.
