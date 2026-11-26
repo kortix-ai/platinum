@@ -2105,15 +2105,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
       return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
     }
-    if (cmd.status === 'failed') {
-      // The host's completion parks the row (onVolCommandComplete) only after the command reads
-      // failed, and not before waiters see it (hosts.ts runs it after the commit, unawaited, for an
-      // unmount). Answered at once, a caller saw 503 commit_failed beside a row still 'unmounting',
-      // and its retry raced the parking (api-int on #3089, 2026-11-08). Answer once the row has
-      // settled, bounded: past the bound the answer is the same, the row just has not caught up.
-      await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
-      throw hostFailure(cmd, 'commit_failed');
-    }
+    // The host's completion ends or parks the row (onVolCommandComplete) only after the command
+    // reads done or failed, and not before waiters see it (hosts.ts runs it after the commit,
+    // unawaited, for an unmount). Answered at once, a caller saw 503 commit_failed beside a row
+    // still 'unmounting', and its retry raced the parking (api-int on #3089, 2026-11-08); a done
+    // detach answered 200 beside the same row. Answer once the row has settled, bounded: past
+    // the bound the answer is the same, the row just has not caught up.
+    await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))

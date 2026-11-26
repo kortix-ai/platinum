@@ -4,8 +4,7 @@ description: Fork from a fully-warmed memory image (shipped as stateful template
 ---
 
 Status: **shipped.** This page began as a proposal; the memory-warm path landed
-as **stateful templates** — [stateful-templates.md](stateful-templates.md) is
-the full guide. This page maps the shipped pieces and documents the one-shot
+as **stateful templates**. This page maps the shipped pieces and documents the one-shot
 `/fork` API and its limits.
 
 ## Two fork primitives — pick the right one
@@ -52,8 +51,7 @@ What the shipped design settles:
 - **Per-session env and secrets.** At fork time the host writes the sandbox's
   own `envVars` into the guest's `/etc/pt-env` before boot; processes frozen
   in the snapshot keep their capture-time environment, so your app reads
-  `/etc/pt-env` (or re-execs) to adopt per-sandbox values — the env-replace
-  contract in [stateful-templates.md](stateful-templates.md).
+  `/etc/pt-env` (or re-execs) to adopt per-sandbox values.
 - **Process survival.** Proven end-to-end: a process started before capture is
   alive in the fork (older than the sandbox itself). The restored-VM network
   stall is fixed (`prefault=on` in `restore_clone`; `flags.ondemand_restore`
@@ -103,7 +101,7 @@ call. The parent keeps running.
   publishing a snapshot others will boot. Default is fork-faithful —
   everything is preserved.
 
-Full snapshot/restore/clone semantics: [persistence.md](persistence.md).
+Full snapshot/restore/clone semantics: [Snapshots & persistence](snapshots.md).
 
 ## Lifecycle caveat: warm-origin sandboxes stop disk-only
 
