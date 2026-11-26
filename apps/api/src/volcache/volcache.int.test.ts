@@ -307,6 +307,41 @@ dbTest('a capped finalization refuses un-evictable reservations without destruct
   }
 });
 
+dbTest('failed finalization retains its cleanup row when volume deletion fails, then sweep retries', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  const { newEntryId, sweepVolumeCaches } = await import('./service');
+  const pending = newEntryId();
+  await pg`INSERT INTO volume_cache_entries (id, org_id, namespace, key, source_volume_id, source_commit_id, size_bytes, file_count, ttl_seconds)
+    VALUES (${pending}, ${ORG_B}, 'cleanup-cap', 'pending', ${src.id}, ${src.head}, ${20 * MIB}, 1, 3600)`;
+  // Local fixture: reject deletion only for the new hidden volume in this namespace.
+  await pg.unsafe(`CREATE FUNCTION pdev_cache_delete_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND EXISTS (
+        SELECT 1 FROM volume_cache_entries WHERE volume_id = NEW.id AND namespace = 'cleanup-cap' AND key = 'new'
+      ) THEN RAISE EXCEPTION 'injected cache deletion failure'; END IF;
+      RETURN NEW;
+    END $$`);
+  await pg.unsafe('CREATE TRIGGER pdev_cache_delete_failure BEFORE UPDATE ON volumes FOR EACH ROW EXECUTE FUNCTION pdev_cache_delete_failure()');
+  let failed: any;
+  try {
+    const r = await save(ORG_B, 'cleanup-cap', 'new', src.id, { max_bytes: 20 * MIB });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('cache_save_in_progress');
+    [failed] = await pg`SELECT id, volume_id, evict_reason FROM volume_cache_entries WHERE org_id = ${ORG_B} AND namespace = 'cleanup-cap' AND key = 'new'`;
+    expect(failed.evict_reason).toBe('save_failed');
+    expect(failed.volume_id).toBeTruthy();
+  } finally {
+    await pg.unsafe('DROP TRIGGER pdev_cache_delete_failure ON volumes');
+    await pg.unsafe('DROP FUNCTION pdev_cache_delete_failure()');
+  }
+  await sweepVolumeCaches();
+  expect((await pg`SELECT id FROM volume_cache_entries WHERE id = ${failed.id}`).length).toBe(0);
+  const [v] = await pg`SELECT deleted_at FROM volumes WHERE id = ${failed.volume_id}`;
+  expect(v.deleted_at).not.toBeNull();
+  expect((await pg`SELECT id FROM volume_cache_entries WHERE id = ${pending} AND evicted_at IS NULL`).length).toBe(1);
+  await pg`DELETE FROM volume_cache_entries WHERE id = ${pending}`;
+});
+
 dbTest('concurrent capped saves serialize eviction and keep the namespace within its cap', async () => {
   const src = await sourceVolume(ORG_B, 10 * MIB);
   as(ORG_B);
