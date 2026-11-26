@@ -24,6 +24,7 @@ const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '', head = '';
 const sbxIds: string[] = [];
+const extraHosts: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -80,7 +81,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_mounts WHERE volume_id = ${volId}`;
-  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  await pg`DELETE FROM host_commands WHERE host_id IN ${pg([hostId, ...extraHosts])}`;
   await pg`DELETE FROM volume_commits WHERE volume_id = ${volId}`;
   await pg`DELETE FROM volumes WHERE id = ${volId}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
@@ -274,6 +275,7 @@ dbTest('a poll names only a commit of this mount', async () => {
   const r = await commit(sbx, { command_id: 'cmd_nope' }, ASYNC);
   expect(r.status).toBe(404);
 });
+
 
 // A pull runs a commit and a remount and can outlast the request: it is held
 // under the edge budget like a commit, answers 202 to a client that asked,

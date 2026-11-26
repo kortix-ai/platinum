@@ -212,6 +212,39 @@ class WebCmQrLink(unittest.TestCase):
         self.assertIn("== attempt 2", (cache / c.BUILD_LOG).read_text())
         self.assertEqual(list((cache / "giga-web").iterdir()), [])    # no half build left to be reused
 
+    def test_the_cache_keeps_the_last_four_builds_and_drops_the_least_recently_used(self):
+        # One build kept missed ~60% of lane rolls: runs alternate between trees whose apps/web or docs differ.
+        import os, tempfile, time as _t
+        d = pathlib.Path(tempfile.mkdtemp())
+        def repo(i):
+            r = d / f"repo{i}"
+            (r / "apps/web").mkdir(parents=True, exist_ok=True)
+            (r / "apps/web/package.json").write_text(f'{{"v": {i}}}')   # a different tree, a different key
+            return r
+        builds = []
+        def fake_run(cmd, cwd=None, **kw):
+            if cmd[-1] == "build":
+                builds.append(cwd)
+                (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+            return Mock(returncode=0, stdout="", stderr="")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(d / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            got = {}
+            for i in range(4):
+                got[i] = c._built(repo(i)); _t.sleep(0.02)
+            self.assertEqual(len(builds), 4)
+            self.assertEqual(c._built(repo(0)), got[0])           # a hit: no build, and 0 is now the most recent
+            self.assertEqual(len(builds), 4)
+            _t.sleep(0.02)
+            c._built(repo(4))                                     # a fifth tree: the least recently used (1) goes
+            self.assertEqual(len(builds), 5)
+            kept = sorted(p.name for p in (d / "cache" / "giga-web").iterdir())
+            self.assertEqual(len(kept), c.WEB_BUILDS_KEPT)
+            self.assertFalse(got[1].exists())
+            for i in (0, 2, 3):
+                self.assertTrue((got[i] / ".next/BUILD_ID").exists(), i)
+
     def test_a_build_that_works_is_not_retried_or_noted(self):
         res, cmds, notes, cache = self.build_in_cache([None])
         self.assertEqual(cmds, ["--frozen-lockfile", "build"])
@@ -241,6 +274,19 @@ class WebCmQrLink(unittest.TestCase):
         with patch.object(c, "_local_origin", local), patch.object(c, "_get", side_effect=web()):
             c.web_cm_qr_link(ctx)
         self.assertEqual(seen, [ctx.note])
+
+    def test_the_privacy_link_may_carry_attributes(self):
+        # #3594 (5c7f48fda): every footer link gained class="hit-area-y-3 hit-area-x-2"; the page is still right.
+        page = GOOD.replace('<a href="/privacy">Privacy</a>', '<a href="/privacy" class="hit-area-y-3 hit-area-x-2">Privacy</a>')
+        self.run_check(page=(200, {}, page))
+        self.assertEqual(c.contact_problems(CONTACT.replace('<a href="/privacy">Privacy</a>',
+                                                            '<a class="hit-area-y-3" href="/privacy">Privacy</a>')), [])
+
+    def test_a_page_without_the_privacy_link_still_fails(self):
+        with self.assertRaises(Fail) as e:
+            self.run_check(page=(200, {}, GOOD.replace('<a href="/privacy">Privacy</a>', '<a href="/terms">Terms</a>')))
+        self.assertIn("privacy", str(e.exception))
+        self.assertTrue(any("privacy" in p for p in c.contact_problems(CONTACT.replace('href="/privacy"', 'href="/legal"'))))
 
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
@@ -281,9 +327,18 @@ class WebContactBooking(unittest.TestCase):
             self.run_check(CONTACT.replace("https://cal.com", "http://cal.com"))
 
     def test_the_form_or_email_missing_fails(self):
-        for cut in ('aria-label="Email"', 'href="mailto:hello@platinum.dev?subject=Platinum"', "Book a 20-min call"):
+        for cut in ('type="email" ', 'href="mailto:hello@platinum.dev?subject=Platinum"', "Book a 20-min call"):
             with self.subTest(cut=cut), self.assertRaises(Fail):
                 self.run_check(CONTACT.replace(cut, ""))
+
+    def test_the_site_footer_and_labelled_field_pass(self):
+        # #3725's markup, copied from next dev of 9d8916564: a visibly labelled email field, the footer's "Privacy policy".
+        page = (CONTACT.replace('<input type="email" required="" aria-label="Email"/>',
+                                '<label for="f_R_1u" class="ui-label">Work email</label><input class="ui-input" type="email" required="" '
+                                'autoComplete="email" placeholder="name@company.com" id="f_R_1u" value=""/>')
+                       .replace('<a href="/privacy">Privacy</a>', '<a href="/privacy">Privacy policy</a>'))
+        self.assertEqual(c.contact_problems(page), [])
+        self.assertTrue(c.contact_problems(page.replace('<a href="/privacy">Privacy policy</a>', '<a href="/privacy">Cookies</a>')))
 
     def test_not_200_fails_and_sso_skips(self):
         with self.assertRaises(Fail):
@@ -294,7 +349,7 @@ class WebContactBooking(unittest.TestCase):
     def test_the_page_source_carries_what_the_check_needs(self):
         root = pathlib.Path(__file__).resolve().parents[2] / "apps/web/app/contact"
         src = (root / "page.tsx").read_text() + (root / "contact-form.tsx").read_text()
-        for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'aria-label="Email"',
+        for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'type="email"',
                        "encodeURIComponent('Platinum')", "title: 'Contact'"):
             self.assertIn(needle, src)
 

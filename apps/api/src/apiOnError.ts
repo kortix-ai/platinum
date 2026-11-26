@@ -13,6 +13,7 @@ import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
 import { maybeLogDbBlockers } from './dbBlockers';
+import { isRpcReplyTooLarge } from './api/guestFileErrors';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
 // promise returned from onError exactly as it does from a handler.
@@ -39,6 +40,20 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   if (err instanceof BodyBudgetExhausted) {
     c.header('retry-after', String(err.retryAfterS));
     return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: err.code, retry_after_s: err.retryAfterS }, 503);
+  }
+  // A guest reply over the 16 MiB RPC frame cap (invmAgent.ts RpcReplyTooLarge)
+  // that its route did not answer itself (exec, run-code and files/list do):
+  // files/find, grep and replace. The guest answered and the answer does not
+  // fit, so this is the caller's request being too big for one call, never a
+  // 500 or a "retry". Matched by name or text (guestFileErrors.ts), so this
+  // module stays free of invmAgent's imports.
+  if (isRpcReplyTooLarge(err)) {
+    const maxBytes = Number.isSafeInteger(err?.maxBytes) ? err.maxBytes : 16 * 1024 * 1024;
+    return c.json({
+      error: `the sandbox's answer is larger than the ${maxBytes / (1024 * 1024)} MiB one call can return; narrow the request (a smaller path, a lower max)`,
+      code: 'reply_too_large',
+      max_bytes: maxBytes,
+    }, 413);
   }
   // An over-cap JSON body (jsonBodyCap.ts): refused before it was parsed.
   if (err?.name === 'JsonBodyTooLargeError') {

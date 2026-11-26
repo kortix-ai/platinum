@@ -37,7 +37,7 @@
 import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index, primaryKey } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
-import type { SecretEnvelopeV2, SecretOnEcho } from './crypto';
+import type { SecretEnvelopeV2, SecretMode, SecretOnEcho } from './crypto';
 
 // Secret name: an org-unique, lowercase, DNS-ish label. Anchored + length-
 // capped here so the API layer and the tests share one definition. Leading
@@ -48,7 +48,7 @@ export const SECRET_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 // the way back to the guest. `block` is the default: `redact` leaks len(value)
 // through the byte-count delta. Defined in crypto.ts because it is bound into
 // the AAD — one definition, so the column and the AAD can never drift.
-export type { SecretOnEcho } from './crypto';
+export type { SecretMode, SecretOnEcho } from './crypto';
 
 // ---------------------------------------------------------------------------
 // org_secrets — the credential's identity + its ROUTING DECISION.
@@ -81,6 +81,12 @@ export const orgSecrets = pgTable('org_secrets', {
   // substitution. Stored lowercased (HTTP header names are case-insensitive).
   headers: jsonb('headers').$type<string[]>().notNull().default([]),
   onEcho: text('on_echo').$type<SecretOnEcho>().notNull().default('block'),
+  // 'header' (the proxy writes the value into a header) or 'placeholder' (the
+  // sandbox env holds pt_secret_… and the proxy swaps it where the client put
+  // it). Immutable after create: it decides what the stored value means — a
+  // full header value with its scheme, or the bare credential — and it is bound
+  // into the value's AAD (crypto.ts, field 11).
+  mode: text('mode').$type<SecretMode>().notNull().default('header'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   createdBy: text('created_by'),
   // Advisory only (dashboard "last seen"). Written from the lease path, never

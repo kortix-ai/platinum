@@ -5,15 +5,16 @@ import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
-import { proxyAdmissionStats } from './proxyAdmission';
+import { proxyAdmissionStats, proxyWebSocketStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
-import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
-import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
@@ -22,7 +23,7 @@ import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -53,6 +54,9 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { cachesRoute } from './api/caches';
+import { volumeS3Front } from './api/volumeS3';
+import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
@@ -64,11 +68,15 @@ import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
+import { referralsRoute, referralsPublicRoute } from './api/referrals';
+import { referralsAdminRoute } from './api/referralsAdmin';
+import { accrueAfterCash, startReferralSweep } from './referrals';
+import { setAfterCashMoved } from './referralHook';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
-import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
@@ -77,7 +85,10 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { runnersRoute } from './api/runners';
+import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
+import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { daytonaConfig } from './compat/daytona/config';
@@ -88,7 +99,7 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
-import { startSeqPump } from './vol/seqPump';
+import { startVolumeSourceRunLoop } from './vol/source/service';
 import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
@@ -96,30 +107,37 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
+import { startChunkCatalogCopy } from './vol/chunkCatalogCopy';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
+import { runnersWebhookHandler } from './api/runnersWebhook';
+import { testsUploadHandler } from './runners/tests/upload';
+import { readiness as runnersReadiness } from './runners/ops/status';
+import { renderRunnerMetrics } from './runners/ops/metrics';
+import { startRunnerMaintenance } from './runners/maintenance';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
-import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
-import { getStatus, renderStatusHtml, startStatusSampler, statusWarm, warmStatusCaches } from './status';
+import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
+import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
+import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -145,13 +163,16 @@ import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
-  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
-  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
+  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
+  prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
+import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -195,6 +216,10 @@ const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hos
 const internalReq = new InternalReqStats();
 const INTERNAL_REQ_FLUSH_S = 60;
 setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
+// The answer to a request ingress found a planted session cookie on
+// (auth/plantedSessionCookie.ts) expires every copy it could have come from.
+// Outermost, so a refusal from any later middleware carries it too.
+app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -381,6 +406,12 @@ app.use('*', async (c: any, next: any) => {
   if (inFlight > inFlightPeak) inFlightPeak = inFlight;
   try { await next(); } finally { inFlight--; }
 });
+
+// The volume S3 API (api/volumeS3.ts): each volume a bucket, on a host named
+// s3.<domain> or under /v1/s3 on this one. Ahead of every route, because on
+// its own host every path is a bucket; it answers in S3's XML, so ahead of
+// ensureErrorCode's JSON envelope too. SigV4 is its authentication.
+app.use('*', volumeS3Front((req) => app.fetch(req)));
 
 // Error-contract guarantee. Registered before auth/routes so it wraps every
 // handler: any 4xx/5xx JSON {error} response that escaped without a `code`
@@ -1358,11 +1389,7 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
 // held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
-app.get('/health', async (c) => {
-  const probe = await healthProbe();
-  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
-  return c.json({ status: 'ok', ts: new Date().toISOString() });
-});
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with
@@ -1641,8 +1668,13 @@ const authMiddleware = async (c: any, next: any) => {
   if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
     return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
   }
+  if (isAdminCrossSiteRead(c.req.method, path, c.req.raw.headers)) {
+    return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
-  const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
+  // A request this control plane sent itself (internalRequest.ts) carries
+  // its identity on the Request; every other request presents a credential.
+  const auth = internalAuth(c.req.raw) ?? await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
     c.header('WWW-Authenticate', `Bearer resource_metadata="${discoveryApiUrl()}/.well-known/oauth-protected-resource"`);
     // A refused HOST BOOTSTRAP token says why. The install flow hands out a
@@ -1680,6 +1712,9 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // PT_ADMIN_IP_ALLOWLIST holds every admin-role request, not only
+  // /internal/admin/* (adminGate.ts adminIpAllowed); unset, nothing changes.
+  if (auth.role === 'admin' && !adminIpAllowed(c)) return c.text('forbidden', 403);
   c.set('auth', auth);
   await next();
 };
@@ -1768,6 +1803,9 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   }
   return next();
 });
+// better-auth's admin routes (set-role, set-user-password, impersonate-user,
+// ban-user …) check the admin role themselves; the address check is ours.
+app.use('/api/auth/admin/*', adminIpGate());
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -1784,6 +1822,20 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // past it; raw-body routes never call c.req.json() and are untouched.
 app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+// Runner GitHub App webhook — PUBLIC like Stripe's: GitHub signs the raw body
+// (X-Hub-Signature-256), verified in the handler. 503 until
+// runners.github_app_webhook_secret is set.
+app.post('/v1/runners/webhook/github', runnersWebhookHandler);
+// Test reports from runner VMs — PUBLIC like the webhook: the VM's own upload
+// token (runners/tests/token.ts) is the credential, checked in the handler.
+app.post('/v1/runners/tests/upload', testsUploadHandler);
+// Runners readiness for load balancers and monitors — PUBLIC, states only
+// (runners/ops/status.ts). 503 when this instance cannot serve Runners.
+app.get('/v1/runners/readyz', async (c) => {
+  if (!runnersOn()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const r = await runnersReadiness();
+  return c.json(r, r.ok ? 200 : 503, { 'cache-control': 'no-store' });
+});
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
 // authMiddleware (same pattern as Stripe). GitHub authenticates via the
@@ -1805,6 +1857,12 @@ app.route('/v1/contact', contactRoute);
 // and records each open. Per-IP token buckets in the route; the scan record
 // has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
 app.route('/v1/public/card-links', cardLinksPublicRoute);
+
+// Referral link landings (POST /v1/referrals/hit) — PUBLIC, registered BEFORE the
+// /v1/* authMiddleware like the contact form: the visitor is signed out. Per-IP
+// token bucket in the route; the record is a count per code per day, nothing
+// about the visitor (api/referrals.ts).
+app.route('/v1/referrals', referralsPublicRoute);
 
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
@@ -1838,7 +1896,9 @@ app.use('/v1/*', auditSafetyNet);
 // capped org can stop paying without deleting its work. Admins exempt.
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
-const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// /v1/referrals/ too: a payout request spends nothing, and a credits payout is
+// how a capped org's owner can bring it back under its limit.
+const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/', '/v1/referrals/'];
 const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks\/[0-9a-f]{64}$/;
 // The only writes a soft-deleted org may still make: create a replacement org,
 // and switch out of the dead one. Without these the member is stuck inside a
@@ -1885,8 +1945,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
+  // A request the volume S3 API sends for one S3 call (internalRequest.ts)
+  // is exempt too: the S3 call was charged once, as it arrived (api/volumeS3.ts).
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !internalAuth(c.req.raw)
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     // An expose that finds it changed nothing may hand this token back
@@ -2032,6 +2095,16 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Only an OAuth '*' reaches here on an excluded resource (carved out of the
   // fast-path above); the exclusion list makes scopeAllows deny it.
   const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  // The region list is for any key that can place something in a region
+  // (scopes.ts regionListAllowed), not for '*' alone.
+  if ((method === 'GET' || method === 'HEAD') && path === '/v1/regions') {
+    if (regionListAllowed(auth.scopes, starExcept)) return next();
+    return c.json({
+      error: `listing regions needs read on one of ${REGION_PLACED_RESOURCES.join(', ')} — this API key's scopes are [${auth.scopes.join(', ')}]`,
+      code: 'insufficient_scope',
+      required: 'sandboxes:read',
+    }, 403);
+  }
   if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
@@ -2091,7 +2164,7 @@ app.use('/internal/*', async (c: any, next: any) => {
 // to keep host-agent calls from the sandbox hosts working.
 app.use('/internal/admin/*', makeAdminGate({ logHits: true }));
 if (adminAllowlistEnabled()) {
-  console.log('[admin-gate] IP allowlist active for /_admin/* + /internal/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
+  console.log('[admin-gate] IP allowlist active for every admin-role request and /api/auth/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
 } else {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }
@@ -2115,6 +2188,9 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 app.route('/v1/sandboxes', sandboxVolumesRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/volumes', volumesRoute);
+// Volume caches (api/caches.ts): granted per org (limits.org_overrides[org].cacheMaxGiB);
+// every route 404s for any other org before a handler or query runs.
+app.route('/v1/caches', cachesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
 // — same global switch as the /v1/apps namespace — so it 404s (invisible) when
@@ -2147,6 +2223,10 @@ app.route('/v1/apps', appsRoute);
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
 app.route('/v1/browsers', browsersRoute);
+// Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
+// 404s. On: all but the label catalog answer 503 until the runner GitHub App
+// is configured.
+app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -2154,6 +2234,7 @@ app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
+app.route('/v1/referrals', referralsRoute); // the Referrals screen and payout requests (session only)
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
@@ -2202,6 +2283,10 @@ app.all('/api/e2b/envd/:id/*', (c: any) => {
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
 app.use('/api/e2b/*', compatTombstoneGate('e2b'));
+// The /v1 JSON cap for the compat planes' JSON routes: they are mounted
+// outside /v1/*, so their c.req.json() parsed up to Bun's 128 MiB request cap.
+// (Their uploads and envd RPC messages are bounded in compat/core/uploadBody.ts.)
+for (const p of ['/api/e2b/*', '/api/daytona/*', '/sandbox/*', '/toolbox/*']) app.use(p, jsonBodyCap());
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
@@ -2432,6 +2517,7 @@ app.get('/metrics', async (c) => {
   const responseStreams = responseStreamDiagnostics();
   const bodyTransfers = bodyBudgetStats();
   const proxyResponses = proxyAdmissionStats();
+  const proxyWebSockets = proxyWebSocketStats();
   const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
@@ -2940,6 +3026,22 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_client Active proxied responses of the busiest client address (no address label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_client gauge`,
     `platinum_cp_proxy_responses_busiest_client ${proxyResponses.busiestClient}`,
+    `# HELP platinum_cp_proxy_websockets Preview WebSockets: open now, refused since boot (proxyAdmission.ts).`,
+    `# TYPE platinum_cp_proxy_websockets gauge`,
+    `platinum_cp_proxy_websockets{state="active"} ${proxyWebSockets.active}`,
+    `platinum_cp_proxy_websockets{state="refused"} ${proxyWebSockets.refused}`,
+    `# HELP platinum_cp_proxy_websockets_refused_sandbox_cap_total Preview WebSockets refused because their sandbox was at its cap (PT_PROXY_WS_MAX_PER_SANDBOX).`,
+    `# TYPE platinum_cp_proxy_websockets_refused_sandbox_cap_total counter`,
+    `platinum_cp_proxy_websockets_refused_sandbox_cap_total ${proxyWebSockets.refusedSandboxCap}`,
+    `# HELP platinum_cp_proxy_websockets_refused_ip_cap_total Preview WebSockets refused because their client address was at its cap (PT_PROXY_WS_MAX_PER_IP).`,
+    `# TYPE platinum_cp_proxy_websockets_refused_ip_cap_total counter`,
+    `platinum_cp_proxy_websockets_refused_ip_cap_total ${proxyWebSockets.refusedIpCap}`,
+    `# HELP platinum_cp_proxy_websockets_busiest_sandbox Open preview WebSockets of the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_proxy_websockets_busiest_sandbox gauge`,
+    `platinum_cp_proxy_websockets_busiest_sandbox ${proxyWebSockets.busiestSandbox}`,
+    `# HELP platinum_cp_proxy_websockets_busiest_client Open preview WebSockets of the busiest client address (no address label, by design).`,
+    `# TYPE platinum_cp_proxy_websockets_busiest_client gauge`,
+    `platinum_cp_proxy_websockets_busiest_client ${proxyWebSockets.busiestClient}`,
     `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
     `# TYPE platinum_cp_sandbox_holds gauge`,
     ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),
@@ -3006,7 +3108,9 @@ app.get('/metrics', async (c) => {
     ...hbLines,
     ``,
   ];
-  return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
+  // Runners (runners/ops/metrics.ts): its own registry; a failed read leaves the rest of the scrape whole.
+  const runnerText = await renderRunnerMetrics().catch((e) => `# runners metrics unavailable: ${String(e?.message ?? e).replace(/\n/g, ' ').slice(0, 200)}\n`);
+  return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still
 // LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
@@ -3099,6 +3203,7 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/card-links', cardLinksAdminRoute);
+app.route('/internal/admin/referral-payouts', referralsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3112,10 +3217,13 @@ app.route('/internal/admin', paymentsAdminRoute);
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
 // serves the API + raw artifacts (openapi.json, /docs/*.md, og image) only.
 
-// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.)
+// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.) Developers and agents that curl the
+// API host read this first: until 2026-11-16 it claimed a "14 ms warm-start" no page publishes (the 14 ms figures
+// in this codebase are the database round trip; the site says 400 ms) and sent `docs` to the private GitHub repo,
+// a 404 for everyone outside the org. src/apiRootManifest.test.ts.
 app.get('/', (c) => c.json({
   name: 'Platinum',
-  description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+  description: 'Hardware-isolated sandboxes for AI agents — one microVM per sandbox.',
   version: '0.1',
   // This is the per-process manifest used by the CP deployment and host-roll
   // gates. It is deliberately non-secret and avoids treating a branch name or
@@ -3126,7 +3234,7 @@ app.get('/', (c) => c.json({
     automation: '/automation.md',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
   },
-  docs: 'https://github.com/kortix-ai/platinum',
+  docs: 'https://platinum.dev/docs',
 }));
 
 // OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
@@ -3149,6 +3257,7 @@ const hiddenApiPrefixes = (): string[] => [
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
   ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
+  ...(cfgBool(K.RUNNERS_ENABLED) ? [] : ['/v1/runners']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),
@@ -3164,6 +3273,9 @@ const hiddenApiPrefixes = (): string[] => [
   // Audio inference (api/inference.ts): private models only, granted per org,
   // so never in the public spec, the docs or the SDKs.
   '/v1/inference/audio',
+  // Volume caches (api/caches.ts): experimental, granted per org
+  // (limits.org_overrides[org].cacheMaxGiB), so never in the public spec yet.
+  '/v1/caches',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3363,6 +3475,12 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// The referral program: every cash ledger write (purchase, top-up, refund,
+// chargeback) accrues its referrer's earning right after it commits
+// (referralHook.ts), and the home-region leader's sweep releases held earnings
+// and accrues anything a write missed. referral_* tables are global.
+setAfterCashMoved(accrueAfterCash);
+startReferralSweep(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //
@@ -3397,6 +3515,18 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // so nothing else ever moves them) and settle the apps they left 'deploying'.
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
+// Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
+// job time limit and flags mining-like ones. Region leader: the runner tables
+// are regional.
+startRunnerGuard(() => regionLeader.isLeader());
+// Runners (runners/controller.ts): a runner VM per queued GitHub Actions job,
+// removed once its job is done. Region leader: the runner tables are regional.
+// Its own leadership check per pass and per spawn step; a webhook landing on a
+// follower costs at most one pass of delay (the job row is the truth).
+startRunnerController(() => regionLeader.isLeader());
+// Runners' background work (runners/maintenance.ts): runs whose completion
+// never came, repository ids, installation reconcile, test retention. Region leader.
+startRunnerMaintenance(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());
@@ -3405,10 +3535,10 @@ startCapacityPlanner(() => regionLeader.isLeader());
 startAdminRollups(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
-// The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
-// streaming host and the ordered pushes, on the region leader. It holds no
-// connection while no volume streams (flags.vol_seq_stream).
-startSeqPump(() => regionLeader.isLeader());
+// Connected buckets' sync runs (vol/source/service.ts): each starts in the
+// process that queued it; the region leader picks up runs left queued and
+// those whose process died mid-way (their lease lapsed).
+startVolumeSourceRunLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -3416,6 +3546,9 @@ regionLeader.runAsLeader(() => {
   // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
   void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
+  // Watch the other regions' CPs from outside: a region's own alerting runs on
+  // its CP and cannot report that CP's absence (peerRegionWatch.ts, us-east 2026-11-19).
+  void import('./peerRegionWatch').then(({ startPeerRegionWatch }) => startPeerRegionWatch());
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
   // bucket, the usage exporter this region's outbox. Each region runs its own;
@@ -3475,6 +3608,8 @@ startResidentialRefill(() => globalLeader.isLeader());
 startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
+// The legacy chunk catalog's sample, copied into the refs table (vol/chunkCatalogCopy.ts).
+startChunkCatalogCopy(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
@@ -3494,21 +3629,21 @@ const server = Bun.serve(scopeServe({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
-  // Second consumer, added later: this value is also the sandbox preview
-  // proxy's effective upstream deadline. Bun aborts req.signal at
-  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort. Once a proxied body is open the timer is suspended and
-  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
-  // value for a silent upstream. Retuning this number moves that bound too.
+  // The sandbox preview proxy does not use this value: it holds the timer at
+  // PROXY_RESPONSE_HEAD_TIMEOUT_S while it waits for a response head, then
+  // bounds an open body itself (ProxyIdleControl, PROXY_UPSTREAM_IDLE_MS).
+  // Before 2026-11-16 this was its effective deadline, and a preview whose app
+  // took longer than the host edge's 35 s to answer came back as a 502.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
   idleTimeout: SERVER_IDLE_TIMEOUT_S,
-  // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
-  // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
-  // is the transport backstop — streamed routes reject oversize earlier on the
-  // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
-  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+  // Hard cap on request body size: the largest body a streamed volume file PUT
+  // takes (PT_MAX_STREAMED_BODY_BYTES). Every other request is held to
+  // MAX_REQUEST_BODY_BYTES (PT_MAX_REQUEST_BODY_BYTES, 128 MiB) at ingress
+  // below (requestBodyCap.ts), with a 413 that names the limit where Bun's own
+  // refusal had no body.
+  maxRequestBodySize: STREAMED_BODY_MAX_BYTES,
   fetch: automationIngress<Server<any>>(userAgentCollector.observe, async (req, srv) => {
     let url: URL;
     try {
@@ -3522,13 +3657,35 @@ const server = Bun.serve(scopeServe({
       // an absolute URL — so reject junk cleanly instead of erroring.
       return new Response('bad request', { status: 400 });
     }
+    // A session cookie name carried twice means a page on a sibling host (a
+    // sandbox preview) planted one (auth/plantedSessionCookie.ts): the request
+    // is signed out. Stripped from the ORIGINAL request, in place, so the
+    // WebSocket branches below that authenticate `req` itself (srv.upgrade
+    // needs it) see the same cookies as Hono does.
+    let planted: PlantedSessionCookies | null = null;
+    try {
+      planted = plantedSessionCookies(req.headers.get('cookie'));
+      if (planted) {
+        if (planted.stripped) req.headers.set('cookie', planted.stripped);
+        else req.headers.delete('cookie');
+        logPlantedSessionCookies(planted.names, url.pathname, req.headers.get('host') ?? '', req.headers.get('origin'), req.headers.get('referer'));
+      }
+    } catch (e: any) {
+      console.warn(`[auth] planted-cookie check error: ${e?.message ?? e}`);
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
-    let reqWithPeer = new Request(req, { headers });
+    headers.delete(PLANTED_SESSION_HEADER);
+    if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
+    // The request-body cap for every route but a volume file PUT (Bun's own cap is the larger one).
+    const overCap = declaredBodyRefusal(req, url.pathname);
+    if (overCap) return overCap;
+    const capped = cappedChunkedBody(req, url.pathname);
+    let reqWithPeer = capped ? new Request(req, { headers, body: capped, duplex: 'half' } as RequestInit) : new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 
@@ -3626,14 +3783,19 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3658,14 +3820,19 @@ const server = Bun.serve(scopeServe({
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
           const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3720,6 +3887,11 @@ const server = Bun.serve(scopeServe({
       if (hostConfinementDenial(auth, 'GET', url.pathname)) {
         return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
       }
+      // PT_ADMIN_IP_ALLOWLIST: an admin opens any tenant's root shell here, and
+      // this branch never reaches authMiddleware's check (adminGate.ts).
+      if (auth.role === 'admin' && !adminIpAllowedFor(reqWithPeer.headers, url.pathname)) {
+        return new Response('forbidden', { status: 403 });
+      }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it
       // here: an interactive PTY is a write-class capability. Unscoped creds
@@ -3770,6 +3942,10 @@ const server = Bun.serve(scopeServe({
     return app.fetch(reqWithPeer, srv);
   }),
   websocket: {
+    // One config for every socket this server upgrades: the preview relay's
+    // client message size (Bun's 16 MiB) and send buffer, made explicit
+    // (guestWebSocket.ts says why).
+    ...PREVIEW_WS_SERVE_LIMITS,
     async open(ws) {
       liveWS.add(ws);
       // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to
@@ -3965,6 +4141,12 @@ const server = Bun.serve(scopeServe({
         } catch {}
       }
     },
+    // The browser drained what Bun.serve was holding for it: a preview tunnel
+    // resumes reading its edge leg, which it paused when the browser fell
+    // behind (sandboxProxy.ts). Terminals keep their own flow control.
+    drain(ws) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') drainSandboxProxy(ws as any);
+    },
     close(ws, code, reason) {
       liveWS.delete(ws);
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
@@ -4152,6 +4334,8 @@ async function gracefulShutdown(signal: string) {
   try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
+  // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
+  stopStatusSampler();
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

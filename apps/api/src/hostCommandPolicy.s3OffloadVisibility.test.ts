@@ -29,7 +29,6 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   s3OffloadVisibilityTimeoutS,
-  backupUploadBudgetS,
   BACKUP_STAGING_HEADROOM_S,
   OFFLOAD_COMPLETION_MARGIN_S,
   S3_OFFLOAD_OPS,

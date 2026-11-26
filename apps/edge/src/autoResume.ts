@@ -64,6 +64,12 @@ const ASLEEP = ['stopped', 'archived'];
 const COMING_UP = ['pending', 'provisioning', 'starting', 'resuming', 'restoring', 'unarchiving', 'migrating'];
 const FALLING_ASLEEP = ['stopping', 'archiving'];
 export const isDeadState = (state: string) => state.startsWith('failed') || state === 'lost' || state === 'deleted';
+/** A known state in which the sandbox has no serving guest: asleep, coming up, falling asleep, or dead. */
+export const isNotServingState = (state: string) =>
+  ASLEEP.includes(state) || COMING_UP.includes(state) || FALLING_ASLEEP.includes(state) || isDeadState(state);
+
+/** currentRoute's bound: it is asked while a request waits. */
+export const CURRENT_ROUTE_TIMEOUT_MS = 5_000;
 
 export function makeAutoResume(deps: AutoResumeDeps) {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -83,14 +89,15 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
   // poll threw CONNECT_TIMEOUT on every host and silently killed auto-resume
   // fleet-wide (caught live 2026-06-10).
-  async function routeViaCP(fullId: string): Promise<ResumeRoute | null> {
+  async function routeViaCP(fullId: string, ask: { signal?: AbortSignal; refused?: (status: number) => void } = {}): Promise<ResumeRoute | null> {
     try {
-      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken } });
+      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken }, ...(ask.signal ? { signal: ask.signal } : {}) });
       if (!r.ok) {
         if (lastPollStatus.get(fullId) !== r.status) {
           lastPollStatus.set(fullId, r.status);
           log(`[auto-resume] ${fullId} state poll → ${r.status}`);
         }
+        ask.refused?.(r.status);
         return null;
       }
       lastPollStatus.delete(fullId);
@@ -106,6 +113,16 @@ export function makeAutoResume(deps: AutoResumeDeps) {
         autoResume: (d.autoResume ?? d.auto_resume) !== false,
       };
     } catch { return null; }
+  }
+  /**
+   * The sandbox as the control plane sees it now, for a request whose guest has
+   * not answered (staleRoute.ts). `gone` is a 404: deleted, or, for a host key,
+   * no longer placed on this host. null: no answer, or any other refusal.
+   */
+  async function currentRoute(fullId: string): Promise<ResumeRoute | 'gone' | null> {
+    let refused = 0;
+    const r = await routeViaCP(fullId, { signal: AbortSignal.timeout(CURRENT_ROUTE_TIMEOUT_MS), refused: (status) => { refused = status; } });
+    return r ?? (refused === 404 ? 'gone' : null);
   }
 
   async function wakeIfNeeded(shortId: string, route: ResumeRoute): Promise<ResumeRoute | null> {
@@ -174,5 +191,5 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     return p;
   }
 
-  return { wakeIfNeeded, routeViaCP };
+  return { wakeIfNeeded, routeViaCP, currentRoute };
 }

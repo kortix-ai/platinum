@@ -522,3 +522,19 @@ def test_volume_health_reads_the_verdict():
         return await avol.health(probe=False)
     assert asyncio.run(run())["status"] == "stuck"
     assert seen[-1][2] == {"probe": "false"}
+
+
+def test_create_type():
+    """type goes on the wire only when given and reads back; a volume the API names no type for is block."""
+    bodies = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content or b"{}")
+        bodies.append(body)
+        return httpx.Response(201, json={**VOL, **({"type": body["type"]} if "type" in body else {})})
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert dn.volumes.create("data").type == "block"
+    assert dn.volumes.create("data", type="sharedfs").type == "sharedfs"
+    assert dn.volumes.create("data", type="block", sync_mode="git").type == "block"
+    assert bodies == [{"name": "data"}, {"name": "data", "type": "sharedfs"}, {"name": "data", "type": "block", "sync_mode": "git"}]

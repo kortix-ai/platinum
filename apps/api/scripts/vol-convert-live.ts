@@ -27,26 +27,12 @@ if (!orgs.length) throw new Error('--org is required');
 await loadConfig();
 const { db } = await import('../src/db/client');
 const { VOL_FORMAT_V } = await import('../src/vol/convert');
-const { convertLive, liveConversionsOwed } = await import('../src/vol/convertLive');
+const { convertLive, liveConversionsOwed, listLiveCandidates } = await import('../src/vol/convertLive');
 
-const rows = await db.execute(sql`
-  SELECT v.id, v.org_id, v.name, v.sync_mode, v.mount_path, v.logical_bytes,
-         count(m.id) FILTER (WHERE m.state = 'mounted' AND NOT m.read_only) AS writers,
-         count(m.id) FILTER (WHERE m.state <> 'mounted' OR m.read_only OR m.exclusive OR m.mount_path = '/'
-           OR COALESCE((h.metadata->>'volConvertV')::int, 0) < ${VOL_FORMAT_V}) AS blocking,
-         (SELECT count(*) FROM volume_node_replicas r WHERE r.volume_id = v.id AND r.closed_at IS NULL) AS replicas
-    FROM volumes v JOIN volume_mounts m ON m.volume_id = v.id AND m.unmounted_at IS NULL
-    LEFT JOIN hosts h ON h.id = m.host_id
-   WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND COALESCE(v.vol_format, 1) = 1
-     AND v.org_id = ANY(ARRAY[${sql.join(orgs.map((o) => sql`${o}`), sql`, `)}]::text[])
-   GROUP BY v.id
-  HAVING count(m.id) FILTER (WHERE m.state = 'mounted' AND NOT m.read_only) > 0
-   ORDER BY v.logical_bytes
-`) as Array<any>;
+const rows = await listLiveCandidates(orgs);
 
 const why = (r: any) => r.mount_path === '/' ? 'root disk (converts at a stop, --allow-root in the bulk tool)'
-  : Number(r.blocking) > 0 ? `${r.blocking} holder(s) the flip cannot move (parked/lost/pending rows, read-only, exclusive, or a host below volConvertV ${VOL_FORMAT_V})`
-  : Number(r.replicas) > 0 ? `${r.replicas} node replica(s)` : null;
+  : Number(r.blocking) > 0 ? `${r.blocking} writer(s) or node replica(s) the flip cannot move (unsettled, exclusive, root, or a host below volConvertV ${VOL_FORMAT_V})` : null;
 const todo = rows.filter((r) => !why(r) && (!only.size || only.has(r.id)));
 // Flipped but not finished (a writer not moved at its generation, or no
 // verified finish): a stopped runner's leftovers, resumed by --execute.

@@ -145,3 +145,12 @@ test('from-patch: any file with another org\'s key is a 400, before the source i
   expect(bad.status).toBe(400);
   expect(bad.json.error).toBe('files.0.s3_key: must not contain "/" after build-contexts/');
 });
+
+test('presign reads at most 64 KiB of body: a bigger one is 413, not buffered and parsed', async () => {
+  const big = JSON.stringify({ region: 'a'.repeat(70 * 1024) });
+  const res = await app.request('/from-build/presign', { method: 'POST', headers: { 'content-type': 'text/plain', 'x-org': 'org_a' }, body: big });
+  expect(res.status).toBe(413);
+  expect(((await res.json()) as any).code).toBe('payload_too_large');
+  // An empty body and a region name still mint a key.
+  expect((await app.request('/from-build/presign', { method: 'POST', headers: { 'x-org': 'org_a' } })).status).toBe(200);
+});

@@ -46,7 +46,7 @@
 
   background: var(--pt-950);
   color: var(--pt-200);
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   -webkit-font-smoothing: antialiased;
   letter-spacing: -0.005em;
 }
@@ -110,21 +110,25 @@
  * The input is 14px tall (a real hit target). WebKit: the runnable track
  * fills that height and is transparent, so the visible 2px line is the input's
  * own centered background-image (set inline); the 13px thumb centers in the
- * 14px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
+ * 64px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
  * Both put the thumb dead-center on the line. */
+/* Hit area: the input is 64px tall so the 2px line and 13px thumb are easy to grab
+ * (WCAG 2.5.8 asks 24px, 44px is comfortable), and margin-block −25px gives the 50px
+ * back, so the layout still sees the old 14px box. An input has no ::before, so the hit-area utility
+ * cannot do this for it. */
 .landing-root .pt-range {
   -webkit-appearance: none; appearance: none;
-  width: 100%; height: 14px; cursor: pointer; outline: none;
+  width: 100%; height: 64px; margin-block: -25px; cursor: pointer; outline: none;
   background-color: transparent;
 }
 .landing-root .pt-range::-webkit-slider-runnable-track {
-  height: 14px; background: transparent; border: none;
+  height: 64px; background: transparent; border: none;
 }
 .landing-root .pt-range::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
   width: 13px; height: 13px; border-radius: 0;
   background: #fff; border: none;
-  margin-top: 0.5px; /* (14 − 13) / 2 → centered in the runnable track */
+  margin-top: 25.5px; /* (64 − 13) / 2 → centered in the runnable track */
 }
 .landing-root .pt-range::-moz-range-track { height: 2px; background: var(--pt-800); border: none; }
 .landing-root .pt-range::-moz-range-progress { height: 2px; background: var(--pt-300); border: none; }
@@ -133,6 +137,8 @@
   background: #fff; border: none; cursor: pointer;
 }
 .landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
+/* Firefox draws the thumb from ::-moz-range-thumb, so without this a keyboard user there saw no focus at all */
+.landing-root .pt-range:focus-visible::-moz-range-thumb { outline: 1px solid var(--pt-accent); }
 /* light theme: the white thumb vanishes on paper — make it black */
 [data-pt-theme='light'] .landing-root .pt-range::-webkit-slider-thumb { background: #0a0a0a; }
 [data-pt-theme='light'] .landing-root .pt-range::-moz-range-thumb { background: #0a0a0a; }
@@ -789,7 +795,8 @@
     font-size: 9.5px;
     letter-spacing: 0.04em;
   }
-  .landing-root .pt-tabbar .pt-tab:last-of-type { border-right: none; }
+  /* the last tab of any element type: page tabs are <a>, section tabs <button> */
+  .landing-root .pt-tabbar .pt-tab:nth-last-child(1 of .pt-tab) { border-right: none; }
   .landing-root .pt-tabbar-cta {
     height: 52px !important;
     padding: 0 12px !important;
@@ -917,7 +924,7 @@
 
 
 /* ── READABILITY PASS ─────────────────────────────────────────────────────
- * Base font flips to Inter for prose comprehension; JetBrains Mono stays on
+ * Base font flips to Inter for prose comprehension; Obel Mono stays on
  * the machined surfaces — headlines, labels, tabs, buttons, numbers, code,
  * HUD, console — so the brand look survives while body text becomes text. */
 .landing-root {
@@ -936,7 +943,7 @@
 .landing-root .pt-console, .landing-root .pt-console *,
 .landing-root .pt-left header,
 .landing-root .tabular-nums {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   letter-spacing: -0.005em;
 }
 
@@ -972,7 +979,9 @@
 .landing-root .pt-econ-link:hover .pt-econ-ext { opacity: 1; }
 
 /* ── FAQ accordion (native details/summary — no JS) ─────────────────────── */
+/* one rule between questions: each item draws its top edge, only the last also draws the bottom */
 .landing-root .pt-faq { border-top: 1px solid var(--pt-800); }
+.landing-root .pt-faq:last-of-type { border-bottom: 1px solid var(--pt-800); }
 .landing-root .pt-faq summary::-webkit-details-marker { display: none; }
 .landing-root .pt-faq-q {
   display: flex;

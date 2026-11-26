@@ -96,6 +96,16 @@ export const CATALOG_DB_MAX = (() => {
   return Number.isFinite(n) && n >= 0 ? n : 6;
 })();
 
+/**
+ * Connections of the volume reapers' client (vol/gc.ts volLoopDb): the minute
+ * reapers run there, never on the request pool. On prod, during a database
+ * stall, they held request connections for 40-48 s and user requests queued
+ * behind them. Two: the reapers run one step at a time, and a step's
+ * unawaited follow-ups (a merge dispatch, a drive sync) may run beside it.
+ * Counted in the server budget like the others.
+ */
+export const VOL_LOOP_DB_MAX = 2;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

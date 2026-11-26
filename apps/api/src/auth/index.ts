@@ -39,6 +39,7 @@ import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
+import { attributeSignup } from '../referrals';
 import { signupsPaused } from '../config';
 import { clientIp, rateIpKey } from '../rateLimit';
 import {
@@ -240,8 +241,21 @@ export function userFieldCapsPatch(user: unknown, path: string | undefined): { n
     if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `image must be at most ${C.image} characters` });
     patch.image = null;
   }
+  // A typed image is the platform's own avatar URL or nothing. Any other URL
+  // is fetched by every member's browser that shows the roster: a tracking
+  // pixel for one member on all the others (IP, user agent, when they look),
+  // the reason PATCH /v1/auth/profile takes only an uploaded data: URL. The
+  // better-auth routes (/sign-up/email, /update-user) took any https URL up to
+  // the length cap (review 2026-11-16). Provider sign-ins keep their avatar
+  // (Google, GitHub); prod held only null, '', Google and our own path.
+  if (!fromProvider && typeof u.image === 'string' && u.image !== '' && !OWN_AVATAR_URL.test(u.image)) {
+    throw new APIError('BAD_REQUEST', { message: 'image must be uploaded with PATCH /v1/auth/profile; a remote URL is not accepted' });
+  }
   return patch;
 }
+
+/** The avatar URL PATCH /v1/auth/profile writes (api/auth.ts). */
+const OWN_AVATAR_URL = /^\/v1\/auth\/users\/[A-Za-z0-9_-]{1,64}\/avatar(?:\?v=\d{1,16})?$/;
 
 // Orgs are never hard-deleted. Every financial table (billing_customers,
 // credit_accounts, credit_ledger, billing_orders, topup_attempts,
@@ -311,8 +325,8 @@ async function softDeleteOrganization(
 // mails the link (sendOnSignUp), and better-auth fills a missing callbackURL
 // with "/", which is the marketing page: an API, SDK or CLI sign-up verified
 // and landed there with no word that it worked. The dashboard sends its own.
-export const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
-export function verifyLinkWithDefaultReturn(rawUrl: string): string {
+const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
+function verifyLinkWithDefaultReturn(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     const cb = u.searchParams.get('callbackURL');
@@ -698,7 +712,19 @@ export const auth = betterAuth({
           }
           return { data: user };
         },
-        after: async (user) => {
+        after: async (user, ctx) => {
+          // The referral link's code, read now while the request is in hand: the
+          // pt_ref cookie the web proxy set (first touch), else the `ref` field the
+          // dashboard sends with the sign-up body. OAuth sign-ups carry the cookie
+          // on the provider callback. Attribution runs after the org exists and is
+          // not awaited: a referral never blocks or slows a signup (referrals.ts).
+          const refHeaders: Headers | undefined = (ctx as any)?.request?.headers ?? (ctx as any)?.headers;
+          const refSignal = {
+            cookie: refHeaders?.get('cookie') ?? null,
+            bodyRef: (ctx as any)?.body?.ref,
+            ip: refHeaders ? clientIp(refHeaders) : null,
+            userAgent: refHeaders?.get('user-agent') ?? null,
+          };
           try {
             const slugBase = (user.email?.split('@')[0] ?? 'user').toLowerCase()
               .replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'user';
@@ -732,6 +758,10 @@ export const auth = betterAuth({
             await dbGlobal.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
+            // Referral attribution (referrals.ts attributeSignup): a NEW user only,
+            // since this hook fires on user creation and never on a sign-in. Never
+            // throws; any failure only logs.
+            void attributeSignup({ user: { id: user.id, email: user.email }, orgId, ...refSignal });
             // One-time trial credit, for a VERIFIED address only, once per
             // mailbox. A Google sign-up arrives verified and gets it now; an
             // email/password sign-up gets it from afterEmailVerification below.
@@ -1518,7 +1548,7 @@ export async function reconcileAdminEmails(): Promise<void> {
   }
 }
 
-export type ConfirmAdminResult =
+type ConfirmAdminResult =
   | { ok: true; email: string; userId: string }
   | { ok: false; code: 'not_listed' | 'no_account' | 'password_mismatch' };
 
@@ -1552,4 +1582,3 @@ export async function confirmAdminEmail(rawEmail: string, password: string): Pro
   return { ok: true, email, userId: user.id };
 }
 
-export type Auth = typeof auth;

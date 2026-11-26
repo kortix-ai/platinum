@@ -202,7 +202,12 @@ agent start (the baseline exec):
    lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
    `sh -c` with an explicit PATH, not a login shell that reads profile files
    from the disk.
-3. **Pressure guard (throttle first).** `pt-guard` reads PSI. Once io "full"
+3. **Pressure guard (throttle first).** `pt-guard` reads PSI, and counts it
+   only while one of the guest's own virtio disks is busy (`io_ticks` in
+   `/sys/block/vd*/stat`): PSI also counts waits on FUSE and network mounts,
+   such as a shared volume, which a cap on the disks cannot relieve. It only
+   names, caps for or stops a process writing to the disk now, and never one
+   with a FUSE or network mount's file open or mapped. Once io "full"
    stays ≥ 30 % for 10 s it caps `pt-work`'s writes on every virtio disk at
    half the disk's rate (`io.max`); control is never capped. It lifts after
    30 s under 10 %. Each step is a line in `/run/pt/events`, the kernel log and
@@ -224,7 +229,7 @@ agent start (the baseline exec):
 
 | Where | What |
 |---|---|
-| API | `root_disk`, `work_disk` and (new) `home_disk` on `GET /v1/sandboxes/:id` (lists carry all three): `unsaved_age_s`, `unsaved_bytes`, `backpressure`, `rpo_target_s`, and `warning.code = unsaved_age` past `vol.rpo_warn_s` (45 s) |
+| API | `root_disk`, `work_disk` and (new) `home_disk` on `GET /v1/sandboxes/:id` (lists carry all three): `unsaved_age_s`, `unsaved_bytes`, `backpressure`, `rpo_target_s`, and `warning.code = unsaved_age` past the warn point (3/4 of `vol.rpo_target_s`, 45 s; `vol/policy.ts`) |
 | `ptxp status` | reads `root_disk.unsaved_age_s` and its warning (`ptxp-api/src/root_disk.rs`) |
 | Metrics (`/metrics`) | `aec_vol_rpo_target_s`, `aec_vol_rpo_unsaved_age_max_s`, `aec_vol_rpo_mounts_at_risk` (> 3/4 T), `aec_vol_rpo_mounts_breached` (> T), `aec_vol_rpo_mounts_backpressure`, `aec_vol_rpo_unsaved_bytes`; per mount for the 50 oldest unsaved: `aec_vol_rpo_mount_unsaved_age_s`, `aec_vol_rpo_mount_unsaved_bytes`, `aec_vol_rpo_mount_backpressure` (labels `mount_id`, `volume_id`, `path`) |
 | Host alerts (Sentry) | `vold.rpo_at_risk` (projected > 3/4 T), `vold.rpo_backpressure` (braking at the target's rate or harder), `vold.rpo_breach` (> T); each at most once an hour per mount |

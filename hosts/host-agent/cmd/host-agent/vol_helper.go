@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,7 +102,7 @@ var (
 )
 
 func volHelperSocket(sandboxID string) string {
-	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_18049")
+	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_"+strconv.Itoa(volHelperPort))
 }
 
 // volEnsureHelperListener starts the sandbox's helper socket if it is not
@@ -464,6 +465,7 @@ func volStartup(ctx context.Context) {
 	volGatewayInit()
 	defer volShareStartup()
 	startVolSupervisor(ctx)
+	startSharedfsSupervisor(ctx)
 	if volClient() == nil {
 		if volDaemonRecovering.Load() {
 			// The daemon is still waiting for a device to come back: its
@@ -523,9 +525,6 @@ func volReconcileStartup(only map[string]bool) {
 		volViewLogSweep(all)
 	}
 	for _, m := range all {
-		if vold.IsReplicaOwner(m.SandboxID) {
-			continue // a node replica: no VM, the daemon re-adopted it
-		}
 		if only != nil && !only[m.MountID] {
 			continue
 		}

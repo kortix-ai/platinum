@@ -17,7 +17,7 @@ const pg = intPg();
 let org = '', host = '', tpl = '', vol = '', head = '', seq = 0;
 const templateName = `mount-plan-${process.pid}`;
 const fp = 'd'.repeat(64);
-const flags = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
+const flags = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'terminal-mounted-key', scopes: undefined }); await next(); });
@@ -60,7 +60,7 @@ beforeAll(async () => {
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'terminal-mounts');
   for (const k of [K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX]) await setConfig(k, true, 'terminal-mounts');
-  for (const k of [K.BILLING_ENFORCED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN]) await setConfig(k, false, 'terminal-mounts');
+  await setConfig(K.BILLING_ENFORCED, false, 'terminal-mounts');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();

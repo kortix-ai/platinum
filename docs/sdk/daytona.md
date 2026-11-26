@@ -64,12 +64,11 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Foreground command execution | Supported | `result` is the combined stdout+stderr, returned on completion, not streamed |
 | Code execution | Supported | `argv` and `envs` are honoured |
 | Chart artifacts | Always empty | The call succeeds; `artifacts.charts` is `[]` — nothing is ever extracted |
-| Background / reconnectable sessions | Unsupported | See below |
+| Sessions | Partial | One shell per session, so `cd` and `export` persist between commands. `getSessionCommandLogs` reads back empty strings (read `output` from the exec result instead), and `sendSessionCommandInput` returns `501` |
 | PTY | Unsupported | See below |
 
-> **Sessions and PTY are not available through this compatibility layer.** Use
-> Platinum [managed processes](../processes.md) directly for background or
-> interactive work.
+> **PTY is not available through this compatibility layer.** Use
+> Platinum [managed processes](../processes.md) directly for interactive work.
 
 ### Files
 

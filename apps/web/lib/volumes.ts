@@ -259,7 +259,7 @@ export function looksBinary(bytes: Uint8Array): boolean {
 export type UploadItem = { file: Blob & { lastModified?: number }; path: string };
 export type HashedItem = UploadItem & { blocks: string[] };
 /** `bytes` counts file bytes sent; `wire`, what went over the network after compression. */
-export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number };
+export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number; unit?: 'file' };
 
 const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 
@@ -434,4 +434,96 @@ export async function collectDrop(dt: DataTransfer): Promise<{ files: { file: Fi
   };
   for (const e of entries) await walk(e, '');
   return { files, dirs };
+}
+
+// ── a connected bucket ───────────────────────────────────────────────────
+
+export type SourceProviderId = 'aws' | 'r2' | 'gcs' | 'tigris' | 'custom';
+
+/** The providers a volume can connect to, with what each preset fills in. */
+export const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; region: string | null; endpoint: string | null; endpointHint?: string }> = [
+  { id: 'aws', label: 'Amazon S3', region: 'us-east-1', endpoint: null },
+  { id: 'r2', label: 'Cloudflare R2', region: null, endpoint: '', endpointHint: 'https://<account id>.r2.cloudflarestorage.com' },
+  { id: 'gcs', label: 'Google Cloud Storage', region: null, endpoint: 'https://storage.googleapis.com' },
+  { id: 'tigris', label: 'Tigris', region: null, endpoint: 'https://t3.storage.dev' },
+  { id: 'custom', label: 'Other S3-compatible', region: 'us-east-1', endpoint: '', endpointHint: 'https://s3.example.com' },
+];
+
+export type SourceForm = { provider: SourceProviderId; bucket: string; prefix: string; region: string; endpoint: string; accessKeyId: string; secretAccessKey: string };
+
+export function emptySourceForm(provider: SourceProviderId = 'aws'): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { provider, bucket: '', prefix: '', region: p.region ?? '', endpoint: p.endpoint ?? '', accessKeyId: '', secretAccessKey: '' };
+}
+
+/** Switch provider, keeping what the user typed that still applies. */
+export function withProvider(f: SourceForm, provider: SourceProviderId): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { ...f, provider, region: p.region ?? '', endpoint: p.endpoint ?? '' };
+}
+
+/** The first thing missing, or null when the form can be sent. */
+export function sourceFormError(f: SourceForm): string | null {
+  if (!f.bucket.trim()) return 'Enter the bucket name.';
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  if (p.endpoint === '' && !/^https:\/\/[^\s/]+\/?$/.test(f.endpoint.trim())) return 'Enter the https endpoint.';
+  if (!f.accessKeyId.trim()) return 'Enter the access key.';
+  if (!f.secretAccessKey) return 'Enter the secret.';
+  return null;
+}
+
+/** The API's `source` object for a form. */
+export function sourceBody(f: SourceForm): Record<string, string> {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  return {
+    provider: f.provider, bucket: f.bucket.trim(),
+    ...(f.prefix.trim() ? { prefix: f.prefix.trim() } : {}),
+    ...(p.region !== null && f.region.trim() ? { region: f.region.trim() } : {}),
+    ...(p.endpoint === '' ? { endpoint: f.endpoint.trim().replace(/\/+$/, '') } : {}),
+    access_key_id: f.accessKeyId.trim(), secret_access_key: f.secretAccessKey,
+  };
+}
+
+export const sourceProviderLabel = (id: string) => SOURCE_PROVIDERS.find((p) => p.id === id)?.label ?? id;
+/** `bucket/prefix` as the user named it. */
+export const sourceLabel = (s: { bucket: string; prefix?: string }) => `${s.bucket}${s.prefix ? '/' + s.prefix.replace(/\/$/, '') : ''}`;
+
+/** A run's outcome in a few words: what moved and what needs a look. */
+export function runSummary(r: { copied?: number; conflicts?: number; failed?: number; skipped?: number } | null | undefined): string {
+  if (!r) return '';
+  const parts = [`${Number(r.copied ?? 0).toLocaleString()} copied`];
+  if (r.conflicts) parts.push(`${r.conflicts.toLocaleString()} ${r.conflicts === 1 ? 'conflict' : 'conflicts'}`);
+  if (r.failed) parts.push(`${r.failed.toLocaleString()} failed`);
+  if (r.skipped) parts.push(`${r.skipped.toLocaleString()} skipped`);
+  return parts.join(' · ');
+}
+
+// ── list and detail display ─────────────────────────────────────────────────
+
+/** Where the dashboard suggests mounting a volume, in the snippet and the empty folder. */
+export const VOL_SUGGESTED_MOUNT = '/mnt/data';
+
+/** The sandbox-create field that mounts a volume, as the TypeScript SDK takes it. */
+export const mountSnippet = (name: string, path = VOL_SUGGESTED_MOUNT) => `volumes: { ${JSON.stringify(path)}: ${JSON.stringify(name || 'my-volume')} }`;
+
+/** Two letters for a sandbox avatar: the name's first two word starts, else the id's tail. */
+export function sandboxInitials(s: { id: string; name?: string | null }): string {
+  const name = String(s?.name ?? '').trim();
+  if (name) {
+    const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+    return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toLowerCase();
+  }
+  return String(s?.id ?? '').replace(/^sbx_/, '').slice(-2).toLowerCase() || '?';
+}
+
+/** A stable tone index (0..n-1) for an id, so one sandbox keeps one colour everywhere. */
+export function toneIndex(id: string, n: number): number {
+  let x = 0;
+  for (const ch of String(id ?? '')) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
+  return n > 0 ? x % n : 0;
+}
+
+/** The folders on the way to `dir`, root first. The tree keeps them open so the folder in view shows in it. */
+export function volAncestors(dir: string): string[] {
+  return volCrumbs(dir).map((c) => c.path);
 }

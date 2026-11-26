@@ -45,7 +45,8 @@ test('no personal data in the map: no email addresses, the subject names the com
 
 test('the page is noindex, opens on the card\'s headline, offers call or email, the quickstart under them, then the dashboard', () => {
   assert.match(page, /robots: \{ index: false, follow: false \}/);
-  assert.match(page, /<a href="\/privacy">Privacy<\/a>/);                   // owner: a Privacy link, no notice sentence
+  assert.match(page, /<a href="\/privacy" className="hit-area-y-3 hit-area-x-2">Privacy<\/a>/);  // owner: a Privacy link, no notice sentence
+  assert.match(page, /by <a href="https:\/\/kortix\.com" target="_blank" rel="noopener noreferrer"/);  // "by Kortix" links to kortix.com
   assert.match(page, /\{facts\(link\.offer\)\}/);                                     // the page line, key facts in white
   assert.match(page, /\(link\.headline \?\? link\.offer\)\.split/);                 // the card's own headline, a line per sentence
   assert.match(page, /href=\{mailto\}>\s*<span className="pt-cm-act-t">Email us /);              // email is always a choice

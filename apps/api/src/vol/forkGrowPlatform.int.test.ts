@@ -67,7 +67,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   orgId = await makeOrg(pg);
   saved = await pg`SELECT key, value, updated_by FROM app_config WHERE key IN ('limits.org_overrides', ${K.VOL_FORK_GROW})` as any;
-  await patchOrgOverride(orgId, { set: { volMaxGiB: 100, volMaxCount: 50 } }, 'forkGrowPlatform.int.test');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 100, volMaxCount: 50, volMaxStoredGiB: 0 } }, 'forkGrowPlatform.int.test');
   await setConfig(K.VOL_FORK_GROW, true, 'forkGrowPlatform.int.test');
 });
 

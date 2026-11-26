@@ -124,7 +124,7 @@ export default function BrandMenu({ href = '/', style, ariaLabel = 'Platinum hom
 
   return (
     <>
-      <a ref={link} href={href} aria-label={ariaLabel} onContextMenu={onContextMenu} style={style} className="pt-brand-link">
+      <a ref={link} href={href} aria-label={ariaLabel} onContextMenu={onContextMenu} style={style} className="pt-brand-link hit-area-y-3 hit-area-x-2">
         <PtLogo />
       </a>
       {at ? (

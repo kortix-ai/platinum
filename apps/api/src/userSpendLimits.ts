@@ -57,8 +57,6 @@ export function userSpendGateDiagnostics(now = Date.now()) {
 
 const gateCounters = { staleAge: 0, stalePeriod: 0 };
 
-/** Test seam: a member's gate entry as it is. */
-export function __userGateEntry(orgId: string, userId: string): GateEntry | undefined { return userOverLimitCache.get(ck(orgId, userId)); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetUserSpendGate(): void {
@@ -67,7 +65,7 @@ export function __resetUserSpendGate(): void {
   gateCounters.stalePeriod = 0;
 }
 
-export interface UserLimit {
+interface UserLimit {
   usageLimitMicros: number | null;
   periodSpendMicros: number;
   periodStart: string;
@@ -155,7 +153,7 @@ export async function userPeriodSpendMicros(
  * month-long local aggregate off the request path where it is only a guard
  * (spendLocalCache.ts, and spendLimits.orgPeriodSpendFast for the reasoning).
  */
-export async function userPeriodSpendFast(
+async function userPeriodSpendFast(
   orgId: string, userId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
 ): Promise<number> {
   const ex = opts.ex ?? db;
@@ -298,11 +296,11 @@ export async function refreshUserOverLimit(
  * attributed spend; the caller supplies the member list (and its names/roles), so
  * a capped user who has since left the org still appears here and can be spotted.
  */
-export interface BulkUserLimit {
+interface BulkUserLimit {
   usageLimitMicros: number | null;
   periodSpendMicros: number;
 }
-export interface UserLimitsBulk {
+interface UserLimitsBulk {
   periodStart: string;
   byUser: Map<string, BulkUserLimit>;
 }

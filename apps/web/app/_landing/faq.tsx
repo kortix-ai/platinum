@@ -8,11 +8,11 @@
 export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: string }[] }[] = [
   {
     q: 'What exactly is a Platinum sandbox?',
-    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It boots in about 400 ms, driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
+    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in about 0.6 s (p50, production), driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
   },
   {
     q: 'How does billing work?',
-    a: 'Per-second, only while a sandbox runs: $0.0324 per vCPU-hour plus $0.0108 per GB of RAM-hour. A stopped sandbox costs only its disk ($0.0526 per GB-month) and its snapshots. Egress to the internet is $0.04 per GiB. Snapshots, volumes, and template builds are metered too, and the billing docs list every rate. Prepaid credits, no subscription: you add credit, sandboxes spend it.',
+    a: 'Per-second, only while a sandbox runs: $0.0324 per vCPU-hour plus $0.0108 per GiB of RAM-hour. A stopped sandbox costs only its disk ($0.0526 per GB-month) and its snapshots. Egress to the internet is $0.04 per GiB. Snapshots, volumes, and template builds are metered too, and the billing docs list every rate. Prepaid credits, no subscription: you add credit, sandboxes spend it.',
     links: [{ href: '/docs/billing', label: 'All rates →' }],
   },
   {
@@ -58,7 +58,7 @@ export default function Faq() {
   return (
     <div>
       {FAQ_ITEMS.map((f) => (
-        <details key={f.q} className="pt-faq pt-frame-b">
+        <details key={f.q} className="pt-faq">
           <summary className="pt-faq-q">
             <span>{f.q}</span>
             <span className="pt-faq-mark" aria-hidden>

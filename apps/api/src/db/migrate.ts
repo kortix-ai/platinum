@@ -14,9 +14,8 @@
 //
 //   cd apps/api && DATABASE_URL=… bun src/db/migrate.ts
 
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
+import { applyEachInItsOwnTransaction, type MigrationClient } from './applyEach';
 import { unapplied, type Entry } from './assert-journal-applied';
 import { lockHolders, migrateRetrying } from './migrateRetry';
 import postgres from 'postgres';
@@ -98,36 +97,36 @@ async function main() {
     }
   }
 
-  // drizzle calls client.begin() for the single transaction that wraps every
-  // pending migration (drizzle-orm/pg-core/dialect.cjs:62). Intercept it so the
-  // GUCs are the first statements inside that transaction. `SET LOCAL` inside an
-  // explicit transaction is the only form a transaction pooler tolerates: a
-  // startup parameter is rejected outright (the 2026-06-18 incident, see
-  // db/client.ts) and a plain session-level SET can land on a different backend
-  // than the transaction that needs it. Do NOT hand drizzle a transaction-scoped
-  // postgres-js handle instead: scoped handles have no .begin and drizzle throws.
-  const lockBoundClient = new Proxy(sql, {
-    get(target, prop, recv) {
-      if (prop === 'begin') {
-        return (fn: any) =>
-          (target as any).begin(async (tx: any) => {
-            const [{ statement_timeout: inherited }] = await tx.unsafe('show statement_timeout');
-            await tx.unsafe(`set local lock_timeout = '${LOCK_TIMEOUT}'`);
-            await tx.unsafe(`set local statement_timeout = 0`);
-            const [{ statement_timeout: now }] = await tx.unsafe('show statement_timeout');
-            // The deploy log is where an operator checks this, so say it there.
-            console.log(`[migrate] statement_timeout=${now} for this migration (the role's ${inherited} lifted), `
-              + `lock_timeout=${LOCK_TIMEOUT}`);
-            return fn(tx);
-          });
-      }
-      return Reflect.get(target, prop, recv);
-    },
-  });
+  // Each pending migration runs in its own transaction (applyEach.ts: one batch
+  // transaction deadlocked prod eu-west on 2026-11-21), and the GUCs are the
+  // first statements inside each one. `SET LOCAL` inside an explicit transaction
+  // is the only form a transaction pooler tolerates: a startup parameter is
+  // rejected outright (the 2026-06-18 incident, see db/client.ts) and a plain
+  // session-level SET can land on a different backend than the transaction that
+  // needs it.
+  let said = false;
+  const setup = async (tx: { unsafe: (q: string) => PromiseLike<any> }) => {
+    const [{ statement_timeout: inherited }] = await tx.unsafe('show statement_timeout');
+    await tx.unsafe(`set local lock_timeout = '${LOCK_TIMEOUT}'`);
+    await tx.unsafe(`set local statement_timeout = 0`);
+    const [{ statement_timeout: now }] = await tx.unsafe('show statement_timeout');
+    // The deploy log is where an operator checks this, so say it there (once a run). db-migrations.yml's
+    // shadow-db job greps this exact wording on every run, an empty one included.
+    if (!said) {
+      console.log(`[migrate] statement_timeout=${now} for this migration (the role's ${inherited} lifted), `
+        + `lock_timeout=${LOCK_TIMEOUT}; one transaction per migration`);
+      said = true;
+    }
+  };
   await realignRenumberedMigrations();
   const before = await ledgerHashes();
-  const db = drizzle(lockBoundClient as any);
-  await migrateRetrying(() => migrate(db, { migrationsFolder }), undefined, undefined, () => lockHolders(sql));
+  await migrateRetrying(
+    () => applyEachInItsOwnTransaction(sql as unknown as MigrationClient, readMigrationFiles({ migrationsFolder }), setup),
+    undefined, undefined, () => lockHolders(sql));
+  // Nothing was pending, so no migration transaction ran: prove the lift in one that only sets and reads the
+  // GUCs. drizzle's migrate() opened its batch transaction even when empty, and the deploy log and the
+  // shadow-db job both rely on the line it printed.
+  if (!said) await sql.begin(async (tx) => { await setup(tx as any); });
   await assertNothingWasSkipped();
   // Name what this run applied, so a deploy log shows whether the migration ran.
   const applied = (await journalEntries()).filter((e) => !before.has(e.hash)).map((e) => e.tag);
@@ -283,7 +282,7 @@ main()
     if ((err?.code ?? err?.cause?.code) === '55P03') {
       console.error(
         `[migrate] ABORTED: could not acquire a lock within ${LOCK_TIMEOUT} (55P03 lock_not_available).\n` +
-          `  Nothing was applied: the whole batch rolled back and the ledger is unchanged, so a re-run is a clean retry.\n` +
+          `  The migration that timed out rolled back; any before it in this run are applied and recorded, so a re-run resumes at it.\n` +
           `  Find the blocker:\n` +
           `    select pid, state, wait_event_type, now()-xact_start as xact_age, left(query,120)\n` +
           `      from pg_stat_activity where state <> 'idle' or xact_start is not null order by xact_start;\n` +

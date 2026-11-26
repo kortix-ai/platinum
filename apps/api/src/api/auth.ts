@@ -7,7 +7,7 @@
 
 import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
-import { evict, evictPrefix, authCacheKey } from '../authCache';
+import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
@@ -33,7 +33,8 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { runnerAppConfigured } from '../runners/github';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 // Count an org's owners behind a row lock on every owner row, inside the
@@ -252,6 +253,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Platinum Browsers (flags.browsers_enabled): the same predicate the
       // /v1/browsers namespace 404s behind, so the tab and the API agree.
       browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
+      // Runners: switched on (runners.enabled, else every /v1/runners route
+      // 404s) and a runner GitHub App configured (else all but the label
+      // catalog answer 503). The dashboard shows Runners only when both hold.
+      runnersEnabled: runnersOn() && runnerAppConfigured(),
       // Volumes: object storage on this control plane and no volV1: false
       // opt-out for the org. Gates the dashboard Volumes tab; the same
       // predicate every /v1/volumes route answers behind. volV1Enabled is the
@@ -320,6 +325,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // user-scoped sessions only — an API key has no single "owner" to attach a
     // face to, and we don't want a leaked key able to rewrite a human's avatar.
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // Not an OAuth client's to change (review 2026-11-16). A user-scoped key
+    // still may: giga's avatar round trip drives it that way, and only an
+    // uploaded data: image is accepted here.
+    { const no = refuseOAuth(c as any, 'changing the profile'); if (no) return no; }
     const parsed = z.object({
       // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
       // deliberately DON'T accept arbitrary remote URLs: a user-supplied
@@ -438,6 +447,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/orgs', async (c) => {
+    { const no = refuseOAuth(c as any, 'creating an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
@@ -771,6 +781,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // route is owner/admin-gated, and threading a self-exemption through a
   // privilege check is exactly how privilege checks acquire holes.
   .post('/orgs/leave', async (c) => {
+    // Not an OAuth client acting for its user: leaving also revokes every key
+    // the user minted there (review 2026-11-16). A user's own key still may.
+    { const no = refuseOAuth(c as any, 'leaving an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     const me = auth.userId;
@@ -964,6 +977,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/orgs/invites/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const deleted = await dbGlobal.delete(bauthInvitation).where(and(
@@ -1125,6 +1139,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/accept', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // Joining an org is the person's decision, made signed in (prod: never by key).
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const body = z.object({ code: z.string().min(1) }).parse(await c.req.json());
     const code = body.code.trim();
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, code)).limit(1);
@@ -1238,6 +1254,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/:id/decline', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
@@ -1284,6 +1301,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/api-keys', async (c) => {
     { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
     const auth = c.get('auth');
+    // An impersonation is a bounded look at a user's account, never a way to
+    // leave a lasting credential behind as them (review 2026-11-16).
+    if (auth.impersonatedBy) {
+      return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
+    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),

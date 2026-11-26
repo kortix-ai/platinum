@@ -206,7 +206,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // real lifecycle event. Returns the delivery id; poll GET /:id/deliveries to
   // see the result. Mirrors GitHub/Stripe's "send test" button.
   .post('/:id/test', async (c) => {
+    { const no = refuseOAuth(c as any, 'sending a webhook test'); if (no) return no; }
     const auth = c.get('auth');
+    // Same rule as create/patch/delete: a webhook is the owner's and admins' to drive.
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const [w] = await db.select().from(webhooks).where(and(
       eq(webhooks.id, id),
@@ -280,7 +283,12 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // the retry tick. Also unwedges dead_letter rows: bump back to failed +
   // next_retry_at=now so the loop picks it up.
   .post('/:id/deliveries/:dlvId/retry', async (c) => {
+    { const no = refuseOAuth(c as any, 'retrying a webhook delivery'); if (no) return no; }
     const auth = c.get('auth');
+    // A retry re-arms a real, signed event (a dead letter's attempts reset to
+    // 0) toward the receiver: the owner's and admins' call, like create and
+    // delete. Members and OAuth clients replayed them (review 2026-11-16).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const dlvId = c.req.param('dlvId');
     const [w] = await db.select().from(webhooks).where(and(

@@ -30,6 +30,22 @@ WEB = {
     "api-staging.platinum.dev": "https://staging.platinum.dev",
     "api-dev.platinum.dev": "https://dev.platinum.dev",
 }
+# The footer's Privacy link, with whatever attributes the site gives it. #3594 (5c7f48fda, 2026-11-21) added
+# class="hit-area-y-3 hit-area-x-2" to every footer link; the literal 'href="/privacy">Privacy</a>' then failed
+# web.cm_qr_link and web.contact_booking on every head on the lane (#3666, #3667, #3669, 13:37-13:50 UTC).
+# #3725 (the shared site footer) names it "Privacy policy" on /contact; the /cm card page keeps "Privacy".
+PRIVACY_LINK = re.compile(r'<a\s[^>]*\bhref="/privacy"[^>]*>Privacy(?: [Pp]olicy)?</a>')
+
+
+def _has(marker, body: str) -> bool:
+    """A marker is a literal the page must contain, or a compiled pattern it must match."""
+    return bool(marker.search(body)) if isinstance(marker, re.Pattern) else marker in body
+
+
+def _shown(marker) -> str:
+    return marker.pattern if isinstance(marker, re.Pattern) else marker
+
+
 # One printed id and what its page must show (apps/web/lib/cm-links.ts; test_web_cm.py keeps them in step).
 CARD_ID = "gs9yr6"
 MUST = (
@@ -38,7 +54,7 @@ MUST = (
     'href="/dashboard?ref=cm_gs9yr6">Open the dashboard',        # self-serve stays one click away (ref: a sign-up from a card)
     'href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum',   # the reply is a plain link
     ">Email us <",                                               # email is always one of the choices
-    'href="/privacy">Privacy</a>',                               # the privacy link (owner: a link, no notice sentence)
+    PRIVACY_LINK,                                                # the privacy link (owner: a link, no notice sentence)
     'content="noindex, nofollow"',
 )
 NEVER = ('http-equiv="refresh"',)   # the page must not navigate anywhere on its own
@@ -173,6 +189,21 @@ def _install_and_build(web: pathlib.Path, env: dict):
     return None
 
 
+# Builds kept per cache, least recently used dropped first (2026-11-16). One build was kept, and lane runs alternate
+# between trees whose apps/web or docs differ (main, a web PR's merge, the gate's candidate), so ~60% of rolls missed
+# and spent ~200 s building inside the light tier, its floor. A build is ~1.4 GB (node_modules ~1.1 GB); the bench
+# disk was grown to 90 GB the same day.
+WEB_BUILDS_KEPT = 4
+
+
+def _prune_builds(root: pathlib.Path, top: pathlib.Path):
+    """Make room for `top`: drop it if a failed attempt left it, and every build past the newest WEB_BUILDS_KEPT - 1."""
+    shutil.rmtree(top, ignore_errors=True)
+    others = sorted((p for p in root.iterdir() if p != top), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in others[WEB_BUILDS_KEPT - 1:]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss.
     A failed build is tried once more from a fresh copy: 2026-11-14 (gate on 3d4bf8355) web.cm_qr_link's build
@@ -182,6 +213,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     top = root / _web_key(repo)
     web = top / "apps" / "web"
     if (web / ".next" / "BUILD_ID").exists():
+        os.utime(top)                                # used now: the last to be dropped
         return web
     root.mkdir(parents=True, exist_ok=True)
     log = root.parent / BUILD_LOG
@@ -191,18 +223,19 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     with open(root.parent / "giga-web.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+            os.utime(top)
             return web
         first = None
         for attempt in (1, 2):
-            for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
-                shutil.rmtree(old, ignore_errors=True)
+            _prune_builds(root, top)
             for d in BUILD_INPUTS:
                 s = repo / d
                 if s.is_file():
                     (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
                 elif s.exists():
                     shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-            failed = _install_and_build(web, _node_env(top))
+            # The copy has no .git: the docs' last-modified dates (apps/web/scripts/docs-lastmod.mjs) come from the checkout's.
+            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo)})
             if not failed:
                 break
             step, out = failed
@@ -267,7 +300,7 @@ def _assert_page(ctx, origin: str):
     ctx.metric("cm_page_ms", round(ms, 1))
     if code != 200:
         raise Fail(f"GET {origin}/cm/{CARD_ID} -> {code}, wanted 200 (the QR on a printed card)")
-    missing = [m for m in MUST if m not in body]
+    missing = [_shown(m) for m in MUST if not _has(m, body)]
     if missing:
         raise Fail(f"/cm/{CARD_ID} is missing {missing}")
     found = [n for n in NEVER if n in body]
@@ -295,12 +328,15 @@ def _assert_page(ctx, origin: str):
 # /contact (apps/web/app/contact): the site's "Talk to us" page. Book a 20-min call is the owner's booking page tagged
 # utm_source=site + utm_content=contact (lib/cm-links.ts bookingUrl, built on the server), Email us is a plain
 # mailto, and the inquiry form still posts to /v1/contact. Owner, 2026-11-13: "better contact page ... add cal link".
+# The form's email field. Before #3725 it was a bare input with aria-label="Email"; #3725 gives it a visible label
+# ("Work email", components/ui Field). Both render one <input type="email">.
+EMAIL_INPUT = re.compile(r'<input\s[^>]*\btype="email"')
 CONTACT_MUST = (
     "Talk to us.",
     "Book a 20-min call",
     'href="mailto:hello@platinum.dev?subject=Platinum"',
-    'aria-label="Email"',            # the inquiry form is still there (contact-form.tsx)
-    'href="/privacy">Privacy</a>',
+    EMAIL_INPUT,                     # the inquiry form is still there (contact-form.tsx)
+    PRIVACY_LINK,
     "<title>Contact",                # layout.tsx appends the site suffix ("Contact — Platinum")
 )
 _BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
@@ -308,7 +344,7 @@ _BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
 
 def contact_problems(body: str) -> list[str]:
     """What /contact is missing; [] = right. The booking link must be https and tagged as the site."""
-    probs = [f"missing {m!r}" for m in CONTACT_MUST if m not in body]
+    probs = [f"missing {_shown(m)!r}" for m in CONTACT_MUST if not _has(m, body)]
     tagged = [h for h in _BOOKING_HREF.findall(body) if "utm_source=site" in h and "utm_content=contact" in h]
     if not tagged:
         probs.append("no booking link tagged utm_source=site&utm_content=contact")

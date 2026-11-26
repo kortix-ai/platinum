@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import checks_create_node_fallback as checks
-from core import Fail, Skip
+from core import Fail
 
 
 class NodeFallbackCheckTests(unittest.TestCase):
@@ -16,7 +16,7 @@ class NodeFallbackCheckTests(unittest.TestCase):
         vols.make.return_value = ("volume-name", {"id": "vol_test", "name": "volume-name"})
         rows = {
             path: {"state": "mounted", "volume_id": "vol_test", "subdir": subdir,
-                   "share": "node", "share_effective": "private", "share_fallback_reason": "flag_off",
+                   "share": "node", "share_effective": "private", "share_fallback_reason": "block_private",
                    "required": False, "code": None, "retry_at": None}
             for path, subdir in [("/drives/company", "/company"), ("/drives/me", "/users/42")]
         }
@@ -48,9 +48,12 @@ class NodeFallbackCheckTests(unittest.TestCase):
     def test_exact_optional_node_subpath_contract_and_cleanup(self):
         self.exercise()
 
-    def test_enabled_node_branch_is_not_credited(self):
-        with self.assertRaises(Skip):
+    def test_a_node_share_effective_is_refused(self):
+        with self.assertRaises(Fail):
             self.exercise(lambda rows: rows["/drives/company"].update(share_effective="node"))
+
+    def test_an_older_deployment_flag_off_reason_still_passes(self):
+        self.exercise(lambda rows: [r.update(share_fallback_reason="flag_off") for r in rows.values()])
 
     def test_wrong_fallback_required_path_or_volume_is_refused(self):
         for field, value in [("share_fallback_reason", "host_incapable"), ("required", True),

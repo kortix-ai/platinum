@@ -12,7 +12,7 @@
 //
 // Dedicated-pool traffic is left out: a command on a non-general host, or for a
 // sandbox that asked for a dedicated pool (and may have spilled onto general).
-// VULCAN's CI runners are that traffic: 65% of prod creates on 2026-10-27,
+// the CI runners are that traffic: 65% of prod creates on 2026-10-27,
 // ~2x slower to clone, so the mix alone took create avg 1.9 -> 2.4 s and p99
 // 3.6 -> 12.0 s while every other org stayed flat. The chart is the fleet as
 // customers see it; `excluded` says how much was left out.
@@ -22,7 +22,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { GENERAL_POOL } from './hostPools';
 
-export type DayPoint = {
+type DayPoint = {
   day: string;
   n: number;
   failed: number;
@@ -35,7 +35,7 @@ export type DayPoint = {
   excluded: number;
 };
 
-export type OpSeries = { op: string; points: DayPoint[] };
+type OpSeries = { op: string; points: DayPoint[] };
 
 const num = (v: unknown) => (v == null ? null : Math.round(Number(v)));
 
@@ -95,10 +95,10 @@ export async function opLatencySeries(days: number): Promise<OpSeries[]> {
 }
 
 // Read from admin_op_latency_daily (adminRollups.ts): the region leader stores
-// every closed day once, exactly, and rebuilds today every 5 minutes. The live
+// every closed day once, exactly, and rebuilds today every 3 hours. The live
 // read above took 12.7 s for 7 days and 14.5 s for 30 on prod (2026-11-08); it
 // stays as the definition the rollup mirrors and for tests.
-export async function storedOpLatencySeries(days: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<OpSeries[]> {
+async function storedOpLatencySeries(days: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<OpSeries[]> {
   const from = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10);
   const rows = await ex.execute(sql`
     SELECT day, op, n, failed, excluded, avg_ms, p99_ms, queue_avg_ms, queue_p99_ms, run_avg_ms, run_p99_ms

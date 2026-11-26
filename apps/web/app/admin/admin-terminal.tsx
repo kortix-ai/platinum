@@ -2,7 +2,7 @@
 'use client';
 import React, { useEffect, useRef, useState } from 'react';
 import htm from 'htm';
-import { Terminal as TerminalIcon, X } from 'lucide-react';
+import { Terminal as TerminalIcon, X } from '@phosphor-icons/react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
@@ -19,7 +19,7 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   const containerRef = useRef(null);
   useEffect(() => {
     const term = new Terminal({
-      cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
+      cursorBlink: true, fontSize: 13, fontFamily: 'Obel Mono,ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
     // Named class export, not the CDN namespace.

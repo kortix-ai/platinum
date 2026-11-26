@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import {
   requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
   normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
+  regionListAllowed, REGION_PLACED_RESOURCES, PLACEMENT_METADATA_ROUTES,
 } from './scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from './oauth';
 
@@ -433,5 +434,71 @@ describe("an OAuth '*' does not reach secrets or inference", () => {
     // A real API-key * is unchanged: it fast-paths everywhere.
     expect(gatePasses(false, 'POST', '/v1/inference/chat/completions')).toBe(true);
     expect(gatePasses(false, 'POST', '/v1/secrets/bindings')).toBe(true);
+  });
+});
+
+// GET /v1/regions graded as account-level, so it needed '*' while a
+// `sandboxes:*` key could create in every region it lists (prod docs run,
+// 2026-11-17). Any key that can place something in a region may read it.
+describe('regionListAllowed', () => {
+  test('a key that can place something in a region may list regions', () => {
+    for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes'], ['sandboxes:write'],
+      ['templates:read'], ['apps:write'], ['browsers:*'], ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'],
+      ['volumes:*', 'sandboxes:read'], ['*']]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: true });
+    }
+  });
+  test('a key that places nothing does not', () => {
+    for (const scopes of [['volumes:*'], ['inference:read'], ['secrets:*'], ['secrets:use'], []]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: false });
+    }
+  });
+  test('the resources it names are real resources whose creates take a region', () => {
+    const keys = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
+    for (const r of REGION_PLACED_RESOURCES) expect({ r, real: keys.has(r) }).toEqual({ r, real: true });
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('secrets');
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('inference');
+  });
+  test('the route is still not a resource group: every other gate decision is unchanged', () => {
+    expect(pathToResource('/v1/regions')).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
+  });
+});
+
+// GET /v1/runtimes, /v1/capacity and /v1/gpu/capacity graded as account-level,
+// so they needed '*' while a `sandboxes:*` key could create the sandbox they
+// describe (prod docs run, 2026-11-17). Each is read on `sandboxes` now.
+describe('placement metadata routes', () => {
+  const ROUTES = ['/v1/runtimes', '/v1/capacity', '/v1/gpu/capacity'];
+  test('each is graded sandboxes:read, for GET and HEAD', () => {
+    for (const path of ROUTES) for (const method of ['GET', 'HEAD']) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: 'sandboxes', action: 'read' } });
+    }
+  });
+  test('a key that can read sandboxes passes; one that cannot is refused sandboxes:read', () => {
+    for (const path of ROUTES) {
+      const { resource, action } = requiredScope('GET', path);
+      for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes:write'], ['sandboxes'],
+        ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'], ['volumes:*', 'sandboxes:read'], ['*']]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: true });
+      }
+      for (const scopes of [['volumes:*'], ['templates:*'], ['apps:*'], ['browsers:*'], ['inference:*'], ['secrets:*'], []]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: false });
+      }
+    }
+  });
+  test('only the exact read routes: a write, a sub-path or a lookalike stays account-level', () => {
+    for (const [method, path] of [['POST', '/v1/capacity'], ['DELETE', '/v1/runtimes'], ['PUT', '/v1/gpu/capacity'],
+      ['GET', '/v1/capacity/'], ['GET', '/v1/runtimes/microvm'], ['GET', '/v1/gpu'], ['GET', '/v1/gpu/capacityx'],
+      ['GET', '/v1/constructor'], ['GET', '/v1/billing']] as const) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: null, action: method === 'GET' ? 'read' : 'write' } });
+    }
+    expect([...PLACEMENT_METADATA_ROUTES.keys()].sort()).toEqual([...ROUTES].sort());
+  });
+  test('the routes are still no resource group, and /v1/regions keeps its own rule', () => {
+    for (const path of ROUTES) expect(pathToResource(path)).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
   });
 });

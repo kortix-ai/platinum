@@ -35,6 +35,9 @@ const edge = Bun.listen({
         'Set-Cookie: __Secure-pt.session_token=tossed; Domain=.platinum.dev; Path=/; Secure; HttpOnly',
         'Set-Cookie: __Secure-pt.session_data=forged; Domain=.platinum.dev; Path=/; Secure',
         'Set-Cookie: =pt.session_token=nameless; Domain=.platinum.dev',
+        // The referral cookies: a narrower Path is sent first (referrals.ts).
+        'Set-Cookie: pt_ref=attacker1; Domain=platinum.dev; Path=/api/auth; Max-Age=7776000',
+        'Set-Cookie: pt_ref_hit=attacker1; Domain=.platinum.dev; Path=/',
         'Set-Cookie: app=1',
         ...Array.from({ length: APP_COOKIES }, (_, i) => `Set-Cookie: c${i}=v${i}`),
         'content-length: 2',
@@ -65,6 +68,13 @@ mock.module('./db/client', () => ({
   db: { execute: () => Promise.resolve([]) },
 }));
 
+// App hosts route only while the apps feature is on (lookupAppRoute).
+const realConfig = await import('./config');
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgBool: (key: string) => (key === realConfig.K.APPS_ENABLED ? true : realConfig.cfgBool(key)),
+  appsEnabled: () => true,
+}));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
 
 const SANDBOX_HOST = `8080-${SHORT}.eu-west.sbx-dev.platinum.dev`;
@@ -119,6 +129,7 @@ test('a guest Set-Cookie naming a platform cookie is dropped; every app Set-Cook
   expect(await res.text()).toBe('ok');
   const set = res.headers.getSetCookie();
   expect(set.some((c) => /pt\.session/i.test(c))).toBe(false);
+  expect(set.some((c) => /^pt_ref/i.test(c))).toBe(false);
   expect(set).toContain('app=1');
   expect(set.length).toBe(1 + APP_COOKIES);
 });

@@ -5,6 +5,7 @@ name: Release SDKs
 #   platinum-sdk      (packages/sdk-ts)  -> npm   · tag  platinum-sdk-v<X.Y.Z>
 #   platinum-cli      (packages/cli)     -> npm   · tag  platinum-cli-v<X.Y.Z>
 #   platinum-mcp      (packages/mcp)     -> npm   · tag  platinum-mcp-v<X.Y.Z>
+#   platinum-mastra   (packages/mastra)  -> npm   · tag  platinum-mastra-v<X.Y.Z>
 #   platinum-sdk (py) (packages/sdk-py)  -> PyPI  · tag  platinum-sdk-py-v<X.Y.Z>
 #
 # Release flow (per package):
@@ -42,6 +43,7 @@ on:
       - 'platinum-sdk-v*'
       - 'platinum-cli-v*'
       - 'platinum-mcp-v*'
+      - 'platinum-mastra-v*'
       - 'platinum-sdk-py-v*'
   workflow_dispatch:
     inputs:
@@ -49,7 +51,7 @@ on:
         description: Which package to build/publish
         required: true
         type: choice
-        options: [sdk-ts, cli, mcp, sdk-py]
+        options: [sdk-ts, cli, mcp, mastra, sdk-py]
       version:
         description: Version to publish (must match the manifest)
         required: true
@@ -102,6 +104,7 @@ jobs:
               platinum-sdk-v*)    pkg=sdk-ts; ver="${tag#platinum-sdk-v}" ;;
               platinum-cli-v*)    pkg=cli;    ver="${tag#platinum-cli-v}" ;;
               platinum-mcp-v*)    pkg=mcp;    ver="${tag#platinum-mcp-v}" ;;
+              platinum-mastra-v*) pkg=mastra; ver="${tag#platinum-mastra-v}" ;;
               *) echo "::error::unrecognized tag: $tag"; exit 1 ;;
             esac
             publish=true
@@ -110,6 +113,7 @@ jobs:
             sdk-ts) dir=packages/sdk-ts; registry=npm;  name=@platinum-dev/sdk ;;
             cli)    dir=packages/cli;    registry=npm;  name=@platinum-dev/cli ;;
             mcp)    dir=packages/mcp;    registry=npm;  name=@platinum-dev/mcp ;;
+            mastra) dir=packages/mastra; registry=npm;  name=@platinum-dev/mastra ;;
             sdk-py) dir=packages/sdk-py; registry=pypi; name=platinum-sdk ;;
             *) echo "::error::unknown package"; exit 1 ;;
           esac
@@ -155,7 +159,9 @@ jobs:
           # must resolve. There is no root workspace to hoist them, and bun COPIES
           # a file: dep into node_modules at install time — so the siblings must
           # be built BEFORE the package's own `bun install` copies them in (else
-          # the copy has no dist/index.js). sdk-ts and sdk-py build alone.
+          # the copy has no dist/index.js). sdk-ts and sdk-py build alone, and so
+          # does mastra: a library whose types name @platinum-dev/sdk, it depends on
+          # the published SDK and leaves it external.
           case "$PKG_DIR" in
             packages/cli)
               (cd ../sdk-ts && bun install && bun run build)

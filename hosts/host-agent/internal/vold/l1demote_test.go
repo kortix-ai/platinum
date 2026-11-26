@@ -47,7 +47,7 @@ func TestCommitDemotesReplacedBlocks(t *testing.T) {
 	}
 	base := m.ls.Load().base
 	for blk := range 8 {
-		if !m.d.l1.Has("org", base.Blocks[blk].String()) {
+		if !m.d.l1.Has("org", base.At(int64(blk)).String()) {
 			t.Errorf("live block %d left L1", blk)
 		}
 	}

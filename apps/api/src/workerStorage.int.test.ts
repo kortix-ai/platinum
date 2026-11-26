@@ -1,4 +1,4 @@
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { test, expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { AwsClient } from 'aws4fetch';
 import { Hono } from 'hono';
@@ -23,12 +23,17 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _clearMemberCacheForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
 const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
-const { patchOrgOverride } = await import('./config');
+const { patchOrgOverride, recordWorkerDeletion, workerDeletedAt, loadConfig, K, WORKER_DELETIONS_MAX } = await import('./config');
+const { workersRoute, __setWorkerStoreForTests, __setWorkerUploadsClient } = await import('./api/workers');
+const { grantPredatesDeletion, CREDENTIAL_TTL_MAX_S } = await import('./workerStorage');
+const { dbGlobal } = await import('./db/global');
+const { appConfig } = await import('./db/schema');
+const { eq } = await import('drizzle-orm');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -55,13 +60,22 @@ beforeAll(async () => {
   _setKeyStatusForTests(async (id) => id === 'key_live');
   await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
+// Cleanup is real I/O (every object the tests left in MinIO, then the org's
+// rows), not a unit's few milliseconds: under bun's default 5 s hook timeout it
+// timed out on a loaded CI runner and failed the Dev deploy-hosts run of
+// a9a8827f5 (2026-11-19, "(unnamed) a beforeEach/afterEach hook timed out").
+// The objects go in parallel, and the hook gets the minute the other int files' cleanups get.
 afterAll(async () => {
   if (!pg) return;
-  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  if (S3) {
+    const c = makeClient(s3Cfg()!);
+    const l = await c.list({ prefix: `orgs/${orgId}/` });
+    await Promise.all(((l.contents ?? []) as { key: string }[]).map((o) => c.delete(o.key).catch(() => {})));
+  }
   await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
-});
+}, 60_000);
 
 dbTest('a credential stops working the moment its org loses Workers', async () => {
   const c = cred('shop');
@@ -75,6 +89,84 @@ dbTest('a credential stops working the moment its org loses Workers', async () =
   }
 });
 
+// DELETE /v1/workers/:name revokes the credentials minted for that Worker
+// before the delete. They are stateless and lived up to 12 h past it: one in a
+// CI secret kept writing, and the folder the delete had erased came back.
+s3Test('a credential minted before its Worker was deleted stops working; one minted after works, and the delete records nothing on a 404', async () => {
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: 'key_live', role: 'org' }); await next(); });
+  app.route('/', workersRoute);
+  const before = cred('gonew');
+  expect((await call(before, 'PUT', '/gonew/data/a.json', { body: '{"v":1}' })).status).toBe(200);
+  expect(workerDeletedAt(orgId, 'gonew')).toBeNull();
+
+  const del = await app.request('/gonew', { method: 'DELETE' });
+  expect(del.status, await del.clone().text()).toBe(200);
+  expect(workerDeletedAt(orgId, 'gonew')).not.toBeNull();
+
+  // Every operation of the old credential is refused, the same answer as any bad credential.
+  for (const [m, path, body] of [['PUT', '/gonew/data/b.json', '{"v":2}'], ['GET', '/gonew/data/a.json', undefined], ['GET', '/gonew?list-type=2', undefined], ['DELETE', '/gonew/data/a.json', undefined]] as const) {
+    const r = await call(before, m, path, body === undefined ? {} : { body });
+    expect(r.status, `${m} ${path}`).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  }
+  const c = makeClient(s3Cfg()!);
+  expect(((await c.list({ prefix: raw('').replace('/shop/', '/gonew/') })).contents ?? []).length).toBe(0);
+
+  // The Worker can be made again, with a credential minted after the delete.
+  const after = cred('gonew');
+  expect((await call(after, 'PUT', '/gonew/data/c.json', { body: '{"v":3}' })).status).toBe(200);
+  expect((await call(after, 'GET', '/gonew/data/c.json')).status).toBe(200);
+
+  // A delete of a Worker that never existed is a 404 and revokes nothing.
+  expect((await app.request('/never-was-here', { method: 'DELETE' })).status).toBe(404);
+  expect(workerDeletedAt(orgId, 'never-was-here')).toBeNull();
+});
+
+s3Test('the deletion record keeps only what a live credential could still need, and a bounded number of entries', async () => {
+  const saved = await dbGlobal.select().from(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+  try {
+    const keepMs = 12 * 3600_000, now = Date.now();
+    await recordWorkerDeletion(orgId, 'old', { at: now - keepMs - 1, keepMs });
+    await recordWorkerDeletion(orgId, 'recent', { at: now - 1_000, keepMs });
+    expect(workerDeletedAt(orgId, 'old')).toBe(now - keepMs - 1);       // the newest entry is always kept
+    await recordWorkerDeletion(orgId, 'newest', { at: now, keepMs });
+    expect(workerDeletedAt(orgId, 'old')).toBeNull();                   // older than any live credential: pruned
+    expect(workerDeletedAt(orgId, 'recent')).toBe(now - 1_000);
+    expect(workerDeletedAt(orgId, 'newest')).toBe(now);
+    // Past the cap, the oldest go first; the new one always lands.
+    await recordWorkerDeletion(orgId, 'capped', { at: now + 1, keepMs, max: 2 });
+    expect(workerDeletedAt(orgId, 'capped')).toBe(now + 1);
+    expect(workerDeletedAt(orgId, 'newest')).toBe(now);
+    expect(workerDeletedAt(orgId, 'recent')).toBeNull();
+  } finally {
+    if (saved[0]) await dbGlobal.insert(appConfig).values(saved[0]).onConflictDoUpdate({ target: appConfig.key, set: { value: saved[0].value } });
+    else await dbGlobal.delete(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+  }
+});
+
+s3Test('a credential minted from a dashboard session dies with the membership, not at its expiry', async () => {
+  // A session mint carries the user and no API key. It used to be accepted
+  // outright, so a member removed from the org kept read, write and delete on
+  // the Worker folder until expiry (up to 12 h).
+  const userId = `u_wsmember_${Date.now()}`;
+  const memberId = `mem_${userId}`;
+  await pg!`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${`${userId}@test.invalid`})`;
+  await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role) VALUES (${memberId}, ${orgId}, ${userId}, 'member')`;
+  try {
+    const c = mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId });
+    expect((await call(c, 'GET', '/shop?list-type=2')).status).toBe(200);
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`;
+    _clearMemberCacheForTests();   // drop the 30 s cache, as waiting it out would
+    const r = await call(c, 'GET', '/shop?list-type=2');
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  } finally {
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`.catch(() => {});
+    await pg!`DELETE FROM bauth_user WHERE id = ${userId}`.catch(() => {});
+  }
+});
+
 s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through the endpoint', async () => {
   const c = cred('shop');
   expect((await call(c, 'PUT', '/shop/deploy-blobs/assets/sha256/aa/abc', { body: 'asset-bytes', headers: { 'content-type': 'text/plain' } })).status).toBe(200);
@@ -85,6 +177,37 @@ s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through th
   const h = await call(c, 'HEAD', '/shop/deploy-blobs/assets/sha256/aa/abc');
   expect(h.status).toBe(200);
   expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
+});
+
+s3Test('an S3 sub-resource (?tagging, ?acl, ?retention, ?policy) never reaches the shared bucket', async () => {
+  // 2026-11-18 review: the method was checked, the query was not, so `PUT k?acl`
+  // could make an object of the platform's bucket public and `?retention` lock
+  // it past deletion. MinIO answers PutObjectTagging with 200, which is what a
+  // forwarded request looks like here.
+  const c = cred('shop');
+  expect((await call(c, 'PUT', '/shop/subres/k', { body: 'v' })).status).toBe(200);
+  const tagging = '<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>';
+  for (const [method, path, body] of [
+    ['PUT', '/shop/subres/k?tagging', tagging],
+    ['PUT', '/shop/subres/k?acl', '<AccessControlPolicy/>'],
+    ['PUT', '/shop/subres/k?retention', '<Retention><Mode>COMPLIANCE</Mode></Retention>'],
+    ['GET', '/shop/subres/k?tagging', undefined],
+    ['GET', '/shop?policy', undefined],
+    ['GET', '/shop?acl', undefined],
+  ] as const) {
+    const r = await call(c, method, path, body === undefined ? {} : { body });
+    expect(r.status, `${method} ${path}`).toBe(403);
+    expect(await r.text(), `${method} ${path}`).toContain('AccessDenied');
+  }
+  // The object-lock headers, on an otherwise ordinary PUT.
+  const locked = await call(c, 'PUT', '/shop/subres/k2', { body: 'v', headers: { 'x-amz-object-lock-mode': 'COMPLIANCE', 'x-amz-object-lock-retain-until-date': '2099-01-01T00:00:00Z' } });
+  expect(locked.status).toBe(501);
+  expect(await makeClient(s3Cfg()!).file(raw('subres/k2')).exists()).toBe(false);
+  // What celld sends still goes through.
+  const g = await call(c, 'GET', '/shop/subres/k?x-id=GetObject&response-content-type=text%2Fplain');
+  expect(g.status).toBe(200);
+  expect(await g.text()).toBe('v');
+  expect((await call(c, 'GET', '/shop?list-type=2&prefix=subres%2F&max-keys=10')).status).toBe(200);
 });
 
 s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object without one', async () => {
@@ -214,6 +337,35 @@ s3Test('through Cloudflare, a gzip-encoded object is decoded HERE and sent with 
     expect(res.headers.get('content-length')).toBe(String(plain.byteLength));
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(plain);
   } finally { srv.stop(true); }
+});
+
+s3Test('a decoded GET reserves the body budget for what it may hold, not its compressed length', async () => {
+  // A small gzip inflates to up to OBJECT_BUFFER_MAX when decoded here. Reserving
+  // the compressed length let one org's concurrent GETs of a gzip bomb hold GiBs
+  // against a budget that saw MBs. The decode path keys on cf-ray, which any
+  // client can send.
+  const budget = await import('./bodyBudget');
+  const real = budget.acquireBodyBudget;
+  const asked: number[] = [];
+  const spy = spyOn(budget, 'acquireBodyBudget').mockImplementation(((n: number, ...rest: any[]) => { asked.push(n); return (real as any)(n, ...rest); }) as any);
+  try {
+    const c = cred('shop');
+    const plain = new Uint8Array(1 << 20);   // 1 MiB of zeros: about 1 KB of gzip
+    const gz = Bun.gzipSync(plain);
+    expect(gz.byteLength).toBeLessThan(16 * 1024);
+    await call(c, 'PUT', '/shop/r2/b/bomb.gz', { body: gz, headers: { 'content-encoding': 'gzip' } });
+    asked.length = 0;
+    const res = await call(c, 'GET', '/shop/r2/b/bomb.gz', { headers: { 'cf-ray': 'a4d982b96a9bdfc0-BEG' } });
+    expect(res.status).toBe(200);
+    expect((await res.arrayBuffer()).byteLength).toBe(plain.byteLength);
+    expect(asked.length, 'the GET took a budget lease').toBeGreaterThan(0);
+    expect(Math.max(...asked), `reserved ${asked.join(',')} B for a ${gz.byteLength} B gzip of ${plain.byteLength} B`).toBeGreaterThanOrEqual(plain.byteLength);
+    // A plain (not decoded) GET still reserves its exact length.
+    await call(c, 'PUT', '/shop/r2/b/plain', { body: 'abc' });
+    asked.length = 0;
+    expect((await call(c, 'GET', '/shop/r2/b/plain')).status).toBe(200);
+    expect(asked).toEqual([3]);
+  } finally { spy.mockRestore(); }
 });
 
 s3Test('through Cloudflare every answer is no-transform; a direct answer keeps the Cache-Control it was stored with', async () => {
@@ -389,6 +541,49 @@ s3Test('multipart upload round-trips — R2 puts over 8 MiB and every LTX file o
   expect((await call(c, 'HEAD', '/shop/r2/b/big.bin')).headers.get('content-length')).toBe(String(part.length));
 });
 
+// The same lifecycle for a key with orgs/ inside it. The provider answers
+// CompleteMultipartUpload with the key in <Location> and a NoSuchKey with it in
+// <Resource>; both were read whole by the backstop, so the upload answered 502
+// after MinIO had written the object, and a missing key 502 instead of 404.
+s3Test('a multipart upload and a NoSuchKey for a key with orgs/ inside it answer as for any key', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/orgs/big.bin';
+  const init = await call(c, 'POST', `/shop/${key}?uploads`);
+  expect(init.status).toBe(200);
+  const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await init.text())![1];
+  const part = new Uint8Array(5 * 1024 * 1024).fill(5);
+  const p1 = await call(c, 'PUT', `/shop/${key}?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`, { body: part });
+  expect(p1.status).toBe(200);
+  const done = await call(c, 'POST', `/shop/${key}?uploadId=${encodeURIComponent(uploadId)}`,
+    { body: `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p1.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>` });
+  const doneXml = await done.text();
+  expect(done.status, doneXml).toBe(200);
+  expect(doneXml).toContain(`<Key>${key}</Key>`);
+  expect(doneXml).not.toContain(orgId);
+  expect((await call(c, 'HEAD', `/shop/${key}`)).headers.get('content-length')).toBe(String(part.length));
+
+  const gone = await call(c, 'GET', '/shop/r2/b/orgs/gone.bin');
+  const goneXml = await gone.text();
+  expect(gone.status, goneXml).toBe(404);
+  expect(goneXml).not.toContain(orgId);
+});
+
+s3Test('an object whose own metadata says orgs/ reads back with it, by GET, HEAD and a response override', async () => {
+  const c = cred('shop');
+  const key = 'r2/b/users/orgs/a.json';
+  const own = { 'x-amz-meta-path': 'users/orgs/a.json', 'content-disposition': 'attachment; filename="orgs/q3.pdf"' };
+  expect((await call(c, 'PUT', `/shop/${key}`, { body: '{"a":1}', headers: { 'content-type': 'application/json', ...own } })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const res = await call(c, method, `/shop/${key}`);
+    expect(res.status, `${method}: ${res.status === 200 ? '' : await res.text()}`).toBe(200);
+    for (const [k, v] of Object.entries(own)) expect(res.headers.get(k), `${method} ${k}`).toBe(v);
+  }
+  const over = await call(c, 'GET', `/shop/${key}?response-content-disposition=${encodeURIComponent('inline; filename="orgs/x.json"')}`);
+  expect(over.status).toBe(200);
+  expect(over.headers.get('content-disposition')).toBe('inline; filename="orgs/x.json"');
+  expect(await over.text()).toBe('{"a":1}');
+});
+
 s3Test('a version celld uploads appears in the Workers version index', async () => {
   const c = cred('shop');
   const manifest = JSON.stringify({ schema_version: 2, version: 'fedcba9876543210', script_name: 'shop', main_module: 'index.js', do_classes: [], sqlite_classes: [],
@@ -414,3 +609,119 @@ s3Test('every credential that should not work does not', async () => {
   // A header that names a second key.
   expect((await call(cred('shop'), 'PUT', '/shop/x', { body: 'x', headers: { 'x-amz-copy-source': `/pt-int/orgs/${orgId}/workers/other/nodes/n2.json` } })).status).toBe(501);
 });
+
+// A credential minted from a session (no API key) is alive only while its user
+// is an unbanned member of the org: member removal and bans revoke keys and
+// sessions, and this stateless credential used to outlive both for its 12 h
+// TTL (review 2026-11-16). One user per case: the verdict is cached 30 s.
+dbTest('a session-minted credential dies with its user\'s membership or a ban', async () => {
+  const stamp = `${process.pid}_${Date.now().toString(36)}`;
+  const users: string[] = [];
+  const user = async (tag: string, member: boolean, banned = false) => {
+    const id = `user_ws_${tag}_${stamp}`;
+    users.push(id);
+    await pg!`INSERT INTO bauth_user (id, name, email, email_verified, banned, created_at, updated_at)
+              VALUES (${id}, 'ws', ${id + '@example.com'}, true, ${banned}, now(), now())`;
+    if (member) await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${'mem_' + id}, ${orgId}, ${id}, 'member', now())`;
+    return id;
+  };
+  const status = async (userId: string) => (await call(
+    mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId }), 'GET', '/shop/deploy/current.json')).status;
+  try {
+    const removed = await user('removed', false);
+    const banned = await user('banned', true, true);
+    const member = await user('member', true);
+    expect(await status(removed)).toBe(403);
+    expect(await status(banned)).toBe(403);
+    expect(await status(member)).not.toBe(403);
+  } finally {
+    for (const id of users) {
+      await pg!`DELETE FROM bauth_member WHERE user_id = ${id}`;
+      await pg!`DELETE FROM bauth_user WHERE id = ${id}`;
+    }
+  }
+});
+
+// ── one org's deletions never push out another org's ──────────────────────────
+//
+// The record was one map of the newest WORKER_DELETIONS_MAX entries across ALL
+// orgs, oldest out first. An org with Workers that created and deleted ~2000 of
+// its own pushed out another org's entry, and a leaked storage credential of
+// that org's deleted Worker worked again until its own expiry (up to 12 h).
+// No S3 here: the record, the grant check, and the route with a fake bucket.
+
+/** Replace the record with exactly `entries`, for one test; restored after. */
+async function withDeletionRecord(entries: Record<string, number>, fn: () => Promise<void>) {
+  const saved = await dbGlobal.select().from(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+  try {
+    await dbGlobal.insert(appConfig).values({ key: K.WORKER_DELETIONS, value: entries as any, updatedBy: 'workerStorage.int', updatedAt: new Date() })
+      .onConflictDoUpdate({ target: appConfig.key, set: { value: entries as any } });
+    await loadConfig();
+    await fn();
+  } finally {
+    if (saved[0]) await dbGlobal.insert(appConfig).values(saved[0]).onConflictDoUpdate({ target: appConfig.key, set: { value: saved[0].value } });
+    else await dbGlobal.delete(appConfig).where(eq(appConfig.key, K.WORKER_DELETIONS));
+    await loadConfig();
+  }
+}
+const KEEP_MS = CREDENTIAL_TTL_MAX_S * 1000;
+
+dbTest('a create/delete loop in one org cannot push another org\'s deletion out of the record', async () => {
+  const now = Date.now();
+  const victimAt = now - 60_000;                       // the oldest entry, deleted a minute ago
+  const entries: Record<string, number> = { [`org_victim_${orgId}/shop`]: victimAt };
+  for (let i = 0; i < WORKER_DELETIONS_MAX - 1; i++) entries[`${orgId}/loop-${i}`] = now - 30_000 + i;
+  await withDeletionRecord(entries, async () => {
+    // The victim's credential, minted before its Worker was deleted, is dead.
+    const grant = { orgId: `org_victim_${orgId}`, worker: 'shop', issuedAt: victimAt - 1000, expiresAt: Math.floor(now / 1000) + 3600 } as any;
+    expect(grantPredatesDeletion(grant, workerDeletedAt(`org_victim_${orgId}`, 'shop'))).toBe(true);
+    // One more delete in the looping org.
+    await recordWorkerDeletion(orgId, 'loop-next', { at: now, keepMs: KEEP_MS });
+    expect(workerDeletedAt(`org_victim_${orgId}`, 'shop')).toBe(victimAt);
+    expect(grantPredatesDeletion(grant, workerDeletedAt(`org_victim_${orgId}`, 'shop'))).toBe(true);
+    // The looping org's newest deletion landed; its own oldest made room.
+    expect(workerDeletedAt(orgId, 'loop-next')).toBe(now);
+    expect(workerDeletedAt(orgId, 'loop-0')).toBeNull();
+  });
+}, 60_000);
+
+dbTest('a record full of other orgs\' live deletions refuses a new one instead of pushing theirs out', async () => {
+  const now = Date.now();
+  const entries: Record<string, number> = {};
+  for (let i = 0; i < WORKER_DELETIONS_MAX; i++) entries[`org_other_${i % 40}/w-${i}`] = now - 1000 + (i % 500);
+  await withDeletionRecord(entries, async () => {
+    await expect(recordWorkerDeletion(orgId, 'mine', { at: now, keepMs: KEEP_MS })).rejects.toThrow();
+    expect(workerDeletedAt('org_other_0', 'w-0')).toBe(entries['org_other_0/w-0']);
+    expect(workerDeletedAt(orgId, 'mine')).toBeNull();
+  });
+}, 60_000);
+
+dbTest('DELETE /v1/workers/:name answers 503 and aborts nothing when the deletion cannot be recorded, for a folder of unfinished uploads too', async () => {
+  // It used to abort the uploads, swallow the failed record and answer 200:
+  // the credential that started them stayed live.
+  const now = Date.now();
+  const entries: Record<string, number> = {};
+  for (let i = 0; i < WORKER_DELETIONS_MAX; i++) entries[`org_other_${i % 40}/w-${i}`] = now - 1000;
+  const prefix = `orgs/${orgId}/workers/uploads-only/`;
+  const aborted: string[] = [];
+  __setWorkerStoreForTests({ list: async () => ({ contents: [] }), file: () => ({ text: async () => { throw Object.assign(new Error('no'), { code: 'NoSuchKey' }); } }) });
+  __setWorkerUploadsClient({
+    list: async () => ({ uploads: [{ key: `${prefix}data/big.bin`, uploadId: 'u1', initiated: now - 1000 }] }),
+    partBytes: async () => 0,
+    abort: async (key: string) => { aborted.push(key); },
+  } as any);
+  try {
+    await withDeletionRecord(entries, async () => {
+      const app = new Hono();
+      app.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: 'key_live', role: 'org' }); await next(); });
+      app.route('/', workersRoute);
+      const r = await app.request('/uploads-only', { method: 'DELETE' });
+      expect(r.status, await r.clone().text()).toBe(503);
+      expect(((await r.json()) as any).code).toBe('delete_not_recorded');
+      expect(aborted).toEqual([]);
+    });
+  } finally {
+    __setWorkerStoreForTests(null);
+    __setWorkerUploadsClient(null);
+  }
+}, 60_000);

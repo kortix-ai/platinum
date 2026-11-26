@@ -34,6 +34,7 @@ on:
       - 'infra/deploy-bundle.sh' # production runner for both migration lanes
       - 'infra/scripts/apply-hand-migrations.sh' # the hand lane's runner, deploy and CI
       - 'infra/test/apply-hand-migrations.test.sh'
+      - 'infra/test/hand-migrations-steady-state.test.sh'
       - '.github/workflows/db-migrations.yml'
   push:
     branches: [main]
@@ -46,6 +47,7 @@ on:
       - 'infra/deploy-bundle.sh'
       - 'infra/scripts/apply-hand-migrations.sh'
       - 'infra/test/apply-hand-migrations.test.sh'
+      - 'infra/test/hand-migrations-steady-state.test.sh'
       - '.github/workflows/db-migrations.yml'
 
 concurrency:
@@ -206,13 +208,25 @@ jobs:
           bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql "$DATABASE_URL" 2>&1 | tee "$RUNNER_TEMP/hand.log"
           grep -q "statement_timeout=0 (the role's 30s lifted per session)" "$RUNNER_TEMP/hand.log" \
             || { echo "::error::apply-hand-migrations.sh did not lift the role's statement_timeout"; exit 1; }
+      # PT_MIGRATE_REAPPLY=1: the runner skips a lock-taking file it has already
+      # applied (hand_migrations_applied), so without it this re-run would
+      # prove nothing about those files. The ledger is best-effort and every
+      # file must still re-apply cleanly wherever it is unavailable.
       - name: idempotency — both systems must re-apply cleanly
         run: |
           (cd apps/api && bun run db:migrate)
-          bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql "$DATABASE_URL" || {
+          PT_MIGRATE_REAPPLY=1 bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql "$DATABASE_URL" || {
             echo "::error::a hand migration is not idempotent — every file in apps/api/migrations/ must re-apply cleanly (IF NOT EXISTS / DO \$\$ guards); the failing file is named above"
             exit 1
           }
+      # What every deploy after the first does: re-run the hand lane while user
+      # traffic holds open writes. It must take no lock that queues them
+      # (prod 2026-11-23 13:46: ALTERs on hosts and sandboxes re-taken on every
+      # deploy, three 1 s stalls of every query on those tables).
+      - name: steady state — a re-run takes no lock that blocks reads or writes
+        env:
+          PT_TEST_HAND_MIGRATIONS_DB: ${{ env.DATABASE_URL }}
+        run: bash infra/test/hand-migrations-steady-state.test.sh
       # A cancelled concurrent build, reproduced against this server: the runner
       # lifts the role's timeout, drops the INVALID copy and rebuilds it, and any
       # other invalid index refuses the deploy.

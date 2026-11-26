@@ -129,7 +129,8 @@ export async function workerStorageLoadContract(receipt: (event: object) => void
     const gzipXml = Bun.gzipSync(new TextEncoder().encode(protocolXml));
     const oversizedXml = Bun.gzipSync(new Uint8Array((8 << 20) + 1).fill(120));
     const upstreamFixture = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
-      const mode = new URL(request.url).searchParams.get('fixture');
+      // x-id: a parameter the gateway forwards verbatim (an unknown one is refused).
+      const mode = new URL(request.url).searchParams.get('x-id');
       const body = mode === 'gzip' ? gzipXml : mode === 'oversized' ? oversizedXml : mode === 'malformed' ? Uint8Array.of(1, 2, 3) : protocolXml;
       const encoding = mode === 'identity' ? 'identity' : mode === 'unsupported' ? 'unknown' : 'gzip';
       return new Response(body, { headers: { 'content-type': 'application/xml', 'content-encoding': encoding } });
@@ -138,7 +139,7 @@ export async function workerStorageLoadContract(receipt: (event: object) => void
     try {
       process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${upstreamFixture.port}`;
       for (const cloudflare of [false, true]) for (const mode of ['identity', 'gzip', 'unsupported', 'malformed', 'oversized']) {
-        const response = await aws.fetch(url(`?list-type=2&fixture=${mode}`), {
+        const response = await aws.fetch(url(`?list-type=2&x-id=${mode}`), {
           headers: cloudflare ? { 'cf-ray': 'owned-encoding-fixture' } : {},
         });
         if (mode === 'identity' || mode === 'gzip') {

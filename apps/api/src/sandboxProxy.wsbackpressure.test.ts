@@ -18,7 +18,7 @@ const edge = Bun.serve<{ path: string; send: string | Uint8Array }>({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) {
     const p = new URL(req.url).pathname;
-    const send = p === '/text' ? '€'.repeat(6 * MiB)            // 6 Mi characters, 18 MiB of UTF-8
+    const send = p === '/text' ? '€'.repeat(43 * MiB)           // 43 Mi characters, 129 MiB of UTF-8
       : new Uint8Array(Number(p.slice(1)));
     return srv.upgrade(req, { data: { path: p, send } }) ? undefined : new Response('no upgrade', { status: 500 });
   },
@@ -66,21 +66,21 @@ const until = async (cond: () => boolean, ms = 5000) => {
 };
 
 test('the caps', () => {
-  expect(SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES).toBe(16 * MiB);
+  expect(SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES).toBe(128 * MiB);
   expect(SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES).toBe(32 * MiB);
 });
 
 test('a guest message of exactly the cap is relayed and the connection stays open', async () => {
-  const ws = client(`ws://127.0.0.1:${edge.port}/${16 * MiB}`);
+  const ws = client(`ws://127.0.0.1:${edge.port}/${SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES}`);
   openSandboxProxyUpstream(ws);
   await until(() => ws.relayed.length > 0);
-  expect(ws.relayed).toEqual([16 * MiB]);
+  expect(ws.relayed).toEqual([SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES]);
   expect(ws.closed).toBeNull();
   closeSandboxProxyUpstream(ws, 1000, 'done');
 });
 
 test('a guest message one byte over the cap is dropped and both legs close 1009', async () => {
-  const path = `/${16 * MiB + 1}`;
+  const path = `/${SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES + 1}`;
   const ws = client(`ws://127.0.0.1:${edge.port}${path}`);
   openSandboxProxyUpstream(ws);
   const guestSaw = () => edgeCloses.filter((c) => c.path === path).map((c) => c.code);

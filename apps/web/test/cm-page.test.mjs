@@ -77,7 +77,8 @@ test('a printed card: its headline and line, Book a call and Email us, then the 
   expect(html).toContain('<a data-cm-choice="email" class="pt-cm-act" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum');
   expect(html).toContain('>Or start on your own</p><div class="pt-frame">');
   expect(html).toContain('<a data-cm-choice="self" class="pt-cta-quiet pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>');
-  expect(html).toContain('<a href="/privacy">Privacy</a>');
+  expect(html).toContain('<a href="/privacy" class="hit-area-y-3 hit-area-x-2">Privacy</a>');
+  expect(html).toContain('by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" class="hit-area-y-3 hit-area-x-2">Kortix</a>');
   expect(html).not.toContain('This link is unique');
   expect(html).not.toContain('http-equiv="refresh"');
   const at = (s) => html.indexOf(s);

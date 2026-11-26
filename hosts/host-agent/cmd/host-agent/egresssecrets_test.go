@@ -2861,3 +2861,74 @@ func TestPolicyFingerprintIsNeverLogged(t *testing.T) {
 		t.Fatalf("no non-test sources scanned")
 	}
 }
+
+// TestArmedSetNeverPrintsItsValues: an armed set, a binding and an encoded
+// Basic credential hold plaintext; no fmt verb may print it, so a log line one
+// refactor away from %v of one of them (egressproxy.go's splice-with-headers
+// printed the set itself with %v) logs a shape, not a credential.
+func TestArmedSetNeverPrintsItsValues(t *testing.T) {
+	value := []byte(secCred)
+	b := &armedBinding{placeholder: secPlaceholder("fmt"), value: value, allow: []string{secHostA},
+		headers: map[string]bool{"Authorization": true}}
+	set := &armedSet{sandboxID: "sbx_fmt", byPlaceholder: map[string]*armedBinding{b.placeholder: b},
+		values: [][]byte{value}, maxLen: len(value)}
+	extra := []scrubExtra{{b: []byte("eC1hY2Nlc3MtdG9rZW46" + secCred)}}
+	forms := []string{secCred, fmt.Sprint(value), fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
+		strings.Trim(fmt.Sprintf("%v", value), "[]")}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+		for name, arg := range map[string]any{"*armedSet": set, "armedSet": *set, "*armedBinding": b,
+			"armedBinding": *b, "[]scrubExtra": extra, "map": set.byPlaceholder} {
+			out := fmt.Sprintf(verb, arg)
+			for _, f := range forms {
+				if strings.Contains(out, f) {
+					t.Fatalf("fmt.Sprintf(%q, %s) = %q prints the credential", verb, name, out)
+				}
+			}
+		}
+	}
+	if got := fmt.Sprintf("%v", (*armedSet)(nil)); got != "<nil>" {
+		t.Fatalf("a nil set prints %q", got)
+	}
+}
+
+// TestKeepScrubbingCarriesEveryValueTheConnectionSaw: the connection's scrub
+// set is the union of every armed set it saw, this exchange's values first,
+// each once, its block bits kept, at most 64 values.
+func TestKeepScrubbingCarriesEveryValueTheConnectionSaw(t *testing.T) {
+	v1, v2 := []byte(secCred), []byte(secOtherCred)
+	b1 := &armedBinding{placeholder: secPlaceholder("ks-1"), allow: []string{secHostA}}
+	b2 := &armedBinding{placeholder: secPlaceholder("ks-2"), allow: []string{"other.example.com"}}
+	prev := &armedSet{byPlaceholder: map[string]*armedBinding{b1.placeholder: b1}, values: [][]byte{v1}, blockMask: 1, maxLen: len(v1)}
+	cur := &armedSet{byPlaceholder: map[string]*armedBinding{b2.placeholder: b2}, values: [][]byte{v2}, maxLen: len(v2)}
+
+	got := cur.keepScrubbing(prev)
+	if len(got.values) != 2 || string(got.values[0]) != secOtherCred || string(got.values[1]) != secCred {
+		t.Fatalf("values %q, want this exchange's then the earlier one", got.values)
+	}
+	if got.blockMask != 1<<1 || got.maxLen != max(len(v1), len(v2)) {
+		t.Fatalf("blockMask %b maxLen %d: the earlier value's onEcho=block was lost", got.blockMask, got.maxLen)
+	}
+	if got.byPlaceholder[b1.placeholder] != b1 || got.byPlaceholder[b2.placeholder] != b2 {
+		t.Fatal("a binding seen earlier on the connection was dropped")
+	}
+	if len(cur.values) != 1 || len(cur.byPlaceholder) != 1 {
+		t.Fatal("keepScrubbing changed the set it was called on")
+	}
+	// A value in both is kept once, blocked if either blocks it.
+	both := (&armedSet{values: [][]byte{v1, v2}}).keepScrubbing(prev)
+	if len(both.values) != 2 || both.blockMask != 1 {
+		t.Fatalf("values %q blockMask %b", both.values, both.blockMask)
+	}
+	if cur.keepScrubbing(nil) != cur || (*armedSet)(nil).keepScrubbing(prev) != prev {
+		t.Fatal("a nil side must leave the other as it is")
+	}
+	// The cap: this exchange's values win the room.
+	var many [][]byte
+	for i := 0; i < 64; i++ {
+		many = append(many, []byte(fmt.Sprintf("old-credential-%02d", i)))
+	}
+	capped := cur.keepScrubbing(&armedSet{values: many})
+	if len(capped.values) != 64 || string(capped.values[0]) != secOtherCred {
+		t.Fatalf("%d values, first %q: want 64, this exchange's first", len(capped.values), capped.values[0])
+	}
+}

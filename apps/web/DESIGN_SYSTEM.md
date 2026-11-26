@@ -12,11 +12,13 @@ Read `AGENTS.md` (this folder) for routes and the landing's history; this file i
 
 | Surface | Routes | Root | Tokens | Primitives |
 |---|---|---|---|---|
-| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
+| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, `/changelog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
 | **Product** | `/dashboard`, `/_admin`, `/tabs`, `/cli-auth` | none (global) | Tailwind `zinc-*`/`brand-*` remapped in `app/globals.css`; light = `.pt-light` | `.btn-*`, `.input`, `.frame`, `.badge`, `.seg-on` in `globals.css`; `components/*` |
 | **Docs** | `/docs/**` | Fumadocs layout | `--color-fd-*` + `--pt-accent` in `app/docs/(guides)/docs.css` | Fumadocs UI |
 
-A new marketing or brand page is a **Site** page. Never import `landing.css` tokens into the dashboard or
+A new marketing or brand page is a **Site** page. Every Site page except `/` and `/cm/<id>` wears the shared header
+and footer: wrap it in `<SiteShell current="…">` from `app/_site/site-chrome.tsx` (links in `lib/site-nav.ts`, styles in
+`app/_site/site.css`) and import `landing.css` before the page's own CSS so the page's rules win. Never import `landing.css` tokens into the dashboard or
 dashboard utilities into the site: `landing.css` is scoped under `.landing-root` on purpose.
 
 ---
@@ -67,8 +69,13 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 
 ## 3. Type
 
-Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter from `app/fonts/inter/Inter.woff2` via `next/font/local` (`--font-inter`, 400–600).
+Two families, nothing else: Inter and Obel Mono. Both load in `app/layout.tsx` through `next/font/local` (no font is
+fetched from Google at build). Obel Mono (typographic.systems/obel-mono, SIL OFL 1.1) comes from
+`app/fonts/obel-mono.ts` (`--font-obel`, weights 300–600, one face per script stacked in the variable, built by
+`scripts/build-obel-subsets.py`). Inter comes from `app/fonts/inter.ts` (`--font-inter`, 400–600, one face per script
+generated from `app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`). A Latin page downloads only the
+Latin file of each. The docs read Inter from the root.
+`test/self-hosted-fonts.test.ts` refuses a `next/font/google` import.
 
 | Role (site) | How | Spec |
 |---|---|---|
@@ -83,8 +90,8 @@ Inter from `app/fonts/inter/Inter.woff2` via `next/font/local` (`--font-inter`, 
 Rules: Inter for sentences; Mono for anything a machine could print (h1–h3, labels, tabs, buttons, numbers,
 code). The mono list lives at the bottom of `landing.css`: give new numeric elements `tabular-nums` (which
 also sets Mono) instead of a hand-set `font-family`. Headlines are sentences ending with a period. Uppercase
-only for labels/tabs/buttons, tracked ≥ 0.12em. The product UI is Mono throughout (`html, body` in
-`globals.css`).
+only for labels/tabs/buttons, tracked ≥ 0.12em. The signed-in dashboard sets interface text in Inter and keeps Mono for code, ids and keys
+(`app/dashboard/shell.css`); the admin is Mono throughout (`html, body` in `globals.css`).
 
 ---
 
@@ -112,7 +119,43 @@ drawn by the real class and shows the class name to copy.
 <details className="pt-faq pt-frame-b"><summary className="pt-faq-q">…</summary></details>
 ```
 
-Shared React components: `components/pt-logo.tsx` (the only wordmark, never re-type it),
+**Product buttons (`components/ui/button.tsx`):** one rule for every page.
+
+| Variant | Use it for |
+| --- | --- |
+| `accent` | The one main action of a surface: a page's create or connect button (`New sandbox`, `Add repositories`), an empty state's call to action, a dialog's or a card's confirm. One per surface. Creates carry `AddIcon`. |
+| `secondary` | Every other action beside it: Cancel, Sync, Refresh, Download. |
+| `ghost` | Quiet actions inside rows and toolbars, and icon-only buttons. |
+| `danger`, `danger-ghost` | Destructive actions. A dialog that deletes confirms with `danger`, not `accent`. |
+| `primary` | The sign-in screen only. Never in the dashboard. |
+
+### Hit areas (accessibility)
+
+Every click or touch target is at least 24 × 24 px (WCAG 2.5.8), and 44 px where there is room. A small control
+keeps its look and gets a bigger target from the `hit-area` utility in `app/globals.css`: an invisible `::before`
+that reaches past the box, so nothing moves.
+
+```tsx
+<button className="pt-theme-toggle hit-area-3">…</button>          {/* +12px on every side */}
+<a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a> {/* +12px above/below, +8px left/right */}
+<a className="hit-area-[10px]">…</a>                                  {/* an exact length */}
+```
+
+- Sides: `hit-area-*` (all), `-x-*`, `-y-*`, `-t-*`, `-r-*`, `-b-*`, `-l-*`; they combine. `hit-area-debug`
+  draws the area while you tune it.
+- Keep neighbours apart: two areas that overlap send the click to the later element. In a row with a 22 px gap,
+  the two sides together stay under 22 px.
+- The utility owns the element's `::before` (and sets `position: relative`). Do not put it on an element that
+  already draws a `::before`; wrap the content or move that decoration to `::after`.
+- An `<input>` has no `::before`. `.pt-range` grows its own box to 64 px and takes the extra back with a negative
+  `margin-block`, so the slider is easy to grab and the layout is unchanged. Do the same for any other input.
+- Already applied: the theme toggle, the header logo (`components/brand-menu.tsx`), the header nav links and footer
+  links on `/design-system`, `/contact` and `/cm/<id>`, and every `.pt-range` slider.
+
+Site chrome: `app/_site/site-chrome.tsx` (`SiteShell`, `SiteHeader`, `SiteFooter`; the Products disclosure and the phone menu are the `site-nav.tsx` island). Focus on Site pages is the components/ui ring: `box-shadow: var(--pt-focus)` (1 px accent + 4 px accent at 15%), fields `var(--pt-focus-field)` with an accent border.
+
+Shared React components: `components/brand.tsx` (the brand in one file: `BRAND_COLORS`, `BRAND_FONTS`, `PtMark`,
+`PtWordmark`, `PtLockup`), `components/pt-logo.tsx` (the only wordmark, never re-type it),
 `components/brand-menu.tsx` (header logo + right-click brand menu; use it in every site header),
 `app/_landing/theme-toggle.tsx`, `app/_landing/install-code.tsx`, `app/_landing/feature-art.tsx` (isometric voxel
 art: true cubes, Z = 14.8). Product: `components/platinum-select.tsx`, `date-picker.tsx`, `toast-host.tsx`,
@@ -129,7 +172,7 @@ admin are `@ts-nocheck` ports of old static pages: do not refactor them piecemea
 Next.js 16.4 (App Router, Turbopack) · React 19.2 · TypeScript 5 (strict) · Tailwind CSS v4 via
 `@tailwindcss/postcss` (no `tailwind.config.*`; theme in CSS) · bun (install, scripts, `bun test` with
 `node:test` + happy-dom) · Fumadocs for docs · three.js, `@paper-design/shaders-react` and raw WebGL2 for the
-3D scenes · Shiki for code · lucide-react in the product UI.
+3D scenes · Shiki for code · Phosphor icons (`@phosphor-icons/react`) everywhere.
 
 This Next.js differs from older ones: read `node_modules/next/dist/docs/` before using an API. Checks before
 a web change ships: `bun run typecheck`, `bun run lint`, `bun test test`, `bun run build`. CI builds the app and
@@ -162,8 +205,10 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
 - **Site:** inline SVG in the component, `stroke="currentColor"`, `strokeWidth` 1.3–1.6, `aria-hidden`, sized
   in px (11–18). Examples: the FAQ chevron (`_landing/faq.tsx`), the theme toggle's sun and moon. Arrows in
   text are the glyph `→` in `<span aria-hidden>`.
-- **Product:** `lucide-react`, named imports, Tailwind size + thin stroke:
-  `import { Copy } from 'lucide-react'; <Copy className="h-3 w-3" strokeWidth={1.5} />`.
+- **Product:** Phosphor (`@phosphor-icons/react`), the one icon set, regular weight unless a control needs `bold`
+  (the create/add `+` is `components/add-icon.tsx`). Named imports, size in px:
+  `import { Copy } from '@phosphor-icons/react'; <Copy size={14} aria-hidden />`. Server components import from
+  `@phosphor-icons/react/dist/ssr`. Never add lucide-react or hand-drawn icon paths.
 - No icon sprite, no icon font. Never use the retired terminal-prompt glyph as a logo; the square is the mark.
 
 ---
@@ -197,6 +242,7 @@ app/
   page.tsx              landing (server) + app/_landing/* (its CSS, components, 3D journey)
   design-system/        brand + design system page, islands.tsx, design-system.css
   contact/  cm/[id]/    site pages on landing.css
+  blog/                 the blog (posts are blog/<slug>.md at the app root), blog.css, shell.tsx
   dashboard/  admin/    product SPAs (@ts-nocheck ports)
   docs/(guides)/        Fumadocs, docs.css
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)

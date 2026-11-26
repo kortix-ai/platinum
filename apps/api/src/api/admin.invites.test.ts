@@ -90,6 +90,8 @@ mock.module('../email/templates/invite', () => ({
 // This is a WHOLE-module replacement, so it has to cover every helper anything
 // in adminRoute's import graph names — not just this file's own usage.
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { join: () => '' }),
   eq:  () => ({}),
   asc: () => ({}),

@@ -70,35 +70,21 @@ def mode(pr):
     return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
-# A regress head is submitted only when its commit is under 48 h old (an idle PR is submitted once it is pushed
-# or its branch updated), and at most REGRESS_INFLIGHT are in flight; a feature is always submitted. The head
-# commit's date, not the PR's updated_at: a label, a comment or our own report refresh moves updated_at on a PR
-# nobody pushed. 2026-11-09 the cap was there for the release gate (27 admitted PRs submitted at once would hold a
-# gate ~4.5 h, first come first served); the bench worker has since taken that job: gates and PR runs take turns
-# and features go before regress heads (pr-dynamic-worker.py one_pass), so a queued regress head delays neither.
+# A regress head is submitted when its commit is under 48 h old (an idle PR is submitted once it is pushed or its
+# branch updated); a feature is always submitted. The head commit's date, not the PR's updated_at: a label, a
+# comment or our own report refresh moves updated_at on a PR nobody pushed.
+#
+# No cap on regress heads in flight (2026-11-16). It held at most 5, then 15, for the release gate, a job the bench
+# worker has since taken (gates and PR runs take turns, features before regress heads). What it still did was hide
+# PRs from the queue. The worker's place in line is its first sight of a PR, so a held PR lost its arrival time,
+# and was released in updated_at order (a label or comment moved it). People queued held fixes by hand: #3334,
+# #3299, #3326, #3328, #3331, #3336 (11-13), #3194 (11-09). On 11-16 #3486, #3488, #3489 and #3493 sat held while
+# 39 heads were queued. The 48 h head-commit window and the unlabeled feat/perf rule still bound a burst.
 REGRESS_RECENT_H = 48
-# 15, not 5: on 2026-11-13 twelve regress heads sat queued (the lane runs ~27 min each), so room stayed 0 for
-# hours and every new fix PR was "held": #3334, the fix for the web-check race that failed a release gate,
-# waited until someone queued it by hand, and so did #3299, #3326, #3328, #3331 and #3336. The 48 h head-commit
-# window and the unlabeled feat/perf rule still bound a burst.
-REGRESS_INFLIGHT = 15
-
-
-def regress_room(prs, states, bench_state=None):
-    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane.
-    bench_state(sha), when given, narrows "pending" to heads the bench is actually queuing or running: a head whose
-    run ended in an error waits for its re-submit and holds no lane slot. 2026-11-12 17:17-19:10: heads looping on a
-    stale merge (each run an error, each re-submit the same merge) kept room at 0, and every new regress head,
-    #3293 #3296 #3297 among them, sat "held" behind them. An unreadable bench state counts as in flight, as before."""
-    def holds(p):
-        if mode(p) != "regress" or states.get(p["head"]["sha"]) != "pending":
-            return False
-        return bench_state is None or bench_state(p["head"]["sha"]) in ("queued", "running", None)
-    return REGRESS_INFLIGHT - sum(1 for p in prs if holds(p))
 
 
 class MemoBench:
-    """The bench with status() read once per pass: the room count and handle() ask about the same heads."""
+    """The bench with status() read once per pass, however often the pass asks about a head."""
 
     def __init__(self, bench):
         self._bench, self._status = bench, {}
@@ -123,12 +109,12 @@ def prio(pr):
     return PRIORITY_LABEL in {l["name"] for l in pr.get("labels", [])}
 
 
-def may_submit(pr, now, room, committed_at=None):
-    """committed_at: the head commit's committer date (ISO), read only for a regress head with room."""
+def may_submit(pr, now, committed_at=None):
+    """committed_at: the head commit's committer date (ISO), read only for a new regress head."""
     if mode(pr) != "regress" or prio(pr):
         return True
     at = parse_at(committed_at)
-    return room > 0 and at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
+    return at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
 
 
 def decide(current, bench, now):
@@ -178,6 +164,24 @@ def gate_run(runs):
     return max(done, key=lambda r: r.get("id", 0)), None
 
 
+# A head whose success was posted this recently is checked for a stale gate on each pass (two reads per head);
+# older ones are left alone, so a pass costs nothing extra for the PRs that settled long ago.
+STALE_GATE_WINDOW_MIN = 45
+
+
+def stale_gate(job, posted_at):
+    """The gate job failed before the head's success was posted, so it read the head as not yet passed.
+    Posting the verdict and rerunning the gate are two calls in one pass ("post"); when the rerun never happens,
+    every later pass finds the status final and leaves the head "settled" for ever, its gate red after a bench
+    pass. 2026-11-23 #3720: the pass that posted success at 18:08 died on RemoteDisconnected before the rerun;
+    the PR sat green on the bench, red on its gate, unmergeable, 25 min and counting. One rerun per posted
+    status: the rerun completes after posted_at, and a failure it reads then is a real one."""
+    if job.get("status") != "completed" or job.get("conclusion") != "failure":
+        return False
+    done, at = parse_at(job.get("completed_at")), (posted_at if isinstance(posted_at, dt.datetime) else parse_at(posted_at))
+    return done is not None and at is not None and done < at
+
+
 # ------------------------------------------------------------------ GitHub and bench I/O
 class GitHub:
     def __init__(self, repo, token):
@@ -225,6 +229,8 @@ class GitHub:
         if st != 200:
             raise RuntimeError(f"cannot read statuses of {sha[:12]} (HTTP {st})")
         mine = [x for x in s.get("statuses", []) if x.get("context") == context]
+        if mine and context == CONTEXT:  # when it was posted, for rerun_stale_gate (no extra call)
+            self.__dict__.setdefault("posted_at", {})[sha] = mine[0].get("updated_at") or mine[0].get("created_at")
         return mine[0]["state"] if mine else None  # newest first
 
     def deploy_ok(self, sha, branch):
@@ -236,6 +242,11 @@ class GitHub:
     def branch_head(self, branch):
         st, ref = self.call("GET", f"/repos/{self.repo}/git/ref/heads/{branch}")
         return ref["object"]["sha"] if st == 200 and ref else None
+
+    def recent_commits(self, branch, n):
+        """The newest `n` commit shas reachable from `branch`, newest first ([] when unreadable)."""
+        st, cs = self.call("GET", f"/repos/{self.repo}/commits?sha={urllib.parse.quote(branch)}&per_page={int(n)}")
+        return [c.get("sha") for c in cs if isinstance(c, dict) and c.get("sha")] if st == 200 and isinstance(cs, list) else []
 
     def post(self, sha, state, description, target=None, context=CONTEXT):
         body = {"state": state, "context": context, "description": description[:139]}
@@ -289,6 +300,22 @@ class GitHub:
         st, _ = self.call("POST", f"/repos/{self.repo}/actions/workflows/{workflow}/dispatches",
                           {"ref": ref, "inputs": inputs})
         return st in (200, 204)
+
+    def rerun_stale_gate(self, sha, posted_at):
+        """Rerun the head's gate when it concluded failure BEFORE the success it must read was posted (see
+        stale_gate). None when there is nothing to do, else what was done."""
+        st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
+        if st != 200 or not runs or not runs.get("workflow_runs"):
+            return None
+        run, _ = gate_run(runs["workflow_runs"])
+        if run is None:
+            return None
+        st, jobs = self.call("GET", f"/repos/{self.repo}/actions/runs/{run['id']}/jobs?per_page=100")
+        gate = [j for j in (jobs or {}).get("jobs", []) if j.get("name") == "gate"] if st == 200 else []
+        if not gate or not stale_gate(gate[0], posted_at):
+            return None
+        st, _ = self.call("POST", f"/repos/{self.repo}/actions/jobs/{gate[0]['id']}/rerun")
+        return "stale gate rerun" if st == 201 else f"stale gate rerun refused (HTTP {st})"
 
     def rerun_gate(self, sha):
         st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
@@ -380,6 +407,26 @@ def decide_gate(current, result, sha, now):
     return (action, state, desc, target)
 
 
+# How many of staging's newest commits a pass reads back for a gate verdict that never reached GitHub.
+GATE_RELAY_BACK = 10
+
+
+def relay_superseded_gates(gh, bench, head, now, log=print):
+    """Post the bench's final verdict for an earlier staging head whose preprod-gate is still pending. The pass
+    gates and relays only staging's current head, so a gate that finished after staging moved on stayed pending
+    on GitHub for ever: 2026-11-17 59ed6503b passed at 17:18 while staging had moved to a87bafd9f at 17:06 (and
+    51802d638 the same way at 07:56), so require-release-proof refused a commit the bench had proved, and the
+    lane ran another 18-minute gate. A verdict names its commit (decide_gate posts only a result for this exact
+    sha), so posting it there is the truth. Never submits: only the current head is gated."""
+    for sha in gh.recent_commits(GATE_BRANCH, GATE_RELAY_BACK):
+        if sha == head or not is_sha40(sha) or gh.dynamic_state(sha, GATE_CONTEXT) != "pending":
+            continue
+        action, state, desc, target = decide_gate("pending", bench.gate_status(sha), sha, now)
+        if action == "post":
+            gh.post(sha, state, desc, target=target, context=GATE_CONTEXT)
+            log(f"release gate {sha[:12]} (superseded head): {state} posted ({desc})")
+
+
 def release_gate_pass(gh, bench, now, log=print):
     sha = gh.branch_head(GATE_BRANCH)
     if not sha or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
@@ -401,6 +448,10 @@ def release_gate_pass(gh, bench, now, log=print):
         log(f"release gate {sha[:12]}: {state} posted ({desc})")
     else:
         log(f"release gate {sha[:12]}: {action} (status {current}, bench {(result or {}).get('state')})")
+    try:
+        relay_superseded_gates(gh, bench, sha, now, log=log)
+    except Exception as e:  # the head's gate above is what matters; a failed look back waits for the next pass
+        log(f"release gate: superseded heads not read ({e})")
 
 
 # ------------------------------------------------------------------ the release train (main -> staging -> prod)
@@ -723,7 +774,8 @@ def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
 # ------------------------------------------------------------------ one pass
 def handle(pr, gh, bench, now, log=print, report=post_report, current=False, allowed=True):
     """One PR head. current: its status as already read (False: read it here). allowed: False holds a new
-    submission (regress room or age); a head already in flight is always followed. Returns the action."""
+    submission (a regress head over REGRESS_RECENT_H old); a head already in flight is always followed. Returns
+    the action."""
     sha, n = pr["head"]["sha"], pr["number"]
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         log(f"#{n}: skipped, head is not a 40-hex sha")
@@ -743,7 +795,7 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         log(f"#{n} {sha[:12]}: not submitted (a feat or perf title without the feature label)")
         return "unlabeled"
     if action == "submit" and current is None and not allowed:
-        log(f"#{n} {sha[:12]}: held (regress: {REGRESS_INFLIGHT} in flight, or idle over {REGRESS_RECENT_H} h)")
+        log(f"#{n} {sha[:12]}: held (regress: head commit over {REGRESS_RECENT_H} h old)")
         return "held"
     if action in ("submit", "resubmit"):
         m = mode(pr)
@@ -766,7 +818,12 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         bench.submit(n, sha, mode(pr) or "", prio=True)
         log(f"#{n} {sha[:12]}: queued; bench-priority marked on the bench")
     else:
-        log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
+        note = None
+        if action == "settled" and current == "success" and hasattr(gh, "rerun_stale_gate"):
+            at = parse_at((getattr(gh, "posted_at", None) or {}).get(sha))
+            if at is not None and (now - at).total_seconds() <= STALE_GATE_WINDOW_MIN * 60:
+                note = gh.rerun_stale_gate(sha, at)
+        log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})" + (f"; {note}" if note else ""))
     return action
 
 
@@ -821,24 +878,16 @@ def main():
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
         bench = MemoBench(bench)
-        def bench_state(sha):
-            try:
-                return (bench.status(sha) or {}).get("state")
-            except Exception:
-                return None  # unreadable: counted as in flight
-        room = regress_room(prs, states, bench_state)
-        # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
-        # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
-        for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):
+        # Oldest PR first: within one pass the bench stamps each new head as it arrives, and the worker's place in
+        # line for a PR it has not seen is that stamp, so heads found in the same pass keep the PRs' own order.
+        for pr in sorted(prs, key=lambda p: p.get("number") or 0):
             sha = pr["head"]["sha"]
             if sha not in states:
                 continue
             try:
-                fresh = states[sha] is None and mode(pr) == "regress" and room > 0
-                allowed = may_submit(pr, now, room, gh.committed_at(sha) if fresh else None)
-                action = handle(pr, gh, bench, now, current=states[sha], allowed=allowed)
-                if action == "submit" and states[sha] is None and mode(pr) == "regress":
-                    room -= 1
+                fresh = states[sha] is None and mode(pr) == "regress" and not prio(pr)
+                allowed = may_submit(pr, now, gh.committed_at(sha) if fresh else None)
+                handle(pr, gh, bench, now, current=states[sha], allowed=allowed)
             except Exception as e:  # one PR's failure must not stop the others
                 bad += 1
                 print(f"#{pr['number']}: {type(e).__name__}: {e}")

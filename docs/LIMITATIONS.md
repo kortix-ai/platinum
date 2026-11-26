@@ -110,6 +110,15 @@ read/write path only.
   claim is "never provisioned into the guest", NOT "the sandbox can never read
   it": an allowlisted host that echoes the value back discloses it, so the
   allowlist is the boundary and response scrubbing is a tripwire.
+- **Placeholder-mode secrets put a placeholder in the guest's env**
+  (`mode: "placeholder"`): the guest holds `pt_secret_…`, never the value, and
+  the proxy swaps it only inside the secret's own `headers` (Basic auth
+  decoded and re-encoded), toward its exact `allow` hosts, over HTTPS. There is
+  no URL, query or body substitution. The placeholder lands in snapshots and
+  anything the sandbox writes; it resolves only on the egress of the sandbox it
+  was issued to. A fork gets no binding, and a process restored from its
+  parent's memory keeps a placeholder that resolves nothing there. Attaching to
+  a running sandbox reaches new processes only, the same as `PATCH /:id/env`.
 
 ### What's *not* enforced
 

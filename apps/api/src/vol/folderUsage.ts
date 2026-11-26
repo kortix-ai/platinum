@@ -23,7 +23,7 @@
 // its own mount (its guest's filesystem is the volume's size), a folder no
 // sandbox mounts, and in-flight writes on another replica. A folder that ends
 // up past the cap this way still mounts; the file API then refuses more.
-import { and, eq, gt, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts, volumeSubimages } from '../db/schema';
 import { commitById, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -32,12 +32,12 @@ import { listFiles, statFile } from './files';
 import { limitRefusal, subPathMaxBytes } from './limits';
 
 /** Entries one measurement reads at most (pages of 10,000). Past it the size is a lower bound. */
-export const MEASURE_MAX_ENTRIES = 200_000;
+const MEASURE_MAX_ENTRIES = 200_000;
 const PAGE = 10_000;
 /** A folder whose derived image was used within this long counts as mounted. */
-export const MOUNTED_FOLDER_WINDOW_DAYS = 7;
+const MOUNTED_FOLDER_WINDOW_DAYS = 7;
 
-export type FolderUsage = {
+type FolderUsage = {
   bytes: number; files: number; dirs: number;
   /** false: the walk stopped early (`stopped` says why), and bytes is a lower bound. */
   complete: boolean; stopped: 'cap' | 'entries' | null;
@@ -109,7 +109,7 @@ const MOUNTED_TTL_MS = 5_000;
 const mountedCache = new Map<string, { at: number; folders: string[] }>();
 
 /** Folders of a volume that sandboxes mount by sub_path: live mounts, and derived images used lately. */
-export async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
+async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
   const hit = mountedCache.get(volumeId);
   if (maxAgeMs > 0 && hit && Date.now() - hit.at < maxAgeMs) return hit.folders;
   const folders = await readMountedFolders(volumeId);
@@ -129,23 +129,38 @@ async function readMountedFolders(volumeId: string): Promise<string[]> {
   return [...new Set([...live, ...derived].map((r) => r.p).filter(Boolean))].sort();
 }
 
-/** The latest measured size of each mounted folder (GET /v1/volumes/:v `folders`): from derived images, no gateway call. */
-export async function mountedFolderSizes(vol: VolumeRecord): Promise<Array<{ path: string; bytes: number | null; commit_id: string | null; measured_at: string | null; max_bytes: number; mountable: boolean | null }>> {
-  const folders = await mountedFolders(vol.id);
-  if (!folders.length) return [];
+/** The latest measured size of a mounted folder (GET /v1/volumes/:v `folders`): from derived images, no gateway call. */
+export type MountedFolderSize = { path: string; bytes: number | null; commit_id: string | null; measured_at: string | null; max_bytes: number; mountable: boolean | null };
+
+/**
+ * The folders of the volume `volumeId` names that sandboxes mount by sub_path
+ * (readMountedFolders' two sets), each with its newest derived image, as one
+ * json array (a column of an outer query may be the id: vol/volumeView.ts).
+ */
+export function mountedFolderSizesSql(volumeId: SQL): SQL {
+  const recent = sql`now() - make_interval(days => ${MOUNTED_FOLDER_WINDOW_DAYS})`;
+  return sql`(SELECT COALESCE(json_agg(json_build_object('p', f.p, 'commit_id', s.commit_id, 'bytes', s.content_bytes, 'at', s.created_at)), '[]'::json)
+                FROM (SELECT m.sub_path AS p FROM volume_mounts m
+                       WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.sub_path <> ''
+                      UNION
+                      SELECT i.sub_path FROM volume_subimages i
+                       WHERE i.volume_id = ${volumeId} AND (i.last_used_at > ${recent} OR i.created_at > ${recent})) f
+                LEFT JOIN LATERAL (SELECT i.commit_id, i.content_bytes, i.created_at FROM volume_subimages i
+                                    WHERE i.volume_id = ${volumeId} AND i.sub_path = f.p
+                                    ORDER BY i.created_at DESC LIMIT 1) s ON true
+               WHERE f.p <> '')`;
+}
+
+/** The API's `folders` from what mountedFolderSizesSql read (the json, or its text), by path. */
+export function mountedFolderSizesOf(vol: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>, raw: unknown): MountedFolderSize[] {
+  const rows = (typeof raw === 'string' ? JSON.parse(raw) : raw ?? []) as Array<{ p: string; commit_id: string | null; bytes: number | string | null; at: string | null }>;
+  if (!rows.length) return [];
   const cap = subPathMaxBytes(vol);
-  const rows = await db.execute(sql`
-    SELECT DISTINCT ON (sub_path) sub_path, commit_id, content_bytes, created_at FROM volume_subimages
-     WHERE volume_id = ${vol.id} AND sub_path IN (${sql.join(folders.map((f) => sql`${f}`), sql`, `)})
-     ORDER BY sub_path, created_at DESC
-  `) as any[];
-  const by = new Map(rows.map((r: any) => [String(r.sub_path), r]));
-  return folders.map((f) => {
-    const r: any = by.get(f);
-    const bytes = r ? Number(r.content_bytes) : null;
+  return rows.map((r) => ({ ...r, p: String(r.p) })).sort((a, b) => (a.p < b.p ? -1 : a.p > b.p ? 1 : 0)).map((r) => {
+    const measured = r.at != null;
     return {
-      path: `/${f}`, bytes, commit_id: r?.commit_id ?? null, measured_at: r ? new Date(r.created_at).toISOString() : null,
-      max_bytes: cap, mountable: true,
+      path: `/${r.p}`, bytes: measured ? Number(r.bytes) : null, commit_id: measured ? r.commit_id ?? null : null,
+      measured_at: measured ? new Date(r.at!).toISOString() : null, max_bytes: cap, mountable: true,
     };
   });
 }
@@ -269,5 +284,3 @@ async function checkFolders(vol: VolumeRecord, folders: string[], requested: num
   }
 }
 
-/** For tests. */
-export function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); inFlight.clear(); planHolds.clear(); }

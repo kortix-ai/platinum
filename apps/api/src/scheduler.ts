@@ -3,12 +3,12 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
-import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
-import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { hostCommands, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
-import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { requiredSecretsWireV } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
@@ -31,7 +31,7 @@ const textArrayParam = (xs: readonly string[]) => sql`${pgTextArray(xs)}::text[]
 // `pool` is the host pool the placement landed in (src/hostPools.ts). Set by
 // schedule(); the named-host paths (scheduleOnHost) leave it out, because they
 // do not choose by pool.
-export type Placement = { hostId: string; vsockCid: number; pool?: string };
+type Placement = { hostId: string; vsockCid: number; pool?: string };
 
 // schedule(), scheduleOnHost(), allocVsockCid() accept an optional `tx`
 // (a Drizzle transaction object). When passed, all DB work runs inside
@@ -55,15 +55,30 @@ export async function requiredSecretPolicyVForSandbox(
   sandboxId: string,
   dbOrTx: DBOrTx = db,
 ): Promise<number> {
-  const [binding] = await dbOrTx.select({ id: sandboxSecretBindings.id })
+  // One row per live binding, with its secret's mode: a placeholder-mode
+  // binding needs a host that resolves guest-written placeholders (v3), any
+  // other the header-mode floor (v2). A binding whose secret row is gone reads
+  // as header mode, which is the lower floor — the lease drops it anyway.
+  // Two plain selects, not a join: the no-binding sandbox — almost all of them
+  // — still pays exactly the one query it always did.
+  const rows: Array<{ secretId: string }> = await dbOrTx.select({ secretId: sandboxSecretBindings.secretId })
     .from(sandboxSecretBindings)
     .where(and(
       eq(sandboxSecretBindings.sandboxId, sandboxId),
       isNull(sandboxSecretBindings.revokedAt),
     ))
-    .limit(1);
-  return binding ? SECRETS_WIRE_VERSION : 0;
+    .limit(MAX_BINDINGS_FOR_FLOOR);
+  if (rows.length === 0) return 0;
+  const modes: Array<{ mode: string | null }> = await dbOrTx.select({ mode: orgSecrets.mode })
+    .from(orgSecrets).where(inArray(orgSecrets.id, [...new Set(rows.map((r) => r.secretId))]));
+  return requiredSecretsWireV([
+    ...rows.map(() => 'header' as const),
+    ...modes.filter((m) => m.mode === 'placeholder').map(() => 'placeholder' as const),
+  ]);
 }
+
+/** A sandbox holds at most 16 bindings (secrets.ts); the bound is defensive. */
+const MAX_BINDINGS_FOR_FLOOR = 64;
 
 /**
  * Out-parameter that carries "the inline capacity recompute was WANTED here but
@@ -163,7 +178,7 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
 // The VM slice's line (config.ts overcommit.vm_slice_refuse_pct): refuse NEW placement before
 // pt-vms.slice reaches MemoryHigh, where every tenant on the host stalls. Per-call, like the others.
-export const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
+const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
@@ -223,7 +238,7 @@ export const hostHealthGate = () => sql`
  * uses scheduleOnHost's raw RAM ceiling and narrower health gates.
  * This diagnostic must never turn a 503 into a 500.
  */
-export type PlacementExclusion = {
+type PlacementExclusion = {
   host_id: string; reason: string;
   ram_allocated_mb: number; ram_limit_mb: number;
   // Present only for a host in a DEDICATED pool, so the general-fleet answer
@@ -245,7 +260,7 @@ export type PlacementExclusionRequest = {
   // health and allocation, so every other reason is about a host that COULD
   // have taken the mounts: that is what lets the refusal say "RAM" when the
   // volume-capable hosts are merely full.
-  vol?: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number };
+  vol?: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number; minSharedfsV?: number };
 };
 
 export async function placementExclusions(
@@ -265,7 +280,7 @@ export async function placementExclusions(
              WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
                          ELSE 'pool_dedicated:' || pool END
-             ${req?.vol?.minVolV ? sql`WHEN NOT COALESCE(${volGate(volRequirement(req.vol))}, false) THEN 'volume_host_unsupported'` : sql``}
+             ${req?.vol && volAsks(volRequirement(req.vol)) ? sql`WHEN NOT COALESCE(${volGate(volRequirement(req.vol))}, false) THEN 'volume_host_unsupported'` : sql``}
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
              WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
@@ -320,7 +335,7 @@ export async function placementExclusions(
  * outside the request's pools never could, so they do not count. null when
  * the diagnosis has nothing to go on (it is best-effort and post-refusal).
  */
-export type CapacityShortfall = 'ram' | 'cpu' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable';
+type CapacityShortfall = 'ram' | 'cpu' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable';
 const SHORTFALL_RANK: CapacityShortfall[] = ['ram', 'cpu', 'disk', 'gpu', 'hosts_unavailable'];
 
 function shortfallOf(reason: string): CapacityShortfall | null {
@@ -564,7 +579,7 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
 // bucket of the whole 08-13 burst held 20 creates fleet-wide, 0.67/s. And it
 // self-corrects — the host they double-booked is the deeper one on the very
 // next placement.
-export const hostInFlightDepth = () => sql`(
+const hostInFlightDepth = () => sql`(
         SELECT count(*) FROM ${hostCommands} c
          WHERE c.host_id = ${hosts}.id
            AND c.status IN ('pending', 'in_progress'))`;
@@ -692,17 +707,24 @@ export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
 // fingerprint. Inert (TRUE) for every sandbox without mounts.
 // A format 2 volume (vol/chunks.ts) also needs a host that reads chunked
 // blocks: heartbeat volChunkV, kept in hosts.metadata like volPrewarmV.
-type VolRequirement = { minVolV: number; fingerprint: string | null; minChunkV: number };
-const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null, minChunkV: 0 };
-function volRequirement(req: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number }): VolRequirement {
-  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null, minChunkV: Math.max(0, req.minVolChunkV ?? 0) };
+// A required shared-volume mount needs a host that runs the shared-volume
+// client: heartbeat sharedfsV (vol/sharedfs.ts sharedfsServed reads it alike).
+type VolRequirement = { minVolV: number; fingerprint: string | null; minChunkV: number; minSharedfsV: number };
+const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null, minChunkV: 0, minSharedfsV: 0 };
+function volRequirement(req: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number; minSharedfsV?: number }): VolRequirement {
+  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null, minChunkV: Math.max(0, req.minVolChunkV ?? 0), minSharedfsV: Math.max(0, req.minSharedfsV ?? 0) };
 }
+const volAsks = (v: VolRequirement) => v.minVolV > 0 || v.minSharedfsV > 0;
 function volGate(v: VolRequirement) {
-  if (v.minVolV <= 0) return sql`TRUE`;
+  if (!volAsks(v)) return sql`TRUE`;
+  const sfs = v.minSharedfsV > 0
+    ? sql` AND (CASE WHEN (${hosts.metadata}->>'sharedfsV') ~ '^[0-9]{1,9}$' THEN (${hosts.metadata}->>'sharedfsV')::int ELSE 0 END) >= ${v.minSharedfsV}`
+    : sql``;
+  if (v.minVolV <= 0) return sql`(TRUE${sfs})`;
   const chunk = v.minChunkV > 0 ? sql` AND COALESCE((${hosts.metadata}->>'volChunkV')::int, 0) >= ${v.minChunkV}` : sql``;
   return v.fingerprint
-    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint}${chunk})`
-    : sql`(${hosts.volV} >= ${v.minVolV}${chunk})`;
+    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint}${chunk}${sfs})`
+    : sql`(${hosts.volV} >= ${v.minVolV}${chunk}${sfs})`;
 }
 
 function allocationStatement(
@@ -1055,7 +1077,7 @@ export async function templateLocalityFor(templateId: string | null | undefined)
   };
 }
 
-export type ScheduleRequest = {
+type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
@@ -1104,6 +1126,9 @@ export type ScheduleRequest = {
     volFingerprint?: string | null;
     // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
     minVolChunkV?: number;
+    // A required shared-volume mount among them: hosts whose heartbeat
+    // sharedfsV is at least this (vol/mounts.ts mountPlacement).
+    minSharedfsV?: number;
     // The host that last mounted those volumes, or the sandbox's own host on
     // a start: preferred among the eligible hosts, never required.
     preferHostId?: string | null;
@@ -1258,6 +1283,8 @@ export async function scheduleOnHost(
     volFingerprint?: string | null;
     // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
     minVolChunkV?: number;
+    // See schedule(): a required shared-volume mount needs sharedfsV.
+    minSharedfsV?: number;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -1387,6 +1414,8 @@ export type CapacityReservation = {
     volFingerprint?: string | null;
     // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
     minVolChunkV?: number;
+    // See schedule(): a required shared-volume mount needs sharedfsV.
+    minSharedfsV?: number;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -1509,7 +1538,7 @@ export async function reserveCapacity(
 // burst (100+ spawns/s onto a single hot host) was hitting the retry ceiling
 // and 503-ing on a host that still had capacity. Bounded to 50 tries — past
 // that the host is hopelessly saturated and the create call should 503 anyway.
-export async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
+async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
   const dbOrTx = tx ?? db;
   for (let i = 0; i < 50; i++) {
     const cid = 100 + Math.floor(Math.random() * 1000000);

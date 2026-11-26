@@ -3,6 +3,7 @@ import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
 import { SECURITY_HEADERS } from "./lib/security-headers";
 import { apiRewrites } from "./lib/api-proxy";
+import { BLOG_MD_REWRITE } from "./lib/blog-routes";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -10,6 +11,9 @@ const API_ORIGIN =
   process.env.NEXT_PUBLIC_API_ORIGIN ?? "https://api.platinum.dev";
 
 const nextConfig: NextConfig = {
+  // The dev-only Next.js badge sits bottom-right: bottom-left is the dashboard rail's organization switcher.
+  devIndicators: { position: 'bottom-right' },
+
   // Pin Turbopack's workspace root to this app — the repo also has a stray
   // bun.lock at /Users/vukasinkubet/dev/platinum-dev/ which makes Turbopack
   // log a "multiple lockfiles" warning and walk a much larger tree. On Vercel
@@ -56,6 +60,12 @@ const nextConfig: NextConfig = {
       // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
       { source: "/brand", destination: "/design-system", permanent: true },
       { source: "/designsystem", destination: "/design-system", permanent: true },
+      // The Referrals page is a dashboard view (app/dashboard/ReferralsTab.tsx); a
+      // readable path to it for links and emails.
+      { source: "/dashboard/referrals", destination: "/dashboard#referrals", permanent: false },
+      // Prices live in the home page's #pricing section and docs/billing.md; /pricing is how people type it
+      // (it was a 404). Not permanent: a pricing page of its own may come.
+      { source: "/pricing", destination: "/#pricing", permanent: false },
     ];
   },
 
@@ -64,6 +74,7 @@ const nextConfig: NextConfig = {
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed
       // folders as private (non-routable), so the public URL stays /_admin
       // while the file lives at app/admin/page.tsx.
+      { source: "/hula", destination: "/hula.html" },
       { source: "/_admin", destination: "/admin" },
       { source: "/_admin/", destination: "/admin" },
       { source: "/_admin/:path*", destination: "/admin/:path*" },
@@ -73,6 +84,9 @@ const nextConfig: NextConfig = {
       // older than every framework on this repo, so it must be served verbatim
       // with no React, no hydration script and no bundle attached to it.
       { source: "/osx", destination: "/osx.html" },
+
+      // /blog/<slug>.md → the /md route: a post's Markdown twin, like a nested guide's /docs/<path>.md.
+      BLOG_MD_REWRITE,
 
       ...apiRewrites(API_ORIGIN),
     ];

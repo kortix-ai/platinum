@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "namespace-max-bytes",
+  "pr": 3759,
+  "commit": "8723a1c24b4a25206b4947fe86743ce399e04846",
+  "claim": "A save can cap its namespace logical bytes; a 300 MiB entry above its cap is rejected before cache eviction.",
+  "metrics": [
+    {
+      "name": "concurrent_namespace_logical_bytes",
+      "unit": "bytes",
+      "before": 31457280,
+      "after": 20971520,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/volcache/volcache.int.test.ts; negative control restores original service.ts and api/caches.ts"
+    },
+    {
+      "name": "namespace_cap_bytes",
+      "unit": "bytes",
+      "after": 1073152,
+      "n": 1,
+      "where": "lane",
+      "source": "https://github.com/kortix-ai/platinum/pull/3759#issuecomment-7194275982; pr-dynamic.checks.volume.cache.namespace_bytes.metrics.namespace_cap_bytes"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/volcache/volcache.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volcache/volcache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Original implementation: 8 pass, 3 fail; oversize expected413 received201; concurrency received31457280 bytes above20971520 cap; bad max_bytes expected400 received201."
+    },
+    {
+      "id": "verify/giga/checks_volume_cache.py::volume.cache.namespace_bytes",
+      "kind": "giga",
+      "command": "PR3759 candidate bench lane 92d420d37, head8723a1c24b4a25206b4947fe86743ce399e04846: volume.cache.namespace_bytes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "05fdaccc0ebec8653e34a2418ab173956316aadc",
+      "result": "pass",
+      "detail": "Trusted PR report records13 CI jobs passing:18015 tests pass,0 fail,87 skip. This is not a live feature or giga pass.",
+      "source": "https://github.com/kortix-ai/platinum/pull/3759#issuecomment-7194275982"
+    },
+    {
+      "kind": "giga",
+      "commit": "8723a1c24b4a25206b4947fe86743ce399e04846",
+      "result": "pass",
+      "detail": "Candidate lane92d420d37: volume.cache.namespace_bytes PASS in2593ms, namespace_cap_bytes1073152. Light219/219; heavy+destructive129/129 pass,10skip. No release-gate verdict is claimed.",
+      "source": "https://github.com/kortix-ai/platinum/pull/3759#issuecomment-7194275982 (pr-dynamic sha8723a1c24, at2026-11-26T15:34:26Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod release gate and post-merge live Dev verification",
+      "why": "Candidate feature check passed on the lane; full pre-prod release gate is not reported. Owner requires Dev verification after merge deployment; that remains pending."
+    }
+  ],
+  "rollback": "Revert PR3759; no migration. Restore previous omitted max_bytes behavior.",
+  "links": [
+    "verify/giga/checks_volume_cache.py",
+    "docs/internal/volume-caches.md"
+  ]
+}

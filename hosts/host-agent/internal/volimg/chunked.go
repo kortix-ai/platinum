@@ -426,7 +426,13 @@ func DecodePackFooter(body []byte) ([]ChunkRef, error) {
 	if n < 12 || start < 0 {
 		return nil, errors.New("volimg: bad pack footer length")
 	}
-	r := &reader{b: body[start : len(body)-8]}
+	return decodeFooter(body[start:len(body)-8], uint64(start))
+}
+
+// decodeFooter decodes a footer ("PTPF" up to its length word) that starts
+// at byte start of its pack: no entry may reach past it.
+func decodeFooter(foot []byte, start uint64) ([]ChunkRef, error) {
+	r := &reader{b: foot}
 	if !bytes.Equal(r.take(4), magicPackFooter[:]) || r.u16() != 1 {
 		return nil, errors.New("volimg: bad pack footer")
 	}
@@ -440,7 +446,7 @@ func DecodePackFooter(body []byte) ([]ChunkRef, error) {
 		e := &out[i]
 		copy(e.Sha[:], r.take(32))
 		e.Off, e.Stored, e.FrameRaw, e.At, e.Raw = r.u64(), r.u32(), r.u32(), r.u32(), r.u32()
-		if e.Off+uint64(e.Stored) > uint64(start) || e.validate() != nil {
+		if e.Off+uint64(e.Stored) > start || e.validate() != nil {
 			return nil, errors.New("volimg: pack entry out of range")
 		}
 	}

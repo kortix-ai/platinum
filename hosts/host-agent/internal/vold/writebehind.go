@@ -156,7 +156,7 @@ func (w *writeBehind) scan(m *Mount) {
 		}
 	}()
 	a := ls.active
-	if a == nil || len(ls.frozen) > 0 || a.bm.wseq == nil {
+	if a == nil || len(ls.frozen) > 0 || !a.bm.wb {
 		// With an epoch waiting for its commit, the layers under the active
 		// one are not the base the commit will compose on.
 		return
@@ -257,7 +257,10 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 	ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), time.Minute)
 	defer cancel()
 	q := a.bm.wseqOf(blk)
-	base := ls.base.Blocks[blk]
+	if err := ls.base.Ready(ctx, blk, blk+1); err != nil {
+		return // its map segment: the next scan tries again
+	}
+	base := ls.base.At(blk)
 	buf := make([]byte, BlockSize)
 	sha, err := m.composeBlock(ctx, a, ls.base, blk, buf)
 	if err != nil {
@@ -307,14 +310,14 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 // write-behind stored exactly what a compose would produce now.
 func (m *Mount) wbReuse(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte) (Sha, bool) {
 	w := m.d.wb
-	if !w.on() || e.rp() != nil || e.bm.wseq == nil {
+	if !w.on() || e.rp() != nil || !e.bm.wb {
 		return Sha{}, false
 	}
 	s := &m.wb
 	s.mu.Lock()
 	r, ok := s.recs[blk]
 	s.mu.Unlock()
-	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.Blocks[blk] || time.Since(r.at) > wbMaxAge {
+	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.At(blk) || time.Since(r.at) > wbMaxAge {
 		return Sha{}, false
 	}
 	if w.verifyPct > 0 && rand.IntN(100) < w.verifyPct {

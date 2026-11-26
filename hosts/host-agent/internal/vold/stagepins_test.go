@@ -540,7 +540,7 @@ func TestFlushL2CountsARecipeAsStored(t *testing.T) {
 	if _, err := r.m.commitEpoch(ctx, takeEpoch(t, r.m)); err != nil {
 		t.Fatal(err)
 	}
-	sha := r.m.ls.Load().base.Blocks[0].String()
+	sha := r.m.ls.Load().base.At(0).String()
 	if !r.hasRecipe(sha) {
 		t.Fatal("no recipe")
 	}

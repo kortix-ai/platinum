@@ -1,0 +1,14 @@
+{
+  // Typecheck of the source and the tests (`bun run typecheck`). skipLibCheck:
+  // bun-types and @types/node ship overlapping globals.
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node", "bun"]
+  },
+  "include": ["src", "test"]
+}

@@ -70,30 +70,30 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('the plan puts Vulcan sources first, then Kortix drive volumes, and skips what cannot convert, with reasons', async () => {
+dbTest('the plan puts CI-runner sources first, then Kortix drive volumes, and skips what cannot convert, with reasons', async () => {
   const { listBulkCandidates, buildPlan, bulkDefaults, renderPlan } = await import('./convertBulk');
-  const vulcan = await newOrg();
+  const ci = await newOrg();
   const kortix = await newOrg();
   const other = await newOrg();
-  const sbx = await makeSandbox(pg, { orgId: vulcan, templateId, hostId: hosts[0] }, { state: 'running' });
-  const src2 = await makeVolume({ org: vulcan, bytes: 2 * GIB });
-  const src1 = await makeVolume({ org: vulcan, bytes: GIB });
-  const fork = await makeVolume({ org: vulcan, fork: true });
+  const sbx = await makeSandbox(pg, { orgId: ci, templateId, hostId: hosts[0] }, { state: 'running' });
+  const src2 = await makeVolume({ org: ci, bytes: 2 * GIB });
+  const src1 = await makeVolume({ org: ci, bytes: GIB });
+  const fork = await makeVolume({ org: ci, fork: true });
   const drive = await makeVolume({ org: kortix, syncMode: 'drive', bytes: GIB });
   const git = await makeVolume({ org: kortix, syncMode: 'git' });
   const elsewhere = await makeVolume({ org: other });
-  const root = await makeVolume({ org: vulcan, mountPath: '/' });
-  const notDurable = await makeVolume({ org: vulcan, durable: false });
-  const mounted = await makeVolume({ org: vulcan });
-  const done = await makeVolume({ org: vulcan, format: 2 });
+  const root = await makeVolume({ org: ci, mountPath: '/' });
+  const notDurable = await makeVolume({ org: ci, durable: false });
+  const mounted = await makeVolume({ org: ci });
+  const done = await makeVolume({ org: ci, format: 2 });
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
-           SELECT ${`vm_bk_${Math.random().toString(36).slice(2, 10)}`}, ${mounted.volId}, ${vulcan}, ${sbx}, ${hosts[0]}, '/data', 1, head_commit_id, head_commit_id, 'mounted' FROM volumes WHERE id = ${mounted.volId}`;
+           SELECT ${`vm_bk_${Math.random().toString(36).slice(2, 10)}`}, ${mounted.volId}, ${ci}, ${sbx}, ${hosts[0]}, '/data', 1, head_commit_id, head_commit_id, 'mounted' FROM volumes WHERE id = ${mounted.volId}`;
 
-  const opts = bulkDefaults({ vulcanOrgs: [vulcan], kortixOrgs: [kortix] });
-  const rows = (await listBulkCandidates(opts)).filter((r) => [vulcan, kortix, other].includes(r.orgId));
+  const opts = bulkDefaults({ ciOrgs: [ci], kortixOrgs: [kortix] });
+  const rows = (await listBulkCandidates(opts)).filter((r) => [ci, kortix, other].includes(r.orgId));
   const plan = buildPlan(rows, opts);
   expect(plan.eligible.map((r) => r.volumeId)).toEqual([src1.volId, src2.volId, drive.volId]);
-  expect(plan.eligible.map((r) => r.cls)).toEqual(['vulcan_source', 'vulcan_source', 'kortix_drive']);
+  expect(plan.eligible.map((r) => r.cls)).toEqual(['ci_source', 'ci_source', 'kortix_drive']);
   const by = Object.fromEntries(rows.map((r) => [r.volumeId, r.skip]));
   expect(by[fork.volId]).toBe('out_of_scope');
   expect(by[git.volId]).toBe('out_of_scope');
@@ -102,7 +102,7 @@ dbTest('the plan puts Vulcan sources first, then Kortix drive volumes, and skips
   expect(by[notDurable.volId]).toBe('head_not_durable');
   expect(by[mounted.volId]).toBe('mounted');
   expect(by[done.volId]).toBeUndefined();   // format 2 is not a candidate at all
-  expect(plan.perClass.vulcan_source).toEqual({ volumes: 2, bytes: 3 * GIB });
+  expect(plan.perClass.ci_source).toEqual({ volumes: 2, bytes: 3 * GIB });
   expect(plan.totalBytes).toBe(4 * GIB);
 
   // The budget splits the schedule into hours; a volume bigger than the budget still gets its own hour.
@@ -115,11 +115,11 @@ dbTest('the plan puts Vulcan sources first, then Kortix drive volumes, and skips
   expect(text).toContain(src1.volId);
 
   // Opting in widens the scope, nothing else.
-  const wide = buildPlan(rows.length ? await listBulkCandidates({ ...opts, include: ['vulcan_source', 'kortix_drive', 'vulcan_fork', 'kortix_other', 'other'] }) : rows, opts);
+  const wide = buildPlan(rows.length ? await listBulkCandidates({ ...opts, include: ['ci_source', 'kortix_drive', 'ci_fork', 'kortix_other', 'other'] }) : rows, opts);
   expect(wide.eligible.map((r) => r.volumeId)).toContain(fork.volId);
   expect(wide.eligible.map((r) => r.volumeId)).toContain(git.volId);
   // An unknown org is an error, not an empty scope.
-  await expect(listBulkCandidates(bulkDefaults({ vulcanOrgs: ['org_nope_xyz'] }))).rejects.toThrow('unknown org');
+  await expect(listBulkCandidates(bulkDefaults({ ciOrgs: ['org_nope_xyz'] }))).rejects.toThrow('unknown org');
   // Dry-run planning wrote nothing.
   for (const v of [src1, src2, drive]) expect(await convertCommands(v.volId)).toHaveLength(0);
 });
@@ -152,22 +152,22 @@ function hostPlayer(fail: Set<string> = new Set()) {
   return { seen, sleep };
 }
 
-dbTest('the runner converts everything eligible within the per-host and global caps, Vulcan sources before Kortix drives', async () => {
+dbTest('the runner converts everything eligible within the per-host and global caps, CI-runner sources before Kortix drives', async () => {
   const { runBulkConvert, bulkDefaults } = await import('./convertBulk');
   await capableHosts();
-  const vulcan = await newOrg();
+  const ci = await newOrg();
   const kortix = await newOrg();
   const drives = [await makeVolume({ org: kortix, syncMode: 'drive' }), await makeVolume({ org: kortix, syncMode: 'drive' })];
   const sources = [] as Array<{ volId: string }>;
-  for (let i = 0; i < 5; i++) sources.push(await makeVolume({ org: vulcan }));
-  const fork = await makeVolume({ org: vulcan, fork: true });
+  for (let i = 0; i < 5; i++) sources.push(await makeVolume({ org: ci }));
+  const fork = await makeVolume({ org: ci, fork: true });
   const mounted = await makeVolume({ org: kortix, syncMode: 'drive' });
   const sbx = await makeSandbox(pg, { orgId: kortix, templateId, hostId: hosts[0] }, { state: 'running' });
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
            SELECT ${`vm_bk_${Math.random().toString(36).slice(2, 10)}`}, ${mounted.volId}, ${kortix}, ${sbx}, ${hosts[0]}, '/data', 1, head_commit_id, head_commit_id, 'mounted' FROM volumes WHERE id = ${mounted.volId}`;
 
   const player = hostPlayer();
-  const p = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], kortixOrgs: [kortix], maxPerHost: 1, maxInFlight: 2, budgetBytesPerHour: 0, pollMs: 1 }), {
+  const p = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], kortixOrgs: [kortix], maxPerHost: 1, maxInFlight: 2, budgetBytesPerHour: 0, pollMs: 1 }), {
     sleep: player.sleep, settleMs: 0, log: () => {},
   });
   expect(p.done).toBe(true);
@@ -181,26 +181,26 @@ dbTest('the runner converts everything eligible within the per-host and global c
   for (const d of drives) expect(await formatOf(d.volId)).toBe(2);
   expect(await formatOf(fork.volId)).toBe(1);
   expect(await formatOf(mounted.volId)).toBe(1);
-  // Vulcan sources were all queued before the first Kortix drive.
-  const order = await pg`SELECT payload->>'volumeId' AS v FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[vulcan, kortix]}) ORDER BY created_at, id`;
+  // CI-runner sources were all queued before the first Kortix drive.
+  const order = await pg`SELECT payload->>'volumeId' AS v FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[ci, kortix]}) ORDER BY created_at, id`;
   const ids = order.map((r) => r.v);
   const lastSource = Math.max(...sources.map((s) => ids.indexOf(s.volId)));
   const firstDrive = Math.min(...drives.map((d) => ids.indexOf(d.volId)));
   expect(lastSource).toBeLessThan(firstDrive);
   // A second run has nothing to do and queues nothing.
-  const before = (await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[vulcan, kortix]})`)[0].n;
-  const again = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], kortixOrgs: [kortix], pollMs: 1 }), { sleep: player.sleep, settleMs: 0, log: () => {} });
+  const before = (await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[ci, kortix]})`)[0].n;
+  const again = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], kortixOrgs: [kortix], pollMs: 1 }), { sleep: player.sleep, settleMs: 0, log: () => {} });
   expect(again.started).toBe(0);
-  expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[vulcan, kortix]})`)[0].n).toBe(before);
+  expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.convert' AND payload->>'orgId' = ANY(${[ci, kortix]})`)[0].n).toBe(before);
 });
 
 dbTest('the hourly byte budget holds back starts until the window clears', async () => {
   const { runBulkConvert, bulkDefaults, currentLoad } = await import('./convertBulk');
   await capableHosts();
-  const vulcan = await newOrg();
-  for (let i = 0; i < 4; i++) await makeVolume({ org: vulcan, bytes: GIB });
+  const ci = await newOrg();
+  for (let i = 0; i < 4; i++) await makeVolume({ org: ci, bytes: GIB });
   const player = hostPlayer();
-  const p = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], maxPerHost: 4, maxInFlight: 8, budgetBytesPerHour: 2 * GIB, pollMs: 1 }), {
+  const p = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], maxPerHost: 4, maxInFlight: 8, budgetBytesPerHour: 2 * GIB, pollMs: 1 }), {
     sleep: player.sleep, settleMs: 0, log: () => {},
   });
   expect(p.converted).toBe(4);
@@ -213,11 +213,11 @@ dbTest('the hourly byte budget holds back starts until the window clears', async
 dbTest('a failing volume is reported and skipped; the rest finish; after maxAttempts it leaves the plan', async () => {
   const { runBulkConvert, bulkDefaults, listBulkCandidates } = await import('./convertBulk');
   await capableHosts();
-  const vulcan = await newOrg();
-  const bad = await makeVolume({ org: vulcan, bytes: GIB });
-  const good = await makeVolume({ org: vulcan, bytes: 2 * GIB });
+  const ci = await newOrg();
+  const bad = await makeVolume({ org: ci, bytes: GIB });
+  const good = await makeVolume({ org: ci, bytes: 2 * GIB });
   const player = hostPlayer(new Set([bad.volId]));
-  const opts = bulkDefaults({ vulcanOrgs: [vulcan], maxAttempts: 1, budgetBytesPerHour: 0, pollMs: 1 });
+  const opts = bulkDefaults({ ciOrgs: [ci], maxAttempts: 1, budgetBytesPerHour: 0, pollMs: 1 });
   const p = await runBulkConvert(opts, { sleep: player.sleep, settleMs: 0, log: () => {} });
   expect(p.converted).toBe(1);
   expect(p.failed).toHaveLength(1);
@@ -235,11 +235,11 @@ dbTest('a failing volume is reported and skipped; the rest finish; after maxAtte
 dbTest('a failure inside the settle window is reported once, not restarted, with maxAttempts above 1', async () => {
   const { runBulkConvert, bulkDefaults } = await import('./convertBulk');
   await capableHosts();
-  const vulcan = await newOrg();
-  const bad = await makeVolume({ org: vulcan, bytes: GIB });
+  const ci = await newOrg();
+  const bad = await makeVolume({ org: ci, bytes: GIB });
   const player = hostPlayer(new Set([bad.volId]));
   const sleep = async () => { await player.sleep(); await new Promise((r) => setTimeout(r, 20)); };
-  const p = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], maxAttempts: 3, budgetBytesPerHour: 0, pollMs: 1 }), { sleep, settleMs: 150, log: () => {} });
+  const p = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], maxAttempts: 3, budgetBytesPerHour: 0, pollMs: 1 }), { sleep, settleMs: 150, log: () => {} });
   expect(p.started).toBe(1);
   expect(p.failed).toHaveLength(1);
   expect(p.failed[0]).toMatchObject({ volumeId: bad.volId, code: 'host_failed' });
@@ -249,12 +249,12 @@ dbTest('a failure inside the settle window is reported once, not restarted, with
 dbTest('a restart joins what is in flight instead of starting it again, and counts it against the caps', async () => {
   const { runBulkConvert, bulkDefaults, currentLoad } = await import('./convertBulk');
   await capableHosts();
-  const vulcan = await newOrg();
-  const a = await makeVolume({ org: vulcan });
-  const b = await makeVolume({ org: vulcan });
+  const ci = await newOrg();
+  const a = await makeVolume({ org: ci });
+  const b = await makeVolume({ org: ci });
   // First run: one volume allowed, then it is stopped (a crash) with the conversion in flight.
   let calls = 0;
-  const first = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], maxVolumes: 1, maxInFlight: 1, budgetBytesPerHour: 0, pollMs: 1 }), {
+  const first = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], maxVolumes: 1, maxInFlight: 1, budgetBytesPerHour: 0, pollMs: 1 }), {
     sleep: async () => {}, settleMs: 0, log: () => {}, shouldStop: () => ++calls > 1,
   });
   expect(first.stopped).toBe('stopped by signal');
@@ -263,7 +263,7 @@ dbTest('a restart joins what is in flight instead of starting it again, and coun
   expect(load.inFlight).toBe(1);
   // Second run with a global cap of 1: the in-flight conversion occupies it, so nothing new starts until it answers.
   const player = hostPlayer();
-  const second = await runBulkConvert(bulkDefaults({ vulcanOrgs: [vulcan], maxInFlight: 1, budgetBytesPerHour: 0, pollMs: 1 }), { sleep: player.sleep, settleMs: 0, log: () => {} });
+  const second = await runBulkConvert(bulkDefaults({ ciOrgs: [ci], maxInFlight: 1, budgetBytesPerHour: 0, pollMs: 1 }), { sleep: player.sleep, settleMs: 0, log: () => {} });
   expect(second.started).toBe(1);   // only the other volume; the first was already in flight
   expect(player.seen.maxInFlight).toBe(1);
   expect(await formatOf(a.volId)).toBe(2);

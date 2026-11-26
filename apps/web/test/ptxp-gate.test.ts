@@ -119,7 +119,7 @@ test('nothing public links to PTXP: sitemap, landing, nav, redirects', () => {
     assert.ok(!/\/ptxp|\bPTXP\b|\/experience\b/.test(read(f)), `${f} mentions PTXP`);
   }
   // The dashboard's link exists only for an org with PTXP.
-  assert.match(read('../app/dashboard/page.tsx'), /me\?\.features\?\.ptxpEnabled && h\('a', \{\s*href: '\/ptxp\/app'/);
+  assert.match(read('../app/dashboard/page.tsx'), /me\?\.features\?\.ptxpEnabled \? \[\{ key: 'ptxp', label: 'PTXP', icon: Ico\.shell\?\.\(\), href: '\/ptxp\/app' \}\] : \[\]/);
   // And the PTXP-only API operation stays out of the public reference.
   assert.match(read('../lib/openapi.ts'), /'\/v1\/sandboxes\/\{id\}\/layout'/);
 });
