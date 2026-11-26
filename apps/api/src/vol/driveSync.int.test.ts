@@ -110,17 +110,24 @@ async function syncsFor(vol: string): Promise<Set<string>> {
                          WHERE vm.volume_id = ${vol} AND c.op = 'volume.sync' AND c.status = 'pending'`;
   return new Set(rows.map((r: any) => r.m as string));
 }
+/**
+ * The host's sync `c` finished at `head`, taken as api/hosts.ts takes it: the
+ * mount's head is recorded before the command reads done, then the follow-ups.
+ */
+async function finishSync(c: { id: string; sandbox_id: string; payload: any }, head: string): Promise<void> {
+  const { recordSyncedHead, onVolCommandComplete } = await import('./hostApi');
+  const cmd = { id: c.id, op: 'volume.sync', hostId, sandboxId: c.sandbox_id, payload: c.payload };
+  const done = { status: 'done' as const, result: { mountedCommitId: head } };
+  await recordSyncedHead(cmd, done);
+  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${c.id}`;
+  await onVolCommandComplete(cmd, done, null);
+}
 /** The host ran every waiting sync of `vol`: each mount now shows head. */
 async function runSyncs(vol: string): Promise<void> {
-  const { onVolCommandComplete } = await import('./hostApi');
   const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${vol}`;
   const cmds = await pg`SELECT c.id, c.sandbox_id, c.payload FROM host_commands c JOIN volume_mounts vm ON vm.id = c.payload->>'mountId'
                          WHERE vm.volume_id = ${vol} AND c.op = 'volume.sync' AND c.status = 'pending'`;
-  for (const c of cmds as any[]) {
-    await pg`UPDATE host_commands SET status = 'done' WHERE id = ${c.id}`;
-    await onVolCommandComplete({ id: c.id, op: 'volume.sync', hostId, sandboxId: c.sandbox_id, payload: c.payload },
-      { status: 'done', result: { mountedCommitId: head } }, null);
-  }
+  for (const c of cmds as any[]) await finishSync(c, head);
 }
 
 dbTest('a batch of disjoint child subtrees syncs the parent, never the children: the writers hold their own change', async () => {
@@ -387,7 +394,6 @@ dbTest('a merge that made a conflict copy beside a mount\'s own write still sync
 
 dbTest('two drive mounts each get the other\'s change and a quiet volume reaches a fixed point', async () => {
   const { scheduleSideCommitsSync, reconcileDriveSync } = await import('./driveSync');
-  const { onVolCommandComplete } = await import('./hostApi');
   const f = await fleet([]);
   const a = f.parent;
   const b = await wholeMount(f.vol, f.head);
@@ -403,12 +409,15 @@ dbTest('two drive mounts each get the other\'s change and a quiet volume reaches
   const own = await merge(f.vol, [{ subPath: '', mountId: b }], h!.index_sha);
   await committed(b, own.sides[0]!);
   await scheduleSideCommitsSync(f.vol, own.sides);
+  // A merge that changed no file marks a current after it lands
+  // (scheduleDriveSyncSameTree): planning before that sends a its sync.
+  await until(() => currentAt(f.vol, [a], own.head));
   // b's running sync reads head after that merge: it is sent no second one,
   // and a, already current, none for a merge that changed no file.
   expect(await syncsFor(f.vol)).toEqual(new Set());
-  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd!.id}`;
-  await onVolCommandComplete({ id: cmd!.id, op: 'volume.sync', hostId, sandboxId: cmd!.sandbox_id, payload: cmd!.payload },
-    { status: 'done', result: { mountedCommitId: own.head } }, null);
+  // Completed while the merge's own fan-out may still be running: it must
+  // not see the sync done and b still behind.
+  await finishSync(cmd as any, own.head);
   await reconcileDriveSync();
   expect(await pendingSyncs(f.vol)).toEqual([]);
   // b writes a real change: a receives it, b does not.
@@ -419,7 +428,6 @@ dbTest('two drive mounts each get the other\'s change and a quiet volume reaches
 });
 
 dbTest('a sync that reports a head older than the current one is followed by another', async () => {
-  const { onVolCommandComplete } = await import('./hostApi');
   const f = await fleet([]);
   const b = await wholeMount(f.vol, f.head);
   const m = await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
@@ -428,8 +436,6 @@ dbTest('a sync that reports a head older than the current one is followed by ano
   // The parent's next change lands after b's sync read head.
   await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
   expect(await pendingSyncs(f.vol)).toEqual([]);
-  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd!.id}`;
-  await onVolCommandComplete({ id: cmd!.id, op: 'volume.sync', hostId, sandboxId: cmd!.sandbox_id, payload: cmd!.payload },
-    { status: 'done', result: { mountedCommitId: m.head } }, null);
+  await finishSync(cmd as any, m.head);
   await until(async () => (await pendingSyncs(f.vol)).includes(b));
 });

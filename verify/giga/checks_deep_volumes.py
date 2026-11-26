@@ -1321,6 +1321,27 @@ def stored_budget_alert_levels(ctx):
             vols.cleanup()
 
 
+def _convert_route_gone(ctx) -> bool:
+    """Whether the target's build has no format 1 converter: an empty POST to its admin route
+    misses the router (404 "no such route", the server's notFound). A build that has the route
+    answers its own 400 for the missing volume, so the check runs there exactly as before."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(ctx.t.api + "/internal/admin/vol/convert", data=b"{}", method="POST",
+                                 headers={"Authorization": f"Bearer {g.admin_token(ctx)}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            return False
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return False
+        try:
+            body = json.loads(e.read() or b"{}")
+        except ValueError:
+            return False
+        return body.get("code") == "not_found" and body.get("error") == "no such route"
+
+
 @check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy", needs=("fleet",))
 def live_convert_finish(ctx):
     """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)
@@ -1331,6 +1352,8 @@ def live_convert_finish(ctx):
     from checks_load_cp import admin_req
     if not g.admin_token(ctx):
         raise Skip("no admin token for this target")
+    if _convert_route_gone(ctx):
+        raise Skip("format-1 converter retired: this build has no POST /internal/admin/vol/convert")
     with _VOL:
         vols = Vols(ctx)
         try:

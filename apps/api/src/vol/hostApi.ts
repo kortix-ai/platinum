@@ -1366,6 +1366,28 @@ async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /**
+ * A done volume.sync's report: the head the mount shows now. The completion
+ * records it before it finalizes the command (api/hosts.ts), so no reader
+ * sees the sync done while the mount still shows the head it synced from.
+ * enqueueStale holds a mount back only while its sync is pending or running:
+ * a fan-out that read the rows in that gap sent a mount that was current a
+ * second sync, which committed, merged and synced it again. Other ops and
+ * failed syncs are left to onVolCommandComplete. Never throws.
+ */
+export async function recordSyncedHead(cmd: Pick<Cmd, 'op' | 'payload'> | undefined, body: Completion): Promise<void> {
+  const mountId = (cmd?.payload as { mountId?: unknown } | null)?.mountId;
+  const head = body.result?.mountedCommitId;
+  if (cmd?.op !== 'volume.sync' || body.status !== 'done' || typeof mountId !== 'string' || typeof head !== 'string' || !head) return;
+  try {
+    const got = await db.update(volumeMounts).set({ mountedCommitId: head, subCurrentCommitId: clearSubCurrent(head), error: null, updatedAt: new Date() })
+      .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
+    if (got[0]) notifyVol(appliedKey(got[0].v));
+  } catch (e: any) {
+    console.warn(`[vol] synced head ${head} of mount ${mountId}: ${e?.message ?? e}`);
+  }
+}
+
+/**
  * Everything the CP does when a volume.* command finishes, and the mount
  * transitions a sandbox state change implies. Called after the completion is
  * committed; failures are logged, never surfaced to the host.
@@ -1516,13 +1538,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done' && r.mountedCommitId) {
-          const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId), error: null, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
-          if (got[0]) notifyVol(appliedKey(got[0].v));
-          // A head that moved after the sync read it was not sent a sync of
+          // The head it applied is on the row already (recordSyncedHead). A
+          // head that moved after the sync read it was not sent a sync of
           // its own while this one ran (driveSync.ts enqueueStale): one goes
           // now, if the mount is still behind.
-          if (got[0]) void scheduleMountSync(mountId);
+          void scheduleMountSync(mountId);
         } else if (body.status === 'done' && r.partial) {
           // Out of budget part way (a big tree): the next one goes on now.
           void scheduleMountSync(mountId);
