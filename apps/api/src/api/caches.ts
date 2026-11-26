@@ -25,7 +25,7 @@ import { volumeNameProblem } from '../vol/paths';
 import { VolConflict } from '../vol/commits';
 import { authorOf, fail, volumeSpendGate } from './volumes';
 import {
-  deleteEntry, listEntries, parseKey, parseMaxEntries, parseNamespace, parseRestoreKeys, parseTtl,
+  deleteEntry, listEntries, parseKey, parseMaxBytes, parseMaxEntries, parseNamespace, parseRestoreKeys, parseTtl,
   restoreEntry, saveEntry, serializeEntry,
 } from '../volcache/service';
 
@@ -78,7 +78,7 @@ export const cachesRoute = new Hono<Env>()
     if (body.ref !== undefined && (typeof body.ref !== 'string' || !body.ref)) throw new VolConflict(400, 'bad_request', 'ref must be a commit id, a tag or head');
     const input = {
       namespace: parseNamespace(body.namespace), key: parseKey(body.key), volume: body.volume, ref: body.ref,
-      ttlSeconds: parseTtl(body.ttl_seconds), maxEntries: parseMaxEntries(body.max_entries),
+      ttlSeconds: parseTtl(body.ttl_seconds), maxEntries: parseMaxEntries(body.max_entries), maxBytes: parseMaxBytes(body.max_bytes),
     };
     const t0 = Date.now();
     const { entry, evicted } = await saveEntry(auth.orgId, authorOf(auth), input);

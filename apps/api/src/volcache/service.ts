@@ -87,6 +87,11 @@ function intIn(v: unknown, field: string, dflt: number, min: number, max: number
 }
 export const parseTtl = (v: unknown) => intIn(v, 'ttl_seconds', DEFAULT_TTL_S, MIN_TTL_S, MAX_TTL_S);
 export const parseMaxEntries = (v: unknown) => intIn(v, 'max_entries', DEFAULT_MAX_ENTRIES, 1, MAX_MAX_ENTRIES);
+/** A per-save namespace cap; null, like the other optional limits, means omitted. */
+export function parseMaxBytes(v: unknown): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  return intIn(v, 'max_bytes', 1, 1, Number.MAX_SAFE_INTEGER);
+}
 export function parseRestoreKeys(v: unknown): string[] {
   if (v === undefined || v === null) return [];
   if (!Array.isArray(v) || v.length > MAX_RESTORE_KEYS) throw bad(`restore_keys must be an array of at most ${MAX_RESTORE_KEYS} key prefixes`);
@@ -133,7 +138,7 @@ async function entryVolume(orgId: string, by: { id?: string | null; name?: strin
 
 export type SaveInput = {
   namespace: string; key: string; volume: string; ref?: string;
-  ttlSeconds: number; maxEntries: number;
+  ttlSeconds: number; maxEntries: number; maxBytes?: number;
 };
 
 /**
@@ -161,7 +166,7 @@ export async function saveEntry(orgId: string, author: Author, input: SaveInput)
     throw new VolConflict(409, 'commit_expired', `commit ${at.id} is past its retention; save a newer commit`, { commit_id: at.id });
   }
   const size = Number(at.logicalBytes);
-  const cap = Math.min(maxBytes, ENTRY_MAX_BYTES);
+  const cap = Math.min(maxBytes, ENTRY_MAX_BYTES, input.maxBytes ?? Infinity);
   if (size > cap) {
     throw new VolConflict(413, 'cache_too_large', `commit ${at.id} holds ${size} bytes of files; a cache entry of this organization holds at most ${cap}`, { size_bytes: size, max_bytes: cap });
   }
@@ -195,7 +200,7 @@ export async function saveEntry(orgId: string, author: Author, input: SaveInput)
   const evicted = await db.transaction(async (tx: Tx) => {
     await lockOrg(tx, orgId);
     await tx.update(volumeCacheEntries).set({ volumeId: fork.id }).where(eq(volumeCacheEntries.id, id));
-    return evictForBudget(tx, orgId, { keep: id, namespace: input.namespace, maxEntries: input.maxEntries, maxBytes });
+    return evictForBudget(tx, orgId, { keep: id, namespace: input.namespace, maxEntries: input.maxEntries, maxBytes, namespaceMaxBytes: input.maxBytes });
   });
   if (evicted.length) void dropEntries(orgId, evicted).catch((e) => console.warn(`[cache] drop after save: ${e?.message ?? e}`));
   const [entry] = await db.select().from(volumeCacheEntries).where(eq(volumeCacheEntries.id, id)).limit(1);
@@ -211,7 +216,7 @@ type BudgetRow = { id: string; namespace: string; sizeBytes: number; createdAt: 
  * reserved row (a save still forking, volumeId null) counts toward the budget
  * and is never evicted.
  */
-export function planEviction(rows: BudgetRow[], opts: { keep: string; namespace: string; maxEntries: number; maxBytes: number; orgMaxEntries?: number }): Map<string, string> {
+export function planEviction(rows: BudgetRow[], opts: { keep: string; namespace: string; maxEntries: number; maxBytes: number; namespaceMaxBytes?: number; orgMaxEntries?: number }): Map<string, string> {
   const recency = (r: BudgetRow) => new Date(r.lastHitAt ?? r.createdAt).getTime();
   const out = new Map<string, string>();
   const ready = rows.filter((r) => r.volumeId && r.id !== opts.keep);
@@ -219,6 +224,18 @@ export function planEviction(rows: BudgetRow[], opts: { keep: string; namespace:
     .sort((a, b) => recency(b) - recency(a))
     .slice(Math.max(0, opts.maxEntries - 1))
     .forEach((r) => out.set(r.id, 'max_entries'));
+  // Reservations count too, but cannot be evicted while their fork is in flight.
+  // Each finishing save enforces its own requested cap under the org lock.
+  if (opts.namespaceMaxBytes !== undefined) {
+    let used = rows.filter((r) => r.namespace === opts.namespace && !out.has(r.id))
+      .reduce((s, r) => s + Number(r.sizeBytes), 0);
+    for (const r of ready.filter((r) => r.namespace === opts.namespace && !out.has(r.id))
+      .sort((a, b) => recency(a) - recency(b))) {
+      if (used <= opts.namespaceMaxBytes) break;
+      out.set(r.id, 'max_bytes');
+      used -= Number(r.sizeBytes);
+    }
+  }
   const newest = new Map<string, BudgetRow>();
   for (const r of rows) {
     if (!r.volumeId && r.id !== opts.keep) continue;
@@ -242,7 +259,7 @@ export function planEviction(rows: BudgetRow[], opts: { keep: string; namespace:
   return out;
 }
 
-async function evictForBudget(tx: Tx, orgId: string, opts: { keep: string; namespace: string; maxEntries: number; maxBytes: number }): Promise<string[]> {
+async function evictForBudget(tx: Tx, orgId: string, opts: { keep: string; namespace: string; maxEntries: number; maxBytes: number; namespaceMaxBytes?: number }): Promise<string[]> {
   const rows = await tx.select({
     id: volumeCacheEntries.id, namespace: volumeCacheEntries.namespace, sizeBytes: volumeCacheEntries.sizeBytes,
     createdAt: volumeCacheEntries.createdAt, lastHitAt: volumeCacheEntries.lastHitAt, volumeId: volumeCacheEntries.volumeId,

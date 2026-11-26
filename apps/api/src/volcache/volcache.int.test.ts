@@ -241,6 +241,69 @@ dbTest('a namespace keeps max_entries; the budget evicts least recently used, th
   expect(live).toBe(2);
 });
 
+dbTest('max_bytes is local, inclusive, per save, and refuses oversize without side effects', async () => {
+  const { patchOrgOverride } = await import('../config');
+  const org = await makeOrg(pg); orgs.push(org);
+  await patchOrgOverride(org, { set: { cacheMaxGiB: 1, volMaxCount: 50 } }, 'volcache.int');
+  const src = await sourceVolume(org, 300 * MIB);
+  const other = await save(org, 'proj:other:ws', 'only', src.id);
+  const a = await save(org, 'proj:a:ws', 'a', src.id);
+  const b = await save(org, 'proj:a:ws', 'b', src.id, { max_bytes: 600 * MIB });
+  expect(b.status).toBe(201);
+  expect(b.body.evicted).toEqual([]); // equality fits
+  // Make a the MRU while b remains newest by creation.
+  await pg`UPDATE volume_cache_entries SET last_hit_at = now() + interval '1 minute' WHERE id = ${a.body.id}`;
+  const c = await save(org, 'proj:a:ws', 'c', src.id, { max_bytes: 600 * MIB });
+  expect(c.status).toBe(201);
+  expect(c.body.evicted).toEqual([b.body.id]);
+  as(org);
+  expect((await call('GET', '/v1/caches?namespace=proj:other:ws')).body.entries.map((e: any) => e.id)).toEqual([other.body.id]);
+  const snapshot = async () => ({
+    entries: await pg`SELECT id, volume_id, evicted_at FROM volume_cache_entries WHERE org_id = ${org} ORDER BY id`,
+    volumes: await pg`SELECT id, deleted_at FROM volumes WHERE org_id = ${org} ORDER BY id`,
+  });
+  // Wait for the previous successful save's asynchronous cleanup before snapshotting.
+  const { dropEntries } = await import('./service');
+  await dropEntries(org, c.body.evicted);
+  const before = await snapshot(); const beforeCopies = copies;
+  for (const key of ['oversize', 'a']) {
+    const r = await save(org, 'proj:a:ws', key, src.id, { max_bytes: 300 * MIB - 1, max_entries: 1 });
+    expect(r.status).toBe(413);
+    expect(r.body).toMatchObject({ code: 'cache_too_large', size_bytes: 300 * MIB, max_bytes: 300 * MIB - 1 });
+  }
+  expect(await snapshot()).toEqual(before);
+  expect(copies).toBe(beforeCopies);
+  // A fitting duplicate never replaces an immutable key or evicts anything.
+  const duplicate = await save(org, 'proj:a:ws', 'a', src.id, { max_bytes: 300 * MIB });
+  expect(duplicate.status).toBe(409);
+  expect(duplicate.body.code).toBe('cache_key_exists');
+  expect(await snapshot()).toEqual(before);
+  const d = await save(org, 'proj:a:ws', 'd', src.id, { max_bytes: 600 * MIB, max_entries: 1 });
+  expect(d.status).toBe(201);
+  expect(new Set(d.body.evicted)).toEqual(new Set([a.body.id, c.body.id]));
+  // The cap is not persisted: omission preserves the old behavior on the next save.
+  const e = await save(org, 'proj:a:ws', 'e', src.id);
+  expect(e.status).toBe(201);
+  expect(e.body.evicted).toEqual([]);
+});
+
+dbTest('concurrent capped saves serialize eviction and keep the namespace within its cap', async () => {
+  const src = await sourceVolume(ORG_B, 10 * MIB);
+  as(ORG_B);
+  const results = await Promise.all(['one', 'two', 'three'].map((key) =>
+    call('POST', '/v1/caches', { namespace: 'concurrent', key, volume: src.id, max_bytes: 20 * MIB })));
+  expect(results.map((r) => r.status)).toEqual([201, 201, 201]);
+  const rows = await pg`SELECT id, size_bytes FROM volume_cache_entries WHERE org_id = ${ORG_B}
+    AND namespace = 'concurrent' AND evicted_at IS NULL`;
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.reduce((n, r) => n + Number(r.size_bytes), 0)).toBeLessThanOrEqual(20 * MIB);
+  // Same-key races still reserve exactly one row.
+  const same = await Promise.all([1, 2].map(() => call('POST', '/v1/caches', {
+    namespace: 'same-key', key: 'one', volume: src.id, max_bytes: 10 * MIB,
+  })));
+  expect(same.map((r) => r.status).sort()).toEqual([201, 409]);
+});
+
 dbTest('another org never restores, lists or deletes an entry', async () => {
   const src = await sourceVolume(ORG_A, 5 * MIB);
   const s = await save(ORG_A, 'iso', 'secret-1', src.id);
@@ -325,6 +388,7 @@ dbTest('delete removes the entry and its volume; bad input is 400', async () => 
     { namespace: '', key: 'k', volume: src.id }, { namespace: 'a b', key: 'k', volume: src.id },
     { namespace: 'n', key: '-k', volume: src.id }, { namespace: 'n', key: 'k' }, { namespace: 'n', key: 'k', volume: src.id, ttl_seconds: 10 },
     { namespace: 'n', key: 'k', volume: src.id, max_entries: 0 },
+    ...[0, -1, 0.5, '100', true, Number.MAX_SAFE_INTEGER + 1].map((max_bytes) => ({ namespace: 'n', key: 'k', volume: src.id, max_bytes })),
   ]) {
     const r = await call('POST', '/v1/caches', body);
     expect({ body, status: r.status }).toEqual({ body, status: 400 });
