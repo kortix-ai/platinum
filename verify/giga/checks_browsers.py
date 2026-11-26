@@ -505,14 +505,17 @@ def browsers_on(ctx):
 
 # Chromium's browser process (not a renderer or helper) and the CDP proxy on :3000, found by their
 # command lines (apps/api/src/browsers/image.ts). The brackets keep each pattern from matching the
-# exec's own shell. An empty command line is skipped: a zombie (an exited child its parent has not
-# reaped yet) keeps its comm but loses its cmdline, so a dead Chromium helper read as a second browser
-# process. Release gate e6d93b410 (2026-11-23 11:39): browsers.survive "want one Chromium browser
-# process in the guest, found ['330', '417']".
+# exec's own shell. The browser process is the chromium process with a command line, without
+# --type=, whose parent is not chromium. A zombie (an exited child its parent has not reaped yet)
+# keeps its comm but loses its cmdline, and a child Chromium has just forked carries the parent's
+# command line until it execs; neither is a second browser process. Release gate e6d93b410
+# (2026-11-23 11:39): browsers.survive "want one Chromium browser process in the guest, found
+# ['330', '417']".
 def _chromium_pid_cmd(proc="/proc"):
     return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] || continue; "
-            "c=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); [ -n \"$c\" ] || continue; "
-            f"printf '%s' \"$c\" | grep -q -- '--[t]ype=' || echo ${{d#{proc}/}}; done; true")
+            "case \"$(tr '\\0' ' ' <$d/cmdline 2>/dev/null)\" in ''|*--[t]ype=*) continue;; esac; "
+            "pp=$(awk '/^PPid:/{print $2}' $d/status 2>/dev/null); "
+            f"[ \"$(cat {proc}/$pp/comm 2>/dev/null)\" = chromium ] || echo ${{d#{proc}/}}; done; true")
 
 
 def _proxy_pid_cmd(proc="/proc"):
@@ -534,10 +537,8 @@ def browsers_survive(ctx):
 def _survive(ctx):
     bid, sid, _ = _create_watched(ctx)
     try:
-        before, _, _ = ctx.exec(sid, _CHROMIUM_PID)
-        if len(before.split()) != 1:
-            raise Fail(f"want one Chromium browser process in the guest, found {before.split()}")
-        ctx.exec(sid, f"kill -9 {before.split()[0]}")
+        before = _one_pid(ctx, sid, "chromium")
+        ctx.exec(sid, f"kill -9 {before}")
         t0 = clock()
         seen = set()
         while True:
@@ -545,7 +546,7 @@ def _survive(ctx):
             status = b.get("status") if isinstance(b, dict) else code
             seen.add(status)
             after, _, _ = ctx.exec(sid, _CHROMIUM_PID, check_rc=False)
-            if status == "running" and after.strip() and after.split() != before.split():
+            if status == "running" and len(after.split()) == 1 and after.split() != [before]:
                 break
             if clock() - t0 > 90:
                 raise Fail(f"the browser did not come back within 90 s after Chromium was killed (seen {sorted(map(str, seen))})")
@@ -677,7 +678,8 @@ _MEM_PROCS = (
     "for d in /proc/[0-9]*; do p=${d#/proc/}; c=$(cat $d/comm 2>/dev/null) || continue; "
     "a=$(cat $d/oom_score_adj 2>/dev/null); l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); "
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
-    "*--type=*|'') ;; *) echo \"browser $p $a\";; esac;; esac; "
+    "*--type=*|'') ;; *) pp=$(awk '/^PPid:/{print $2}' $d/status 2>/dev/null); "
+    "[ \"$(cat /proc/$pp/comm 2>/dev/null)\" = chromium ] || echo \"browser $p $a\";; esac;; esac; "
     "case \"$l\" in node\\ *cdp-proxy.js*) echo \"server $p $a\";; esac; done; true")
 # The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
@@ -949,12 +951,14 @@ def _memory_pressure(ctx):
         ctx.metric("killed_by", "guard" if any(v == "stopped" for v, _, _ in acts) else "kernel")
         ctx.metric("memory_full_avg10", psi)
         ctx.metric("kills", len(_mem_kills(acts, kills, kernel_before)))
+        ctx.metric("guard_acts", [f"{v} {c} {p}" for v, c, p in acts][-5:])
         verdict = _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=kernel_before)
         if verdict:
             raise Fail(verdict)
         code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code != 200 or not isinstance(b, dict) or b.get("status") != "running":
-            raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running")
+            raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running "
+                       f"(memory full avg10 {psi} at the last look; guard: {acts[-3:]})")
     except Fail:
         _record_browser_log(ctx, sid)
         raise
