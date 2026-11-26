@@ -516,7 +516,7 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
         className: 'mt-0.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
       }, vid, ic(Copy, 11))));
   const actions = h(React.Fragment, null,
-    h(UiButton, { variant: 'primary', className: 'mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
+    h(UiButton, { variant: 'accent', className: 'mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
     h(ActionMenu, {
       size: 'md', label: `actions for ${name}`,
       items: [
@@ -717,7 +717,7 @@ function CreateVolumeWizard({ api, onClose, onCreated }: any) {
       className: 'dx-create-vol',
       onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
       actions: h(React.Fragment, null,
-        h(UiButton, { variant: 'ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+        h(UiButton, { variant: 'secondary', onClick: onClose, disabled: busy }, 'Cancel'),
         h(UiButton, { variant: 'accent', onClick: submit, disabled: busy || (touched && !canCreate) },
           h(BusyLabel, { busy, idle: fromBucket ? 'Create and sync' : 'Create volume', working: 'Creating…' }))),
     },

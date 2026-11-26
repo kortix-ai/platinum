@@ -55,7 +55,7 @@ import { AccountTab } from './AccountTab';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
-import { Dialog as UiDialog, DialogContent as UiDialogContent } from '@/components/ui/overlay';
+import { Dialog as UiDialog, DialogContent as UiDialogContent, Tooltip as UiTooltip } from '@/components/ui/overlay';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import { CodeTabs } from '@/components/ui/code-tabs';
 // Local-only dev tools: importing it patches fetch in `next dev` on localhost (devtools.tsx). Inert in production.
@@ -510,7 +510,7 @@ function ConfirmHost() {
     subtitle: opts.subtitle,
     onClose: () => { if (!busy) close(false); },
     footer: h(React.Fragment, null,
-      h(UiButton, { variant: 'ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
+      h(UiButton, { variant: 'secondary', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
       h(UiButton, {
         variant: danger ? 'danger' : 'accent',
         disabled: !wordOk || !inputOk || busy,
@@ -566,12 +566,12 @@ function ConfirmHost() {
   );
 }
 
-// `primary`: the page's main action (the referral link), a solid button with the CopySimple icon.
+// `primary`: the page's main action (the referral link), an accent button with the CopySimple icon.
 function CopyButton({ value, label = 'copy', primary = false }) {
   const [hit, setHit] = useState(false);
   return h(UiButton, {
     onClick: async () => { if (await copyToClipboard(value)) { setHit(true); setTimeout(() => setHit(false), 1200); } },
-    variant: primary ? 'primary' : 'ghost', size: primary ? 'md' : 'sm', className: primary ? 'shrink-0' : undefined,
+    variant: primary ? 'accent' : 'ghost', size: primary ? 'md' : 'sm', className: primary ? 'shrink-0' : undefined,
     title: 'copy to clipboard',
   }, primary && h(hit ? Check : Copy, { size: 14, 'aria-hidden': true }), hit ? (primary ? 'Copied' : '✓ copied') : label);
 }
@@ -918,7 +918,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       h('span', { id: 'inf-prompt-hint', className: 'text-[12px] text-zinc-500' }, sendKeys + ' to send'),
       busy
         ? h(UiButton, { type: 'button', variant: 'secondary', onClick: () => ctl.current?.abort() }, 'Stop')
-        : h(UiButton, { type: 'button', variant: 'primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
+        : h(UiButton, { type: 'button', variant: 'accent', disabled: !prompt.trim(), onClick: run }, 'Send')),
     h(InlineError, { msg: err, busy, alert: true, className: 'mt-3' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-4' },
@@ -1067,11 +1067,13 @@ const Ico = {
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
-  return h(UiButton, {
-    onClick, disabled,
-    variant: danger ? 'danger-ghost' : 'ghost', size: 'sm', icon: true,
-    title: label, 'aria-label': label,
-  }, Ico[icon]?.());
+  const tip = label ? label.charAt(0).toUpperCase() + label.slice(1) : label;
+  return h(UiTooltip, { content: tip },
+    h(UiButton, {
+      onClick, disabled,
+      variant: danger ? 'danger-ghost' : 'ghost', size: 'sm', icon: true,
+      'aria-label': label,
+    }, Ico[icon]?.()));
 }
 
 // ── empty-state art ────────────────────────────────────────────────
@@ -2447,7 +2449,7 @@ function Sandboxes({ api, me, authedAt }) {
                         art: EaArt.cube(),
                         title: 'No sandboxes',
                         hint: 'Isolated computers for your agents.',
-                        action: h(UiButton, { variant: 'primary', onClick: () => setSpawnOpen(true) }, 'Create sandbox'),
+                        action: h(UiButton, { variant: 'accent', onClick: () => setSpawnOpen(true) }, h(AddIcon), 'New sandbox'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2830,8 +2832,8 @@ function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete
       h(Terminal, { size: 17, 'aria-hidden': true })),
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
-    stopped ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
-    s.state === 'archived' ? h(UiButton, { variant: 'primary', className: 'mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
+    stopped ? h(UiButton, { variant: 'accent', className: 'mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    s.state === 'archived' ? h(UiButton, { variant: 'accent', className: 'mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
@@ -3097,7 +3099,7 @@ function SnapshotsModal({ api, sandbox }) {
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
-      h(UiButton, { onClick: take, disabled: busy, variant: 'primary' }, busy ? 'snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
+      h(UiButton, { onClick: take, disabled: busy, variant: 'accent' }, busy ? 'Snapshotting…' : [h(AddIcon, { key: 'i' }), 'Snapshot now']),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
@@ -3564,8 +3566,8 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     h('div', { className: 'flex items-center gap-2 mt-3' },
       h(UiButton, {
         type: 'button', onClick: () => apply(), disabled: busy || !!problems.length || !dirty,
-        variant: 'primary', className: 'whitespace-nowrap',
-      }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
+        variant: 'accent', className: 'whitespace-nowrap',
+      }, busy ? 'Applying…' : (ok ? 'Applied' : 'Apply')),
       dirty && h(UiFrame, { render: h('button'), interactive: true,
         type: 'button', onClick: () => hydrate(loaded), disabled: busy,
         className: 'px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
@@ -3709,7 +3711,7 @@ function PortsModal({ api, sandbox }) {
           tall: true,
         }),
         !pub && h(NumberField, { min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', style: { width: 144 } }),
-        h(UiButton, { type: 'submit', disabled: busy || !port, variant: 'primary', className: 'ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
+        h(UiButton, { type: 'submit', disabled: busy || !port, variant: 'accent', className: 'ml-auto' }, h(AddIcon), h(BusyLabel, { busy: busy, idle: 'Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
@@ -4072,7 +4074,7 @@ function Templates({ api, me, authedAt }) {
                         art: EaArt.layers(), delay: -2.4,
                         title: 'No templates',
                         hint: 'Reusable setups your sandboxes start from.',
-                        action: h(UiButton, { variant: 'primary', onClick: () => setShowNew(true) }, 'Create template'),
+                        action: h(UiButton, { variant: 'accent', onClick: () => setShowNew(true) }, h(AddIcon), 'New template'),
                       })
                     : 'No templates match.'))
               : sorted.map(t => {
@@ -5793,7 +5795,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               customErr || `$${customMin.toLocaleString()} – $${customMax.toLocaleString()}`),
           ),
           h('div', { className: 'flex flex-wrap items-center gap-3 mt-3' },
-            h(UiButton, { type: 'button', disabled: !picked || busy, onClick: buy, variant: 'primary' },
+            h(UiButton, { type: 'button', disabled: !picked || busy, onClick: buy, variant: 'accent' },
               busy ? 'redirecting…' : picked ? `Add $${fmtUsd(picked.usd)}`
                 : sel !== 'custom' ? 'Select an amount' : String(customUsd).trim() === '' ? 'Enter an amount' : 'Add credits'),
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
@@ -5898,7 +5900,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     actions: !noCards && (seed.enabled
       ? h(UiButton, { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, variant: 'secondary' },
           'Turn off')
-      : h(UiButton, { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, variant: 'primary' },
+      : h(UiButton, { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, variant: 'accent' },
           atBusy ? 'saving…' : 'Turn on')),
   },
     // Suspension is a stop, not a warning — show it first and name the one
@@ -5947,7 +5949,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             // Only while running and edited: apply the new pair.
             seed.enabled && atDirty && h(UiButton, {
               type: 'button', onClick: () => saveAutoTopup(true),
-              disabled: atBusy || !!atErr, variant: 'primary',
+              disabled: atBusy || !!atErr, variant: 'accent',
             }, atBusy ? 'saving…' : 'Save'),
           ),
           atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, atErrShown),
@@ -6040,7 +6042,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
         }),
       ),
       canManage && h(UiButton, {
-        type: 'button', onClick: () => save(which), disabled: busy === which, variant: 'primary',
+        type: 'button', onClick: () => save(which), disabled: busy === which, variant: 'accent',
       }, busy === which ? 'saving…' : 'Set'),
     );
   const fieldSkel = h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '300px', height: 'var(--ctl-h)' } });
@@ -6309,7 +6311,7 @@ function MemberCapsPanel({ api, authedAt }) {
                         })),
                       h(UiButton, {
                         type: 'button', onClick: () => save(m), disabled: busy === m.user_id || !rowDirty,
-                        variant: 'primary', className: rowDirty || busy === m.user_id ? undefined : 'invisible',
+                        variant: 'accent', className: rowDirty || busy === m.user_id ? undefined : 'invisible',
                       }, busy === m.user_id ? 'saving…' : 'Set'),
                     ),
               );
@@ -7612,7 +7614,7 @@ function Cluster({ api, me, authedAt }) {
                       h('input', { type: 'checkbox', checked: !!e.reset, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], reset: ev.target.checked } })) }),
                       'reset lifetime'),
                     h('div', { className: 'flex gap-1' },
-                      h(UiButton, { variant: 'primary', onClick: () => savePrice(host.id) }, 'save'),
+                      h(UiButton, { variant: 'accent', onClick: () => savePrice(host.id) }, 'Save'),
                       h(UiButton, { variant: 'ghost', size: 'sm',
                         onClick: () => setEditPrice(p => { const n = { ...p }; delete n[host.id]; return n; }) }, 'cancel'),
                     ),
@@ -9022,7 +9024,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h(UiButton, { onClick: bind, disabled: !canBind, variant: 'primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
+      h(UiButton, { onClick: bind, disabled: !canBind, variant: 'accent' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'Binding…' })),
     ),
   );
 }
@@ -9376,7 +9378,7 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling 
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
     actions: canManage
-      ? h(UiButton, { variant: fresh ? 'primary' : 'secondary', size: 'sm', onClick: onGoBilling }, 'Add credits')
+      ? h(UiButton, { variant: fresh ? 'accent' : 'secondary', size: 'sm', onClick: onGoBilling }, 'Add credits')
       : h('span', { className: 'text-[12px] text-zinc-400 whitespace-nowrap' }, 'Ask an org owner or admin to add credits'),
   }, detail);
 }

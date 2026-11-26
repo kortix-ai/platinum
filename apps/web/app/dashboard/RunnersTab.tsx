@@ -31,6 +31,7 @@ import { ToneBadge } from '@/components/tone-badge';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Switch } from '@/components/base/switch';
 import { TimeRangePicker } from '@/components/time-range-picker';
+import { AddIcon } from '@/components/add-icon';
 
 const h = React.createElement as any;
 
@@ -500,7 +501,7 @@ function StartPage({ api, ui, canManage, setup }) {
             h('span', { className: 'm' }, `${l.memory_gb} GB RAM`), h('span', { className: 'm' }, `$${l.price_per_minute_usd.toFixed(4)}/min`)))),
           yaml,
           h('div', { className: 'rn-row' },
-            h(Button, { type: 'button', variant: 'primary', onClick: markCopied }, 'I added it'),
+            h(Button, { type: 'button', variant: 'accent', onClick: markCopied }, 'I added it'),
             h(Button, { type: 'button', variant: 'ghost', size: 'sm', onClick: () => goRunners('migrate') }, 'Convert a whole workflow')))),
       Step(4, s4, h(React.Fragment, null, Ico.activity(), 'Run your first job'), null,
         h('div', { className: 'rn-wait' }, h('span', { className: 'rn-radar', 'aria-hidden': 'true' }),
@@ -1018,7 +1019,7 @@ function NoRunsYet({ ui }) {
     action: h('div', { className: 'rh-start' },
       h('code', { className: 'rn-tag' }, 'runs-on: platinum-2vcpu-ubuntu-2404'),
       ui.CopyButton && h(ui.CopyButton, { value: 'runs-on: platinum-2vcpu-ubuntu-2404' }),
-      h(Button, { type: 'button', variant: 'primary', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
+      h(Button, { type: 'button', variant: 'accent', onClick: () => goRunners('migrate') }, 'Migrate a repository')),
   }));
 }
 
@@ -1472,14 +1473,14 @@ function ReposPage({ api, ui, canManage, linked }) {
   const all = repos.data?.repos || [];
   const shown = all.filter((r) => r.full_name.toLowerCase().includes(q.trim().toLowerCase()));
   const accounts = (insts.data?.installations || []);
-  const ConnectBtn = (label) => h(Button, { type: 'button', variant: 'primary', disabled: !canManage || busy === 'connect', onClick: connect,
-    title: canManage ? undefined : 'Only an org owner or admin can connect GitHub' }, busy === 'connect' ? 'Opening GitHub…' : label);
+  const ConnectBtn = (label, icon) => h(Button, { type: 'button', variant: 'accent', disabled: !canManage || busy === 'connect', onClick: connect,
+    title: canManage ? undefined : 'Only an org owner or admin can connect GitHub' }, busy !== 'connect' && icon, busy === 'connect' ? 'Opening GitHub…' : label);
   if (repos.data && !all.length && !accounts.length) {
     return h(Frame, { className: 'py-12' }, h(ui.EmptyState, {
       art: ui.EaArt?.layers?.(),
       title: 'Connect GitHub to run jobs on Platinum',
       hint: 'Install the runner GitHub App on an account you administer, then choose its repositories.',
-      action: ConnectBtn('Connect GitHub'),
+      action: ConnectBtn('Connect GitHub', Ico.github?.()),
     }));
   }
   const enabled = all.filter((r) => r.enabled).length;
@@ -1487,7 +1488,7 @@ function ReposPage({ api, ui, canManage, linked }) {
   return h('div', { className: 'rn-page' },
     h(Head, { page: 'repositories', actions: h(React.Fragment, null,
       h(Button, { type: 'button', variant: 'secondary', disabled: !canManage || busy === 'sync', onClick: sync }, busy === 'sync' ? 'Syncing…' : 'Sync with GitHub'),
-      ConnectBtn('Add repositories')) }),
+      ConnectBtn('Add repositories', h(AddIcon))) }),
     h('div', { className: 'rn-tb' },
       h(ui.SearchInput, { value: q, onChange: setQ, placeholder: 'Filter repositories', className: 'flex-1 min-w-[180px] max-w-[360px]' }),
       repos.data && h('span', { className: 'rn-count rn-push' }, `${enabled} of ${all.length} enabled`)),

@@ -478,7 +478,7 @@ export function SpawnSandboxModal({
     panel: true,
     footer: h(React.Fragment, null,
       h(Button, {
-        variant: 'ghost',
+        variant: 'secondary',
         onClick: onClose,
         disabled: busy,
       }, 'Cancel'),

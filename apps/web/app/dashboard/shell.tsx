@@ -371,7 +371,7 @@ export function Rail({
       <Dialog open={creating} onOpenChange={(o) => { setCreating(o); if (!o) setName(''); }}>
         <DialogContent title="Create organization"
           description="Sandboxes, templates, and billing are scoped per organization."
-          actions={<Button variant="primary" onClick={submit} disabled={!name.trim()} className="dx-btn-block">Create</Button>}>
+          actions={<Button variant="accent" onClick={submit} disabled={!name.trim()} className="dx-btn-block">Create</Button>}>
           <Field label="Name">
             <Input autoFocus value={name} placeholder="Acme Inc."
               onChange={(e) => setName(e.target.value)}

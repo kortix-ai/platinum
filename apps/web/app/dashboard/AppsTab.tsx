@@ -446,7 +446,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     // e.preventDefault() on continue is a second guard against the same submit.
     footer: step === 1
       ? h(React.Fragment, null,
-          h(Button, { key: 'cancel', type: 'button', onClick: onClose, variant: 'ghost' }, 'Cancel'),
+          h(Button, { key: 'cancel', type: 'button', onClick: onClose, variant: 'secondary' }, 'Cancel'),
           h(Button, { key: 'continue', type: 'button', onClick: (e) => { e.preventDefault(); goConfig(); }, disabled: !sourceValid, variant: 'accent' }, 'Continue'))
       : h(React.Fragment, null,
           h(Button, { key: 'back', type: 'button', onClick: () => setStep(1), disabled: busy, variant: 'ghost' }, h(ArrowLeft, { size: 14, 'aria-hidden': true }), 'Back'),
@@ -513,7 +513,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           // inline PAT connect (when triggered + no App configured)
           patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
             h(Input, { 'aria-label': 'GitHub token (contents: read)', value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… or ghp_…', autoComplete: 'off', spellCheck: false, className: 'flex-1' }),
-            h(Button, { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), variant: 'primary', className: 'whitespace-nowrap' }, h(BusyLabel, { busy: connBusy, idle: 'Connect', working: 'Connecting…' }))),
+            h(Button, { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), variant: 'secondary', className: 'whitespace-nowrap' }, h(BusyLabel, { busy: connBusy, idle: 'Connect', working: 'Connecting…' }))),
 
           // affordances: private token · dockerfile path · connect (if none saved)
           h('div', { className: 'flex gap-4 items-center flex-wrap' },
@@ -692,7 +692,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
     live && act('stop', 'Stop', Stop, stop, { working: 'Stopping…' }),
     st === 'stopped' && act('start', 'Start', Play, start, { working: 'Starting…' }),
     act('deploy', app.currentDeploymentId ? 'Redeploy' : 'Deploy', RocketLaunch, deploy,
-      { working: 'Queuing…', disabled: st === 'deploying', variant: app.currentDeploymentId ? 'secondary' : 'primary' }),
+      { working: 'Queuing…', disabled: st === 'deploying', variant: app.currentDeploymentId ? 'secondary' : 'accent' }),
   ].filter(Boolean);
   const host = app?.url ? app.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : '';
   const sections = [
@@ -830,7 +830,7 @@ function EditEnvSection({ api, ui, app, onSaved }) {
       h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' }),
       hasSealedUntouched(runtimeRows) && h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, 'existing secrets are kept unless you enter a new value.')),
     h('div', { className: 'flex items-center gap-3' },
-      h(Button, { type: 'button', variant: 'primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'save + redeploy', working: 'saving…' })),
+      h(Button, { type: 'button', variant: 'accent', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save and redeploy', working: 'Saving…' })),
       msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
     ),
     h(InlineError, { msg: err, busy, alert: true, className: '' }),

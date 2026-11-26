@@ -467,9 +467,9 @@ export function CellLogs({ api, cell, ui, busy, onStart, onClose }: any) {
           h('div', { className: 'text-zinc-600 text-[11px] mt-1' }, 'the log files are append-only — what was written is still there once it runs'),
           canStartFrom(fail?.body?.state)
             ? h(Button, {
-                variant: 'primary', className: 'mt-3', disabled: !!busy,
+                variant: 'accent', className: 'mt-3', disabled: !!busy,
                 onClick: async () => { await onStart?.(); load(); },
-              }, busy === `start:${cell.id}` ? 'starting…' : 'start cell')
+              }, busy === `start:${cell.id}` ? 'Starting…' : 'Start cell')
             : null)
       : h(React.Fragment, null,
           fail ? h(UiAlert, { variant: 'destructive', className: 'mb-2' }, describeLogsError(fail.status, fail.body)) : null,
