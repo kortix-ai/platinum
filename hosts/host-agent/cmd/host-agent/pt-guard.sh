@@ -70,8 +70,14 @@
 #              is slowed: a browser picked loses its heaviest tab, not the
 #              session. Only when the tree's marked processes over HOG_HIGH
 #              together hold at least as much as the pick (or the pick is the
-#              marked one): else the pick itself is the hog. A marked process
-#              outside the pick's tree is never touched. The next MEM_ON_SECS
+#              marked one): else the pick itself is the hog. A pick that is
+#              one of a program's own processes (a tab: renderer, zygote and
+#              browser are all "chromium") and finds nothing in its own tree
+#              is judged from that program's outermost process instead, so a
+#              small tab still paging itself in, while the heavy ones sit
+#              stalled, costs the browser its heaviest tab, not a minute of
+#              stall with the small one slowed. A marked process
+#              outside the pick's program is never touched. The next MEM_ON_SECS
 #              are judged by the "full" total counter, not avg10 (which still
 #              holds the stall from before the kill): the trigger fires at
 #              their end if every task stalled MEM_ON % of them; after that
@@ -405,6 +411,30 @@ marked_under() {
 	if [ -n "$mp" ] && { [ "$mp" = "$1" ] || [ "$msum" -ge "$(held "$1")" ]; }; then echo "$mp $mc $mh"; else echo 0; fi
 }
 
+# program_root <pid>: "<pid> <comm>" of the outermost process of the pick's
+# own program: up its parents while each is the same program (comm). For a
+# browser's tab (renderer -> zygote -> browser, all "chromium") that is the
+# browser process, so a tab picked is judged with every other tab of its
+# browser; for anything else it is the pid itself.
+program_root() {
+	rp=$1 rc=
+	read -r rc 2>/dev/null < "$R/proc/$1/comm"
+	n=0
+	while [ "$n" -lt 64 ]; do
+		l=
+		read -r l 2>/dev/null < "$R/proc/$rp/stat" || break
+		l=${l##*) }
+		l=${l#* }
+		pp=${l%% *}
+		[ "$pp" -gt 1 ] 2>/dev/null || break
+		pc=
+		read -r pc 2>/dev/null < "$R/proc/$pp/comm" || break
+		[ "$pc" = "$rc" ] || break
+		rp=$pp n=$((n + 1))
+	done
+	echo "$rp ${rc:-?}"
+}
+
 # hog_alive: a process is still in pt-hog.
 hog_alive() {
 	while read -r p; do
@@ -635,6 +665,20 @@ while :; do
 		if [ "${1:-0}" -gt 1 ]; then
 			pk="$*" hp=$1 hc=$2
 			set -- $(marked_under "$hp")
+			if [ "${1:-0}" -le 1 ]; then
+				# A tab picked (a new one paging itself in, or one not yet
+				# marked, while the heavy ones sit stalled) is judged with
+				# its whole browser: the browser's heaviest tab goes, as when
+				# the browser process is the pick, not the small one slowed
+				# for a minute while the heavy ones hold the stall.
+				set -- $(program_root "$hp")
+				if [ "$1" != "$hp" ]; then
+					hp=$1 hc=$2
+					set -- $(marked_under "$hp")
+				else
+					set -- 0
+				fi
+			fi
 			if [ "${1:-0}" -gt 1 ]; then
 				killp KILL "$1"
 				if [ "$1" = "$hp" ]; then
