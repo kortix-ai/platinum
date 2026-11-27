@@ -129,7 +129,7 @@ func (c *txc) leasesExist() bool {
 		return true
 	}
 	if !c.nlRead {
-		c.nl = leInt(must(c.tx.SnapGet(c.k.nleases())))
+		c.nl = snapPositive(c.tx, c.k.nleases()) // only > 0 is used
 		if c.nl <= 0 && !c.ro {
 			c.tx.AddReadConflictKey(c.k.nleases())
 		}
