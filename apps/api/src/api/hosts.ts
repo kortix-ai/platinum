@@ -1413,7 +1413,7 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
 const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
-  'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
+  'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.memory_clone',
   'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
 ] as const;
 const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(',')})`);

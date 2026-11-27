@@ -3778,6 +3778,108 @@ type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?
 // trip, asked twice on every inline-image create).
 const CREDIT_GATE_REUSE_MS = 2_000;
 
+// ── memory fork of a STOPPED sandbox (POST /:id/fork {"memory": true}) ─────────
+//
+// A stop saves the sandbox's memory image on its host (memory_saved). With
+// flags.memory_clone on, a fork with {"memory": true} starts up to
+// MEMORY_CLONE_MAX new sandboxes from that image on the same host (host op
+// sandbox.memory_clone, memclone.go): their processes, memory and disk continue
+// from the stop, each on its own IP and MAC, with the clone hygiene every shared
+// image gets. The source stays stopped and untouched, and can start again.
+// A running sandbox is refused: stop it first (its stop is what saves memory).
+const MEMORY_CLONE_MAX = 8;
+
+async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
+  const id = sbx.id as string;
+  if (!cfgBool(K.MEMORY_CLONE)) {
+    return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
+  }
+  const count = body.count === undefined ? 1 : body.count;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
+    return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
+  }
+  if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox that boots from a volume never saves memory, so there is nothing to clone');
+  }
+  if (sbx.state !== 'stopped') {
+    return err(c, 409, 'sandbox_not_stopped', 'a memory fork starts from the memory a stop saved; stop the sandbox, then fork it', { state: sbx.state });
+  }
+  if (memorySavedFromRow(sbx) !== true) {
+    return err(c, 409, 'memory_not_saved', "the sandbox's last stop saved only its disk; start it and stop it again to save memory");
+  }
+  if (!sbx.hostId) return err(c, 409, 'memory_clone_unavailable', 'the stopped sandbox has no host holding its memory image');
+  if ('network' in inheritedNetworkMetadata(sbx)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox with a network policy cannot be memory-forked yet; fork it without "memory"');
+  }
+  const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+  if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+  if (gateReason === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
+  const throttled = await spawnThrottled(c, auth);
+  if (throttled) return throttled;
+  const blocking = await mountsBlockingMemoryClone(id);
+  if (blocking.length) return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be memory-forked; detach its volumes first', { mounts: blocking });
+  const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+  if (!tpl) return c.json({ error: 'template missing' }, 500);
+
+  const forkParent = confinedCopyParent(sbx, confinementRoots(auth));
+  const envVars = withoutPlaceholderEnv(sbx.envVars);
+  const forks: Array<{ id: string; state: string }> = [];
+  await regionSupply();   // lockedPoolRecheck: warm before the lock
+  for (let i = 0; i < count; i++) {
+    const newId = `sbx_${ulid()}`;
+    const ok = await reserveCapacity(sbx.hostId, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, newPlacement: true });
+    if (!ok) {
+      if (!forks.length) return c.json({ error: 'host saturated — cannot place a memory fork', code: 'capacity' }, 503);
+      break; // the ones already admitted run; the answer says how many
+    }
+    try {
+      await writeWithVsockCid(sbx.hostId, (cid) => db.transaction(async (tx) => {
+        await lockedPoolRecheck(tx, sbx);
+        const [locked] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, hostId: sandboxes.hostId })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.state !== 'stopped' || locked.hostId !== sbx.hostId) {
+          throw new AdmissionConflictError('sandbox_not_stopped', 'the sandbox started or moved while the fork was being admitted');
+        }
+        await tx.insert(sandboxes).values({
+          id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
+          region: childRegion(sbx),
+          state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
+          forkedFromId: id,
+          ...(forkParent ? { parentId: forkParent } : {}),
+          language: sbx.language ?? null,
+          envVars,
+          lastActivityAt: new Date(),
+          ...copiedLifecycle(sbx),
+          metadata: { forkedFrom: id, memoryClone: true },
+        });
+        await enqueueHostCommand({
+          hostId: sbx.hostId, sandboxId: newId, op: 'sandbox.memory_clone',
+          payload: { sandboxId: newId, sourceSandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, ...createEnvPayload(envVars) },
+        }, tx);
+        await ensureWatermark(newId, new Date(), tx);
+      }));
+    } catch (error: any) {
+      await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      if (error instanceof AdmissionConflictError) {
+        if (!forks.length) return c.json({ error: error.message, code: error.code }, 409);
+        break;
+      }
+      if (error instanceof PoolRefusedError) {
+        if (!forks.length) return c.json(poolExceededBody(error.refusal), 429);
+        break;
+      }
+      if (!forks.length) return c.json({ error: 'could not admit memory fork', detail: String(error?.message ?? error).slice(0, 200) }, 500);
+      break;
+    }
+    forks.push({ id: newId, state: 'resuming' });
+    await audit(auth, 'sandbox.fork', newId, c, { memory: true, forked_from: id });
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+  }
+  wakeHost(sbx.hostId);
+  return c.json({ forked_from: id, memory: true, requested: count, forks }, 201);
+}
+
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // A caller is blocked on these: their statements stay warm whatever else is busy.
@@ -10783,6 +10885,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
+    // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
+    const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) return forkFromStoppedMemory(c, auth, sbx, forkBody);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);

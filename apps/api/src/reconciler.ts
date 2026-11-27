@@ -745,7 +745,7 @@ const TERMINAL_STATUS_SQL = HOST_COMMAND_TERMINAL_SQL;
 // retry), capacity reconciled from row state by reconcileHostCapacity.
 // NOT included: 'migrating' (rare CP-death mid-migration; adding it risks racing
 // a live migration).
-const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.restore')`;
+const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.memory_clone','sandbox.restore')`;
 
 // THE LATEST COMMAND OF EACH SANDBOX THAT COULD MATCH, NOT OF EVERY SANDBOX.
 //
@@ -783,7 +783,7 @@ export function latestCmdCte(states: SQL, ops: SQL, cols: readonly string[]): SQ
 // Everything else in that list is a STOP, and a row in 'starting' whose latest
 // lifecycle command is a stop has no start in existence to be stuck in.
 // See reconcileStuckTransitions for the 2026-08-12 deletion this encodes.
-export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore']);
+export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.memory_clone', 'sandbox.restore']);
 
 // A transition claim is committed before its host command is inserted.  During
 // that narrow hand-off, the latest terminal lifecycle command can still be the
