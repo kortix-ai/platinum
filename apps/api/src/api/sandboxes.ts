@@ -188,7 +188,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
-import { budgetRefusal, MAX_COST_USD_MAX, microsToUsd, usdToMicros } from '../sandboxBudget';
+import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
@@ -4553,7 +4553,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (raw.parent_id) {
-      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId })
+      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId, orgId: sandboxes.orgId })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.id, raw.parent_id),
@@ -4572,6 +4572,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'template_out_of_scope',
         }, 403);
       }
+      // A cap over the parent (its own or an ancestor's max_cost_usd) covers this child too:
+      // a tree that reached its cap gets no new member.
+      const capped = await childBudgetRefusal(c, auth.role === 'admin' ? parent.orgId : auth.orgId, raw.parent_id);
+      if (capped) return capped;
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
@@ -5682,6 +5686,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           },
         } : {}),
       };
+      if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -7291,6 +7296,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) patch.name = newName;
     if (autoResumeChanges) patch.autoResume = autoResume;
     if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
+    if (maxCostChanges && maxCostMicros != null) noteOrgCap(sbx.orgId);
     try {
       await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
     } catch (e: any) {
@@ -9113,8 +9119,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
-    // Its own spend cap (max_cost_usd): no round trip unless the sandbox has one.
-    if (sbx.maxCostMicros != null) {
+    // Its spend cap, or an ancestor's (max_cost_usd covers a tree): no round trip for a root
+    // sandbox without one.
+    if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
     }
@@ -11284,10 +11291,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
       }
     }
-    // Its own spend cap (max_cost_usd), for every caller: the edge's auto-resume included,
-    // so a preview request cannot restart what the budget reaper stopped. 402 is one of the
-    // edge's REFUSED statuses.
-    if (sbx.maxCostMicros != null) {
+    // Its spend cap, or an ancestor's (max_cost_usd covers a tree), for every caller: the
+    // edge's auto-resume included, so a preview request cannot restart what the budget reaper
+    // stopped. 402 is one of the edge's REFUSED statuses.
+    if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
     }
