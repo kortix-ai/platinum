@@ -116,22 +116,34 @@ func (r *ring) appendEvents(js, pl []byte) []wire2.Event {
 			e.head = e.last
 		}
 	}
-	r.add(e)
-	return es.Events
+	return r.add(e)
 }
 
 func (r *ring) appendResync(head string) {
 	r.add(&rel{frame: encFrame(wire2.FResync, wire2.Resync{Head: head}), head: head, resync: true, at: time.Now()})
 }
 
-func (r *ring) add(e *rel) {
+// add appends e and returns the events it kept: events at or before the
+// ring's head were already appended (a stream that resumed from there
+// replays nothing older), so they are dropped rather than delivered twice.
+func (r *ring) add(e *rel) []wire2.Event {
 	r.mu.Lock()
 	if e.resync {
 		// the stream has a gap here: nothing before it can be resumed from
 		r.start = e.head
-	} else if e.head <= r.head && e.n == 0 {
-		r.mu.Unlock()
-		return
+	} else {
+		if e.n > 0 && r.inited && e.first <= r.head {
+			k := sort.Search(e.n, func(i int) bool { return e.evs[i].Stamp > r.head })
+			e.evs, e.n = e.evs[k:], e.n-k
+			if e.n > 0 {
+				e.first = e.evs[0].Stamp
+			}
+			e.frame = encFrame(wire2.FEvents, wire2.Events{Events: e.evs, Head: e.head})
+		}
+		if e.head <= r.head && e.n == 0 {
+			r.mu.Unlock()
+			return nil
+		}
 	}
 	e.cum = r.cum
 	r.cum += int64(len(e.frame))
@@ -183,6 +195,7 @@ func (r *ring) add(e *rel) {
 	for _, g := range subs {
 		g.wake()
 	}
+	return e.evs
 }
 
 // join registers a subscribing guest and sets its position; it returns the

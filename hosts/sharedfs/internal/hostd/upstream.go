@@ -38,6 +38,13 @@ type upstream struct {
 	up   bool
 	addr string
 
+	// evmu orders the event stream against a lost connection: evGen is the
+	// gen whose reader may still append to the ring, cleared by broken
+	// before the redial reads the ring's resume stamp, so a reader of a
+	// lost connection never appends what the next one replays
+	evmu  sync.Mutex
+	evGen int
+
 	pmu      sync.Mutex
 	inflight map[uint64]*fwd
 	nextID   atomic.Uint64
@@ -149,6 +156,9 @@ func (u *upstream) dial(create bool) error {
 	u.gen++
 	gen := u.gen
 	u.up = true
+	u.evmu.Lock()
+	u.evGen = gen
+	u.evmu.Unlock()
 	u.pmu.Lock()
 	var re []uint64
 	for id, f := range u.inflight {
@@ -197,6 +207,9 @@ func (u *upstream) broken(gen int, err error) {
 	log.Printf("hostd upstream %s lost metad=%s: %v", u.cid, u.addr, err)
 	u.nc.Close()
 	u.nc, u.bw, u.up = nil, nil, false
+	u.evmu.Lock()
+	u.evGen = 0
+	u.evmu.Unlock()
 	u.ai++ // try the next metad first
 	u.v.s.st.upLost.Add(1)
 	u.kick()
@@ -264,7 +277,11 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 			}
 			f.g.pushItem(it)
 		case wire2.FEvents:
-			for _, e := range u.v.ring.appendEvents(js, pl) {
+			var evs []wire2.Event
+			if !u.stream(gen, func() { evs = u.v.ring.appendEvents(js, pl) }) {
+				return // the connection was lost: the next one replays the rest
+			}
+			for _, e := range evs {
 				if e.Inode != nil && e.Inode.Ino == wire2.RootIno {
 					u.v.setRoot(e.Inode)
 				}
@@ -272,7 +289,9 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 		case wire2.FResync:
 			var r wire2.Resync
 			json.Unmarshal(js, &r)
-			u.v.ring.appendResync(r.Head)
+			if !u.stream(gen, func() { u.v.ring.appendResync(r.Head) }) {
+				return
+			}
 		case wire2.FRecall:
 			var rc wire2.Recall
 			if json.Unmarshal(js, &rc) == nil {
@@ -285,6 +304,18 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 			return
 		}
 	}
+}
+
+// stream runs add (an append to the ring) if connection gen is still the
+// live one; false means it was lost and nothing was appended.
+func (u *upstream) stream(gen int, add func()) bool {
+	u.evmu.Lock()
+	defer u.evmu.Unlock()
+	if gen != u.evGen {
+		return false
+	}
+	add()
+	return true
 }
 
 // send forwards one guest request.
