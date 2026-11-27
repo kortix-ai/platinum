@@ -21,8 +21,6 @@ const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any; service?: any };
 const calls: Call[] = [];
 let bootState = 'running';
-// How the faked create says the box came up: 'cold-boot', or 'restore' from the template's image.
-let via = 'cold-boot';
 // Runs inside the faked sandbox create, before it answers: a DELETE that lands
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
@@ -53,7 +51,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
-      return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
+      return { status: 201, body: { id, state: bootState, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -165,8 +163,8 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
   // The create exposed the port while running: no second round trip for it.
   expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
-  // The current image takes only the env that releases a browser restored from its image.
-  expect(calls[0].body.envVars).toEqual({ PT_BROWSER_START: '1' });
+  // The current image takes no sandbox env: everything is in its recipe.
+  expect(calls[0].body.envVars).toBeUndefined();
   const id = created.body.id;
 
   calls.length = 0;
@@ -182,29 +180,6 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(mine.status).toBe(200);
   expect(mine.body.status).toBe('running');
 }, 20_000);
-
-dbTest('a browser restored from the template image is handed out without waiting for Chromium; a cold boot waits', async () => {
-  await setFlag(true);
-  bootState = 'running';
-  try {
-    // Restored: its proxy holds a client until Chromium answers, so the create does not wait
-    // on the probe. The probe still runs, unawaited.
-    via = 'restore'; cdpUp = false; probes = 0;
-    const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm' });
-    expect(warm.status).toBe(201);
-    expect(warm.body.status).toBe('running');
-    expect(warm.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
-    await Bun.sleep(50);
-    expect(probes).toBe(1);
-    // Cold: the create answers only once Chromium does.
-    via = 'cold-boot'; cdpUp = true; probes = 0;
-    const cold = await call(orgA, 'POST', '/v1/browsers', { name: 'cold' });
-    expect(cold.status).toBe(201);
-    expect(probes).toBeGreaterThanOrEqual(1);
-    await call(orgA, 'DELETE', `/v1/browsers/${warm.body.id}`);
-    await call(orgA, 'DELETE', `/v1/browsers/${cold.body.id}`);
-  } finally { via = 'cold-boot'; cdpUp = true; }
-});
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
