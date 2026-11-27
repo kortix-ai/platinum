@@ -42,6 +42,34 @@ def memory_clone_on(ctx):
                 retry_503=False, headers={"Authorization": f"Bearer {key}"})
 
 
+def start_counter(ctx, sid, marker):
+    """A counter owned by the guest agent (POST /processes): it outlives the call, unlike a plain
+    `cmd &` from /exec, whose process group is killed when the command returns. It writes its own PID
+    to /dev/shm/<marker>.pid and its count, once a second, to /dev/shm/<marker>. Returns the PID."""
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes",
+                         {"cmd": f"echo $$ > /dev/shm/{marker}.pid; i=0; while :; do i=$((i+1)); echo $i > /dev/shm/{marker}; sleep 1; done"},
+                         timeout=60)
+    if code != 201:
+        raise Fail(f"POST /processes (the counter) -> {code}: {str(b)[:200]}")
+    g.until(lambda: ctx.exec(sid, f"test -s /dev/shm/{marker}.pid && test -s /dev/shm/{marker}", check_rc=False)[1] == 0,
+            30, 0.5, "the counter writing")
+    return ctx.exec(sid, f"cat /dev/shm/{marker}.pid")[0].strip()
+
+
+def counter_alive(ctx, sid, marker, pid, what):
+    """The counter of /dev/shm/<marker>.pid is the same PID, alive, and still counting."""
+    out = ctx.exec(sid, f"cat /dev/shm/{marker}.pid; kill -0 $(cat /dev/shm/{marker}.pid) && echo alive; cat /dev/shm/{marker}")[0].split()
+    if len(out) < 3 or out[0] != pid or out[1] != "alive":
+        raise Fail(f"{what}: the counter's PID file/liveness reads {out!r}, the source's counter was PID {pid}: "
+                   "its memory was not carried, or the process did not survive")
+    first = int(out[2])
+    time.sleep(2.5)
+    later = int(ctx.exec(sid, f"cat /dev/shm/{marker}")[0].strip() or 0)
+    if later <= first:
+        raise Fail(f"{what}: the counter stopped counting ({first} then {later})")
+    return first
+
+
 @check("snapshot.memory_clone_processes_survive", "snapshot", kind="correctness", cost="heavy")
 def memory_clone_processes_survive(ctx):
     """A counter process runs in a sandbox, which is then stopped with memory saved. A memory fork with
@@ -52,9 +80,7 @@ def memory_clone_processes_survive(ctx):
     with memory_clone_on(ctx):
         sid, _ = ctx.create()
         marker = f"mc-{int(clock() * 1000) % 10_000_000}"
-        ctx.exec(sid, f"nohup sh -c 'M={marker}; i=0; while :; do i=$((i+1)); echo $i > /dev/shm/{marker}; sleep 1; done' >/dev/null 2>&1 &")
-        g.until(lambda: ctx.exec(sid, f"cat /dev/shm/{marker}", check_rc=False)[1] == 0, 30, 1, "the counter writing")
-        pid = ctx.exec(sid, f"pgrep -f 'M={marker}' | head -1")[0].strip()
+        pid = start_counter(ctx, sid, marker)
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=240)
         if code not in (200, 202):
             raise Fail(f"stop -> {code}: {str(b)[:160]}")
@@ -74,14 +100,10 @@ def memory_clone_processes_survive(ctx):
         for f in forks:
             ctx.wait_state(f, {"running"}, timeout=300)
             g.until(lambda f=f: ctx.exec(f, "echo up", check_rc=False)[1] == 0, 60, 0.5, f"fork {f} answering")
-            out = ctx.exec(f, f"pgrep -f 'M={marker}' | head -1; cat /dev/shm/{marker}; hostname -I")[0].split()
-            if len(out) < 3:
-                raise Fail(f"fork {f}: no counter process or address: {out!r}")
-            if out[0] != pid:
-                raise Fail(f"fork {f}: the counter runs as PID {out[0]}, the source ran it as {pid}: it restarted, the memory was not carried")
-            if int(out[1]) < 2:
-                raise Fail(f"fork {f}: the count is {out[1]}, reset instead of continuing")
-            addresses.add(out[2])
+            count = counter_alive(ctx, f, marker, pid, f"fork {f}")
+            if count < 2:
+                raise Fail(f"fork {f}: the count is {count}, reset instead of continuing")
+            addresses.add(ctx.exec(f, "hostname -I")[0].split()[0])
         ctx.time("memory_fork_to_first_command_ms", (clock() - t0) * 1000)
         if len(addresses) != 2:
             raise Fail(f"the two forks share an address: {sorted(addresses)}")
@@ -93,5 +115,4 @@ def memory_clone_processes_survive(ctx):
         if code not in (200, 202):
             raise Fail(f"start of the source -> {code}: {str(r)[:160]}")
         ctx.wait_state(sid, {"running"}, timeout=300)
-        if ctx.exec(sid, f"pgrep -f 'M={marker}' | head -1")[0].strip() != pid:
-            raise Fail("the source's own counter did not survive its start after the fork")
+        counter_alive(ctx, sid, marker, pid, "the source after its start")
