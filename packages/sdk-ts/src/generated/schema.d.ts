@@ -2023,6 +2023,8 @@ export interface components {
             deletedAt?: string | null;
             /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
             autoResume?: boolean;
+            /** @description Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none. */
+            max_cost_usd?: number | null;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved. */
@@ -2917,6 +2919,8 @@ export interface operations {
                     name?: string | null;
                     /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. */
                     auto_resume?: boolean;
+                    /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
+                    max_cost_usd?: number | null;
                 };
             };
         };
@@ -4565,6 +4569,8 @@ export interface operations {
                      * @default true
                      */
                     auto_resume?: boolean;
+                    /** @description Spend cap for this sandbox over its life, in dollars. When its own usage reaches it the sandbox is stopped, and start and resume answer 402 sandbox_budget_exhausted until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend. */
+                    max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
                     metadata?: {

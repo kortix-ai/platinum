@@ -1369,6 +1369,7 @@ class SandboxState(BaseModel):
     memory_saved: bool | None = Field(None, description='Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).')
     deletedAt: str | None = None
     autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
+    max_cost_usd: float | None = Field(None, description='Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
