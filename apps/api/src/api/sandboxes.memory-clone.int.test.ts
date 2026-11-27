@@ -1,5 +1,5 @@
 // POST /:id/fork {"memory": true}: new sandboxes from the memory image a STOPPED
-// sandbox's stop saved, on its host (sandbox.memory_clone). Refused while the flag is
+// sandbox's stop saved, on its host (sandbox.clone with memory: true). Refused while the flag is
 // off, for a running sandbox, for a stop that saved only the disk, and for a count
 // out of range; admitted forks are rows in `resuming` with one memory_clone each,
 // and the source stays stopped.
@@ -43,7 +43,7 @@ async function box(state: 'running' | 'stopped', memorySaved: boolean | null) {
 
 const clones = async (sourceId: string) =>
   await pg!`SELECT hc.sandbox_id, hc.payload FROM host_commands hc
-    WHERE hc.op = 'sandbox.memory_clone' AND hc.payload->>'sourceSandboxId' = ${sourceId}` as any[];
+    WHERE hc.op = 'sandbox.clone' AND (hc.payload->>'memory')::boolean IS TRUE AND hc.payload->>'sourceSandboxId' = ${sourceId}` as any[];
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -119,7 +119,7 @@ describe('memory fork of a stopped sandbox', () => {
     expect(body.forks).toHaveLength(2);
     const cmds = await clones(id);
     expect(cmds.map((c: any) => c.sandbox_id).sort()).toEqual(body.forks.map((f: any) => f.id).sort());
-    for (const c of cmds) expect(c.payload).toMatchObject({ sourceSandboxId: id, cpu: 1, ramMb: 512 });
+    for (const c of cmds) expect(c.payload).toMatchObject({ sourceSandboxId: id, memory: true, cpu: 1, ramMb: 512 });
     const rows = await pg!`SELECT state, forked_from_id FROM sandboxes WHERE id = ANY(${body.forks.map((f: any) => f.id)})` as any[];
     expect(rows.every((r: any) => r.state === 'resuming' && r.forked_from_id === id)).toBe(true);
     const [src] = await pg!`SELECT state FROM sandboxes WHERE id = ${id}` as any[];

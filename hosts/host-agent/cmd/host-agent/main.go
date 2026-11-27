@@ -3435,8 +3435,27 @@ func handle(ctx context.Context, c hostCommand) {
 			// on the new sandbox id — the clone gets a brand-new TAP on a freshly
 			// allocated IP, so nothing about the parent's chain carries over.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Memory: a new sandbox from the memory image of the STOPPED source's
+			// last stop (POST /:id/fork {memory: true}, memclone.go), not a disk
+			// snapshot: the source's processes continue in the clone.
+			Memory  bool              `json:"memory,omitempty"`
+			Cpu     int               `json:"cpu,omitempty"`
+			RamMb   int               `json:"ramMb,omitempty"`
+			EnvVars map[string]string `json:"envVars,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Memory {
+			ip, err := memoryCloneFromStopped(p.SandboxID, p.SourceSandboxID, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
+			if err != nil {
+				errMsg = err.Error()
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			} else {
+				// restoreCloneFrom returns once the guest answers on its new address
+				// with the mandatory clone hygiene done.
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			}
+			break
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
@@ -5510,26 +5529,6 @@ func handle(ctx context.Context, c hostCommand) {
 		} else {
 			// restoreClone overlaps any public-trust import with its mandatory
 			// network/IP readiness work and returns only after both are done.
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-		}
-
-	case "sandbox.memory_clone":
-		// A new sandbox from the memory image of a STOPPED one on this host (memclone.go):
-		// its processes continue from the source's last stop.
-		var p struct {
-			SandboxID       string             `json:"sandboxId"`
-			SourceSandboxID string             `json:"sourceSandboxId"`
-			Cpu             int                `json:"cpu"`
-			RamMb           int                `json:"ramMb"`
-			EnvVars         map[string]string  `json:"envVars"`
-			Egress          *egresspolicy.Wire `json:"egress,omitempty"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := memoryCloneFromStopped(p.SandboxID, p.SourceSandboxID, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
-		if err != nil {
-			errMsg = err.Error()
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 

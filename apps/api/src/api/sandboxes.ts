@@ -3783,7 +3783,7 @@ const CREDIT_GATE_REUSE_MS = 2_000;
 // A stop saves the sandbox's memory image on its host (memory_saved). With
 // flags.memory_clone on, a fork with {"memory": true} starts up to
 // MEMORY_CLONE_MAX new sandboxes from that image on the same host (host op
-// sandbox.memory_clone, memclone.go): their processes, memory and disk continue
+// sandbox.clone with memory: true, memclone.go): their processes, memory and disk continue
 // from the stop, each on its own IP and MAC, with the clone hygiene every shared
 // image gets. The source stays stopped and untouched, and can start again.
 // A running sandbox is refused: stop it first (its stop is what saves memory).
@@ -3819,9 +3819,6 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (throttled) return throttled;
   const blocking = await mountsBlockingMemoryClone(id);
   if (blocking.length) return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be memory-forked; detach its volumes first', { mounts: blocking });
-  const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-  if (!tpl) return c.json({ error: 'template missing' }, 500);
-
   const forkParent = confinedCopyParent(sbx, confinementRoots(auth));
   const envVars = withoutPlaceholderEnv(sbx.envVars);
   const forks: Array<{ id: string; state: string }> = [];
@@ -3853,9 +3850,11 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
           ...copiedLifecycle(sbx),
           metadata: { forkedFrom: id, memoryClone: true },
         });
+        // sandbox.clone with memory: true (memclone.go): the clone op every lifecycle
+        // registry, the stuck-transition reaper and its partial index already know.
         await enqueueHostCommand({
-          hostId: sbx.hostId, sandboxId: newId, op: 'sandbox.memory_clone',
-          payload: { sandboxId: newId, sourceSandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, ...createEnvPayload(envVars) },
+          hostId: sbx.hostId, sandboxId: newId, op: 'sandbox.clone',
+          payload: { sandboxId: newId, sourceSandboxId: id, memory: true, vsockCid: cid, cpu: sbx.cpu, ramMb: sbx.ramMb, ...createEnvPayload(envVars) },
         }, tx);
         await ensureWatermark(newId, new Date(), tx);
       }));

@@ -1,6 +1,6 @@
 package main
 
-// Memory clone of a STOPPED sandbox (op sandbox.memory_clone).
+// Memory clone of a STOPPED sandbox (op sandbox.clone with payload memory: true).
 //
 // A stop saves the sandbox's memory image in <jail>/stop-snap (pause.go). This
 // starts a NEW sandbox from that image on the same host, through the same path

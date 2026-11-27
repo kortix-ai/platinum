@@ -101,7 +101,7 @@ func TestSourceGuardRestoreCloneDoesNotWipeUnconditionally(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(raw)
-	i := jailIdx(src, "func restoreClone(")
+	i := jailIdx(src, "func restoreCloneFrom(")
 	if i < 0 {
 		t.Fatal("restoreClone not found")
 	}
@@ -183,7 +183,7 @@ func TestSourceGuardRestoreCloneTracksItsOwnAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(raw)
-	i := jailIdx(src, "func restoreClone(")
+	i := jailIdx(src, "func restoreCloneFrom(")
 	j := jailIdx(src, "func patchSnapshotConfig(")
 	if i < 0 || j < i {
 		t.Fatal("restoreClone not found")

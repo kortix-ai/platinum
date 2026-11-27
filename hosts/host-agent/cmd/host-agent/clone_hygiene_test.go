@@ -224,7 +224,7 @@ func TestSnapshotIsDiskOnly(t *testing.T) {
 // clone: the bridge attach, the env write and the success return; and a failed
 // reseed must stop the VM. A same-sandbox start must not call it at all.
 func TestCloneHygieneOrderingInTheRestorePaths(t *testing.T) {
-	clone := funcBody(t, readSource(t, "snapshot.go"), "func restoreClone(")
+	clone := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
 	hyg := strings.Index(clone, "startCloneHygiene(sandboxID, hygieneSharedImage)")
 	if hyg < 0 {
 		t.Fatal("restoreClone does not run clone hygiene")

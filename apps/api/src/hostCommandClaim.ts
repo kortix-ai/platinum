@@ -139,7 +139,7 @@ export function claimHostCommandsSql(hostId: string, max: number) {
        ORDER BY (CASE WHEN hc.op IN (
                    'sandbox.create','sandbox.start','sandbox.resume',
                    'sandbox.restore','sandbox.restore_from_backup','sandbox.restore_clone',
-                   'sandbox.unarchive','sandbox.fork','sandbox.clone','sandbox.memory_clone'
+                   'sandbox.unarchive','sandbox.fork','sandbox.clone'
                  ) THEN 0 ELSE 1 END) ASC,
                 hc.created_at ASC
        LIMIT ${max}

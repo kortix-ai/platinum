@@ -53,8 +53,6 @@ const POLICIES: Record<string, OpPolicy> = {
   // 'provisioning'; being early used to cost a running VM.
   'sandbox.create':               { visibilityTimeoutS: 2400, maxAttempts: 1 },
   'sandbox.restore_clone':        { visibilityTimeoutS: 2400, maxAttempts: 1 },
-  // A new sandbox from a stopped one's memory image: the same restore as restore_clone.
-  'sandbox.memory_clone':         { visibilityTimeoutS: 2400, maxAttempts: 1 },
   // 180 s is the BASE for start, not the whole answer: enqueueHostCommand adds a
   // per-row allowance for the stop-snapshot clone this start may have to wait out
   // (loadAndResume fences on it — awaitSnapStaging, pause.go). See
@@ -747,7 +745,6 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   // restoreVM(clone) → setupTAP on a freshly allocated IP (clone AND fork —
   // /fork enqueues sandbox.clone once its snapshot lands)
   'sandbox.clone':                'fresh-tap',
-  'sandbox.memory_clone':         'fresh-tap',
   // startVM off the preserved overlay (resize = cold restart)
   'sandbox.resize_boot':          'fresh-tap',
   // startVM off the restored rootfs, frequently on a DIFFERENT host
