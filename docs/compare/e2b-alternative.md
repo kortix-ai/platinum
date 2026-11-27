@@ -8,6 +8,10 @@ Platinum and Modal are E2B alternatives for running AI agent code: choose Platin
 
 Stay on E2B for a stateful code interpreter or forks that preserve loaded variables. Choose by the state your agent needs between turns, not by the word “persistent” alone.
 
+## Keep your E2B code
+
+The E2B SDK runs against Platinum unchanged. Set `E2B_API_KEY` to a Platinum API key and `E2B_DOMAIN` to `e2b.sbx.platinum.dev`. [E2B SDK compatibility](/docs/sdk/e2b) lists what the layer supports.
+
 ## Compare the execution and state model
 
 | Requirement | Platinum | E2B | Modal Sandboxes |
