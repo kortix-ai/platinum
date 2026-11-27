@@ -271,6 +271,21 @@ curl -X PUT "$PT_API_URL/v1/billing/user-limits/$USER_ID" -H "Authorization: Bea
   -H "Content-Type: application/json" -d '{"limit_usd":50}'
 ```
 
+### Cap one sandbox
+
+`max_cost_usd` caps what one sandbox's own usage may cost over its life: compute, storage and requests, the same figure `GET /v1/sandboxes/:id/usage` reports from its creation on. Use it when an agent starts sandboxes for itself and one must not spend the org's budget.
+
+When the usage reaches the cap, the sandbox is stopped. The stop keeps memory and disk like any other. `start` and `resume` then answer `402 sandbox_budget_exhausted` with `max_cost_usd` and `spent_usd`, preview requests included, until you raise or clear the cap. Usage is metered about once a minute, so a sandbox can run up to about two minutes past its cap.
+
+A fork or clone gets the same cap for its own spend and starts with nothing spent.
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"template": "pt-base", "max_cost_usd": 5}'
+curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"max_cost_usd": 10}'     # raise it; null removes it
+```
+
 ## Query usage
 
 `GET /v1/billing/usage` rolls up the org's metered usage. The default window is the last 30 days. For one sandbox, use `GET /v1/sandboxes/:id/usage` (SDK: `sbx.usage()`).
