@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-budget-tree",
+  "pr": 3803,
+  "commit": "e7b2dcad6966a7779577fe5a066f332025c1e582",
+  "claim": "max_cost_usd covers a sandbox's tree: its children's spend counts, the tree's running members are stopped at the cap, and starts and child creates under it answer 402.",
+  "metrics": [
+    {
+      "name": "running children stopped when their spend fills their parent's cap",
+      "unit": "sandboxes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "bun test src/sandboxBudget.int.test.ts in a Dev sandbox against postgres:16: a parent capped at $1 having spent $0.40 and a running child that spent $0.70. before = #3796's code (main f27928f73): the cap reads the parent's own $0.40, nothing is stopped. after = this commit: the tree's $1.10 reaches the cap and the reaper stops the parent and the child"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxBudget.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/sandboxBudget.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against #3796's sandboxBudget.ts and sandboxes.ts the 4 tree tests fail (tree spend, reaper stops the tree, child start and child create 402, uncapped root) and the 4 original cap tests pass"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_budget.py::billing.sandbox_max_cost_tree",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check billing.sandbox_max_cost_tree on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e7b2dcad6966a7779577fe5a066f332025c1e582",
+      "result": "pass",
+      "detail": "the api-int job on this commit: the 8 budget integration tests against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46080982155/job/140779800181"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time from create to the stop of a capped tree on a live host",
+      "why": "billing.sandbox_max_cost_tree records tree_cap_to_stopped_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; caps return to covering one sandbox's own spend (#3796). No schema change"
+}
