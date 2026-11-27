@@ -21,8 +21,9 @@ a hard-coded `runs-on: platinum-…` cannot be moved; the watchdog reports them.
 ## How it works
 
 `.github/workflows/runner-failover.yml` runs every 30 minutes (and on demand)
-on a GitHub-hosted `ubuntu-latest` runner, so it keeps working while Platinum
-Runners is down. One run at a time (`concurrency`). Each run is one *tick* of
+on `RUNNERS_FAILOVER_RUNS_ON` (default `ubuntu-latest`), never on a Platinum
+runner label, so it keeps working while Platinum Runners is down (see
+[Cost](#cost) for which to pick). One run at a time (`concurrency`). Each run is one *tick* of
 `apps/api/scripts/runner-failover/`:
 
 1. **Probe** `healthUrl`, by default `GET /v1/runners/readyz` on the
@@ -123,10 +124,19 @@ it reads `GET /repos/{repo}`. A private repository is still scanned: its
 stuck runs count toward the verdict and show up as a warning (and a webhook
 message), but its variables and runs are left alone and it waits for Platinum
 Runners. A repository whose visibility cannot be read is not moved either.
-`allowPrivate: true` turns this off.
+`allowPrivate: true` turns this off. Leave it `false`: a private repository's
+failover burns billed hosted minutes for as long as the fallback lasts.
 
-Each tick is one billed GitHub-hosted minute when the watchdog runs in a
-private repository: about 1,440 minutes a month at the 30-minute schedule.
+The watchdog's own ticks cost too. On `ubuntu-latest` each tick is one billed
+GitHub-hosted minute when the watchdog runs in a private repository: 48 a
+day, about 1,440 a month, at the 30-minute schedule. So:
+
+- in a **public** repository, leave `RUNNERS_FAILOVER_RUNS_ON` unset
+  (`ubuntu-latest`, free);
+- in a **private** repository, set `RUNNERS_FAILOVER_RUNS_ON` to a
+  self-hosted runner label that does not depend on Platinum Runners (a runner
+  registered on an ops box). Never a `platinum-*` label or a `CI_RUNNER_*`
+  value: the watchdog would then be down exactly when it is needed.
 
 ## Configuration
 
@@ -196,6 +206,7 @@ Nothing is hard-coded; the token never leaves the job.
 | `RUNNERS_FAILOVER_ENABLED` | variable | `true` to let it act. Anything else: observe and report only, no state |
 | `RUNNERS_FAILOVER_DRY_RUN` | variable | `false` to make real changes. Unset or anything else: dry run |
 | `RUNNERS_FAILOVER_HEALTH_URL` | variable | optional, another region's readyz or a drill |
+| `RUNNERS_FAILOVER_RUNS_ON` | variable | where the tick runs: unset (`ubuntu-latest`) in a public repository, a self-hosted label outside Platinum Runners in a private one (see [Cost](#cost)) |
 | `RUNNERS_FAILOVER_WEBHOOK_URL` | secret | optional; receives `{"text": …}` (Slack-compatible) on failover, failback, and when the list of warnings changes |
 
 ### 3. Turn it on in stages

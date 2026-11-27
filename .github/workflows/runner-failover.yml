@@ -1,9 +1,13 @@
-# Moves the managed repos to GitHub-hosted runners when Platinum Runners stops
-# taking jobs, and back when it recovers. Runs on a GitHub-hosted runner on
-# purpose (never a CI_RUNNER_* variable): it must keep working while Platinum
-# Runners is down. Every 30 minutes: each tick is a billed GitHub-hosted minute
-# in a private repo. Observe-only until RUNNERS_FAILOVER_ENABLED=true, and a
-# dry run until RUNNERS_FAILOVER_DRY_RUN=false.
+# Moves the managed public repos to GitHub-hosted runners when Platinum Runners
+# stops taking jobs, and back when it recovers. Observe-only until
+# RUNNERS_FAILOVER_ENABLED=true, and a dry run until RUNNERS_FAILOVER_DRY_RUN=false.
+#
+# Where the tick itself runs: RUNNERS_FAILOVER_RUNS_ON, default ubuntu-latest.
+# It must keep working while Platinum Runners is down, so never a CI_RUNNER_*
+# variable or a platinum-* label. In a private repo every ubuntu-latest tick is
+# a billed GitHub-hosted minute (48 a day at this schedule), so there set it to
+# a self-hosted runner label that does not depend on Platinum Runners; keep
+# ubuntu-latest only when this workflow runs in a public repo.
 # See docs/internal/runner-failover.md.
 name: Runner failover watchdog
 
@@ -22,7 +26,7 @@ permissions:
 
 jobs:
   tick:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNERS_FAILOVER_RUNS_ON || 'ubuntu-latest' }}
     timeout-minutes: 8
     env:
       HAS_APP: ${{ secrets.RUNNERS_FAILOVER_APP_ID != '' && secrets.RUNNERS_FAILOVER_APP_PRIVATE_KEY != '' }}
