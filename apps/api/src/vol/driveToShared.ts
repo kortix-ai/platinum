@@ -487,6 +487,27 @@ async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
   return v && !v.deletedAt ? v : undefined;
 }
 
+/** The guest agent cap for a node share mount (invm-agent volshare.go volShareCap). */
+export const GUEST_SHARE_CAP = 'vol1.nodefs';
+
+/**
+ * The sandboxes holding a mount row of the volume (running, stopped, archived)
+ * whose template's guest, as last seen, cannot mount a node share. After the
+ * flip their next mount of the volume would be a share, and a guest without
+ * vol_share_mount refuses it ('unknown op') where the drive used to mount:
+ * the share attach, unlike a block mount, does not move the guest onto the
+ * host's agent first. Unknown caps count as unable.
+ */
+async function oldGuests(volumeId: string): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT DISTINCT m.sandbox_id, s.template_id FROM volume_mounts m
+      JOIN sandboxes s ON s.id = m.sandbox_id LEFT JOIN templates t ON t.id = s.template_id
+     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND s.deleted_at IS NULL
+       AND NOT COALESCE(t.guest_caps ? ${GUEST_SHARE_CAP}, false)
+     ORDER BY m.sandbox_id`) as Array<{ sandbox_id: string; template_id: string | null }>;
+  return rows.map((r) => `${r.sandbox_id} (template ${r.template_id ?? 'none'})`);
+}
+
 /** Why a volume cannot be moved, or null. */
 export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'driver' | 'deletedAt'>): string | null {
   if (v.deletedAt) return 'deleted';
@@ -516,6 +537,8 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   if (!(await sharedfsServed(db))) return stop('blocked', 'check', 'no live host serves shared volumes');
   const rows0 = await liveRows(volumeId);
   if (rows0.some((r) => r.exclusive)) return stop('blocked', 'check', 'an exclusive mount holds it');
+  const old = await oldGuests(volumeId);
+  if (old.length) return stop('blocked', 'check', `a sandbox's guest cannot mount a shared volume (no ${GUEST_SHARE_CAP}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}`);
   for (const r of rows0.filter(switchable)) {
     const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
     if (hostSharedfsV(h) < 1) return stop('blocked', 'check', `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes`);
