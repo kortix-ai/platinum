@@ -141,6 +141,28 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" -H "Authorizat
 
 The start is the same as `POST /start?wait_for_state=running`: the same credit and capacity checks, the same memory restore, and the same refusals, returned unchanged. Its time counts against the call's own request deadline. If the sandbox is still starting when the start's wait ends, the call answers `409 sandbox_not_running` with `"resumed": true`; retry it. Starting is a write, so the key needs `sandboxes:write`, even on a read call such as `GET /files`. `auto_resume` does not apply: it governs preview requests only.
 
+### Schedules
+
+A schedule runs a command on a cron. At each due minute it starts the sandbox if it is stopped, runs the command as a [managed process](processes.md), and stops the sandbox again once the command exits. Nothing has to call the API in between. Schedules are off until enabled for your environment; until then the routes answer `403 schedules_not_enabled`.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/schedules" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"cron": "0 6 * * *", "cmd": "cd /root/app && ./nightly.sh", "timeout_s": 1800}'
+```
+
+- `cron`: five fields (minute, hour, day of month, month, day of week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Times are UTC. A run starts within about 15 seconds of its minute.
+- `cmd`: an argv array, or a string run with `sh -c`.
+- `timeout_s`: the run's deadline, from 1 to 86400 (default 3600). The guest kills the process at it, and the run reads `timed_out`.
+- `stop_after`: default `true`. The sandbox stops when the run exits, but only if the run was what started it. A sandbox that was already running stays running.
+
+`GET /v1/sandboxes/:id/schedules` lists them with `next_run_at`, `running` and `last_run`:
+
+- `last_run.status` is `ok` for exit 0, `failed` for any other exit code, `timed_out` at the deadline, or `error` when the run could not start. `last_run.error` gives the reason, for example `402 insufficient_credits`.
+- A run gets the same checks as `POST /start` and `POST /processes`: credits, the org pool and capacity.
+- If a due minute comes while the last run is still going, that minute is skipped. Runs are never queued.
+
+`DELETE /v1/sandboxes/:id/schedules/:schedule_id` ends a schedule. A run already in progress finishes, and still stops the sandbox it started. A sandbox has at most 10 schedules. Deleting the sandbox ends its schedules.
+
 ## List
 
 ```ts

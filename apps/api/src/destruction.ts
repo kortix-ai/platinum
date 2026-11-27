@@ -177,6 +177,11 @@ export const DESTROY_SITES = {
     file: 'api/sandboxes.ts', sites: 2, safety: 'user-requested',
     why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof.',
   },
+  'user-delete-schedule': {
+    file: 'sandboxSchedules.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/sandboxes/:id/schedules/:scheduleId soft-deletes ONE schedule row of a sandbox the caller owns; '
+       + 'no sandbox, disk or backup is touched, and a run in progress finishes.',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',

@@ -12,6 +12,8 @@ import { publicSnapshot } from './publicShape';
 import { Hono, type Context } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince, sandboxNotificationVersion } from '../sandboxEvents';
 import { z } from 'zod';
+import { CronError, nextCronRun, parseCron } from '../cronExpr';
+import { createSchedule, deleteSchedule, listSchedules, publicSchedule, SCHEDULES_PER_SANDBOX } from '../sandboxSchedules';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
@@ -933,6 +935,20 @@ const CreateBody = z.object({
 // `cmd` accepts either a string ("echo hi && ls") — which we wrap in
 // sh -c — or an array (["echo","hi"]) for direct execve. Common SDKs both
 // accept either; rejecting one form was a DX paper cut.
+// POST /:id/schedules (flags.sandbox_schedules, sandboxSchedules.ts). The
+// command is a managed process, so its deadline is the process ceiling (24 h),
+// not /exec's.
+const ScheduleBody = z.object({
+  cron: z.string().min(1).max(200),
+  cmd: z.union([z.string().min(1).max(16_384), z.array(z.string().max(16_384)).min(1).max(256)]).transform(
+    (v) => Array.isArray(v) ? v : ['sh', '-c', v],
+  ),
+  timeout_s: z.number().int().min(1).max(86_400).default(3600),
+  stop_after: z.boolean().default(true),
+}).strict();
+
+const schedulesOff = (c: any) => err(c, 403, 'schedules_not_enabled', 'schedules are not enabled in this environment');
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
@@ -8453,6 +8469,48 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // (the 60s uptime sampler) so it costs one indexed aggregate, no guest RPC.
   // Also folds in the latest in-VM disk %, already persisted on metadata.vmDisk
   // by the heartbeat, so the caller gets storage pressure for free.
+  // ── schedules ────────────────────────────────────────────────────────────
+  // A cron schedule starts the sandbox if it is stopped, runs `cmd` as a managed
+  // process and stops the sandbox again once it exits (stop_after, when the run
+  // was what started it). UTC; minute resolution. docs/sandboxes.md#schedules.
+  .post('/:id/schedules', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    let body: z.infer<typeof ScheduleBody>;
+    try { body = ScheduleBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
+    let next: Date | null;
+    try { next = nextCronRun(parseCron(body.cron), new Date()); }
+    catch (e: any) {
+      if (e instanceof CronError) return err(c, 400, 'invalid_cron', e.message);
+      throw e;
+    }
+    if (!next) return err(c, 400, 'invalid_cron', `'${body.cron}' never matches a date`);
+    const row = await createSchedule({
+      orgId: sbx.orgId, sandboxId: id, cron: body.cron.trim(), cmd: body.cmd, timeoutS: body.timeout_s,
+      stopAfter: body.stop_after, nextRunAt: next, createdBy: auth.apiKeyId ?? auth.userId ?? null,
+    });
+    if (!row) return err(c, 409, 'too_many_schedules', `a sandbox has at most ${SCHEDULES_PER_SANDBOX} schedules`);
+    await audit(auth, 'sandbox.schedule.create', id, c, { schedule_id: row.id, cron: row.cron });
+    return c.json(publicSchedule(row), 201);
+  })
+  .get('/:id/schedules', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    return c.json({ schedules: (await listSchedules(id)).map(publicSchedule) });
+  })
+  .delete('/:id/schedules/:scheduleId', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const scheduleId = c.req.param('scheduleId');
+    if (!(await deleteSchedule(id, scheduleId))) return err(c, 404, 'schedule_not_found', 'schedule not found');
+    await audit(auth, 'sandbox.schedule.delete', id, c, { schedule_id: scheduleId });
+    return c.json({ id: scheduleId, deleted: true });
+  })
+
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
     const { sbx, auth } = await loadSbxLite(c);

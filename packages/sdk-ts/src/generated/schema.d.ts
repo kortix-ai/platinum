@@ -84,6 +84,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/schedules/{scheduleId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdSchedulesScheduleId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/secrets/{alias}": {
         parameters: {
             query?: never;
@@ -558,6 +574,22 @@ export interface paths {
         get: operations["getV1SandboxesIdProcessesHandleStream"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdSchedules"];
+        put?: never;
+        post: operations["postV1SandboxesIdSchedules"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1512,6 +1544,37 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
+         * @enum {string}
+         */
+        SandboxScheduleRunStatus: "ok" | "failed" | "timed_out" | "error";
+        SandboxScheduleLastRun: {
+            /** Format: date-time */
+            at: string;
+            status: components["schemas"]["SandboxScheduleRunStatus"];
+            exit_code: number | null;
+            duration_ms: number | null;
+            error: string | null;
+        };
+        /** @description A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped. */
+        SandboxSchedule: {
+            id: string;
+            sandbox_id: string;
+            /** @description Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC. */
+            cron: string;
+            cmd: string[];
+            timeout_s: number;
+            stop_after: boolean;
+            /** Format: date-time */
+            next_run_at: string;
+            /** @description A run of this schedule is in progress. */
+            running: boolean;
+            /** @description The latest finished run (at = when it started); null before the first one finishes. */
+            last_run: components["schemas"]["SandboxScheduleLastRun"] | null;
+            /** Format: date-time */
+            created_at: string;
+        };
         Browser: {
             /** @description brw_<ulid> */
             id: string;
@@ -3088,6 +3151,39 @@ export interface operations {
                     "application/json": {
                         ok: boolean;
                         handle: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SandboxesIdSchedulesScheduleId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                scheduleId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        deleted: boolean;
                     };
                 };
             };
@@ -4974,6 +5070,85 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdSchedules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        schedules: components["schemas"]["SandboxSchedule"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdSchedules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Five fields (minute hour day-of-month month day-of-week) or an alias (@hourly, @daily, @weekly, @monthly, @yearly), in UTC. */
+                    cron: string;
+                    /** @description Command as argv array, or a string run via sh -c. */
+                    cmd: string | string[];
+                    /**
+                     * @description The run's deadline: the guest kills the process at it and the run is timed_out.
+                     * @default 3600
+                     */
+                    timeout_s?: number;
+                    /**
+                     * @description Stop the sandbox once the run exits, if the run was what started it.
+                     * @default true
+                     */
+                    stop_after?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSchedule"];
+                };
             };
             /** @description Unauthorized */
             401: {

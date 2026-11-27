@@ -38,6 +38,39 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  SandboxScheduleRunStatus: {
+    type: 'string',
+    enum: ['ok', 'failed', 'timed_out', 'error'],
+    description: 'ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).',
+  },
+  SandboxScheduleLastRun: {
+    type: 'object',
+    properties: {
+      at: { type: 'string', format: 'date-time' },
+      status: ref('SandboxScheduleRunStatus'),
+      exit_code: { type: ['integer', 'null'] },
+      duration_ms: { type: ['integer', 'null'] },
+      error: { type: ['string', 'null'] },
+    },
+    required: ['at', 'status', 'exit_code', 'duration_ms', 'error'],
+  },
+  SandboxSchedule: {
+    type: 'object',
+    description: 'A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.',
+    properties: {
+      id: { type: 'string' },
+      sandbox_id: { type: 'string' },
+      cron: { type: 'string', description: 'Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.' },
+      cmd: { type: 'array', items: { type: 'string' } },
+      timeout_s: { type: 'integer' },
+      stop_after: { type: 'boolean' },
+      next_run_at: { type: 'string', format: 'date-time' },
+      running: { type: 'boolean', description: 'A run of this schedule is in progress.' },
+      last_run: { oneOf: [ref('SandboxScheduleLastRun'), { type: 'null' }], description: 'The latest finished run (at = when it started); null before the first one finishes.' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'sandbox_id', 'cron', 'cmd', 'timeout_s', 'stop_after', 'next_run_at', 'running', 'last_run', 'created_at'],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -1420,6 +1453,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/schedules': {
+    type: 'object',
+    description: 'Schedule a command on this sandbox. 403 schedules_not_enabled while the feature is off; 400 invalid_cron with the reason; 409 too_many_schedules past 10 per sandbox.',
+    properties: {
+      cron: { type: 'string', maxLength: 200, description: 'Five fields (minute hour day-of-month month day-of-week) or an alias (@hourly, @daily, @weekly, @monthly, @yearly), in UTC.' },
+      cmd: {
+        description: 'Command as argv array, or a string run via sh -c.',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+      },
+      timeout_s: { type: 'integer', minimum: 1, maximum: 86400, default: 3600, description: 'The run\'s deadline: the guest kills the process at it and the run is timed_out.' },
+      stop_after: { type: 'boolean', default: true, description: 'Stop the sandbox once the run exits, if the run was what started it.' },
+    },
+    required: ['cron', 'cmd'],
+    additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     type: 'object',
     properties: {
@@ -1682,6 +1730,22 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         handle: { type: 'string' }, pid: { type: 'integer' }, pty: { type: 'boolean' },
       },
       required: ['handle', 'pid'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/schedules': { '201': ref('SandboxSchedule') },
+  'GET /v1/sandboxes/{id}/schedules': {
+    '200': {
+      type: 'object',
+      properties: { schedules: { type: 'array', items: ref('SandboxSchedule') } },
+      required: ['schedules'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/schedules/{scheduleId}': {
+    '200': {
+      type: 'object',
+      description: 'The schedule runs no more. A run already in progress keeps running.',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean' } },
+      required: ['id', 'deleted'],
     },
   },
   'GET /v1/sandboxes/{id}/processes': {
