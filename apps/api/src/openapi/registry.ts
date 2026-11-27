@@ -528,6 +528,7 @@ export const COMPONENTS: Record<string, JSON> = {
       memory_saved: { type: ['boolean', 'null'], description: 'Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).' },
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
+      max_cost_usd: { type: ['number', 'null'], description: 'Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
       root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
       scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
@@ -1210,6 +1211,7 @@ const CreateRequest: JSON = {
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
     auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
+    max_cost_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000000, description: "Spend cap for this sandbox over its life, in dollars. When its own usage reaches it the sandbox is stopped, and start and resume answer 402 sandbox_budget_exhausted until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend." },
     backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
@@ -1449,6 +1451,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
+      max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
     },
   },
   'PATCH /v1/sandboxes/{id}/env': {
