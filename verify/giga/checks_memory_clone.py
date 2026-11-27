@@ -136,6 +136,7 @@ def memory_fork_running_source(ctx):
         sid, _ = ctx.create()
         marker = f"mr-{int(clock() * 1000) % 10_000_000}"
         pid = start_counter(ctx, sid, marker)
+        before = count_now(ctx, sid, marker)  # the fork's own stop freezes the count at this or later
 
         ctx.reserve(1)
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {"memory": True, "count": 1}, timeout=180)
@@ -150,8 +151,10 @@ def memory_fork_running_source(ctx):
 
         ctx.wait_state(fork, {"running"}, timeout=300)
         g.until(lambda: ctx.exec(fork, "echo up", check_rc=False)[1] == 0, 60, 0.5, "the fork answering")
-        if counter_alive(ctx, fork, marker, pid, "the fork") < 2:
-            raise Fail("the fork's count reset instead of continuing")
+        count = counter_alive(ctx, fork, marker, pid, "the fork")
+        if count < before:
+            raise Fail(f"the fork's count is {count}, below the {before} it had reached before the fork: it reset")
 
         ctx.wait_state(sid, {"running"}, timeout=300)
-        counter_alive(ctx, sid, marker, pid, "the source after the fork")
+        if counter_alive(ctx, sid, marker, pid, "the source after the fork") < before:
+            raise Fail("the source's count went back after the fork")
