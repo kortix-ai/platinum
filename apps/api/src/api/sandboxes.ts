@@ -100,7 +100,8 @@ import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootD
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
-import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
+import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
+import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
@@ -3138,6 +3139,46 @@ export function liveUtil(sbx: any): {
   };
 }
 
+// ── resume on call (`?resume=true`) ─────────────────────────────────────────
+//
+// A call that needs a running sandbox answers 409 sandbox_not_running while the
+// sandbox is stopped. With `?resume=true` it starts the sandbox first, as the
+// caller, by driving this module's own POST /:id/start?wait_for_state=running
+// in-process: the same credit gate, capacity check, archive restore, join of a
+// start already in flight and hold as the owner's own start, so nothing here
+// re-decides any of them. The preview edge already wakes a stopped sandbox for
+// an HTTP request (auto_resume); this gives API calls the same, when asked.
+// The time the start takes counts against the call's own request budget.
+//
+// The loopback skips server.ts's scope guard, so the start's own grade is
+// checked here: a key that may only read sandboxes (a GET /files call with
+// `sandboxes:read`) does not get to start one. Object-level confinement of a
+// `sandbox:<id>` key already passed for this id on the call itself.
+function resumeRequested(c: any): boolean {
+  const q = c.req.query('resume');
+  return q === 'true' || q === '1';
+}
+
+/** Starts the sandbox for a `?resume=true` call. Null once it runs; otherwise the Response to answer instead. */
+async function resumeForCall(c: any, id: string): Promise<Response | null> {
+  const auth = c.get('auth');
+  if (Array.isArray(auth?.scopes)
+      && !scopeAllows(auth.scopes, 'sandboxes', 'write', auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined)) {
+    return c.json({ error: 'resume=true starts the sandbox, which needs sandboxes:write', code: 'insufficient_scope', required: 'sandboxes:write' }, 403);
+  }
+  const loop = new Hono<any>();
+  loop.use('*', async (cc, next) => { cc.set('auth', auth); await next(); });
+  loop.route('/', sandboxesRoute);
+  const res = await loop.request(`/${encodeURIComponent(id)}/start?wait_for_state=running`, { method: 'POST' });
+  invalidateSbx(id);
+  if (res.status >= 300) return res; // the start's own refusal (credit, capacity, a deleted box …), unchanged
+  const body: any = await res.json().catch(() => ({}));
+  if (body?.state !== 'running') {
+    return c.json({ error: 'the sandbox is starting but not running yet; retry the call', code: 'sandbox_not_running', state: body?.state ?? null, resumed: true }, 409);
+  }
+  return null;
+}
+
 // Fresh owner/state/address guard for file and SSH routes. These callers never
 // consume metadata, environment or lifecycle fields; do not load/decode them.
 // Keep the activity bump and immediate state/deletion checks, not the exec cache.
@@ -3146,8 +3187,14 @@ export function liveUtil(sbx: any): {
 // the per-sandbox file-read bucket (sbxFileReadFlood) once ownership is proven,
 // so a caller can only spend the budget of a sandbox it can see.
 async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxRow | Response> {
-  const sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
+  let sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  if (sbx.state !== 'running' && resumeRequested(c)) {
+    const refused = await resumeForCall(c, sbx.id);
+    if (refused) return refused;
+    sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  }
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
   if (meter === 'file_read' && sbxFileReadFlood(sbx.id, c.get('auth'))) {
@@ -3172,8 +3219,14 @@ async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxR
 //
 // Returns the loaded row, or the Response the caller must return unchanged.
 async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: string } | Response> {
-  const { sbx, auth, id } = await loadSbxCached(c);
+  let { sbx, auth, id } = await loadSbxCached(c);
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  if (sbx.state !== 'running' && resumeRequested(c)) {
+    const refused = await resumeForCall(c, id);
+    if (refused) return refused;
+    ({ sbx, auth, id } = await loadSbxCached(c));
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  }
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   // Braked: an in-memory per-sandbox bucket, so the refusal is a Map lookup and
   // would otherwise set its own arrival rate (sheddingBrake.ts). The guest RPC
@@ -7258,8 +7311,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // derived from what is left of it, never from a fresh `timeout_ms + n`.
     const { remainingMs } = execBudget();
     const body = ExecBody.parse(await c.req.json());
-    const { sbx, auth, id } = await loadSbxCached(c);
+    let { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx.state !== 'running' && resumeRequested(c)) {
+      const refused = await resumeForCall(c, id);
+      if (refused) return refused;
+      ({ sbx, auth, id } = await loadSbxCached(c));
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
@@ -10995,8 +11054,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
-    const { sbx } = await loadSbxWithEnv(c);
+    let { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx.state !== 'running' && resumeRequested(c)) {
+      const refused = await resumeForCall(c, id);
+      if (refused) return refused;
+      ({ sbx } = await loadSbxWithEnv(c));
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }

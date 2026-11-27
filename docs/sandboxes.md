@@ -130,6 +130,17 @@ await client.sandboxes.update(sbx.id, { auto_resume: false });  // or by id
 
 `PATCH /v1/sandboxes/:id` with `{"auto_resume": false}` changes an existing sandbox. The setting does not affect a running sandbox.
 
+### Resume on call
+
+An API call that needs a running sandbox answers `409 sandbox_not_running` while it is stopped or archived. Add `?resume=true` and the call starts the sandbox first, then runs. This works on `exec`, `run-code`, the file routes and the `processes` routes.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"cmd": ["python3", "-c", "print(42)"]}'
+```
+
+The start is the same as `POST /start?wait_for_state=running`: the same credit and capacity checks, the same memory restore, and the same refusals, returned unchanged. Its time counts against the call's own request deadline. If the sandbox is still starting when the start's wait ends, the call answers `409 sandbox_not_running` with `"resumed": true`; retry it. Starting is a write, so the key needs `sandboxes:write`, even on a read call such as `GET /files`. `auto_resume` does not apply: it governs preview requests only.
+
 ## List
 
 ```ts
