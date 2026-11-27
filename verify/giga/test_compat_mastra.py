@@ -1,4 +1,6 @@
 """Local oracle tests for checks_compat_mastra; they do not replace the live check."""
+import os
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +40,17 @@ class MastraProvider(unittest.TestCase):
             errs = c.flow_errors(r)
             self.assertEqual(len(errs), 1, word)
             self.assertIn(word, errs[0])
+
+    def test_the_flow_runs_from_a_private_dir_and_never_writes_the_provider_dir(self):
+        # The lane is not root and /opt/giga-sdk/mastra is root-owned: a copy into it was PermissionError (11-24).
+        with tempfile.TemporaryDirectory() as prov, tempfile.TemporaryDirectory() as run:
+            os.makedirs(os.path.join(prov, "node_modules", "@platinum-dev", "mastra"))
+            before = sorted(os.listdir(prov))
+            dst = c.stage_flow(prov, run)
+            self.assertEqual(os.path.dirname(dst), run)
+            self.assertTrue(os.path.isfile(dst))
+            self.assertTrue(os.path.isdir(os.path.join(run, "node_modules", "@platinum-dev", "mastra")))
+            self.assertEqual(sorted(os.listdir(prov)), before)
 
     def test_a_missing_provider_directory_skips(self):
         with patch.object(c, "mastra_dir", return_value="/nonexistent/mastra"):

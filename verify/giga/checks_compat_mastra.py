@@ -7,8 +7,9 @@ the release. The provider lives outside the repo in its own directory, apart fro
 (which pins an older @platinum-dev/sdk). Pinned exactly, provisioned once per provider release:
     mkdir -p /opt/giga-sdk/mastra && cd /opt/giga-sdk/mastra && printf '{"private":true,"type":"module"}' > package.json
     bun add --exact @platinum-dev/mastra@0.1.0 @mastra/core@1.85.0
-GIGA_MASTRA_DIR overrides the directory. The flow (compat_mastra_flow.mjs) is copied into it at run time, so the repo's
-copy always runs. A missing directory or node Skips.
+GIGA_MASTRA_DIR overrides the directory, which stays read-only to the lane: the flow (compat_mastra_flow.mjs) is copied
+into a private temp directory whose node_modules links to the provider's, so the repo's copy always runs and Node
+resolves the pinned packages. A missing directory or node Skips.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 
 from core import Fail, Skip, check
 
@@ -25,6 +27,14 @@ FLOW = os.path.join(HERE, "compat_mastra_flow.mjs")
 
 def mastra_dir() -> str:
     return os.environ.get("GIGA_MASTRA_DIR", "/opt/giga-sdk/mastra")
+
+
+def stage_flow(provider_dir: str, into: str) -> str:
+    """Copy the flow into `into` next to a node_modules link to the provider's; return the flow's path there."""
+    os.symlink(os.path.join(provider_dir, "node_modules"), os.path.join(into, "node_modules"))
+    dst = os.path.join(into, "compat_mastra_flow.mjs")
+    shutil.copyfile(FLOW, dst)
+    return dst
 
 
 def parse_flow(stdout: str) -> tuple[list[str], dict | None]:
@@ -69,17 +79,17 @@ def mastra_provider(ctx):
     if not node:
         raise Skip("no node on PATH")
     ctx.reserve(1)
-    dst = os.path.join(d, "compat_mastra_flow.mjs")
-    shutil.copyfile(FLOW, dst)
     env = {**os.environ, "GIGA_API": ctx.t.api, "GIGA_KEY": ctx.t.key, "GIGA_TEMPLATE": ctx.t.template,
            "GIGA_SHAPE": json.dumps(list(ctx.t.shape)), "GIGA_RUN": ctx.run_id}
-    try:
-        p = subprocess.run([node, dst], env=env, capture_output=True, text=True, timeout=600, cwd=d)
-    except subprocess.TimeoutExpired as e:
-        created, _ = parse_flow(e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
-        for sid in created:
-            ctx.adopt(sid)
-        raise Fail("the provider flow ran past 600 s")
+    with tempfile.TemporaryDirectory(prefix="giga-mastra-") as run_dir:
+        dst = stage_flow(d, run_dir)
+        try:
+            p = subprocess.run([node, dst], env=env, capture_output=True, text=True, timeout=600, cwd=run_dir)
+        except subprocess.TimeoutExpired as e:
+            created, _ = parse_flow(e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
+            for sid in created:
+                ctx.adopt(sid)
+            raise Fail("the provider flow ran past 600 s")
     created, result = parse_flow(p.stdout)
     for sid in created:
         ctx.adopt(sid)  # giga deletes whatever the flow did not
