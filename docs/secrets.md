@@ -90,7 +90,7 @@ Store the bare credential. The client writes the scheme, so a value that starts 
 - **When the variable appears.** Attached at create, every process sees the variable, boot services included. Attached to a running sandbox, new commands, processes and terminals see it, and processes already running do not. That is the same rule as [`PATCH /v1/sandboxes/:id/env`](sandboxes.md).
 - **Who owns the variable.** If the sandbox already sets a variable of that name, the attach is refused with `409 env_name_conflict`. While the binding is attached, `PATCH /v1/sandboxes/:id/env` refuses to change or remove the variable (`409 env_owned_by_secret`). Detaching the secret removes it.
 - **Rotation.** Rotating the value keeps the placeholder. Nothing in the sandbox changes.
-- **Forks and clones.** A fork does not inherit secret bindings, so its copy of the env drops the placeholder. A process the fork restored from its parent's memory still holds the parent's placeholder, which resolves nothing in the fork. Attach the secret to the fork, then restart that process.
+- **Forks and clones.** A fork does not inherit secret bindings, so its copy of the env drops the placeholder. A fork cold-boots from disk, so no process in it holds the parent's placeholder. Attach the secret to the fork before you start the processes that need it.
 
 The placeholder is in the sandbox's env, so it can end up in snapshots, logs and anything the sandbox writes. That is expected: it is not a credential anywhere else.
 

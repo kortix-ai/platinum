@@ -10823,7 +10823,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return err(c, e.status, e.code, e.message, e.extra);
     }
     if (blockingFork.length) {
-      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be forked from memory; detach its volumes first', { mounts: blockingFork });
+      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be forked; detach its volumes first', { mounts: blockingFork });
     }
 
     // 1. snapshot
