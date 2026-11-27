@@ -46,8 +46,9 @@ async function box(state: 'running' | 'stopped', memorySaved: boolean | null) {
 function fakeHost(sourceId: string, seen: string[], memorySaved: boolean) {
   let on = true;
   const done = (async () => {
-    // One scan after `on` turns false too: the answer can return right after its last enqueue.
-    for (let last = false; !last; last = !on) {
+    // The last scan starts after `on` turned false: the answer can return right after its last enqueue.
+    while (true) {
+      const last = !on;
       const cmds = await pg!`SELECT id, op, sandbox_id, payload FROM host_commands
         WHERE host_id = ${hostId} AND finished_at IS NULL ORDER BY created_at, id` as any[];
       for (const cmd of cmds) {
@@ -64,7 +65,8 @@ function fakeHost(sourceId: string, seen: string[], memorySaved: boolean) {
         seen.push(cmd.op);
         await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd.id}`;
       }
-      if (on) await Bun.sleep(50);
+      if (last) break;
+      await Bun.sleep(50);
     }
   })();
   return { stop: async () => { on = false; await done; } };
