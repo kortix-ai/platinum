@@ -1,0 +1,85 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "signup-sources",
+  "pr": 3786,
+  "commit": "f09fd013ec951446e0a93e5035981a55e64469ac",
+  "claim": "New users can answer 1 optional source question once; signup context stores 3 UTMs and an external hostname without new visitor storage.",
+  "metrics": [
+    {
+      "name": "UTM fields verified on real email signup",
+      "unit": "fields",
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=local_postgres bun test src/auth.signupSources.int.test.ts (Bun1.4.2; assertions utm_source, utm_medium, utm_campaign)"
+    },
+    {
+      "name": "signup attribution rows on original auth hook",
+      "unit": "rows",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "Restore original src/auth/index.ts then run auth.signupSources.int.test.ts: row.utm_source undefined; restored implementation passes same test"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/auth.signupSources.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local_postgres bun test src/auth.signupSources.int.test.ts (Bun1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Original auth hook creates no signup_sources row: TypeError undefined is not an object evaluating row.utm_source; exit1."
+    },
+    {
+      "id": "apps/api/src/signupSources.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local_postgres bun test src/signupSources.int.test.ts (Bun1.4.2,24 expectations)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_signup_sources.py::signup_sources.new_user",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 calls checks_signup_sources.new_user with local API http://localhost:3001",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/signup-source.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && node --experimental-strip-types --test test/signup-source.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "f09fd013ec951446e0a93e5035981a55e64469ac",
+      "result": "pass",
+      "detail": "Local live BetterAuth email and controlled GitHub OAuth state/callback pass16 assertions; source API/admin integration passes24 assertions; positive dynamic signup check passes local HTTP API. Not a Dev deployment eval.",
+      "source": "apps/api/src/auth.signupSources.int.test.ts; apps/api/src/signupSources.int.test.ts; verify/giga/checks_signup_sources.py"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev feature eval",
+      "why": "Current Dev source endpoint returns404; branch has not deployed. Authenticated Dev sandbox list read succeeds, not feature success proof. Worker does not deploy."
+    },
+    {
+      "what": "preprod-gate",
+      "why": "No release or deployment workflow dispatched; worker is prohibited from deployment. Gate remains required for release."
+    },
+    {
+      "what": "Production signup source counts",
+      "why": "Flag defaults off; no Production mutation or deployment performed."
+    }
+  ],
+  "rollback": "Turn flags.signup_sources off or revert code. Leave additive signup_sources table and nullable presented_at column in place.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3786"
+  ]
+}

@@ -1,3 +1,4 @@
+import { readSignupSources, enabled } from '../signupSources';
 import { Hono } from 'hono';
 import type { AuthCtx } from '../auth';
 import { adminReadDb } from '../adminReadDb';
@@ -11,6 +12,11 @@ export const GROWTH_STALE_MS = 10 * 60_000;
 
 /** GET /internal/admin/growth.json?days=7 — admin panel → growth. Mounted behind the internal admin gates; denies at the route too. */
 export const adminGrowthRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/signup-sources.json', async c => {
+    if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    if (!enabled()) return c.json({ error: 'not found' }, 404);
+    return c.json(await readSignupSources(adminReadDb()));
+  })
   .get('/growth.json', async (c) => {
     if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const days = growthDays(c.req.query('days'));

@@ -14,7 +14,7 @@ import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer, jwt } from 'better-auth/plugins';
 import { oauthProvider } from '@better-auth/oauth-provider';
-import { createAuthMiddleware, APIError } from 'better-auth/api';
+import { addOAuthServerContext, getOAuthState, createAuthMiddleware, APIError } from 'better-auth/api';
 import { BASE_ERROR_CODES } from 'better-auth';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
@@ -39,6 +39,7 @@ import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
+import { captureSignup, enabled as signupSourcesEnabled } from '../signupSources';
 import { attributeSignup } from '../referrals';
 import { signupsPaused } from '../config';
 import { clientIp, rateIpKey } from '../rateLimit';
@@ -713,6 +714,12 @@ export const auth = betterAuth({
           return { data: user };
         },
         after: async (user, ctx) => {
+          // Off by default, and never in the way of a signup: the OAuth state read and the insert are both guarded.
+          if (signupSourcesEnabled()) {
+            let oauth: any = null;
+            try { oauth = await getOAuthState(); } catch { /* not an OAuth signup */ }
+            await captureSignup(user.id, (ctx as any)?.body?.signup_context ?? oauth?.serverContext?.signup_context).catch(e => console.warn('[signup-source] capture failed', e?.message));
+          }
           // The referral link's code, read now while the request is in hand: the
           // pt_ref cookie the web proxy set (first touch), else the `ref` field the
           // dashboard sends with the sign-up body. OAuth sign-ups carry the cookie
@@ -824,6 +831,10 @@ export const auth = betterAuth({
     // Reaching this hook means CSRF/origin already passed, so the sign-out will
     // succeed — emit optimistically.
     before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path === '/sign-in/social' && signupSourcesEnabled()) {
+        try { await addOAuthServerContext({ signup_context: ctx.body?.signup_context }); }
+        catch (e: any) { console.warn('[signup-source] oauth context failed', e?.message); }
+      }
       // OAuth dynamic client registration is open to anonymous agents, so it is
       // rate limited here, at the endpoint, per IP and under a process-wide
       // ceiling (oauthRegisterLimit.ts: better-auth's own limiter never runs,

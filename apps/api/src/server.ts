@@ -68,6 +68,7 @@ import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
+import { signupSourcesRoute } from './api/signupSources';
 import { referralsRoute, referralsPublicRoute } from './api/referrals';
 import { referralsAdminRoute } from './api/referralsAdmin';
 import { accrueAfterCash, startReferralSweep } from './referrals';
@@ -2234,6 +2235,7 @@ app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
+app.route('/v1/signup-source', signupSourcesRoute);
 app.route('/v1/referrals', referralsRoute); // the Referrals screen and payout requests (session only)
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle

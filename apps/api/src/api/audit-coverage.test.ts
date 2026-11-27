@@ -126,6 +126,8 @@ const EXEMPT: Record<string, string> = {
   // A landing on a referral link (platinum.dev/?r=<code>): anonymous, one per
   // visit. The record IS a count in referral_hits; it stores nothing about the
   // visitor, so there is no actor to attribute.
+  'signupSources.ts:POST:/presentation': 'one-time source prompt claim — signup_sources is the record',
+  'signupSources.ts:POST:/': 'one-time personal source answer — signup_sources is the record',
   'referrals.ts:POST:/hit': 'unauthenticated landing count — the referral_hits counter is the record',
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
   // Audio inference, like chat completions on the same router (whose catch-all

@@ -9,6 +9,8 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { signupContext } from '@/lib/signup-source';
+import { SignupSource } from './SignupSource';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
 import { reportPageError } from '@/lib/page-error';
@@ -1658,7 +1660,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       let ref = null;
       try { ref = storedRefCode(window.localStorage); } catch {}
       const body = mode === 'signup'
-        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl(), ...(ref ? { ref } : {}) }
+        ? { signup_context: signupContext(window.location.href, document.referrer), email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl(), ...(ref ? { ref } : {}) }
         : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
@@ -1691,6 +1693,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         credentials: 'include',
         body: JSON.stringify({
           provider,
+          signup_context: signupContext(window.location.href, document.referrer),
           // Carry the invite through the redirect, or the auto-accept on the
           // dashboard never sees it and the invitee lands in their personal
           // workspace with the invite still pending.
@@ -9809,6 +9812,7 @@ function App() {
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'dx-app' },
     h(Sidebar, { tab, onTab: goTab, api, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false), expanded: railExpanded, onToggle: toggleRail, theme: resolvedTheme, onSetTheme: setTheme, onLogout: logout }),
     h('main', { className: 'dx-main' },
+      h(SignupSource, { api: API }),
       h(TopBar, {
         title: TAB_META[tab]?.[0] ?? tab, onOpenNav: () => setNavOpen(true), onOpenCommand: () => setCmdOpen(true),
         docsHref: docsFor(tab),

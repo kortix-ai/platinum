@@ -5637,3 +5637,16 @@ export const inferenceRequests = pgTable('inference_requests', {
   tsIdx: index('inference_requests_ts_idx').on(t.ts),
   orgTsIdx: index('inference_requests_org_ts_idx').on(t.orgId, t.ts),
 }));
+
+export const signupSources = pgTable('signup_sources', {
+  userId: text('user_id').primaryKey().references(() => bauthUser.id, { onDelete: 'cascade' }),
+  heardFrom: text('heard_from'), heardFromOther: text('heard_from_other'),
+  utmSource: text('utm_source'), utmMedium: text('utm_medium'), utmCampaign: text('utm_campaign'), referrerHost: text('referrer_host'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  presentedAt: timestamp('presented_at', { withTimezone: true }),
+  answeredAt: timestamp('answered_at', { withTimezone: true }),
+}, t => ({ created: index('signup_sources_created_idx').on(t.createdAt),
+  source: check('signup_sources_source', sql`${t.heardFrom} IN ('ChatGPT', 'Claude', 'Perplexity', 'Google search', 'Gemini or Google AI', 'GitHub', 'LangChain or another framework''s docs', 'MCP Registry or a directory', 'X (Twitter)', 'Hacker News', 'Reddit', 'YouTube', 'A friend or colleague', 'Kortix', 'Other')`),
+  other: check('signup_sources_other', sql`${t.heardFromOther} IS NULL OR ${t.heardFrom} = 'Other'`),
+  lengths: check('signup_sources_lengths', sql`length(${t.heardFromOther}) <= 100 AND length(${t.utmSource}) <= 200 AND length(${t.utmMedium}) <= 200 AND length(${t.utmCampaign}) <= 200 AND length(${t.referrerHost}) <= 253`),
+}));

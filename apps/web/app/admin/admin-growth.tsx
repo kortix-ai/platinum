@@ -10,6 +10,7 @@
 //
 // Written as typed JSX like admin-user-agents.tsx and admin-card-links.tsx.
 
+import { AdminSignupSources } from './admin-signup-sources';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowClockwise as RefreshCw } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
@@ -246,6 +247,7 @@ export default function GrowthView({ token, view, apiJSON }: Props) {
 
   return (
     <div className="min-w-0">
+      {view === 'signups' && <AdminSignupSources token={token} apiJSON={apiJSON} />}
       <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 p-3">
         <Frame className="inline-flex overflow-hidden" role="group" aria-label="window">
           {GROWTH_WINDOWS.map((d) => (
