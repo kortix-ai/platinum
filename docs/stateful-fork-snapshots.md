@@ -13,6 +13,7 @@ as **stateful templates**. This page maps the shipped pieces and documents the o
 |---|---|---|
 | stateful-template fork (`capture: 'stateful'` → `restore_clone`) | disk **and** memory — processes resume mid-flight | warm session starts, per-project seeds |
 | `POST /v1/sandboxes/:id/fork` | disk only — the fork **cold-boots**; files survive, processes do not | point-in-time branching of a sandbox's filesystem |
+| `POST /v1/sandboxes/:id/fork` `{"memory": true, "count": N}` on a **stopped** sandbox (`flags.memory_clone`, off) | disk **and** memory of the last stop — processes continue under their PIDs | N warm copies of a prepared sandbox (evals, RL rollouts, parallel agents) |
 
 Sandbox snapshots — and therefore `/fork`, `/clone`, and `/restore` — are
 disk-only: the hypervisor cannot reliably re-snapshot the memory of a
@@ -121,3 +122,26 @@ compatible; cross-microarch migration is refused. Stateful templates sidestep
 placement pinning entirely by baking the warm snapshot on every ready host.
 (`PT_STOP_SNAP_S3` gates S3 upload of **stop** snapshots — the
 pause/archive/migration path — it plays no part in fork.)
+
+## Memory fork of a stopped sandbox (`flags.memory_clone`)
+
+`POST /v1/sandboxes/:id/fork {"memory": true, "count": N}` (N from 1 to 8) on a sandbox that is
+`stopped` with `memory_saved: true` starts N new sandboxes on the same host from the memory image
+that stop saved. Host op `sandbox.memory_clone` (`hosts/host-agent/cmd/host-agent/memclone.go`):
+
+- **Pin:** under the source's snapshot lifecycle lock, the stop-snap's `config.json`, `state.json`
+  and `memory-ranges` are hard-linked into `<dataRoot>/memfork/<source>-<child>/` and the rootfs is
+  reflinked there. The source can then start (consuming its stop-snap) and stop again (removing it)
+  while the clone's on-demand memory keeps reading the pinned inodes. The pin is removed once the
+  clone's prefault completes (its uffd-session marker is gone), or after 30 minutes.
+- **Restore:** the same `restoreCloneFrom` a stateful-template spawn uses: a fresh IP, MAC and TAP,
+  the TAP detached until `reconfigure_net`, mandatory clone hygiene (CRNG reseed), and the guest
+  filesystem thawed (a stop freezes it).
+- **Isolation from the source:** the clone's bridge port never carries the source's own IP/MAC
+  (`bindBaked: false`): the source owns that pair and may start again.
+
+Refused (API): the flag off (403 `memory_clone_not_enabled`), a running source
+(409 `sandbox_not_stopped`), a disk-only stop (409 `memory_not_saved`), a root-volume sandbox,
+mounted volumes, and a network policy (not carried yet). A fork of a RUNNING sandbox with memory is
+the next slice: stop it, clone from the stop image, start it again.
+
