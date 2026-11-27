@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestOnlySharedfsAttachmentsAreServed(t *testing.T) {
 	a := volShareAtt{AttachmentID: "mnt_01", VolumeID: "vol_01", MountPath: "/mnt/data", Kind: sharedfsKind}
@@ -44,5 +47,13 @@ func TestUnescapeMountinfo(t *testing.T) {
 	}
 	if got := unescapeMountinfo("/plain"); got != "/plain" {
 		t.Fatalf("%q", got)
+	}
+}
+
+func TestSharedfsBackoffDelay(t *testing.T) {
+	for fails, want := range map[int]time.Duration{0: 0, 1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 5: 8 * time.Minute, 6: 10 * time.Minute, 40: 10 * time.Minute} {
+		if got := sharedfsBackoffDelay(fails); got != want {
+			t.Errorf("%d failures: %v, want %v", fails, got, want)
+		}
 	}
 }

@@ -1461,8 +1461,9 @@ async function isSharedfsMount(m: { volumeId: string; shareEffective: string | n
 
 /**
  * Whether a parked shared-volume attachment is in its running sandbox's guest.
- * A stop parks the row and a start does not re-point it: the boot hands it to
- * the guest as it stands (vol/mounts.ts sharedfsBootEntry), a memory resume
+ * A stop parks the row and a start leaves it parked (it only moves the row to
+ * the host it boots on): the boot hands it to the guest as it stands
+ * (vol/mounts.ts sharedfsBootEntry), a memory resume
  * brings the guest's share back with the image, and the row stays parked
  * until the host reports it mounted, a few seconds later. Only a host running
  * the shared-volume client is handed one (without it a required one refuses

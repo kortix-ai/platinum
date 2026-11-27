@@ -2379,6 +2379,18 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         if (row.required === false) continue; // optional: the boot goes on without it
         throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
       }
+      // Its state stays as it is (a parked row until the host reports it
+      // mounted), but a boot on another host (a start re-placed from its
+      // stop-snap) moves the row there: the host the row names is the one
+      // issued the volume's credential (sharedfsAccess.ts) and the one whose
+      // reports of it are taken. Left on the host it was stopped on, the new
+      // host's client was refused at every hello and the boot gave up on the
+      // mount after 90 s (prod 2026-11-27, two converted drives).
+      if (row.hostId !== hostId) {
+        repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], { hostId, updatedAt: new Date() },
+          { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
+      }
       out.push(sharedfsBootEntry(row));
       continue;
     }

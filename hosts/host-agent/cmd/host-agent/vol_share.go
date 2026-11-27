@@ -527,6 +527,50 @@ func volShareDropSandbox(sandboxID string) {
 	volShareSet(sandboxID, nil)
 }
 
+// volShareLivesHere: the sandbox can still run on this host, so its
+// attachments are this host's to serve. Its jail directory is where every
+// copy of it lives (the running VM, a stopped one's memory image and disk);
+// once the directory is gone (a stale reap, a delete_dir, a start that failed
+// here and went back to the host it came from, whose directory the
+// heartbeat then reaped) nothing here can resume it. A command in flight, a
+// tracked VM or one held for recovery keeps it.
+var volShareLivesHere = func(sandboxID string) bool {
+	if sandboxBusy(sandboxID) || isPendingRecovery(sandboxID) {
+		return true
+	}
+	vmsMu.Lock()
+	_, tracked := vms[sandboxID]
+	vmsMu.Unlock()
+	if tracked {
+		return true
+	}
+	_, err := os.Lstat(jailDirFor(sandboxID))
+	return err == nil || !os.IsNotExist(err)
+}
+
+// volSharePruneGone drops the attachments of sandboxes that no longer live
+// on this host (volShareLivesHere). Every path that removes a sandbox's
+// directory without a sandbox.delete left them in the registry, and the
+// supervisor kept their volumes' clients running (and restarting) for a
+// sandbox that was not here, which the control plane no longer vouched for
+// (prod 2026-11-27: two volumes' clients restarted every 30 s on a host a
+// failed resume had left).
+func volSharePruneGone() {
+	volSharesMu.Lock()
+	var gone []string
+	for sid := range volShares {
+		gone = append(gone, sid)
+	}
+	volSharesMu.Unlock()
+	for _, sid := range gone {
+		if volShareLivesHere(sid) {
+			continue
+		}
+		log.Printf("[host-agent] %s: node shares: the sandbox no longer lives on this host (no jail directory); dropping its attachments", sid)
+		volShareDropSandbox(sid)
+	}
+}
+
 // Seams for tests: the guest verb and the wait for the replica's host mount.
 var (
 	volShareGuestFn = func(ctx context.Context, sandboxID string, r volGuestReq, timeout time.Duration) (volGuestResp, error) {

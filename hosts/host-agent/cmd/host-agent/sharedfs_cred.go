@@ -99,7 +99,23 @@ func sharedfsCredStale(volumeID string, now time.Time) bool {
 var (
 	sharedfsCredMu     sync.Mutex // one renewal call at a time
 	sharedfsCredWarned bool
+	// sharedfsCredRefused: the volumes the control plane's last answer left
+	// out (it vouches for no attachment of them on this host), under
+	// sharedfsCredMu. Cleared by an answer that carries one.
+	sharedfsCredRefused = map[string]bool{}
 )
+
+// sharedfsRefused reports whether the control plane's last answer about the
+// volume carried no credential: it sees no attachment of it on this host. A
+// client started for it is refused by a metad that requires one ("access: a
+// credential is required") and exits, so it is not started (sharedfsStart).
+// An unanswered call (an older control plane, no shared secret, an outage)
+// refuses nothing: clients then run without one, as before.
+func sharedfsRefused(volumeID string) bool {
+	sharedfsCredMu.Lock()
+	defer sharedfsCredMu.Unlock()
+	return sharedfsCredRefused[volumeID]
+}
 
 // sharedfsRenewCreds renews the credentials of the volumes that need one
 // (all of vols with force). Volumes the control plane no longer vouches for
@@ -136,6 +152,7 @@ func sharedfsRenewCreds(vols []string, force bool) {
 		if c.Token == "" || !sharedfsIn(need, c.VolumeID) {
 			continue
 		}
+		delete(sharedfsCredRefused, c.VolumeID) // vouched for, whether or not it is stored below
 		if err := os.MkdirAll(sharedfsDir(c.VolumeID), 0o700); err != nil {
 			continue
 		}
@@ -145,12 +162,29 @@ func sharedfsRenewCreds(vols []string, force bool) {
 		}
 		got[c.VolumeID] = true
 	}
+	vouched := map[string]bool{}
+	for _, c := range out.Credentials {
+		if c.Token != "" {
+			vouched[c.VolumeID] = true
+		}
+	}
 	for _, v := range need {
 		if !got[v] {
 			// no attachment of it left here, as the control plane sees it
 			_ = os.Remove(sharedfsCredFile(v))
 		}
+		if !vouched[v] {
+			sharedfsCredRefused[v] = true
+		}
 	}
+}
+
+// sharedfsForgetRefusal drops what is known of the volume's credential
+// answers (its client was stopped).
+func sharedfsForgetRefusal(volumeID string) {
+	sharedfsCredMu.Lock()
+	delete(sharedfsCredRefused, volumeID)
+	sharedfsCredMu.Unlock()
 }
 
 func sharedfsIn(xs []string, x string) bool {

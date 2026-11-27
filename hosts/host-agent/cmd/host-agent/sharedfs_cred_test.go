@@ -89,6 +89,17 @@ func TestSharedfsCredRenewal(t *testing.T) {
 	if _, err := os.Stat(sharedfsCredFile("vol_gone")); !os.IsNotExist(err) {
 		t.Fatal("the credential of a volume with no attachment left was kept")
 	}
+	if !sharedfsRefused("vol_gone") || sharedfsRefused("vol_a") {
+		t.Fatalf("refused: vol_gone %v vol_a %v, want only vol_gone", sharedfsRefused("vol_gone"), sharedfsRefused("vol_a"))
+	}
+	// an unanswered call refuses nothing new and clears nothing
+	cpURL = "http://127.0.0.1:1"
+	sharedfsRenewCreds([]string{"vol_a", "vol_gone"}, true)
+	if !sharedfsRefused("vol_gone") || sharedfsRefused("vol_a") {
+		t.Fatal("an unanswered call changed what the control plane refused")
+	}
+	cpURL = cp.URL
+	sharedfsForgetRefusal("vol_gone")
 
 	// a read/write attachment arriving on a read-only credential renews at once
 	os.WriteFile(sharedfsCredFile("vol_a"), []byte(fakeSharedfsCred("ro", now, now+600, "r")), 0o600)
