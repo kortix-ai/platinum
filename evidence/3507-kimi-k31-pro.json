@@ -90,19 +90,19 @@
       "without_change": "with the previous commit's inferenceModels.ts (Kimi listed last): 31 pass, 3 fail (public model order, vendor routing order, the probe's model)"
     },
     {
-      "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
-      "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target dev --check inference.kimi_k31_pro_served",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "on Development before this change (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
-    },
-    {
       "id": "apps/api every src/api/inference*.test.ts and src/inference*.test.ts outside int/live; tsc",
       "kind": "unit",
       "command": "cd apps/api && bun test of those files: 115 pass, 0 fail; bunx tsc --noEmit -p .: 0 errors",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
+      "kind": "giga",
+      "command": "the check's keyless branch (the load lane holds no vendor key) against the real router in apps/api with no PT_INFERENCE_* key: /models lists no named model, kimi-k3.1-pro completion -> 503 model_unavailable naming it",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "an id the catalog lacks (kimi-k9-nope) on the same keyless router -> 503 not_configured from the GPU box route; on Development before this change (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
     }
   ],
   "eval": [
@@ -116,8 +116,8 @@
   ],
   "not_measured": [
     {
-      "what": "the giga check passing on Development after deploy",
-      "why": "Development deploys on the merge to main; the passing run is added in a follow-up commit"
+      "what": "the giga check's keyed branch (listing, price, a billed completion) on Development",
+      "why": "Development serves kimi-k3.1-pro only after the merge to main; the run is added in a follow-up commit"
     },
     {
       "what": "Morph serving kimi-k3.1-pro through the router on this commit",

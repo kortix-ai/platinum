@@ -302,6 +302,18 @@ def kimi_k31_pro_served(ctx):
     public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
               and (m.get("pricing") or {}).get("input") is not None]
     entry = next((m for m in public if m.get("id") == KIMI), None)
+    if not public:
+        # A named model is listed only while one of its vendors has a key, and the load lane holds none
+        # (verify/env-parity/allow.json). There the catalog still knows Kimi: its completion is refused as
+        # model_unavailable by name, where an id the catalog lacks falls through to the GPU box route.
+        admin = _operator_key(ctx)
+        code, b = _chat(ctx, KIMI, headers=_as(admin) if admin else None)
+        err = (b or {}).get("error") if isinstance(b, dict) else None
+        if code != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or KIMI not in str(err.get("message")):
+            raise Fail(f"no named model listed (no vendor key), and {KIMI} completion -> {code} {str(b)[:300]} "
+                       f"(wanted 503 model_unavailable naming {KIMI})")
+        ctx.metric("kimi_k31_pro_known_without_vendor_key", 1)
+        return
     if entry is None:
         raise Fail(f"{KIMI} is not in /v1/inference/models")
     if public[0].get("id") != KIMI:
