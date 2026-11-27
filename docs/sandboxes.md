@@ -157,8 +157,8 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/schedules" -H "Authorization: Be
 
 `GET /v1/sandboxes/:id/schedules` lists them with `next_run_at`, `running` and `last_run`:
 
-- `last_run.status` is `ok` for exit 0, `failed` for any other exit code, `timed_out` at the deadline, or `error` when the run could not start. `last_run.error` gives the reason, for example `402 insufficient_credits`.
-- A run gets the same checks as `POST /start` and `POST /processes`: credits, the org pool and capacity.
+- `last_run.status` is `ok` for exit 0, `failed` for any other exit code, `timed_out` at the deadline, or `error` when the run could not start. `last_run.error` gives the reason, for example `402 sandbox_budget_exhausted` from a [spend cap](billing.md#cap-one-sandbox).
+- A run gets the same checks as `POST /start` and `POST /processes`: credits, the org pool, capacity and `max_cost_usd`.
 - If a due minute comes while the last run is still going, that minute is skipped. Runs are never queued.
 
 `DELETE /v1/sandboxes/:id/schedules/:schedule_id` ends a schedule. A run already in progress finishes, and still stops the sandbox it started. A sandbox has at most 10 schedules. Deleting the sandbox ends its schedules.
