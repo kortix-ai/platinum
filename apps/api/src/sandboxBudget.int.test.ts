@@ -155,7 +155,9 @@ describe('per-sandbox spend cap', () => {
     let res = await call('POST', `${kid}/start`);
     expect(res.status).toBe(402);
     expect(await res.json()).toMatchObject({ code: 'sandbox_budget_exhausted', budget_sandbox_id: root, max_cost_usd: 1, spent_usd: 1.1 });
-    res = await call('POST', '', { template: templateId, parent_id: root });
+    res = await app.request('/v1/sandboxes', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ template: templateId, parent_id: root }),
+    });
     expect(res.status).toBe(402);
     expect(await res.json()).toMatchObject({ code: 'sandbox_budget_exhausted', budget_sandbox_id: root });
     // Raising the cap on the parent lets the child start.
