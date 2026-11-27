@@ -136,9 +136,26 @@ describe('the alerts', () => {
     expect(alerts[0]!.message).toContain('whisper-large-v3 (google)');
   });
 
-  test('every model is designed with the minimum number of vendors', () => {
+  test('every model is designed with the minimum number of vendors, but a private singleVendor one', () => {
     expect(MIN_VENDORS_PER_MODEL).toBe(2);
-    for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((s) => s.upstream)).size, m.id).toBeGreaterThanOrEqual(MIN_VENDORS_PER_MODEL);
+    for (const m of INFERENCE_MODELS) {
+      const vendors = new Set(m.chain.map((s) => s.upstream)).size;
+      if (m.singleVendor) {
+        expect(m.private, m.id).toBe(true);
+        expect(vendors, m.id).toBe(1);
+      } else expect(vendors, m.id).toBeGreaterThanOrEqual(MIN_VENDORS_PER_MODEL);
+    }
+    expect(INFERENCE_MODELS.filter((m) => m.singleVendor).map((m) => m.id))
+      .toEqual(['kimi-k3.1-pro-abliterated', 'deepseek-v4.1-flash-abliterated']);
+  });
+
+  test('a single-vendor model is warned only when its one vendor is unusable', () => {
+    const quiet = inferenceVendorAlerts(withProbe(allOk(), { upstream: 'zen', verdict: 'refused', detail: '401', ms: 0 }), [], [], cfg);
+    expect(quiet.find((a) => a.key === 'inference_redundancy_lost')?.message ?? '').not.toContain('abliterated');
+    const down = inferenceVendorAlerts(withProbe(allOk(), { upstream: 'morph', verdict: 'refused', detail: '401', ms: 0 }), [], [], cfg);
+    const thin = down.find((a) => a.key === 'inference_redundancy_lost')!;
+    expect(thin.message).toContain('kimi-k3.1-pro-abliterated (no vendor)');
+    expect(thin.message).toContain('deepseek-v4.1-flash-abliterated (no vendor)');
   });
 });
 

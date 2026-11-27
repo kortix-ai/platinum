@@ -186,6 +186,31 @@ test('/models lists the private models, marked private; none is served by Groq a
   expect((byId.get('inworld-tts-2') as any).pricing.input).toBeUndefined();
 });
 
+// Abliterated (owner's call, 2026-11-27): private, Morph alone, about 20% above
+// Morph's list, and no zero-retention claim since Morph states none for them.
+test('the abliterated models are served by Morph under its ids, priced above Morph, claiming no zero retention', async () => {
+  const data = ((await (await admin.request('/v1/inference/models')).json()) as any).data;
+  const byId = new Map(data.map((m: any) => [m.id, m]));
+  for (const [id, upstream, pricing] of [
+    ['kimi-k3.1-pro-abliterated', 'morph-kimik3-abliterated', { input: 6, cached_input: 0.7, output: 34 }],
+    ['deepseek-v4.1-flash-abliterated', 'morph-dsv41flash-abliterated', { input: 0.36, cached_input: 0.036, output: 1.44 }],
+  ] as const) {
+    const m = byId.get(id) as any;
+    expect(m).toMatchObject({ private: true, zdr: false, context_length: 1_048_576, pricing });
+    expect(m.data_collection).toBeUndefined();
+    const model = INFERENCE_MODELS.find((x) => x.id === id)!;
+    expect(model.chain).toHaveLength(1);
+    const step = model.chain[0]!;
+    if (!('cost' in step)) throw new Error(`${id}: its one step must carry Morph's cost`);
+    for (const k of ['input', 'cachedInput', 'output'] as const) expect(model.price[k]).toBeGreaterThan(step.cost[k]);
+    hits = [];
+    const res = await chat(admin, id, 'low');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).model).toBe(id);
+    expect(hits.map((h) => h.json?.model)).toEqual([upstream]);
+  }
+});
+
 // Groq's key answered 401 on 2026-11-11 and Groq was dropped: the voice's two fast
 // ids are DeepSeek V4.1 Flash, Zen first and Morph second, so one vendor's dead
 // key or empty balance never silences a call. Reasoning is pinned off on both:
@@ -608,8 +633,8 @@ test('the fallback voice follows the Inworld catalog\'s described gender; unknow
   expect(geminiVoiceFor('Saanvi')).toBe('Kore');
 });
 
-test('every model and audio model has a second vendor', () => {
-  for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((x) => x.upstream)).size, m.id).toBeGreaterThanOrEqual(2);
+test('every model and audio model has a second vendor, but a private singleVendor one', () => {
+  for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((x) => x.upstream)).size, m.id).toBeGreaterThanOrEqual(m.singleVendor && m.private ? 1 : 2);
   for (const m of AUDIO_MODELS) expect(m.fallback.upstream, m.id).not.toBe(m.upstream);
 });
 

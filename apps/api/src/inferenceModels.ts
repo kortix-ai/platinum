@@ -86,6 +86,12 @@ export type InferenceModel = {
    */
   zdr?: false;
   /**
+   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL,
+   * for private models only, so it goes down with that vendor
+   * (inferenceVendorHealth.test.ts).
+   */
+  singleVendor?: string;
+  /**
    * A step that is not the last one and has not answered (response headers)
    * in this many ms is abandoned for the next step, streamed or not. Without
    * it only a streamed request fails over on silence, after 30 s
@@ -261,6 +267,41 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
       maxPrice: { prompt: 0.3, completion: 2.5 },
     }],
     private: true,
+  },
+  // Abliterated: the same weights with their refusal directions removed
+  // (morphllm.com/models, 2026-11-27). Private, granted per org by a Platinum
+  // admin and never listed to anyone else (owner's call, 2026-11-27). Morph
+  // serves them only to accounts it approved by hand; Platinum's prod key is
+  // approved (200 on both, 2026-11-27). Morph is the only vendor, so they go
+  // down with it (`singleVendor`). Morph states no zero retention for them,
+  // so /models claims none. Sold about 20% above Morph's list (owner's call,
+  // 2026-11-27). Both read images and take the base model's efforts (prod
+  // key, 2026-11-27: "Red" for a red square; every listed effort 200).
+  {
+    id: 'kimi-k3.1-pro-abliterated',
+    name: 'Kimi K3.1 Pro Abliterated',
+    contextLength: 1_048_576,
+    maxOutputTokens: 131_072,
+    vision: true,
+    reasoningEfforts: ['low', 'high', 'max'],
+    price: price(6, 0.7, 34),
+    chain: [{ upstream: 'morph', model: 'morph-kimik3-abliterated', cost: price(5, 0.58, 28) }],
+    private: true,
+    zdr: false,
+    singleVendor: 'Morph alone serves the abliterated weights',
+  },
+  {
+    id: 'deepseek-v4.1-flash-abliterated',
+    name: 'DeepSeek V4.1 Flash Abliterated',
+    contextLength: 1_048_576,
+    maxOutputTokens: 65_536,
+    vision: true,
+    reasoningEfforts: ['none', 'low', 'high', 'max'],
+    price: price(0.36, 0.036, 1.44),
+    chain: [{ upstream: 'morph', model: 'morph-dsv41flash-abliterated', cost: price(0.3, 0.03, 1.2) }],
+    private: true,
+    zdr: false,
+    singleVendor: 'Morph alone serves the abliterated weights',
   },
 ];
 
