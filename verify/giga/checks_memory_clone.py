@@ -51,9 +51,13 @@ def start_counter(ctx, sid, marker):
                          timeout=60)
     if code != 201:
         raise Fail(f"POST /processes (the counter) -> {code}: {str(b)[:200]}")
-    g.until(lambda: ctx.exec(sid, f"test -s /dev/shm/{marker}.pid && test -s /dev/shm/{marker}", check_rc=False)[1] == 0,
-            30, 0.5, "the counter writing")
+    g.until(lambda: ctx.exec(sid, f"test -s /dev/shm/{marker}.pid && test \"$(cat /dev/shm/{marker} 2>/dev/null || echo 0)\" -ge 3",
+                             check_rc=False)[1] == 0, 30, 0.5, "the counter reaching 3")
     return ctx.exec(sid, f"cat /dev/shm/{marker}.pid")[0].strip()
+
+
+def count_now(ctx, sid, marker):
+    return int(ctx.exec(sid, f"cat /dev/shm/{marker}")[0].strip() or 0)
 
 
 def counter_alive(ctx, sid, marker, pid, what):
@@ -81,6 +85,7 @@ def memory_clone_processes_survive(ctx):
         sid, _ = ctx.create()
         marker = f"mc-{int(clock() * 1000) % 10_000_000}"
         pid = start_counter(ctx, sid, marker)
+        before = count_now(ctx, sid, marker)  # the stop freezes the count at this or later
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=240)
         if code not in (200, 202):
             raise Fail(f"stop -> {code}: {str(b)[:160]}")
@@ -97,14 +102,16 @@ def memory_clone_processes_survive(ctx):
         for f in forks:
             ctx.adopt(f)
         addresses = set()
+        first_answer = None
         for f in forks:
             ctx.wait_state(f, {"running"}, timeout=300)
             g.until(lambda f=f: ctx.exec(f, "echo up", check_rc=False)[1] == 0, 60, 0.5, f"fork {f} answering")
+            first_answer = first_answer or clock()
             count = counter_alive(ctx, f, marker, pid, f"fork {f}")
-            if count < 2:
-                raise Fail(f"fork {f}: the count is {count}, reset instead of continuing")
+            if count < before:
+                raise Fail(f"fork {f}: the count is {count}, below the {before} it had reached before the stop: it reset")
             addresses.add(ctx.exec(f, "hostname -I")[0].split()[0])
-        ctx.time("memory_fork_to_first_command_ms", (clock() - t0) * 1000)
+        ctx.time("memory_fork_to_first_command_ms", (first_answer - t0) * 1000)
         if len(addresses) != 2:
             raise Fail(f"the two forks share an address: {sorted(addresses)}")
 
