@@ -60,6 +60,17 @@ test('a busy volume answers a fast retryable 503 with retry_after', async () => 
   }
 });
 
+test('an empty folder lists as no entries, not null', async () => {
+  const srv = Bun.serve({ port: 0, fetch: () => Response.json({ stamp: null, entries: null, next_cursor: null }) });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: 't' });
+  try {
+    expect((await sfsFiles.list('vol_empty', { path: '/', recursive: true })).entries).toEqual([]);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
+  }
+});
+
 test('usage of a volume past the walk cap is unknown, not zero', async () => {
   const files = fakeFiles(async () => { throw new VolConflict(413, 'too_many_entries', 'more than 20000 entries'); });
   expect(await sharedfsUsage('vol_usage_big', files)).toEqual({ used_bytes: null, file_count: null, last_change_at: null, too_large: true });

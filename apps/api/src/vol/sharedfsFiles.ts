@@ -164,8 +164,10 @@ const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as 
 
 export const sfsFiles: SfsFiles = {
   async head(vol) { return (await json<{ stamp: string | null }>(call('GET', vol, 'head', {}))).stamp; },
-  list(vol, q) {
-    return json(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
+  async list(vol, q) {
+    const r = await json<SfsList>(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
+    // An empty folder lists as "entries": null (metad's nil slice): no entries.
+    return { ...r, entries: r.entries ?? [] };
   },
   stat(vol, path, at) { return json(call('GET', vol, 'stat', { path, at })); },
   read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000, streamAnswer: true }); },

@@ -521,6 +521,12 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
     if (hostSharedfsV(h) < 1) return stop('blocked', 'check', `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes`);
   }
 
+  // The volume's org before the first byte, so the copy's chunks land in the
+  // org's store (metad orgstore.go), as a new shared volume's do
+  // (service.ts createSharedfsVolume); else they go to the base store until
+  // the meter names the org after the flip.
+  await (await import('./sharedfsMeter')).registerSharedfsOrg(volumeId, vol.orgId);
+
   // 1-2: copy and catch up while the sandboxes write.
   const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
   const pass = async (at: string, from: string | null) => {
