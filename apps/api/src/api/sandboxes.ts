@@ -187,6 +187,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { budgetRefusal, MAX_COST_USD_MAX, microsToUsd, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
@@ -475,9 +476,11 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  const { envVars, envVarKeys, envVersion: _envVersion, ...s } = row as T & {
-    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number;
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null;
   };
+  // The spend cap in the dollars it was set in (max_cost_usd); null = none.
+  const max_cost_usd = maxCostMicros == null ? null : microsToUsd(Number(maxCostMicros));
   const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
   const rr = deriveRuntimeReadiness(s as any);
   const pub = publicRegionForDatacenter(s.region ?? null);
@@ -490,7 +493,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, env_var_keys, max_cost_usd, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -822,6 +825,8 @@ const CreateBody = z.object({
   // stopped or archived. Omitted = true (the historical behavior). false = only
   // an explicit /start or /resume by the owner brings it back.
   auto_resume:        z.boolean().optional(),
+  // Spend cap for this sandbox over its life, in dollars (sandboxBudget.ts). Omitted = no cap.
+  max_cost_usd:       z.number().positive().max(MAX_COST_USD_MAX).optional(),
   // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
@@ -2117,6 +2122,9 @@ function copiedLifecycle(sbx: SandboxRow) {
   return {
     autoStopMinutes: sbx.autoStopMinutes, autoArchiveDays: sbx.autoArchiveDays,
     autoDeleteDays: sbx.autoDeleteDays, autoResume: sbx.autoResume,
+    // A copy of a capped sandbox gets the same cap for its own spend, so forking is no way
+    // around a budget (sandboxBudget.ts). The copy starts with nothing spent.
+    maxCostMicros: sbx.maxCostMicros ?? null,
   };
 }
 
@@ -2135,6 +2143,7 @@ function copiedLifecycleBody(sbx: SandboxRow) {
     auto_archive_days: fit(sbx.autoArchiveDays, AUTO_DAYS_MAX),
     auto_delete_days: fit(sbx.autoDeleteDays, AUTO_DAYS_MAX),
     auto_resume: sbx.autoResume,
+    ...(sbx.maxCostMicros == null ? {} : { max_cost_usd: microsToUsd(Math.min(sbx.maxCostMicros, usdToMicros(MAX_COST_USD_MAX))) }),
   };
 }
 
@@ -5645,6 +5654,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         autoArchiveDays:  body.auto_archive_days,
         autoDeleteDays:   body.auto_delete_days,
         autoResume:       body.auto_resume ?? true,
+        maxCostMicros:    body.max_cost_usd == null ? null : usdToMicros(body.max_cost_usd),
         backupIntervalMin: body.backup_interval_min ?? 60,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
@@ -7192,6 +7202,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       autoResume = body.auto_resume;
     }
+    // max_cost_usd: a positive number of dollars, or null to remove the cap (sandboxBudget.ts).
+    let maxCostMicros: number | null | undefined;
+    if ('max_cost_usd' in body) {
+      const v = body.max_cost_usd;
+      if (v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > MAX_COST_USD_MAX)) {
+        return c.json({ error: 'invalid body', code: 'invalid_max_cost', detail: `max_cost_usd must be a number above 0 and at most ${MAX_COST_USD_MAX}, or null to remove the cap` }, 400);
+      }
+      maxCostMicros = v === null ? null : usdToMicros(v);
+    }
     const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
@@ -7203,8 +7222,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
+    const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if (!nameChanges && !autoResumeChanges && !maxCostChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -7214,9 +7234,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       )).limit(1);
       if (dupe) return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
     }
-    const patch: { name?: string | null; autoResume?: boolean } = {};
+    const patch: { name?: string | null; autoResume?: boolean; maxCostMicros?: number | null } = {};
     if (nameChanges) patch.name = newName;
     if (autoResumeChanges) patch.autoResume = autoResume;
+    if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
     try {
       await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
     } catch (e: any) {
@@ -7231,6 +7252,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     invalidateSbx(id);
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
+    if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
     return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
 
@@ -9031,6 +9053,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // Its own spend cap (max_cost_usd): no round trip unless the sandbox has one.
+    if (sbx.maxCostMicros != null) {
+      const capped = await budgetRefusal(c, sbx);
+      if (capped) return capped;
     }
     // Serialize concurrent starts: atomically claim the transition so only one
     // caller proceeds. Without this, N concurrent /start each reserve capacity
@@ -11191,6 +11218,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (sbx.createdBy && isUserOverLimit(sbx.orgId, sbx.createdBy)) {
         return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
       }
+    }
+    // Its own spend cap (max_cost_usd), for every caller: the edge's auto-resume included,
+    // so a preview request cannot restart what the budget reaper stopped. 402 is one of the
+    // edge's REFUSED statuses.
+    if (sbx.maxCostMicros != null) {
+      const capped = await budgetRefusal(c, sbx);
+      if (capped) return capped;
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.

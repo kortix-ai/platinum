@@ -1002,6 +1002,9 @@ export const sandboxes = pgTable('sandboxes', {
   // owner brings it back: a caller that tracks its own sandbox state (a stopped
   // row in ITS database) must not find the VM running behind its back.
   autoResume:        boolean('auto_resume').notNull().default(true),
+  // Spend cap for this one sandbox, in micro-dollars over its life (max_cost_usd). null = no cap.
+  // The budget reaper stops a running sandbox once its usage reaches it, and /start refuses with 402.
+  maxCostMicros:     bigint('max_cost_micros', { mode: 'number' }),
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
   // The instant an existing sandbox was atomically claimed for a start-like
   // lifecycle transition.  This is deliberately distinct from user activity
