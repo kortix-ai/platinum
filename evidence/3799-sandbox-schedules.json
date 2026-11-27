@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "sandbox-schedules",
   "pr": 3799,
-  "commit": "0a074d357789b4c069bc6040bb6a6dd2599b8b29",
+  "commit": "4f52127d32706c99db770bfe1b72d38223b034a3",
   "claim": "A cron schedule starts a stopped sandbox at its due minute, runs a command as a managed process, records the exit and stops the sandbox again, with no client call.",
   "metrics": [
     {
@@ -35,10 +35,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "0a074d357789b4c069bc6040bb6a6dd2599b8b29",
+      "commit": "4f52127d32706c99db770bfe1b72d38223b034a3",
       "result": "pass",
       "detail": "the api-int job on this commit: the 11 schedule integration tests against a migrated Postgres (the 20 cron unit tests passed on a Linux Dev sandbox, 31/31 with these)",
-      "source": "https://github.com/kortix-ai/platinum/actions/runs/46062210503/job/140719156570"
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46080824558/job/140779297399"
     }
   ],
   "not_measured": [
