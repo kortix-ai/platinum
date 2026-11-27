@@ -1749,19 +1749,21 @@ def override_size_class_1tib(ctx):
     if not g.admin_token(ctx):
         raise Skip("no admin token for this target")
     org = ctx.req("GET", "/v1/me")[1].get("orgId")
-    detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
-    if not isinstance(detail, dict) or "effective" not in detail:
-        raise Fail(f"volume-limits -> {str(detail)[:200]}")
     fields = ("volMaxGiB", "volMaxStoredGiB")
-    was = {f: (detail.get("override") or {}).get(f) for f in fields}
-    # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
-    stored = detail["effective"].get("volMaxStoredGiB") or 0
 
     def patch(body):
         r = admin_req(ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body)
         return isinstance(r, dict) and r.get("ok") is True, r
 
     with _VOL:
+        # Read the override under the lock: volume.big_class_mount_commit_cold_read holds it while
+        # the org is at the 10 PiB class, and a value read then would be put back as the org's own.
+        detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
+        if not isinstance(detail, dict) or "effective" not in detail:
+            raise Fail(f"volume-limits -> {str(detail)[:200]}")
+        was = {f: (detail.get("override") or {}).get(f) for f in fields}
+        # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
+        stored = detail["effective"].get("volMaxStoredGiB") or 0
         vols = Vols(ctx)
         try:
             bad = []
