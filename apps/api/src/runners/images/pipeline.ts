@@ -259,7 +259,10 @@ export function platinumBackend(): ImageBackend {
     },
     async smoke(templateId, image, orgId, o = {}) {
       const owner = orgId ?? await getAdminOrgId();
-      const call: Call = (m, p, b) => internalRequest<any>(orgAuth(owner), m, p, b);
+      // A global image is checked as the operator, whose plan's per-sandbox cap
+      // must not refuse the size every runner of that image boots at.
+      const auth = orgId ? orgAuth(orgId) : await adminAuth();
+      const call: Call = (m, p, b) => internalRequest<any>(auth, m, p, b);
       const size = sizeFor(SMOKE_VCPU);
       const pool = runnerPool(owner);
       const t0 = Date.now();
