@@ -140,8 +140,15 @@ that stop saved. Host op `sandbox.memory_clone` (`hosts/host-agent/cmd/host-agen
 - **Isolation from the source:** the clone's bridge port never carries the source's own IP/MAC
   (`bindBaked: false`): the source owns that pair and may start again.
 
-Refused (API): the flag off (403 `memory_clone_not_enabled`), a running source
-(409 `sandbox_not_stopped`), a disk-only stop (409 `memory_not_saved`), a root-volume sandbox,
-mounted volumes, and a network policy (not carried yet). A fork of a RUNNING sandbox with memory is
-the next slice: stop it, clone from the stop image, start it again.
+Refused (API): the flag off (403 `memory_clone_not_enabled`), a disk-only stop
+(409 `memory_not_saved`), a root-volume sandbox, mounted volumes, and a network policy (not carried
+yet).
+
+**A running source** (`forkFromRunningMemory`): the API stops it (`?wait_for_state=stopped`, 45 s),
+forks from that stop image as above, waits until every fork is past `resuming` (30 s; the source's
+start is held until then), and starts the source again. The answer carries `source_state`
+(`starting`, or `stopped` when the forks did not pin in time) and `source_paused_ms`. The source's
+processes pause for that span and continue: its own start restores the same memory. A refusal that
+needs no stop (flag, count, root volume, policy, credits, mounts) comes first and never pauses the
+source; one after the stop (a disk-only stop, capacity, the org pool) starts the source again.
 

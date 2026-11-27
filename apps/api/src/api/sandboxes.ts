@@ -3871,6 +3871,87 @@ const memoryForkBusy = (c: any) => {
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
+// ── memory fork of a RUNNING sandbox ────────────────────────────────────────
+//
+// The source is stopped (the stop saves its memory), forked from that image as
+// above, and started again once every fork has pinned the image (each is past
+// `resuming`; the source's start is held until then, see memoryForkPending).
+// The source's processes pause for that span and continue after it: its own
+// start restores the same memory. The refusals that need no stop come first,
+// so a refused fork never pauses the source; one refused after the stop starts
+// the source again.
+const LIVE_FORK_STOP_WAIT_MS = 45_000;
+const LIVE_FORK_PIN_WAIT_MS = 30_000;
+
+function lifecycleLoopback(auth: AuthCtx) {
+  const loop = new Hono<any>();
+  loop.use('*', async (cc, next) => { cc.set('auth', auth); await next(); });
+  loop.route('/', sandboxesRoute);
+  return (path: string) => loop.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+}
+
+async function forksPastResuming(ids: string[], maxMs: number): Promise<boolean> {
+  const until = Date.now() + maxMs;
+  while (true) {
+    const [r] = await db.select({ n: sqlExpr<number>`count(*)::int` }).from(sandboxes)
+      .where(and(inArray(sandboxes.id, ids), eq(sandboxes.state, 'resuming')));
+    if (!r?.n) return true;
+    if (Date.now() >= until) return false;
+    await Bun.sleep(200);
+  }
+}
+
+async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
+  const id = sbx.id as string;
+  if (!cfgBool(K.MEMORY_CLONE)) {
+    return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
+  }
+  const count = body.count === undefined ? 1 : body.count;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
+    return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
+  }
+  if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox that boots from a volume never saves memory, so there is nothing to clone');
+  }
+  if ('network' in inheritedNetworkMetadata(sbx)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox with a network policy cannot be memory-forked yet; fork it without "memory"');
+  }
+  const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+  if (gateReason === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
+  const blocking = await mountsBlockingMemoryClone(id);
+  if (blocking.length) return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be memory-forked; detach its volumes first', { mounts: blocking });
+
+  const post = lifecycleLoopback(auth);
+  const t0 = Date.now();
+  const stop = await post(`/${encodeURIComponent(id)}/stop?wait_for_state=stopped&wait_timeout_ms=${LIVE_FORK_STOP_WAIT_MS}`);
+  invalidateSbx(id);
+  if (stop.status >= 300) return stop; // the stop's own refusal, unchanged; nothing was paused
+  const restart = async () => { const r = await post(`/${encodeURIComponent(id)}/start`); invalidateSbx(id); return r; };
+  const stopped = await sandboxRowById(auth, id);
+  if (!stopped || stopped.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  if (stopped.state !== 'stopped') {
+    return err(c, 409, 'sandbox_not_stopped', 'the stop for the memory fork did not finish in time; the sandbox is still stopping', { state: stopped.state });
+  }
+  if (memorySavedFromRow(stopped) !== true) {
+    await restart();
+    return err(c, 409, 'memory_not_saved', 'the stop saved only the disk, so there is no memory to fork; the sandbox is starting again');
+  }
+  const forked = await forkFromStoppedMemory(c, auth, stopped, body);
+  if (forked.status !== 201) { await restart(); return forked; }
+  const out: any = await forked.json();
+  const pinned = await forksPastResuming(out.forks.map((f: { id: string }) => f.id), LIVE_FORK_PIN_WAIT_MS);
+  let sourceState = 'stopped';
+  if (pinned) {
+    const st = await restart();
+    const sb: any = await st.json().catch(() => ({}));
+    sourceState = st.status < 300 ? (sb?.state ?? 'starting') : 'stopped';
+  }
+  return c.json({
+    ...out, source_state: sourceState, source_paused_ms: Date.now() - t0,
+    ...(sourceState === 'stopped' ? { source_note: 'the source stays stopped: start it once its forks run' } : {}),
+  }, 201);
+}
+
 async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
   const id = sbx.id as string;
   if (!cfgBool(K.MEMORY_CLONE)) {
@@ -3884,7 +3965,7 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
     return err(c, 409, 'memory_clone_unavailable', 'a sandbox that boots from a volume never saves memory, so there is nothing to clone');
   }
   if (sbx.state !== 'stopped') {
-    return err(c, 409, 'sandbox_not_stopped', 'a memory fork starts from the memory a stop saved; stop the sandbox, then fork it', { state: sbx.state });
+    return err(c, 409, 'sandbox_not_stopped', 'a memory fork starts from the memory a stop saved; fork a running or a stopped sandbox', { state: sbx.state });
   }
   if (memorySavedFromRow(sbx) !== true) {
     return err(c, 409, 'memory_not_saved', "the sandbox's last stop saved only its disk; start it and stop it again to save memory");
@@ -11000,7 +11081,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
     const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) return forkFromStoppedMemory(c, auth, sbx, forkBody);
+    if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
+      return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
+    }
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
