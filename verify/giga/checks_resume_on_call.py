@@ -7,7 +7,7 @@ import gutil as g
 from core import Fail, check, clock
 
 
-@check("lifecycle.resume_on_call", "lifecycle", cost="heavy")
+@check("lifecycle.resume_on_call", "lifecycle", kind="correctness", cost="heavy")
 def resume_on_call(ctx):
     """Stop a sandbox with a process holding a marker in memory. A plain exec answers 409
     sandbox_not_running and leaves the sandbox stopped. The exec with ?resume=true answers 200 with
