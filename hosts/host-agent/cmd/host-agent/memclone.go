@@ -53,11 +53,12 @@ func memoryCloneDir(sourceID, childID string) string {
 // of the stop that produced it.
 func pinStopImage(sourceID, childID string) (cloneImage, stopSnapMeta, error) {
 	var meta stopSnapMeta
-	unlock := lockSnapLifecycle(sourceID)
+	// The snapshot lifecycle fence: a stop still capturing (its staging clone), an
+	// upload or a start of the source holds it, so the image is whole and nobody
+	// consumes or removes it while it is pinned. It is the same lock
+	// awaitSnapStaging waits on, so taking it subsumes that barrier.
+	unlock := lockSnapLifecycleLogged(sourceID, "memory_clone")
 	defer unlock()
-	// A stop still writing its snapshot holds the staging lock until the rootfs
-	// clone is done; the image is not whole before that.
-	awaitSnapStaging(sourceID)
 	vmsMu.Lock()
 	_, running := vms[sourceID]
 	vmsMu.Unlock()
