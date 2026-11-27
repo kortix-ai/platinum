@@ -1,0 +1,61 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-pg-rqt-batch",
+  "pr": 0,
+  "commit": "4743321b7",
+  "claim": "Postgres metad: a lease renew and a group of lease batches no longer pay one store round trip per lease for the recall-time read: renew of 64 leases 69 -> 4-5 round trips; lease-batch group pre-run 17.3-17.6 -> 3.4-4.2 round trips.",
+  "metrics": [
+    {
+      "name": "store round trips (reads) of one renew holding 64 leases",
+      "unit": "round trips",
+      "before": 69,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "SFS_PG=postgres://...@127.0.0.1:56921/sfs (scratch PG16, local) go test ./internal/metad -run TestPgRenewTripsFlat -v; before = the same test with renew's per-lease recallOverdue read restored"
+    },
+    {
+      "name": "pre-run round trips per group of lease batches, 40 holders x 20 batches",
+      "unit": "round trips per group",
+      "before": 17.6,
+      "after": 3.5,
+      "n": 2,
+      "where": "local",
+      "source": "go test ./internal/metad -run TestPgLeaseBatchPreRunTrips -v; before = perf/sharedfs-pg-watch c7ab33016 (17.3, 17.6), after = this commit (3.4, 4.2, 3.5)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/pgrt_test.go: TestPgRenewTripsFlat",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/metad -run TestPgRenewTripsFlat -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "renew round trips: 4 leases 7, 64 leases 69"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/pgbatchtrips_test.go: TestPgLeaseBatchPreRunTrips",
+      "kind": "integration",
+      "command": "same, -run TestPgLeaseBatchPreRunTrips",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "17.3-17.6 pre-run round trips per group (limit 8)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: lease, recall, renew, batch, sticky and group tests, in-memory and PG16",
+      "kind": "integration",
+      "command": "go test ./internal/metad -run 'Lease|Recall|Renew|Batch|Sticky|Group|TestPgRoundTrips' -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "TestChunkDirSyncFailureSticky fails on the test Mac for a full disk (chunk store refuses below 11.4 GiB free), with and without the change"
+    }
+  ],
+  "eval": [],
+  "not_measured": [
+    {
+      "what": "lab swarm at 1 ms and 8 ms RTT",
+      "why": "queued on the lab box; numbers to be added"
+    }
+  ],
+  "rollback": "git revert of the commit; no schema or data change"
+}

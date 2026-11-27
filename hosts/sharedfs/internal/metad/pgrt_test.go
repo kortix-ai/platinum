@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // TestPgRoundTrips: Postgres round trips per mkdir and per lease grant, one
@@ -36,4 +38,36 @@ func TestPgRoundTrips(t *testing.T) {
 		x.lease(dirs[i])
 	}
 	report("lease grant (depth 4)", n, a, snap())
+}
+
+// TestPgRenewTripsFlat: a renew of many leases reads every lease's rows
+// (and its recall time) in one wave: its round trips do not grow with the
+// number of leases.
+func TestPgRenewTripsFlat(t *testing.T) {
+	if os.Getenv("SFS_PG") == "" || !pgGroup {
+		t.Skip("needs SFS_PG (group mode)")
+	}
+	e := newEnv(t, nil)
+	x := e.dial("v", "X", false, "")
+	top := x.ok(mkdir(root, "top")).Inode.Ino
+	trips := func() int64 { return pgTrips.pre.Load() + pgTrips.read.Load() }
+	renew := func() int64 {
+		a := trips()
+		if r := x.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}}); r.Errno != 0 {
+			t.Fatalf("renew: %d %s", r.Errno, r.Detail)
+		}
+		return trips() - a
+	}
+	for i := 0; i < 4; i++ {
+		x.mustLease(x.ok(mkdir(top, fmt.Sprintf("s%d", i))).Inode.Ino)
+	}
+	few := renew()
+	for i := 4; i < 64; i++ {
+		x.mustLease(x.ok(mkdir(top, fmt.Sprintf("s%d", i))).Inode.Ino)
+	}
+	many := renew()
+	t.Logf("renew round trips: 4 leases %d, 64 leases %d", few, many)
+	if many > few+2 {
+		t.Fatalf("a renew of 64 leases took %d round trips, of 4 leases %d", many, few)
+	}
 }

@@ -361,13 +361,16 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 	now := time.Now().UnixNano()
 	results := map[*gbatch]*wire2.RespL{}
 	type pend struct {
-		op Future
-		lf leaseFut
+		op  Future
+		lf  leaseFut
+		rqt Future // recallOverdue's read, with the others
 	}
 	ps := make([]pend, len(gs))
+	rqts := map[*gbatch]Future{}
 	for i, g := range gs {
 		if excluded[g] == nil {
-			ps[i] = pend{tx.Get(g.opKey), leaseGet(tx, v.k, g.r.Lease, true)}
+			ps[i] = pend{tx.Get(g.opKey), leaseGet(tx, v.k, g.r.Lease, true), v.recallTimeFut(tx, g.r.Lease)}
+			rqts[g] = ps[i].rqt
 		}
 	}
 	var live []*gbatch
@@ -441,7 +444,7 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 		// a committed batch is proof the holder is alive: it renews its
 		// lease, and reclaims an expired but intact one (sticky leases);
 		// atomic max: never lowers, no read, a write conflict for fencing
-		if !v.recallOverdue(tx, r.Lease, r.Gen, now) { // a release overdue a TTL: no extension (lease.go)
+		if !v.recallOverdueAt(rqts[g], r.Gen, now) { // a release overdue a TTL: no extension (lease.go)
 			out.Expires = now + int64(v.ttl())
 			tx.Max(v.k.lexp(r.Lease), out.Expires)
 		}
