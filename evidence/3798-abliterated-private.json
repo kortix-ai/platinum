@@ -78,10 +78,10 @@
     {
       "id": "verify/giga/checks_inference.py::inference.abliterated_private",
       "kind": "giga",
-      "command": "the check's requests against the real router in apps/api: org without the grant 404 model_not_found on both ids; operator with no Morph key 503 model_unavailable by name; operator with the prod Morph key listed private, zdr false, at its price, 200 with usage.cost",
+      "command": "the check function run against a stub returning the real router's answers: keyless lane PASS (refused 2 without the grant, operator 503 model_unavailable), keyed PASS (listed private, zdr false, priced, usage.cost); the real router gave those answers to the same requests",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on origin/main's catalog the org without the grant gets 503 not_configured (the GPU box route), not 404 model_not_found: the check fails at its first completion"
+      "without_change": "origin/main's answers (503 not_configured for an id the catalog lacks): Fail at the first completion of the org without the grant"
     },
     {
       "id": "apps/api every src/api/inference*.test.ts and src/inference*.test.ts outside int/live; tsc",

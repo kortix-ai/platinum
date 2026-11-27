@@ -375,7 +375,7 @@ def abliterated_private(ctx):
     rows = {m.get("id"): m for m in b.get("data") or [] if isinstance(m, dict) and m.get("id") in ABLITERATED}
     for mid, pricing in ABLITERATED.items():
         row = rows.get(mid)
-        c, r = ctx.req("POST", "/v1/inference/chat/completions", {
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", {
             "model": mid, "max_tokens": 64, "reasoning_effort": "low",
             "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, headers=_as(admin))
         if row is None:
