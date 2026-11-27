@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -446,5 +448,33 @@ func TestChangesBetweenStamps(t *testing.T) {
 	}
 	if z := r.do("GET", "vc", "changes", url.Values{"from": {s2}, "to": {s2}}, nil).json(t); z["changed"] != float64(0) || z["deleted"] != float64(0) {
 		t.Fatalf("no changes: %v", z)
+	}
+}
+
+// An idle writer's data cache goes with it; what it wrote still reads.
+func TestReapDropsDataCache(t *testing.T) {
+	r := newRig(t)
+	body := randBytes(200 << 10)
+	if x := r.put("vreap", "/a.bin", body, nil); x.status != 200 && x.status != 201 {
+		t.Fatalf("put: %d %s", x.status, x.body)
+	}
+	dir := filepath.Join(r.api.cfg.Cache, "vreap", "data")
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("no data cache while the writer is open: %v", err)
+	}
+	r.api.reap(0)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("data cache still there after the writer closed: %v", err)
+	}
+	if olds, _ := filepath.Glob(dir + ".old.*"); len(olds) != 0 {
+		t.Fatalf("left behind: %v", olds)
+	}
+	x := r.do("GET", "vreap", "read", url.Values{"path": {"/a.bin"}}, nil)
+	if x.status != 200 || !bytes.Equal(x.body, body) {
+		t.Fatalf("read after the cache went: %d, %d bytes", x.status, len(x.body))
+	}
+	// A second write opens a new writer, which works as before.
+	if x := r.put("vreap", "/b.bin", body[:10], nil); x.status != 200 && x.status != 201 {
+		t.Fatalf("put after reap: %d %s", x.status, x.body)
 	}
 }

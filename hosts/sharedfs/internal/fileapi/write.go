@@ -154,19 +154,41 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	return c, nil
 }
 
-// reap closes clients idle for longer than idle.
+// reap closes clients idle for longer than idle, and drops each one's data
+// cache.
 func (a *API) reap(idle time.Duration) {
 	a.w.mu.Lock()
-	var done []*client2.Client
+	done := map[string]*client2.Client{}
 	for v, w := range a.w.vols {
 		if w.c != nil && w.refs == 0 && time.Since(w.last) > idle {
-			done = append(done, w.c)
+			done[v] = w.c
 			delete(a.w.vols, v)
 		}
 	}
 	a.w.mu.Unlock()
-	for _, c := range done {
+	for v, c := range done {
 		c.Close()
+		a.dropDataCache(v)
+	}
+}
+
+// dropDataCache removes a closed writer's data cache (<cache>/<vol>/data).
+// The writer runs without leases, so everything it wrote is published, and
+// the cache only serves reads while the writer is open. A writer's start
+// throws away what an earlier one left there (client2 New), but a volume
+// that is not written again kept its cache for good: the file API's cache
+// grew by every byte ever written through it. Nothing is dropped while a
+// writer of the volume is open or opening (the check and the rename hold
+// a.w.mu, under which a new writer is registered before it starts).
+func (a *API) dropDataCache(vol string) {
+	dir := filepath.Join(a.cfg.Cache, vol, "data")
+	old := fmt.Sprintf("%s.old.%d", dir, time.Now().UnixNano())
+	a.w.mu.Lock()
+	_, open := a.w.vols[vol]
+	moved := !open && os.Rename(dir, old) == nil
+	a.w.mu.Unlock()
+	if moved {
+		os.RemoveAll(old)
 	}
 }
 
