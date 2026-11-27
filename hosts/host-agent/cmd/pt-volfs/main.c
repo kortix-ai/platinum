@@ -2201,7 +2201,19 @@ static errcode_t cmd_statfs(struct out *o)
 static errcode_t cmd_fsck(void)
 {
 	struct ext2_inode root;
+	/*
+	 * ext2fs_check_desc marks every group's metadata in a bitmap of every
+	 * block of the image, a bit array by default: 1 GiB at 32 TiB, 2 GiB at
+	 * 64 TiB, on top of the block bitmap the session already holds. The
+	 * host caps the helper at 2 GiB of address space (volfs.go), so from
+	 * 32 TiB up the check failed with ENOMEM on a sound image. The marks
+	 * are a few long runs per flex group, which a red-black tree of extents
+	 * holds in kilobytes.
+	 */
+	int bitmap_type = fs->default_bitmap_type;
+	fs->default_bitmap_type = EXT2FS_BMAP64_RBTREE;
 	errcode_t err = ext2fs_check_desc(fs);
+	fs->default_bitmap_type = bitmap_type;
 	if (err) {
 		errmsg = "group descriptors are inconsistent";
 		return err;
@@ -2223,8 +2235,13 @@ static errcode_t cmd_fsck(void)
 					 ext2fs_blocks_count(fs->super) - 1, &used);
 	if (err)
 		return err;
-	if (used + ext2fs_free_blocks_count(fs->super) !=
-	    ext2fs_blocks_count(fs->super) - fs->super->s_first_data_block) {
+	/*
+	 * In clusters: the count above is, and the superblock's free count is
+	 * in blocks (a whole number of clusters). They differ on bigalloc
+	 * images, which pt-volfs mkfs makes past 40 TiB.
+	 */
+	if (used + EXT2FS_B2C(fs, ext2fs_free_blocks_count(fs->super)) !=
+	    EXT2FS_NUM_B2C(fs, ext2fs_blocks_count(fs->super) - fs->super->s_first_data_block)) {
 		errmsg = "free block count disagrees with the bitmap";
 		return EUCLEAN;
 	}

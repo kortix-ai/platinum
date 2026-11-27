@@ -866,7 +866,9 @@ jobs:
           go mod download
           net=()
           if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then net=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
-          docker run --rm "${net[@]}" --platform linux/amd64 \
+          # --shm-size: the large-image fsck test keeps a sparse 64 TiB image
+          # (~70 MB written) on /dev/shm, past ext4's file size limit.
+          docker run --rm "${net[@]}" --platform linux/amd64 --shm-size=256m \
             -v "$GITHUB_WORKSPACE":/src:ro -w /src/hosts/host-agent \
             -v "$(go env GOROOT)":/usr/local/go:ro \
             -v "$(go env GOMODCACHE)":/gomod:ro \
