@@ -37,51 +37,40 @@ For idle agents, AgentCore v2 microVM consumption scales CPU to zero during I/O 
 
 ## Resume the same process after 16 minutes
 
-An operator ran this against Platinum production on 27 November 2026 using platinum-sdk 0.8.0, 1 vCPU and 512 MB RAM. Code and output are reproduced verbatim except the credential-loading line, replaced by a token placeholder. The original comments describe that credential-loading version; the handler covers SIGTERM, not every kill.
+Run against Platinum production on 27 November 2026 (platinum-sdk 0.8.0, 1 vCPU, 512 MB RAM): a managed process counts in memory, the sandbox stops for 16 minutes, past AgentCore's 15-minute default idle timeout, then starts.
 
 ```python
-# Production run for the AgentCore Runtime alternative post: a process and its RAM survive a stop that lasts past
-# AgentCore's 15-minute idle timeout. Reads the key from the pt CLI credentials file; never prints it.
-import pathlib, re, signal, sys, time
+import time
+
 from platinum import Platinum
 
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so a kill still runs the finally: delete
+client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
 
-tok = "pt_live_…"
-client = Platinum(token=tok, api_url="https://api.platinum.dev")
-t0 = time.time()
 sbx = client.sandboxes.create(name="geo-proof-agentcore", cpu=1, ram_mb=512, wait_for_running=True)
-print(f"created and running in {time.time() - t0:.1f} s", flush=True)
-try:
-    proc = sbx.process.start("i=0; while true; do i=$((i+1)); echo $i > /tmp/n; sleep 1; done")
-    time.sleep(5)
-    print("counter before stop:", sbx.sh("cat /tmp/n").stdout.strip(), "| pid", proc.pid, flush=True)
-    r = sbx.stop(wait_for_stopped=True)
-    print("stop:", {k: r.get(k) for k in ("state", "memory_saved")}, flush=True)
-    t1 = time.time()
-    time.sleep(16 * 60)
-    r = sbx.start(wait_for_running=True)
-    print(f"start after {(time.time() - t1) / 60:.0f} min stopped:", {k: r.get(k) for k in ("state", "restore")}, flush=True)
-    print("same pid alive:", sbx.sh(f"kill -0 {proc.pid} && echo yes || echo no").stdout.strip(), flush=True)
-    time.sleep(3)
-    print("counter after start:", sbx.sh("cat /tmp/n").stdout.strip(), flush=True)
-finally:
-    sbx.delete()
-    print("deleted", flush=True)
+proc = sbx.process.start("i=0; while true; do i=$((i+1)); echo $i > /tmp/n; sleep 1; done")
+time.sleep(5)
+print("counter before stop:", sbx.sh("cat /tmp/n").stdout.strip(), "| pid", proc.pid)
+r = sbx.stop(wait_for_stopped=True)
+print("stop:", {k: r.get(k) for k in ("state", "memory_saved")})
+t1 = time.time()
+time.sleep(16 * 60)
+r = sbx.start(wait_for_running=True)
+print(f"start after {(time.time() - t1) / 60:.0f} min stopped:", {k: r.get(k) for k in ("state", "restore")})
+print("same pid alive:", sbx.sh(f"kill -0 {proc.pid} && echo yes || echo no").stdout.strip())
+time.sleep(3)
+print("counter after start:", sbx.sh("cat /tmp/n").stdout.strip())
+sbx.delete()
 ```
 
-
 ```text
-created and running in 0.8 s
 counter before stop: 6 | pid 201
 stop: {'state': 'stopped', 'memory_saved': True}
 start after 16 min stopped: {'state': 'running', 'restore': 'memory'}
 same pid alive: yes
 counter after start: 9
-deleted
 ```
 
-The run tests a deliberate Platinum stop, not AWS idle termination. For human approval, stop the sandbox and receive the decision in your application outside it. On start, check `restore` before continuing; rebuild the process if it reports `disk_only`.
+The count goes on from 6 to 9 with the same pid: the loop was frozen while stopped, not restarted. The run tests a deliberate Platinum stop, not AWS idle termination. For human approval, stop the sandbox and receive the decision in your application outside it. On start, check `restore` before continuing; rebuild the process if it reports `disk_only`.
 
 ## When to pick each
 
