@@ -631,7 +631,7 @@ const intoDir = (dst: string, srcBase: string, dstIsDir: boolean) =>
   (dst.endsWith('/') || dstIsDir) ? posix.join(dst, srcBase) : dst;
 
 const cp = defineCommand({
-  meta: { name: 'cp', description: 'Copy files: local → NAME:/path (upload), NAME:/path → local (download), or NAME:/a → NAME:/b. A destination that is a directory (or ends in /) receives the source under its own name.' },
+  meta: { name: 'cp', description: 'Copy files: local → NAME:/path (upload), NAME:/path → local (download), or NAME:/a → NAME:/b. A local directory uploads to NAME:/path itself (end it in / to put the directory inside). Otherwise a destination that is a directory (or ends in /) receives the source under its own name.' },
   args: {
     ...GLOBAL_ARGS,
     src: { type: 'positional', required: true, description: 'Source: a local path, `-` (stdin), or NAME:/path' },
@@ -698,7 +698,13 @@ const cp = defineCommand({
       if (!existsSync(src)) throw new CliError(`${src}: no such file or directory`);
       if (isDir(src)) {
         if (!recursive) throw new CliError(`${src} is a directory`, 'pass -r');
-        const target = await remoteTarget(v, d.path, basename(src.replace(/\/+$/, '')));
+        // The tree lands AT the destination, as the SDK's up.dir(src, dst) and the
+        // docs' `pt vol cp -r --overwrite ./dataset data:/dataset` have it, so a
+        // re-upload updates /dataset in place. The cp(1) rule put it in an existing
+        // /dataset as /dataset/dataset (docs e2e, 2026-11-27). A trailing `/` or the
+        // root still receives the tree under its own name.
+        const name = basename(src.replace(/\/+$/, ''));
+        const target = d.path === '/' || d.path.endsWith('/') ? posix.join(d.path, name) : d.path;
         warnSkipped('symlinks or special files', unsupportedLocal(src));
         const sp = spinner(`uploading ${src}`);
         const r = await interruptible((signal) => call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite, signal }))).finally(() => sp.stop());

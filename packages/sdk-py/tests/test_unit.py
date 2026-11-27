@@ -470,6 +470,24 @@ def test_waited_start_keeps_waiting_past_the_60s_hold(monkeypatch):
     assert run(main())["state"] == "running"
 
 
+# A restore from backup took ~70 s (docs e2e, 2026-11-27) and wait_running()
+# gave up at its 30 s default. The waits now default to the 120 s a start gets
+# everywhere else: the CLI's --timeout and every integration's start_timeout.
+_SLOW_RESTORE = [("resuming", 35), ("resuming", 35), ("running", 1)]
+
+
+@pytest.mark.parametrize("wait", [lambda s: s.wait_running(), lambda s: s.wait_state("running")])
+def test_default_wait_outlasts_a_slow_restore(monkeypatch, wait):
+    clk = _Clock(monkeypatch, _SLOW_RESTORE)
+    assert wait(Sandbox(make_client(clk.handler), "sbx_1"))["state"] == "running"
+
+    clk = _Clock(monkeypatch, _SLOW_RESTORE)
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            return await wait(AsyncSandbox(dn, "sbx_1"))
+    assert run(main())["state"] == "running"
+
 # The total wait is bounded by wait_timeout_ms: each poll's request timeout is
 # the time left, and a POST that already spent the budget does not poll again.
 

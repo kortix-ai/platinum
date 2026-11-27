@@ -1,4 +1,5 @@
 import { defineCommand } from 'citty';
+import { CliError } from '../context';
 import { GLOBAL_ARGS, handler } from '../util';
 import { render, paint, type Column } from '../output';
 
@@ -10,6 +11,10 @@ const COLS: Column[] = [
   { key: 'actor', get: (r) => r.actorEmail || r.actorName || r.actorType || r.actorUserId || '-' },
   { key: 'resource', get: (r) => [r.resourceType, r.resourceId].filter(Boolean).join(':') || '-' },
 ];
+
+// The statuses the API filters on. It ignores any other value and lists every
+// event, so a typo looked like a filter that matched everything.
+const STATUSES = ['ok', 'denied', 'error'];
 
 // Audit log is owner/admin only. Filter by action prefix, actor, or status.
 const list = defineCommand({
@@ -25,7 +30,10 @@ const list = defineCommand({
     const q: Record<string, unknown> = { limit: args.limit || '50' };
     if (args.action) q.action = args.action;
     if (args.actor) q.actor = args.actor;
-    if (args.status) q.status = args.status;
+    if (args.status) {
+      if (!STATUSES.includes(String(args.status))) throw new CliError(`unknown status: ${args.status}`, `one of: ${STATUSES.join(', ')}`);
+      q.status = args.status;
+    }
     const r = await ctx.client.get('/v1/audit', q);
     render(r.rows ?? r, ctx.output, COLS);
   }),

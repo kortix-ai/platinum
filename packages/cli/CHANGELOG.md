@@ -1,5 +1,28 @@
 # @platinum-dev/cli changelog
 
+## 0.9.0
+
+### Added
+- `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>`, and
+  `pt browser create --browser-profile bpf_…`: saved cookies and localStorage that a new browser starts with.
+- `pt mcp start` serves the browser tools: an agent creates a browser and drives it (navigate, read, click, type,
+  screenshot, tabs) without CDP code. The default `read,exec,write` grant has 39 tools.
+- `pt vol create --type block`, and `--bucket` to start a volume from a bucket. `pt vol source show|connect|test|sync|runs|disconnect`
+  manages a volume's connected bucket. `pt vol mode NAME [drive|git]` shows or switches a volume's sync mode.
+- `pt secret create --mode placeholder`: the sandbox env holds a `pt_secret_…` placeholder that the egress proxy swaps for the value.
+
+### Fixed
+- `-q` printed the full table on `pt sandbox snapshot`, `fork` and `clone`. It now prints only the new id, as `create -q` does,
+  and `pt sandbox egress -q` prints nothing.
+- `pt sandbox egress --help` had the two modes swapped. `--mode allow` reaches everything except `--cidrs`;
+  `--mode deny` reaches only `--cidrs`. The CLI always sent what you typed; only the help text was wrong.
+- `pt sandbox start|stop|pause|resume --timeout N` gave up after about 60 s, the most the API holds one wait, so a start of
+  an archived sandbox returned still `starting`. They now keep polling until the target state or `--timeout`.
+- `pt vol cp -r ./dataset data:/dataset` into an existing `/dataset` wrote `/dataset/dataset`. A directory upload now lands
+  at the path you give, so a re-upload updates it in place; end the path in `/` to put the directory inside.
+- `pt audit list --status` sent any value, and the API ignores one it does not know, so a typo listed every event. Values
+  other than `ok`, `denied` and `error` are now refused.
+
 ## 0.8.2
 
 ### Fixed

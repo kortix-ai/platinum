@@ -1798,7 +1798,8 @@ export class Sandbox {
     target: SandboxState['state'] | 'paused',
     opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
   ): Promise<SandboxState> {
-    return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
+    // 120 s, as the Python SDK and the CLI wait: a restore or an archived start can take over a minute.
+    return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 120_000), {
       intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true, failFastSettled: true,
     });
   }

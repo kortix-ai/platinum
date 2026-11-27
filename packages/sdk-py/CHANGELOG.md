@@ -1,5 +1,22 @@
 # platinum-sdk changelog
 
+## 0.9.0
+
+### Added
+- `client.volumes.create(name, type="block" | "sharedfs")` and `Volume.type`.
+- Secrets placeholder mode: `client.secrets.create(name, value, allow=[...], mode="placeholder")`.
+
+### Fixed
+- `Sandbox.wait_running()` and `wait_state()` (and their async twins) gave up after 30 s by default, before a restore from
+  backup (about 70 s) or a start of an archived sandbox was running. They now wait 120 s by default, as the CLI and the
+  integrations' `start_timeout` do.
+- `platinum.pydantic_ai`: `name` in `PlatinumSandbox(create_options=...)` was refused with "pass 'name' as its own
+  argument", but `PlatinumSandbox` has no `name` argument. The error now says it names each run's sandbox itself and
+  points to `metadata`. `wait_for_running` and `wait_timeout_ms` now point to `start_timeout`.
+- `platinum.adk`: `wait_for_running` or `wait_timeout_ms` in `create_options` said to pass it "as its own argument",
+  which neither class has. It now says to set `start_timeout`.
+
+
 ## 0.8.0
 
 ### Added

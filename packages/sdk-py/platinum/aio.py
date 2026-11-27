@@ -78,6 +78,7 @@ from . import (
     # waited lifecycle calls — one definition of the continuation past the
     # server's 60s hold, shared with the sync client.
     _WAIT_CONTINUE_INTERVAL,
+    _WAIT_DEFAULT_TIMEOUT,
     _poll_timeout,
     _settled,
     _terminal_message,
@@ -715,9 +716,9 @@ class AsyncSandbox:
         self.name = s.get("name")
         return s
 
-    async def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+    async def wait_running(self, timeout: float = _WAIT_DEFAULT_TIMEOUT, interval: float = 0.25) -> dict[str, Any]:
         return await self.wait_state("running", timeout=timeout, interval=interval)
-    async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+    async def wait_state(self, target: str, timeout: float = _WAIT_DEFAULT_TIMEOUT, interval: float = 0.25) -> dict[str, Any]:
         """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
         time left (and cancelled at the deadline), so the whole wait is bounded
         by ``timeout``; cancelling the awaiting task stops it at once."""

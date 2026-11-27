@@ -2,7 +2,9 @@
 // sandbox is (docs verification on prod, 2026-11-16):
 //  - the create answer carries no cpu, ram or template (only GET does), so the
 //    table showed `-` for all three;
-//  - stop printed `✓ stopped` while the sandbox was still `stopping`.
+//  - stop printed `✓ stopped` while the sandbox was still `stopping`;
+//  - start of an archived sandbox returned at ~66 s still `starting` despite
+//    `--timeout 300`: the API holds a wait 60 s at most, and nothing polled on.
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
 
@@ -13,6 +15,10 @@ let server: ReturnType<typeof Bun.serve>;
 let apiUrl = '';
 let stopQueries: URLSearchParams[] = [];
 let stopAnswer: { status: number; body: any } = { status: 200, body: { id: SBX, state: 'stopped' } };
+let startQueries: URLSearchParams[] = [];
+// What the next GETs say the sandbox is; the last one sticks (none: running).
+let sbxStates: string[] = [];
+const nextState = () => (sbxStates.length > 1 ? sbxStates.shift()! : sbxStates[0] ?? 'running');
 
 beforeAll(() => {
   server = Bun.serve({
@@ -23,7 +29,12 @@ beforeAll(() => {
       // Prod's create answer: no cpu, ramMb or templateName.
       if (p === '/v1/sandboxes' && req.method === 'POST') return Response.json({ id: SBX, name: null, state: 'running' }, { status: 201 });
       if (p === `/v1/sandboxes/${SBX}` && req.method === 'GET') {
-        return Response.json({ id: SBX, name: null, state: 'running', cpu: 2, ramMb: 4096, templateName: 'pt-base', templateId: 'tpl_1' });
+        return Response.json({ id: SBX, name: null, state: nextState(), cpu: 2, ramMb: 4096, templateName: 'pt-base', templateId: 'tpl_1' });
+      }
+      // The API's hold ran out (60 s at most) with the box still on its way.
+      if (p === `/v1/sandboxes/${SBX}/start` && req.method === 'POST') {
+        startQueries.push(u.searchParams);
+        return Response.json({ id: SBX, state: 'starting', wait_timed_out: true }, { status: 202 });
       }
       if (p === `/v1/sandboxes/${SBX}/stop` && req.method === 'POST') {
         stopQueries.push(u.searchParams);
@@ -66,7 +77,7 @@ describe('pt sandbox stop', () => {
   });
 
   test('a wait that ran out says the state the sandbox is in, not `stopped`', async () => {
-    stopQueries = []; stopAnswer = { status: 202, body: { id: SBX, state: 'stopping', code: 'wait_timed_out' } };
+    stopQueries = []; stopAnswer = { status: 202, body: { id: SBX, state: 'stopping', code: 'wait_timed_out' } }; sbxStates = ['stopping'];
     const out = await pt(['sandbox', 'stop', SBX, '--timeout', '1']);
     expect(out).toContain('is stopping');
     expect(out).not.toContain(`✓ stopped ${SBX}`);
@@ -77,5 +88,15 @@ describe('pt sandbox stop', () => {
     const out = await pt(['sandbox', 'stop', SBX, '--no-wait']);
     expect(stopQueries[0].get('wait_for_state')).toBeNull();
     expect(out).toContain('is stopping');
+  });
+});
+
+describe('pt sandbox start', () => {
+  test('waits past the server hold until running, within --timeout', async () => {
+    startQueries = []; sbxStates = ['unarchiving', 'starting', 'running'];
+    const out = await pt(['sandbox', 'start', SBX, '--timeout', '300']);
+    expect(startQueries[0].get('wait_for_state')).toBe('running');
+    expect(out).toContain(`✓ started ${SBX}`);
+    expect(out).not.toContain('is starting');
   });
 });

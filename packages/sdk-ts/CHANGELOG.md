@@ -1,5 +1,22 @@
 # @platinum-dev/sdk changelog
 
+## 0.11.0
+
+### Added
+- `client.browsers.profiles`: `create`, `list`, `get`, `delete`, `upload`, `download` (Playwright `storageState`), and
+  `client.browsers.saveProfile(id, profileId)`. `client.browsers.create({ profile_id })` starts a browser with a saved profile.
+  `BrowserStatus` gains `unresponsive`.
+- `client.volumes.create(name, { type: "block" | "sharedfs" })`, `volume.type`, and a connected bucket per volume:
+  `connectSource`, `source`, `syncSource`, `sourceRuns`, `disconnectSource`.
+- Secrets placeholder mode: `client.secrets.create({ name, value, allow, mode: "placeholder" })`, and `env` on an attach
+  entry names the variable that holds the placeholder.
+- `client.health.check()` reports the API's `version` and `commit`.
+
+### Changed
+- `waitState()` and `waitRunning()` wait 120 s by default, not 30 s, as the Python SDK and the CLI do: a restore or
+  an archived start can take over a minute.
+
+
 ## 0.10.1
 
 ### Fixed

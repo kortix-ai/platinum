@@ -408,6 +408,9 @@ def test_arguments_are_checked_when_built(fake: FakePlatinum) -> None:
         PlatinumEnvironment(env={"A=B": "x"})
     with pytest.raises(ValueError, match="its own argument"):
         PlatinumEnvironment(create_options={"cpu": 2})
+    # wait_* are not arguments of either class: the message names the one that is.
+    with pytest.raises(ValueError, match="set start_timeout"):
+        PlatinumEnvironment(create_options={"wait_timeout_ms": 1000})
     with pytest.raises(ValueError, match="`environment` or the sandbox options"):
         PlatinumPlugin(environment=PlatinumEnvironment(), cpu=2)
     for bad in ({"max_output_chars": 0}, {"command_timeout": 0}, {"command_timeout": float("inf")}):

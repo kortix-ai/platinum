@@ -346,10 +346,20 @@ def _refused_before_running(error: PlatinumError) -> bool:
     return 400 <= error.status < 500 and error.status != 408
 
 
-def _check_create_options(create_options: Optional[Mapping[str, Any]]) -> None:
+def _check_create_options(create_options: Optional[Mapping[str, Any]], *, name_argument: bool = True) -> None:
+    # Each refusal names what works instead. PlatinumSandbox has no `name` (`name_argument=False`): it
+    # names each run's sandbox itself, so a retried create finds that run's sandbox and not another's.
     for key in ("template", "name", "cpu", "ram_mb", "disk_gb", "env", "wait_for_running", "wait_timeout_ms"):
-        if create_options and key in create_options:
-            raise ValueError(f"pass {key!r} as its own argument, not in create_options")
+        if not create_options or key not in create_options:
+            continue
+        if key in ("wait_for_running", "wait_timeout_ms"):
+            raise ValueError(f"{key!r} cannot go in create_options: the sandbox is always waited for; set start_timeout")
+        if key == "name" and not name_argument:
+            raise ValueError(
+                "'name' cannot go in create_options: PlatinumSandbox names each run's sandbox itself; "
+                "label it with create_options={'metadata': {...}}"
+            )
+        raise ValueError(f"pass {key!r} as its own argument, not in create_options")
 
 
 def _with_env(argv: list[str], env: Optional[Mapping[str, str]]) -> list[str]:
@@ -1282,7 +1292,7 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
                 raise UserError(f"`path_authority` paths are sandbox paths, so `~` is not expanded: got {path!r}.")
         try:
             _check_env(self.env)
-            _check_create_options(self.create_options)
+            _check_create_options(self.create_options, name_argument=False)
         except (TypeError, ValueError) as e:
             raise UserError(str(e) if self.env is None else f"`env` or `create_options`: {e}") from None
 

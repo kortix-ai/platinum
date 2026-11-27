@@ -776,6 +776,21 @@ def test_capability_settings_are_checked() -> None:
     assert "token" not in repr(PlatinumSandbox(token="secret-token")) and "secret-token" not in repr(PlatinumSandbox(token="secret-token"))
 
 
+def test_create_options_errors_say_what_works() -> None:
+    # The capability has no `name` argument and neither class has `wait_*` ones, yet each was refused
+    # with "pass it as its own argument" (docs e2e, 2026-11-27).
+    with pytest.raises(UserError, match="names each run's sandbox") as ei:
+        PlatinumSandbox(create_options={"name": "mine"})
+    assert "own argument" not in str(ei.value) and "metadata" in str(ei.value)
+    for options in ({"wait_for_running": False}, {"wait_timeout_ms": 1}):
+        with pytest.raises(UserError, match="start_timeout"):
+            PlatinumSandbox(create_options=options)
+        with pytest.raises(ValueError, match="start_timeout"):
+            PlatinumSandboxBackend(create_options=options)
+    with pytest.raises(ValueError, match="pass 'name' as its own argument"):
+        PlatinumSandboxBackend(create_options={"name": "mine"})
+
+
 def test_an_agent_runs_its_tools_in_the_sandbox(fake: FakePlatinum, work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ppa, "AsyncPlatinum", fake.client)  # the capability opens its own client per run
     sandbox: PlatinumSandbox[None] = PlatinumSandbox(token="tok", api_url=API, working_dir=str(work), cpu=1)

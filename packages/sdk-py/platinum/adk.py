@@ -171,9 +171,13 @@ def _check_timeout(timeout: Optional[float]) -> None:
 
 
 def _check_create_options(create_options: Optional[Mapping[str, Any]]) -> None:
-    for key in ("template", "name", "cpu", "ram_mb", "disk_gb", "env", "wait_for_running", "wait_timeout_ms"):
+    for key in ("template", "name", "cpu", "ram_mb", "disk_gb", "env"):
         if create_options and key in create_options:
             raise ValueError(f"pass {key!r} as its own argument, not in create_options")
+    # Neither class takes these as arguments: the sandbox is always waited for, for start_timeout seconds.
+    for key in ("wait_for_running", "wait_timeout_ms"):
+        if create_options and key in create_options:
+            raise ValueError(f"{key!r} cannot go in create_options: the sandbox is always waited for; set start_timeout")
 
 
 def _text(value: object) -> str:

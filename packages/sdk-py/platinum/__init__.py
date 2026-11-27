@@ -1388,6 +1388,11 @@ class _Health:
 # after a failure would start the sandbox again.
 _WAIT_CONTINUE_INTERVAL = 1.0
 
+# Default budget (seconds) of wait_running()/wait_state(): the 120 s a start gets
+# everywhere else (the CLI's --timeout, every integration's start_timeout). The
+# old 30 s gave up on a restore from backup that took ~70 s (docs e2e, 2026-11-27).
+_WAIT_DEFAULT_TIMEOUT = 120.0
+
 
 def _poll_timeout(http: Any, left: float) -> Optional[float]:
     """Per-request timeout for one wait poll: the time left of the wait's
@@ -1454,11 +1459,11 @@ class Sandbox:
         self.name = s.get("name")
         return s
 
-    def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+    def wait_running(self, timeout: float = _WAIT_DEFAULT_TIMEOUT, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches state='running'."""
         return self.wait_state("running", timeout=timeout, interval=interval)
 
-    def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+    def wait_state(self, target: str, timeout: float = _WAIT_DEFAULT_TIMEOUT, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
         .stop()/.pause()). Raises PlatinumError on a terminal failure state (or, when
         waiting for 'running', a sandbox settled as stopped or archived: call
