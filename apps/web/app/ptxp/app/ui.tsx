@@ -6,6 +6,8 @@
 // --x-* tokens set on the page root (page.tsx).
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Alert } from '@/components/ui/feedback';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
@@ -28,10 +30,9 @@ export function Dots({ label }: { label?: string }) {
 
 export function ErrorLine({ children, onRetry }: { children: React.ReactNode; onRetry?: () => void }) {
   return (
-    <div className="flex flex-wrap items-center gap-3 border border-red-900/60 bg-red-950/20 px-3 py-2 text-[12px] text-red-300" role="alert">
-      <span className="min-w-0 flex-1 break-words">{children}</span>
-      {onRetry && <button className="btn-ghost text-[12px]" onClick={onRetry}>Retry</button>}
-    </div>
+    <Alert variant="destructive" actions={onRetry && <Button variant="ghost" size="sm" onClick={onRetry}>Retry</Button>}>
+      {children}
+    </Alert>
   );
 }
 
@@ -77,7 +78,7 @@ export function Sheet({ title, subtitle, onClose, children, footer, wide }: {
             <div className="truncate text-[14px] text-[var(--x-fg)]">{title}</div>
             {subtitle && <div className="mt-0.5 truncate text-[11px] text-[var(--x-mut)]">{subtitle}</div>}
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+          <Button variant="ghost" size="sm" icon onClick={onClose} aria-label="Close">✕</Button>
         </div>
         <div className="min-h-0 flex-1 overflow-auto px-5 py-4">{children}</div>
         {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--x-line)] px-5 py-3" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>{footer}</div>}
@@ -107,10 +108,10 @@ export function Confirm({ title, body, confirmLabel, danger, input, action, onCl
   return (
     <Sheet title={title} onClose={() => { if (!busy) onClose(); }}
       footer={<>
-        <button className="btn-secondary" onClick={onClose} disabled={busy}>Cancel</button>
-        <button className={danger ? 'btn-secondary !border-red-900 !text-red-300 hover:!text-red-200' : 'btn-primary'} onClick={go} disabled={busy || (!!input && !!invalid)}>
+        <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant={danger ? 'danger' : 'primary'} onClick={go} disabled={busy || (!!input && !!invalid)}>
           {busy ? 'Working…' : confirmLabel}
-        </button>
+        </Button>
       </>}>
       {body && <div className="whitespace-pre-line text-[13px] leading-relaxed text-[var(--x-dim)]">{body}</div>}
       {input && (

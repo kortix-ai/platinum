@@ -49,14 +49,14 @@ export default function ContactForm() {
     <form onSubmit={submit} className="pt-ct-form">
       <div className="pt-ct-row">
         <Field label="First name">
-          <Input autoComplete="given-name" value={form.firstName} onChange={set('firstName')} />
+          <Input autoComplete="given-name" placeholder="Ada" value={form.firstName} onChange={set('firstName')} />
         </Field>
         <Field label="Last name">
-          <Input autoComplete="family-name" value={form.lastName} onChange={set('lastName')} />
+          <Input autoComplete="family-name" placeholder="Lovelace" value={form.lastName} onChange={set('lastName')} />
         </Field>
       </div>
       <Field label="Company" optional>
-        <Input autoComplete="organization" value={form.company} onChange={set('company')} />
+        <Input autoComplete="organization" placeholder="Acme Inc." value={form.company} onChange={set('company')} />
       </Field>
       <Field label="Work email">
         <Input type="email" required autoComplete="email" placeholder="name@company.com" value={form.email} onChange={set('email')} />
@@ -66,7 +66,7 @@ export default function ContactForm() {
           onValueChange={(v) => setForm((f) => ({ ...f, provider: v }))} />
       </Field>
       <Field label="What are you building?" optional>
-        <Textarea rows={5} value={form.message} onChange={set('message')} />
+        <Textarea rows={5} placeholder="Agents that run code, evals, previews…" value={form.message} onChange={set('message')} />
       </Field>
       <div className="pt-ct-send">
         <Button type="submit" variant="primary" loading={state === 'sending'}>{state === 'sending' ? 'Sending' : 'Send'}</Button>

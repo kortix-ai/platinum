@@ -216,8 +216,8 @@ export async function flagOnce(vm: AbuseVm, kind: string, detail: string): Promi
 }
 
 /**
- * Connections a producer saw a runner VM make (an agent in the image, a
- * host's flow sampler). A listed pool host or one of its addresses is
+ * Connections a producer saw a runner VM make (the host's flow sampler,
+ * egressFlows.ts). A listed pool host or one of its addresses is
  * conclusive; a stratum port alone is flagged for review. Returns what it did.
  */
 export async function onEgressSample(sandboxId: string, egress: readonly Egress[]): Promise<'stopped' | 'flagged' | 'none'> {

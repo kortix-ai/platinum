@@ -9,12 +9,14 @@ export const IMAGES_DIR = import.meta.dir;
 const RC_MARK = '__ci_test_run_job_rc=';
 
 /** A VM-shaped root: runner dir, /opt/ci, stub docker, ip and sudo. `scripts`: also the sourced scripts the image carries. */
-export function makeVmRoot(o: { sticky?: boolean; archive?: boolean } = {}) {
+export function makeVmRoot(o: { sticky?: boolean; archive?: boolean; scripts?: string[] } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ci-runjob-')));
   for (const d of ['home/runner/actions-runner', 'opt/ci', 'run', 'var/log', 'bin']) mkdirSync(join(root, d), { recursive: true });
   writeFileSync(join(root, 'opt/ci/runner-base.env'), 'LANG=C.UTF-8\n');
   if (o.sticky) copyFileSync(join(IMAGES_DIR, 'run-job.sticky.sh'), join(root, 'opt/ci/run-job.sticky.sh'));
   if (o.archive) copyFileSync(join(IMAGES_DIR, 'run-job.archive.sh'), join(root, 'opt/ci/run-job.archive.sh'));
+  // Any other file of this directory the image puts in /opt/ci (run-job.eslint.sh, eslint-cache.cjs, ...).
+  for (const f of o.scripts ?? []) copyFileSync(join(IMAGES_DIR, f), join(root, 'opt/ci', f));
   const exe = (p: string, body: string) => { writeFileSync(join(root, p), `#!/bin/bash\n${body}\n`); chmodSync(join(root, p), 0o755); };
   exe('bin/docker', 'exit 0');
   // No default route in the fake VM unless a test says so.

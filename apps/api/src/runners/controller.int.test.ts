@@ -670,6 +670,45 @@ dbTest('a VM gets a test upload token after its JIT config when the org collects
   }
 }, 30_000);
 
+dbTest('the caches runners.caches turns on reach run-job.sh after the JIT config; an organization\'s runner never gets the git mirror', async () => {
+  await setConfig(K.RUNNERS_CACHES, {
+    git: { on: true, repos: [11] }, actions: { on: true }, releases: { on: true, redirect: true },
+    eslint: { on: true, repos: { 11: 'safe' } }, dockerMirror: 'https://mirror.example',
+  }, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue();
+    await pass();
+    const [vm] = await vms();
+    const lines = String(stdin.get(vm.sandbox_id)).split('\n');
+    expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    expect(lines.slice(1).filter(Boolean).sort()).toEqual([
+      'CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_ESLINT_CACHE=safe', 'CI_GIT_MIRROR=1', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1',
+    ]);
+
+    // acme/web (12) is neither listed for git nor for ESLint.
+    await queue(1, 'acme/web');
+    await pass();
+    const web = (await vms()).find((r: any) => r.repo === 'acme/web')!;
+    expect(String(stdin.get(web.sandbox_id)).split('\n').slice(1).filter(Boolean).sort())
+      .toEqual(['CI_ACTION_CACHE=1', 'CI_DOCKER_MIRROR=https://mirror.example', 'CI_RELEASE_CACHE=1', 'CI_RELEASE_REDIRECT=1']);
+
+    // An organization's repositories share runners: the same repository, no mirror.
+    await seedRepos('Organization');
+    stdin.clear();
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+    await queue();
+    await pass();
+    const [orgVm] = await vms();
+    expect(String(stdin.get(orgVm.sandbox_id))).not.toContain('CI_GIT_MIRROR');
+    expect(String(stdin.get(orgVm.sandbox_id))).toContain('CI_ESLINT_CACHE=safe\n');
+  } finally {
+    await setConfig(K.RUNNERS_CACHES, {}, 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
 dbTest('a runner VM is created with the mining pools\' resolved addresses denied, and with no policy before any resolved', async () => {
   const { resolvePools, resetBlocklist, setResolver } = await import('./blocklist');
   await queue();

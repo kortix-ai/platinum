@@ -39,6 +39,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
@@ -48,6 +49,7 @@ afterAll(async () => {
   await cleanupOrg(pg, orgId);
   for (const o of bulkOrgs) {
     await pg`DELETE FROM volume_chunks WHERE org_id = ${o}`;
+    await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
   await pg.end();
@@ -60,6 +62,12 @@ async function volume(format: number, gateway: string | null): Promise<string> {
              gateway_host_id, vol_format, commit_seq)
            VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gateway}, ${format}, 0)`;
   return id;
+}
+
+/** Rows of the refs table (binary shas) for these hex shas. */
+async function refsRows(org: string, shas: string[]): Promise<number> {
+  return (await pg`SELECT count(*)::int AS n FROM volume_chunk_refs WHERE org_id = ${org}
+    AND sha = ANY(ARRAY(SELECT decode(x, 'hex') FROM unnest(${shas}::text[]) x))`)[0]!.n;
 }
 
 const ref = (s: string, pack: string, raw = 1000) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: raw, at: 0, raw });
@@ -85,15 +93,21 @@ dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on t
   expect((await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }], []))[0]!.state).toBe('mine');
   const b = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }, { sha: c3, raw: 1000 }], []);
   expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'pending'], [c3, 'mine']]));
+  expect(await refsRows(orgId, [c1, c2, c3])).toBe(0);
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${c1}, ${c2}, ${c3})`)[0]!.n).toBe(0);
   expect(await reported(orgId, 'vc_up1', [ref(c1, p1)])).toBe(1);
-  // One tuple per chunk: the row went in stored, not pending and then updated.
-  const [row] = await pg`SELECT state, owner, xmax::text AS xmax FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c1}`;
-  expect(row).toEqual({ state: 'stored', owner: 'vc_up1', xmax: '0' });
+  // One tuple per chunk, in the refs table: inserted once, never updated.
+  const xmax = async () => (await pg`SELECT xmax::text AS x, encode(pack_sha, 'hex') AS p FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${c1}, 'hex')`)[0];
+  expect(await xmax()).toEqual({ x: '0', p: p1 });
   const c = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }], []);
   expect(c).toEqual([{ sha: c1, state: 'stored', ref: ref(c1, p1) }]);
-  // A second report of a stored chunk does not move it.
+  // A second report of a stored chunk does not move it, and writes nothing to
+  // its row (DO NOTHING: no tuple lock, so no heap write and no full page).
+  // With the filter unread the report is not held back, so it reaches the INSERT.
+  const { chunkFilter } = await import('./chunks');
+  chunkFilter.reset();
   await reported(orgId, 'vc_up2', [ref(c1, p2)]);
+  expect(await xmax()).toEqual({ x: '0', p: p1 });
   expect((await claimChunks(orgId, 'vc_up3', [{ sha: c1, raw: 1000 }], []))[0]!.ref!.pack).toBe(p1);
   const c9 = sha('c9');
   expect(await reported(orgId, 'vc_up4', [ref(c9, p2)])).toBe(1);
@@ -132,22 +146,22 @@ dbTest('a stale positive costs a lookup that finds nothing; a stale negative cos
   // Stored here, then dropped by another process: still in this filter.
   const pos = sha('s-pos');
   await reported(orgId, 'vc_s1', [ref(pos, sha('s-pos-pack'))]);
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${pos}`;
+  await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${pos}, 'hex')`;
   expect(chunkFilter.probable(orgId, [pos])!.has(pos)).toBe(true);
   expect(await claimChunks(orgId, 'vc_s2', [{ sha: pos, raw: 1000 }], [])).toEqual([{ sha: pos, state: 'mine' }]);
   // Stored through another process: this filter does not hold it, so the
   // writer stores it again (a hint lost, never data) until a catch-up reads
   // the pages the table grew by.
   const neg = sha('s-neg'), negPack = sha('s-neg-pack');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at)
-           VALUES (${orgId}, ${neg}, 'stored', 'vc_other_cp', 1000, ${negPack}, 0, 300, 1000, 0)`;
+  await pg`INSERT INTO volume_chunk_refs (org_id, sha, pack_sha, frame_off, frame_stored, frame_raw, frame_at, raw_len)
+           VALUES (${orgId}, decode(${neg}, 'hex'), decode(${negPack}, 'hex'), 0, 300, 1000, 0, 1000)`;
   expect(await claimChunks(orgId, 'vc_s3', [{ sha: neg, raw: 1000 }], [])).toEqual([{ sha: neg, state: 'mine' }]);
   await chunkFilter.catchUpNow();
   expect(await claimChunks(orgId, 'vc_s3', [{ sha: neg, raw: 1000 }], [])).toEqual([{ sha: neg, state: 'stored', ref: ref(neg, negPack) }]);
 });
 
-dbTest('pending rows an earlier control plane claimed are still answered and resolved by the report', async () => {
-  const { claimChunks, chunkFilter, PENDING_TAKEOVER_MS } = await import('./chunks');
+dbTest('pending rows an earlier control plane claimed are still answered, and the report records the chunk in the refs table', async () => {
+  const { claimChunks, legacyFilter: chunkFilter, PENDING_TAKEOVER_MS } = await import('./chunks');
   const fresh = sha('lp-fresh'), stale = sha('lp-stale'), own = sha('lp-own');
   await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, updated_at) VALUES
            (${orgId}, ${fresh}, 'pending', 'vc_old_a', 500, now()),
@@ -164,11 +178,13 @@ dbTest('pending rows an earlier control plane claimed are still answered and res
   await chunkFilter.settled();
   expect(chunkFilter.state(orgId)).toBe('ready');
   expect((await claimChunks(orgId, 'vc_lp2', [{ sha: fresh, raw: 500 }], []))[0]!.state).toBe('pending');
-  // Whoever reports first resolves the pending row in the same statement.
+  // Whoever reports first records the chunk in the refs table, which a claim
+  // answers from; the old pending row is left to the reaper.
   // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
   expect(await reported(orgId, 'vc_lp', [ref(stale, sha('lp-pack-a'), 500), ref(own, sha('lp-pack-b'), 500)])).toBe(2);
-  const rows = await pg`SELECT sha, state, owner FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${stale}, ${own}) ORDER BY owner`;
-  expect(rows.map((r: any) => [r.state, r.owner])).toEqual([['stored', 'vc_lp'], ['stored', 'vc_lp']]);
+  expect(await refsRows(orgId, [stale, own])).toBe(2);
+  const rows = await pg`SELECT state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${stale}, ${own})`;
+  expect(rows.map((r: any) => r.state)).toEqual(['pending', 'pending']);
   expect((await claimChunks(orgId, 'vc_lp3', [{ sha: own, raw: 500 }], []))[0]!.state).toBe('stored');
 });
 
@@ -184,7 +200,7 @@ dbTest('a report past the time the catalog can give it is recorded all the same 
   // Every row of this org costs its INSERT a millisecond or so: a report of
   // packs is slow in the way a burst of cold PK pages is.
   await pg.unsafe(`CREATE OR REPLACE FUNCTION public.chunks_test_slow_row() RETURNS trigger AS $f$ BEGIN PERFORM pg_sleep(0.015); RETURN NEW; END $f$ LANGUAGE plpgsql`);
-  await pg.unsafe(`CREATE TRIGGER chunks_test_slow BEFORE INSERT ON volume_chunks FOR EACH ROW WHEN (NEW.org_id = '${org}') EXECUTE FUNCTION public.chunks_test_slow_row()`);
+  await pg.unsafe(`CREATE TRIGGER chunks_test_slow BEFORE INSERT ON volume_chunk_refs FOR EACH ROW WHEN (NEW.org_id = '${org}') EXECUTE FUNCTION public.chunks_test_slow_row()`);
   const restore = setCatalogUploadBudget(1_500); // the 20 s budget a large write spends, scaled down
   try {
     const up = 'vc_slow_catalog';
@@ -203,14 +219,14 @@ dbTest('a report past the time the catalog can give it is recorded all the same 
     await chunks.chunkReportsDrained?.();
     await Bun.sleep(chunks.chunkReportsDrained ? 0 : 1_500);
     const shas = all.map((r) => r.sha);
-    const n = (await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${org} AND sha = ANY(${shas})`)[0]!.n;
+    const n = await refsRows(org, shas);
     const kept = chunks.catalogKeep(all).length;
     console.log(`[slow catalog] ${n} of the ${kept} kept of ${all.length} recorded; reports took ${Date.now() - t0} ms in all, the slowest answered in ${slowest} ms`);
     expect(n).toBe(kept);
     expect(slowest).toBeLessThan(500); // the host is not kept waiting for the database
   } finally {
     restore();
-    await pg.unsafe(`DROP TRIGGER IF EXISTS chunks_test_slow ON volume_chunks`);
+    await pg.unsafe(`DROP TRIGGER IF EXISTS chunks_test_slow ON volume_chunk_refs`);
     await pg.unsafe(`DROP FUNCTION IF EXISTS public.chunks_test_slow_row()`);
     resetCatalogBudgets();
   }
@@ -221,14 +237,14 @@ dbTest('a chunk a report has queued is answered stored before its row is written
   const c = sha('queued-answer'), p = sha('queued-answer-p');
   // Hold the table so the report's INSERT cannot run.
   await pg.begin(async (tx) => {
-    await tx`LOCK TABLE volume_chunks IN SHARE ROW EXCLUSIVE MODE`;
+    await tx`LOCK TABLE volume_chunk_refs IN SHARE ROW EXCLUSIVE MODE`;
     await chunksStored(orgId, 'vc_q1', [ref(c, p)]);
     const got = await claimChunks(orgId, 'vc_q2', [{ sha: c, raw: 1000 }], []);
     expect(got).toEqual([{ sha: c, state: 'stored', ref: ref(c, p) }]);
-    expect((await tx`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(0);
+    expect((await tx`SELECT count(*)::int AS n FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${c}, 'hex')`)[0]!.n).toBe(0);
   });
   expect(await chunkReportsDrained()).toBe(true);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(1);
+  expect(await refsRows(orgId, [c])).toBe(1);
 }, 30_000);
 
 dbTest('a pack a writer found gone loses its rows; the chunk is the next writer\'s to store', async () => {
@@ -240,7 +256,7 @@ dbTest('a pack a writer found gone loses its rows; the chunk is the next writer\
   // And the sweep's delete of a pack drops its rows too.
   const c2 = sha('swept-c'), p2 = sha('swept-p');
   expect(await reported(orgId, 'vc_g3', [ref(c2, p2)])).toBe(1);   // recorded, not taken for a stored one
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c2}`)[0]!.n).toBe(1);
+  expect(await refsRows(orgId, [c2])).toBe(1);
   expect(await forgetPacks(orgId, [p2])).toBe(1);
   expect((await claimChunks(orgId, 'vc_g4', [{ sha: c2, raw: 1000 }], []))[0]!.state).toBe('mine');
 });
@@ -260,7 +276,8 @@ dbTest('pending claims past their end of life are reaped; stored rows stay', asy
   await pg`UPDATE volume_chunks SET updated_at = now() - make_interval(secs => ${PENDING_REAP_MS / 1000 + 60}) WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
   expect(await reapPendingChunks()).toBeGreaterThanOrEqual(1);
   const rows = await pg`SELECT sha, state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
-  expect(rows.map((r: any) => r.sha)).toEqual([kept]);
+  expect(rows.map((r: any) => r.sha)).toEqual([]);
+  expect(await refsRows(orgId, [kept])).toBe(1);
 });
 
 dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
@@ -325,7 +342,7 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
   // (2026-11-09) the claim below answered 'mine' in 3.8 ms, i.e. it never waited on the lock, and the
   // test died with the lock still held, which hung the file's cleanup for bun's 5 s default.
   expect(await reported(orgId, 'vc_budget_holder', [ref(c, p, 100)])).toBe(1);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(1);
+  expect(await refsRows(orgId, [c])).toBe(1);
   chunkFilter.reset();
   chunkFilter.probable(orgId, []);
   await chunkFilter.settled();
@@ -337,7 +354,7 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
   let locked!: (n: number) => void;
   const isLocked = new Promise<number>((r) => { locked = r; });
   const holder = pg.begin(async (tx) => {
-    const rows = await tx`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c} FOR UPDATE`;
+    const rows = await tx`SELECT 1 FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${c}, 'hex') FOR UPDATE`;
     locked(rows.length);
     await held;
   });
@@ -355,7 +372,7 @@ dbTest('a claim that runs past its time answers nothing and costs its own time, 
   }
   // The upload's next claim is answered from the database, gone pack and all.
   expect((await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [p]))[0]!.state).toBe('mine');
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`)[0]!.n).toBe(0);
+  expect(await refsRows(orgId, [c])).toBe(0);
   // A budget actually spent answers at once, without the database.
   const restore = setCatalogUploadBudget(0);
   try {
@@ -434,7 +451,7 @@ dbTest('a claim and a report run on the catalog client, not the request pool', a
   await chunksStored(orgId, 'own-client-upload', [{ sha: s, pack: sha('own-client-pack'), off: 0, stored: 10, frameRaw: 100, at: 0, raw: 100 }]);
   await chunkReportsDrained();
   const window = egressMeter.roll(1_000);
-  const mine = window.top.filter((t) => t.text.includes('volume_chunks'));
+  const mine = window.top.filter((t) => t.text.includes('volume_chunk'));
   expect(mine.length).toBeGreaterThan(0);
   for (const t of mine) expect(t.pool, t.text).toBe('catalog');
 });
@@ -522,7 +539,7 @@ dbTest('a filter scan reads every chunk of the orgs it asks for, and none of the
   const pages = await chunkFilterSource.pages();
   const got = await chunkFilterSource.scan([a, b], 0, pages + 1);
   const want = await pg<{ o: string; p: string }[]>`
-    SELECT org_id AS o, substr(sha, 1, 10) AS p FROM volume_chunks WHERE org_id IN (${a}, ${b})`;
+    SELECT org_id AS o, encode(substring(sha from 1 for 5), 'hex') AS p FROM volume_chunk_refs WHERE org_id IN (${a}, ${b})`;
   const key = (r: { o: string; p: string }) => `${r.o}/${r.p}`;
   expect(got.map(key).sort()).toEqual(want.map(key).sort());
   expect(got.filter((r) => r.o === a).map((r) => r.p).sort()).toEqual(sa.map((x) => x.slice(0, 10)).sort());

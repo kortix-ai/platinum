@@ -11,6 +11,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { Button as UiButton } from '@/components/ui/button';
+import { Dialog as UiDialog, DialogContent as UiDialogContent } from '@/components/ui/overlay';
+import { Input as UiInput, Textarea as UiTextarea } from '@/components/ui/field';
+import { Frame } from '@/components/ui/data';
+import { Alert as UiAlert } from '@/components/ui/feedback';
 import { adminHostPath, regionGrantPatch } from './region-access-client';
 import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
@@ -21,15 +26,52 @@ import { BusyLabel } from '@/components/busy-label';
 import { useAnchoredDialog } from '@/components/use-anchored-dialog';
 import dynamic from 'next/dynamic';
 import {
-  Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
-  Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
-  ChevronRight, Cpu, MemoryStick, HardDrive,
-  Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
-  ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus, Workflow,
-} from 'lucide-react';
+  Play,
+  Pause,
+  Camera,
+  GitFork,
+  Archive,
+  Trash as Trash2,
+  Terminal as TerminalIcon,
+  X,
+  HardDrives as Server,
+  Cube as Box,
+  Package as FileBox,
+  Pulse as Activity,
+  ClipboardText as ClipboardList,
+  SignOut as LogOut,
+  ArrowClockwise as RefreshCw,
+  TrendUp as TrendingUp,
+  CaretRight as ChevronRight,
+  Cpu,
+  Memory as MemoryStick,
+  HardDrive,
+  Gauge,
+  Warning as AlertTriangle,
+  WarningCircle as AlertCircle,
+  CheckCircle as CheckCircle2,
+  Users,
+  ShieldSlash as ShieldOff,
+  SlidersHorizontal,
+  Truck,
+  MagnifyingGlass as Search,
+  Sun,
+  Moon,
+  Monitor,
+  Envelope as Mail,
+  PaperPlaneTilt as Send,
+  CopySimple as Copy,
+  Plus,
+  ArrowCounterClockwise as RotateCcw,
+  CreditCard,
+  Square,
+  Scroll as ScrollText,
+  UserPlus,
+  FlowArrow as Workflow,
+} from '@phosphor-icons/react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
+import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import {
   cacheDeviceBlocked,
   cacheDeviceCeilingGiB,
@@ -128,27 +170,25 @@ async function apiJSON(path, token, opts = {}) {
 }
 
 // ── primitives ───────────────────────────────────────────────────────────
-// Delegates to the shared .btn-* classes (globals.css) so admin buttons match
-// the dashboard exactly. Height/padding come from --ctl-h; size only nudges it.
+// Delegates to the shared components/ui Button so admin buttons match the
+// dashboard exactly. Admin's variant names map onto the Button's; ghost and
+// size="sm" are the 32px Button, everything else the 36px default.
 const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
-  const v = { primary: 'btn-primary', subtle: 'btn-secondary', ghost: 'btn-ghost', danger: 'btn-danger', accent: 'btn-secondary' }[variant] || 'btn-secondary';
-  const style = size === 'sm' ? { height: '28px', padding: '0 .55rem', fontSize: '11px' } : undefined;
-  return html`<button class=${`${v} ${className}`} style=${style} ...${p} />`;
+  const v = { primary: 'primary', subtle: 'secondary', ghost: 'ghost', danger: 'danger', accent: 'secondary' }[variant] || 'secondary';
+  const s = size === 'sm' || v === 'ghost' ? 'sm' : 'md';
+  return html`<${UiButton} variant=${v} size=${s} className=${className} ...${p} />`;
 };
 
-// Delegates to the shared .icon-btn / .icon-btn.danger; success/primary add a
-// tailwind text-colour on top of the shared base for the host enable/promote rows.
+// Delegates to the shared icon Button (ghost, or danger-ghost for tone="danger");
+// success/primary add a tailwind text-colour on top for the host enable/promote rows.
 const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
-  // tone colours must be !important: the shared .icon-btn base (globals.css) is
-  // UNLAYERED, which beats Tailwind's @layer utilities at rest — so a plain
-  // text-emerald-400 loses to .icon-btn's grey. `!` forces it past the base.
-  // (danger uses the unlayered .icon-btn.danger rule, so it needs no `!`.)
-  const toneCls = { default: '', primary: '!text-zinc-200', danger: 'danger', success: '!text-emerald-400 hover:!text-emerald-200' }[tone] || '';
+  const toneCls = { default: '', primary: '!text-zinc-200', danger: '', success: '!text-emerald-400 hover:!text-emerald-200' }[tone] || '';
   return html`
-    <button title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
-      class=${`icon-btn ${toneCls}`}>
+    <${UiButton} variant=${tone === 'danger' ? 'danger-ghost' : 'ghost'} size="sm" icon
+      title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
+      className=${toneCls}>
       ${loading ? html`<${Spinner} />` : html`<${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />`}
-    </button>`;
+    <//>`;
 };
 
 const Spinner = () => html`<svg className="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
@@ -187,11 +227,11 @@ const SkelTable = ({ heads, cols, n = 10 }) => html`
     </tr></thead>
     <tbody class="divide-y divide-zinc-900"><${SkelRows} cols=${cols} n=${n} /></tbody>
   </table></div>`;
-const SkelStat = () => html`<div class="frame p-3 fade-in">
+const SkelStat = () => html`<${Frame} className="p-3 fade-in">
   <${SkelLine} w=${80} cls="!h-2 mb-2 opacity-70" />
   <span class="skeleton skel-value block" style=${{ width: '90px' }}></span>
   <div class="mt-2"><${SkelLine} w=${60} cls="opacity-60" /></div>
-</div>`;
+<//>`;
 // Column counts are looked up from a literal map rather than interpolated into
 // the class string: Tailwind's JIT can't see a runtime `grid-cols-${n}`, and an
 // inline gridTemplateColumns can't carry breakpoints — which is what a skeleton
@@ -262,44 +302,24 @@ const DLG_TONE = {
 // icon chip, title/subtitle, scrollable body and pinned footer. (Distinct from
 // the older `Modal` chrome above, which the terminal/spawn flows use.) Esc or
 // click-outside dismisses.
-const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, children, footer, wide }) => {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose?.(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, []);
-  return html`
-    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 dlg-fade"
-         onClick=${onClose}>
-      <div onClick=${(e) => e.stopPropagation()}
-           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88dvh] overflow-hidden dlg-pop"
-           style=${{ maxWidth: wide ? '560px' : '440px' }}>
-        <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
-          ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
-            <${Icon} className="w-4 h-4" strokeWidth=${1.5} />
-          </div>`}
-          <div class="min-w-0 flex-1">
-            <div class="text-[13px] text-zinc-100 font-medium leading-snug">${title}</div>
-            ${subtitle && html`<div class="text-[10px] text-zinc-600 mt-0.5 font-mono truncate" title=${subtitle}>${subtitle}</div>`}
-          </div>
-          <button onClick=${onClose} aria-label="close"
-            class="shrink-0 -mt-1 -mr-1 w-7 h-7 inline-flex items-center justify-center text-zinc-600 hover:text-zinc-200">
-            <${X} className="w-4 h-4" strokeWidth=${1.5} />
-          </button>
-        </div>
-        <div class="px-4 py-3.5 flex-1 min-h-0 overflow-y-auto text-[12px] text-zinc-400 leading-relaxed">${children}</div>
-        ${footer && html`<div class="shrink-0 px-4 py-3 border-t border-zinc-900 flex items-center justify-end gap-2">${footer}</div>`}
-      </div>
-    </div>`;
-};
+// Every admin dialog: the shared Dialog (components/ui/overlay) with its header, scrolling body panel and footer bar.
+// Escape and a click outside close it; it traps focus and hands it back. `icon` and `tone` are kept for callers;
+// the tone shows in the footer's buttons (a destructive confirm is the danger button).
+const DialogShell = ({ onClose, title, subtitle, children, footer, wide }) => html`
+  <${UiDialog} open=${true} onOpenChange=${(open) => { if (!open) onClose?.(); }}>
+    <${UiDialogContent} title=${title} description=${subtitle || undefined} actions=${footer || undefined}
+      className=${wide ? 'max-w-[560px]' : 'max-w-[440px]'}>
+      <div class="text-[13px] text-zinc-400 leading-relaxed">${children}</div>
+    <//>
+  <//>`;
 
 // Free-text prompt replacement (Promise<string|null>).
 const PromptDialog = ({ title, subtitle, label, body, defaultValue, placeholder, confirmLabel, onClose }) => {
   const [v, setV] = useState(defaultValue ?? '');
   const submit = () => onClose(v);
   const footer = html`<${React.Fragment}>
-    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
-    <button class="btn-success" onClick=${submit}>${confirmLabel || 'OK'}</button>
+    <${UiButton} variant="ghost" onClick=${() => onClose(null)}>Cancel<//>
+    <${UiButton} variant="primary" onClick=${submit}>${confirmLabel || 'OK'}<//>
   <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(null)} icon=${SlidersHorizontal} tone="neutral"
@@ -330,8 +350,8 @@ const DrainDialog = ({ label, onClose }) => {
     else onClose({ mode });
   };
   const footer = html`<${React.Fragment}>
-    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
-    <button class="btn-success" onClick=${submit}>Drain host</button>
+    <${UiButton} variant="ghost" onClick=${() => onClose(null)}>Cancel<//>
+    <${UiButton} variant="primary" onClick=${submit}>Drain host<//>
   <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(null)} icon=${Truck} tone="success" wide=${true}
@@ -358,7 +378,7 @@ const DrainDialog = ({ label, onClose }) => {
         <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Restart deadline (min)</div>
-            <input value=${mins} inputMode="numeric"
+            <input value=${mins} inputMode="numeric" placeholder="30"
               onInput=${(e) => setMins(e.target.value.replace(/[^0-9]/g, ''))}
               class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
             <div class="text-[10px] text-zinc-600 mt-1">Notice shows for ${fmtMins(mins)}.</div>
@@ -401,8 +421,8 @@ const SuspendDialog = ({ label, onClose }) => {
     onClose({ reason: r, expiresAt, ...(g === undefined || Number.isNaN(g) ? {} : { cleanupGraceHours: g }) });
   };
   const footer = html`<${React.Fragment}>
-    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
-    <button class="btn-danger-solid" disabled=${!reason.trim()} onClick=${submit}>Suspend org</button>
+    <${UiButton} variant="ghost" onClick=${() => onClose(null)}>Cancel<//>
+    <${UiButton} variant="danger" disabled=${!reason.trim()} onClick=${submit}>Suspend org<//>
   <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(null)} icon=${AlertTriangle} tone="danger" wide=${true}
@@ -464,12 +484,12 @@ const ConfirmDialog = ({ kind, props: p, onClose }) => {
   const fire = () => { if (matched) onClose(true); };
   const footer = isAlert
     ? html`<${React.Fragment}>
-        <button class="btn-success" autoFocus onClick=${() => onClose(undefined)}>OK</button>
+        <${UiButton} variant="primary" autoFocus onClick=${() => onClose(undefined)}>OK<//>
       <//>`
     : html`<${React.Fragment}>
-        <button class="btn-secondary" onClick=${() => onClose(false)}>${p.cancelLabel || 'Cancel'}</button>
-        <button class=${tone === 'danger' ? 'btn-danger-solid' : 'btn-success'} disabled=${!matched}
-          autoFocus=${!needType} onClick=${fire}>${p.confirmLabel || 'Confirm'}</button>
+        <${UiButton} variant="secondary" onClick=${() => onClose(false)}>${p.cancelLabel || 'Cancel'}<//>
+        <${UiButton} variant=${tone === 'danger' ? 'danger' : 'primary'} disabled=${!matched}
+          autoFocus=${!needType} onClick=${fire}>${p.confirmLabel || 'Confirm'}<//>
       <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(isAlert ? undefined : false)} icon=${Icon} tone=${tone}
@@ -523,14 +543,14 @@ const stateColour = (state) => ({
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
 const Card = ({ className = '', title, action, children }) => html`
-  <div class=${`frame ${className}`}>
+  <${Frame} className=${className}>
     ${title && html`
       <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
         <span class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</span>
         ${action}
       </div>`}
     ${children}
-  </div>`;
+  <//>`;
 
 // Shared modal chrome (globals.css .modal-*). wide bumps the 640px shell to
 // 768px. TerminalModal + SpawnSandboxModal render their own chrome and do NOT
@@ -544,9 +564,9 @@ const Modal = ({ title, onClose, children, wide }) => {
     <div ref=${shellRef} class="modal-shell" style=${wide ? { maxWidth: '768px' } : undefined}>
       <div class="modal-head">
         <span class="text-[11px] uppercase tracking-wider text-zinc-400">${title}</span>
-        <button onClick=${onClose} class="icon-btn">
+        <${UiButton} onClick=${onClose} variant="ghost" size="sm" icon aria-label="Close">
           <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-        </button>
+        <//>
       </div>
       <div class="modal-body">${children}</div>
     </div>
@@ -575,7 +595,7 @@ const Field = ({ label, hint, children }) => html`
     ${hint && html`<div class="text-[10px] text-zinc-600 mt-1">${hint}</div>`}
   </label>`;
 
-const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
+const Input = ({ className = '', ...p }) => html`<${UiInput} className=${className} ...${p} />`;
 
 const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} className=${`input ${className}`} ...${p}>${children}<//>`;
 
@@ -810,11 +830,11 @@ const Login = ({ hint }) => {
 
 // ── DASHBOARD STATS ──────────────────────────────────────────────────────
 const Stat = ({ label, value, sub }) => html`
-  <div class="frame px-3 py-3">
+  <${Frame} className="px-3 py-3">
     <div class="label">${label}</div>
     <div class="text-2xl mt-1 tabular-nums">${value}</div>
     <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
-  </div>`;
+  <//>`;
 
 // ── HOSTS ────────────────────────────────────────────────────────────────
 // Host action buttons — enable / drain / quarantine / delete.
@@ -847,10 +867,12 @@ const HostL2Toggle = ({ host, token, onAction }) => {
     } finally { setBusy(false); }
   };
   return html`
-    <button onClick=${toggle} disabled=${busy} title=${on ? 'l2 regional cache on for this host — click to disable' : 'l2 regional cache off for this host — click to enable'}
-      class=${`icon-btn ${on ? '!text-emerald-400 hover:!text-emerald-200' : ''}`}>
+    <${UiButton} variant="ghost" size="sm" icon onClick=${toggle} disabled=${busy}
+      title=${on ? 'l2 regional cache on for this host — click to disable' : 'l2 regional cache off for this host — click to enable'}
+      aria-label=${on ? 'l2 regional cache on for this host — click to disable' : 'l2 regional cache off for this host — click to enable'}
+      className=${on ? '!text-emerald-400 hover:!text-emerald-200' : ''}>
       ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">L2</span>`}
-    </button>`;
+    <//>`;
 };
 
 // Host pool (apps/api/src/hostPools.ts). PATCH /v1/admin/hosts/:id/pool.
@@ -882,10 +904,11 @@ const HostPoolButton = ({ host, token, onAction }) => {
     } finally { setBusy(false); }
   };
   return html`
-    <button onClick=${change} disabled=${busy} title=${`host pool: ${cur} — click to change`}
-      class=${`icon-btn ${cur !== 'general' ? '!text-violet-400 hover:!text-violet-200' : ''}`}>
+    <${UiButton} variant="ghost" size="sm" icon onClick=${change} disabled=${busy}
+      title=${`host pool: ${cur} — click to change`} aria-label=${`host pool: ${cur} — click to change`}
+      className=${cur !== 'general' ? '!text-violet-400 hover:!text-violet-200' : ''}>
       ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">POOL</span>`}
-    </button>`;
+    <//>`;
 };
 
 const HostActions = ({ host, token, onAction }) => {
@@ -1301,7 +1324,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
     } finally { setRolling(false); }
   };
   return html`
-    <div key=${h.id} class="frame bg-black/[0.02] p-3">
+    <${Frame} key=${h.id} className="bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
@@ -1370,7 +1393,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
         </div>
       </div>
       ${showStorage && html`<${HostStoragePanel} host=${h} />`}
-    </div>`;
+    <//>`;
 };
 
 const DatacenterHeading = ({ group }) => html`
@@ -1631,10 +1654,10 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
         <//>
         <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-1">
-          <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
-          <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
-          <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
-          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${Input} type="number" min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
+          <${Field} label="cpu"><${NumberField} min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
+          <${Field} label="ram (mb)"><${NumberField} min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
+          <${Field} label="disk (gb)"><${NumberField} min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
+          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${NumberField} min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
         </div>
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           we'll <span class="text-zinc-400">podman pull</span> the image on a healthy host, extract the rootfs, inject our in-vm agent + kernel modules, and register the template. Build runs async — the templates tab will flip from "building" to "ready" (or "failed" with logs).
@@ -1714,7 +1737,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <//>
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
-          <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+          <${NumberField} min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
         <//>
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           single-use. mint → copy install command → run on new box as root. host self-registers.
@@ -2063,11 +2086,11 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
       <form onSubmit=${submit}>
         <${Field} label="label"><${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} /><//>
         <${Field} label="placement weight" hint="relative capacity/throughput weight; topology changes on the next compute-host discovery refresh">
-          <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+          <${NumberField} required min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
         <//>
         ${canRaise ? html`
           <${Field} label="raise capacity (GiB)" hint=${`now ${(currentBytes / 1024 ** 3).toFixed(1)} GiB · max ${maxRaiseGiB} GiB (70% of this node's free space). leave blank to keep it. the node picks the new budget up on a heartbeat — nothing is evicted.`}>
-            <${Input} type="number" min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
+            <${NumberField} min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
           <//>` : html`
           <p class="text-[10px] text-zinc-600 mb-3">Capacity cannot be raised right now: this node has not reported its free space recently enough for the control plane to validate a new budget.</p>`}
         <p class="text-[10px] text-zinc-600 mb-3">Region and endpoint are enrollment attestations and cannot be edited. Capacity can be raised (never lowered) up to 70% of the node's free space.</p>
@@ -2143,7 +2166,7 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
           <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
         <//>
         <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
-          <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+          <${NumberField} required min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
         <//>
         <p class="text-[10px] text-zinc-600 mt-1 mb-3">
           the box reports its disks and network interfaces after install. endpoint and capacity are picked from that report, not typed here or on the box.
@@ -2386,10 +2409,10 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
         <${React.Fragment}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
             <${Field} label="cache budget (GiB)" hint=${`disposable byte limit. max ${dirMaxGiB} GiB (70% of free space on ${selectedFs.mount}).`}>
-              <${Input} required type="number" min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
+              <${NumberField} required min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
             <//>
             <${Field} label="placement weight" hint="relative capacity/throughput weight">
-              <${Input} required type="number" min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
+              <${NumberField} required min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
             <//>
           </div>
           <${Field} label="cache directory" hint="created for the cache; nothing else is touched.">
@@ -2403,7 +2426,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
               <//>
             <//>
             <${Field} label="port">
-              <${Input} required type="number" min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
+              <${NumberField} required min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
             <//>
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
@@ -2477,10 +2500,10 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
         <${React.Fragment}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
             <${Field} label="cache budget (GiB)" hint=${`disposable byte limit — prefilled to the whole of ${selected.name}, which is the number to accept: the box formats this device for the cache alone, measures the real filesystem after mounting it, and clamps the budget to what mkfs actually left`}>
-              <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+              <${NumberField} required min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
             <//>
             <${Field} label="placement weight" hint="relative capacity/throughput weight">
-              <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+              <${NumberField} required min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
             <//>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
@@ -2491,7 +2514,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
               <//>
             <//>
             <${Field} label="port">
-              <${Input} required type="number" min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
+              <${NumberField} required min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
             <//>
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible disk above to continue.</p>`}
@@ -2545,7 +2568,7 @@ const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint })
   const detail = row.install_detail || row.detail || row.install_stage || '';
   const fingerprintDrift = row.state === 'failed' && /fingerprint/i.test(detail);
   return html`
-    <div key=${row.token_id || row.id} class="frame bg-black/[0.02] p-3">
+    <${Frame} key=${row.token_id || row.id} className="bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${row.label}>${row.label || '—'}</div>
@@ -2579,7 +2602,7 @@ const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint })
         ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
         <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
       </div>
-    </div>`;
+    <//>`;
 };
 
 // A node's FAULT, which is not the same question as its freshness badge.
@@ -2635,7 +2658,7 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit, newest, currentSet }) =
   const available = Number(node.metadata?.filesystem_available_bytes || 0);
   const headroom = available > 0 ? Math.max(0, available - minFree) : null;
   return html`
-    <div key=${node.id} class="frame bg-black/[0.02] p-3">
+    <${Frame} key=${node.id} className="bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${node.label}>${node.label}</div>
@@ -2706,13 +2729,13 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit, newest, currentSet }) =
         </span>
         <${CacheNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} behind=${behind} />
       </div>
-    </div>`;
+    <//>`;
 };
 
 // Loading placeholder matching CacheNodeCard's shape, dimension-matched so
 // the grid SETTLES instead of loading-then-jumping (same rule as SkelTable).
 const SkelCacheNodeCard = () => html`
-  <div class="frame bg-black/[0.02] p-3 fade-in">
+  <${Frame} className="bg-black/[0.02] p-3 fade-in">
     <div class="flex items-start justify-between gap-2">
       <div class="min-w-0 flex-1"><${SkelLine} w=${120} cls="mb-1" /><${SkelLine} w=${160} cls="opacity-60" /></div>
       <${SkelBadge} />
@@ -2724,7 +2747,7 @@ const SkelCacheNodeCard = () => html`
     <div class="mt-3 flex items-center justify-between">
       <${SkelLine} w=${50} cls="opacity-60" /><${SkelBtns} n=${4} />
     </div>
-  </div>`;
+  <//>`;
 
 // Where compute hosts' CAS chunks were served from over a window, from the
 // host-agents' own per-chunk attribution (GET /v1/admin/cache-nodes/tier-stats).
@@ -2766,10 +2789,10 @@ const CasTierPanel = ({ token }) => {
           <h3 class="text-sm text-zinc-200">Chunk sources</h3>
           <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Where compute hosts fetched chunks, including reads that fell back to S3.</p>
         </div>
-        <div class="inline-flex frame overflow-hidden shrink-0" role="group" aria-label="Statistics window">
+        <${Frame} className="inline-flex overflow-hidden shrink-0" role="group" aria-label="Statistics window">
           ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
-            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
-        </div>
+            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+        <//>
       </div>
       ${err ? html`<div class="py-6 text-red-400 text-sm">${err}</div>` :
         loading && !data ? html`<div class="py-6"><${SkelLine} w=${100} /></div>` :
@@ -2912,10 +2935,10 @@ const L2ContentsPanel = ({ token }) => {
           <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Sampled on the node every 5 minutes${node.sampled_at ? html`, last <span class="tabular-nums">${ageStr(node.sampled_at)}</span> ago` : ''}.</p>
         </div>
         ${nodes.length > 1 && html`
-        <div class="inline-flex frame overflow-hidden shrink-0 max-w-full overflow-x-auto" role="group" aria-label="Cache node">
+        <${Frame} className="inline-flex overflow-hidden shrink-0 max-w-full overflow-x-auto" role="group" aria-label="Cache node">
           ${nodes.map((n, i) => html`
-            <button key=${n.id} onClick=${() => setPick(n.id)} aria-pressed=${n.id === node.id} class=${'px-4 py-2 text-xs leading-5 whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (n.id === node.id ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${n.label}</button>`)}
-        </div>`}
+            <button key=${n.id} onClick=${() => setPick(n.id)} aria-pressed=${n.id === node.id} class=${'px-4 py-2 text-xs leading-5 whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (n.id === node.id ? 'bg-emerald-500/10 text-emerald-300' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${n.label}</button>`)}
+        <//>`}
       </div>
       ${!p ? html`<div class="py-12 text-center text-zinc-500 text-sm">this node has not reported its contents yet. it starts once its agent is rolled.</div>` : html`
       <div class="space-y-8">
@@ -3025,9 +3048,9 @@ const CacheStatisticsModal = ({ token, onClose }) => {
                   class=${'pb-0.5 border-b transition-colors ' + (view === k ? 'border-emerald-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-200')}>${l}</button>`)}
             </div>
           </div>
-          <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
+          <${UiButton} onClick=${onClose} variant="ghost" size="sm" icon aria-label="Close cache statistics">
             <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-          </button>
+          <//>
         </div>
         <div class="overflow-y-auto min-h-0">${view === 'sources' ? html`<${CasTierPanel} token=${token} />` : html`<${L2ContentsPanel} token=${token} />`}</div>
       </div>
@@ -3122,8 +3145,8 @@ const CommandsTab = ({ token }) => {
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="search-wrap flex-1 max-w-md min-w-[240px]">
           <${Search} />
-          <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
-                 placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
+          <${UiInput} value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
+                 placeholder="search op · compute · host · error…" className="disabled:opacity-40" />
         </div>
         <${PlatinumSelect} value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} className="input disabled:opacity-40" style=${{ width: 'auto' }}>
           ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
@@ -3187,14 +3210,14 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="search-wrap flex-1 max-w-md min-w-[240px]">
           <${Search} />
-          <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search id · template · ip · org…" class="input" />
+          <${UiInput} value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search id · template · ip · org…" />
         </div>
         <${PlatinumSelect} value=${state} onChange=${e => setState(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
         <//>
-        ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
+        ${onCreate && html`<${UiButton} onClick=${onCreate} variant="primary" className="ml-auto">+ create<//>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
@@ -3220,8 +3243,8 @@ const AuditView = ({ token }) => {
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="search-wrap flex-1 max-w-md min-w-0">
           <${Search} />
-          <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search action · resource · org · ip…" class="input" />
+          <${UiInput} value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search action · resource · org · ip…" />
         </div>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
@@ -3378,7 +3401,7 @@ const MeteringSourceSwitch = ({ token }) => {
     title=${usable ? '' : (d.lockedReason || '')}
     onClick=${() => choose(name)}
     class=${'relative z-10 px-3 py-1 text-[11px] tracking-wide transition-colors '
-      + (source === name ? 'text-zinc-950 font-medium'
+      + (source === name ? 'text-zinc-950'
          : usable ? 'text-zinc-400 hover:text-zinc-200 cursor-pointer'
          : 'text-zinc-600 cursor-not-allowed')}>${label}</button>`;
 
@@ -3698,8 +3721,8 @@ const CapacityPlanView = ({ token }) => {
               <td class=${'tabular-nums ' + pctColor(o.peak_cap_pct)}>${o.peak_cap_pct}%</td>
               <td class=${'tabular-nums ' + (o.denials_1h ? 'text-amber-300' : 'text-zinc-600')}>${o.denials_1h}</td>
               <td class="tabular-nums text-zinc-400">${resText(o.suggested_cap)}</td>
-              <td class="text-right"><button class="btn-secondary" style=${{ height: '24px', padding: '0 .6rem', fontSize: '11px' }}
-                disabled=${busy === o.org_id} onClick=${() => applySuggested(o)}>${busy === o.org_id ? '…' : 'set pool'}</button></td>
+              <td class="text-right"><${UiButton} variant="secondary"
+                disabled=${busy === o.org_id} onClick=${() => applySuggested(o)}>${busy === o.org_id ? '…' : 'set pool'}<//></td>
             </tr>`)}
             ${!active.length && html`<tr><td colspan="10" class="text-center text-zinc-600 py-3">no org is using compute in this region now</td></tr>`}
           </tbody>
@@ -3925,16 +3948,15 @@ const TopOrgsView = ({ token }) => {
         <span class="text-[10px] uppercase tracking-wider text-zinc-600">running by region</span>
         <${RegionStrip} regions=${clusterRegions} width=${200} cap=${6} />
       </div>` : ''}
-      <div class="flex flex-wrap items-center justify-between gap-2 border border-amber-900/30 bg-amber-950/10 px-3 py-2 text-[10px] text-amber-300/80">
-        <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
-        <div class="flex items-center gap-1 shrink-0">
+      <${UiAlert} variant="warning" actions=${html`<div class="flex items-center gap-1 shrink-0">
           <span class="text-zinc-600">sort</span>
           <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
             ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
           <//>
           <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
-        </div>
-      </div>
+        </div>`}>
+        Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.
+      <//>
       <div class="table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
@@ -4115,7 +4137,7 @@ const OrgsView = ({ token }) => {
     <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
       <div class="search-wrap flex-1 max-w-md min-w-[240px]">
         <${Search} />
-        <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search org · id…" class="input" />
+        <${UiInput} value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search org · id…" />
       </div>
       <span class="text-[11px] text-zinc-500 tabular-nums">${rows.length} of ${data.length}</span>
       ${archivedN > 0 && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-200" onClick=${() => setShowArchived(!showArchived)}>
@@ -4277,16 +4299,16 @@ const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
                 <td class="text-zinc-300">${label}${hint && html`<div class="text-[10px] text-zinc-600">${hint}</div>`}</td>
                 <td class="tabular-nums text-zinc-500">${fmtVolLimit(data.tier_defaults[f])}</td>
                 <td>
-                  <${Input} type="number" min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
+                  <${NumberField} min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
                     placeholder="tier"
                     value=${value}
-                    onInput=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
+                    onChange=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
                 </td>
                 <td class=${'tabular-nums ' + (has ? 'text-zinc-100' : 'text-zinc-400')}>${fmtVolLimit(data.effective[f])}</td>
                 <td class="text-right whitespace-nowrap">
-                  ${dirty && html`<button class="btn-primary" style=${{ height: '24px', padding: '0 .6rem', fontSize: '11px' }}
+                  ${dirty && html`<${UiButton} variant="primary"
                     disabled=${!valid || busy === f}
-                    onClick=${() => value === '' ? save(f, {}, [f]) : save(f, { [f]: Number(value) }, [])}>${busy === f ? '…' : 'Set'}</button>`}
+                    onClick=${() => value === '' ? save(f, {}, [f]) : save(f, { [f]: Number(value) }, [])}>${busy === f ? '…' : 'Set'}<//>`}
                   ${!dirty && has && html`<button class="text-[11px] text-zinc-600 hover:text-zinc-300 opacity-0 group-hover:opacity-100 focus:opacity-100"
                     disabled=${busy === f} onClick=${() => save(f, {}, [f])}>reset</button>`}
                 </td>
@@ -4432,8 +4454,8 @@ const OrgTiersView = ({ token }) => {
         <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
           <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
-          <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
-          <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${() => putKey('limits.tiers', tiers, 'tiers')}>save tiers</button>
+          <${UiButton} variant="secondary" className="ml-auto" onClick=${addTierRow}>+ tier<//>
+          <${UiButton} variant="secondary" disabled=${busy === 'limits.tiers'} onClick=${(ev) => { if (!reportInvalidFields(ev.currentTarget.parentElement?.nextElementSibling)) putKey('limits.tiers', tiers, 'tiers'); }}>save tiers<//>
         </div>
         <div class="table-scroll">
         <table class="w-full text-xs data-table">
@@ -4450,7 +4472,7 @@ const OrgTiersView = ({ token }) => {
               <tr key=${name}>
                 <td class="font-mono text-zinc-200">${name}</td>
                 ${CAP_FIELDS.map(([f]) => html`
-                  <td key=${f}><${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
+                  <td key=${f}><${NumberField} min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onChange=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
                 <td class="text-right">${builtInTiers.has(name)
                   ? html`<span class="text-[10px] text-zinc-700">built-in</span>`
                   : html`<button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button>`}</td>
@@ -4492,9 +4514,9 @@ const OrgTiersView = ({ token }) => {
                   ${CAP_FIELDS.map(([f]) => html`
                     <td key=${f}>
                       ${isCustom
-                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
-                            onInput=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
-                            onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
+                        ? html`<${NumberField} min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
+                            onChange=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
+                            onBlur=${(ev) => { if (ev.target.checkValidity()) saveOvrField(orgId, f, ev.target.value); else ev.target.reportValidity(); }} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
                     </td>`)}
                   <td class="tabular-nums text-zinc-500">${org?.activeSandboxes ?? '—'}</td>
@@ -4513,7 +4535,7 @@ const OrgTiersView = ({ token }) => {
           <${Select} style=${{ width: '8rem' }} value=${addTier || tierNames[0] || ''} onChange=${(e) => setAddTier(e.target.value)}>
             ${tierNames.map((t) => html`<option key=${t} value=${t}>${t}</option>`)}
           <//>
-          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .7rem', fontSize: '11px' }} disabled=${!addOrg} onClick=${addOvrRow}>add</button>
+          <${UiButton} variant="secondary" disabled=${!addOrg} onClick=${addOvrRow}>add<//>
         </div>
       </div>
 
@@ -4787,16 +4809,16 @@ const TopologyView = ({ token, onCreate, navigate }) => {
       </div>
 
       <!-- Hosts: one-line summary + deep-link (full host mgmt lives in Fleet › Hosts) -->
-      <button onClick=${() => navigate?.('fleet', 'hosts')}
-        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+      <${Frame} interactive render=${html`<button />`} onClick=${() => navigate?.('fleet', 'hosts')}
+        className="w-full px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
         <${Server} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
         <span class="text-[9px] text-zinc-600 tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
         <span class="ml-auto text-[10px] text-brand-400">manage hosts →</span>
-      </button>
+      <//>
 
       <!-- Templates table — the actual content -->
-      <div class="frame">
+      <${Frame}>
         <div class="border-b border-zinc-900 px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
           <${FileBox} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
           <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
@@ -4828,16 +4850,16 @@ const TopologyView = ({ token, onCreate, navigate }) => {
             ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
           </div>
         </div>
-      </div>
+      <//>
 
       <!-- Activity: deep-link to the full log (Observability › Commands) -->
-      <button onClick=${() => navigate?.('observability', 'commands')}
-        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+      <${Frame} interactive render=${html`<button />`} onClick=${() => navigate?.('observability', 'commands')}
+        className="w-full px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
         <${Activity} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">recent activity</span>
         <span class="text-[9px] text-zinc-600">${(activity || []).length} events · last 6h</span>
         <span class="ml-auto text-[10px] text-brand-400">view commands →</span>
-      </button>
+      <//>
 
       <div class="text-[9px] text-zinc-600 px-3 space-y-0.5">
         <div>
@@ -5042,8 +5064,8 @@ const ConfigView = ({ token }) => {
 
       <div class="flex flex-col gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm py-2 -mt-2">
         <div class="flex items-center gap-2">
-          <input type="search" value=${query} placeholder="filter by key or description…" spellcheck=${false}
-            class="input font-mono" style=${{ width: '100%', maxWidth: '24rem' }}
+          <${UiInput} type="search" value=${query} placeholder="filter by key or description…" spellcheck=${false}
+            style=${{ width: '100%', maxWidth: '24rem' }}
             onInput=${(e) => setQuery(e.target.value)} />
           ${needle && html`<span class="text-[11px] text-zinc-500 whitespace-nowrap">${hitCount} match${hitCount === 1 ? '' : 'es'}</span>`}
           ${needle && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300" onClick=${() => setQuery('')}>clear</button>`}
@@ -5099,9 +5121,9 @@ const ConfigView = ({ token }) => {
                               onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
                               ${Object.keys(BILLING_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
                             <//>
-                            ${changed && cur !== item.value && html`<button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            ${changed && cur !== item.value && html`<${UiButton} variant="secondary"
                               disabled=${!Object.hasOwn(BILLING_MODES, cur) || busy === item.key}
-                              onClick=${() => put(item, String(cur))}>set</button>`}
+                              onClick=${() => put(item, String(cur))}>set<//>`}
                           </div>
                           <div class="text-[11px] text-zinc-500">${BILLING_MODES[cur] || ''}</div>
                         </div>`
@@ -5115,45 +5137,44 @@ const ConfigView = ({ token }) => {
                         </button>`
                       : item.type === 'json'
                       ? html`<div class="flex flex-col gap-1" style=${{ minWidth: '20rem' }}>
-                          <textarea rows=${jsonRows} spellcheck=${false} value=${jsonText}
-                            class="input font-mono"
-                            style=${{ width: '100%', height: 'auto', lineHeight: 1.45, padding: '.35rem .5rem', whiteSpace: 'pre' }}
-                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}></textarea>
+                          <${UiTextarea} rows=${jsonRows} spellcheck=${false} value=${jsonText}
+                           
+                            style=${{ width: '100%', height: 'auto', lineHeight: 1.45, whiteSpace: 'pre' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
                           ${jsonErr && html`<div class="text-[10px] text-red-400">not valid JSON · ${jsonErr}</div>`}
                           <div class="flex items-center gap-2">
-                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            <${UiButton} variant="secondary"
                               disabled=${!changed || !!jsonErr || busy === item.key}
-                              onClick=${() => put(item, JSON.parse(draft))}>save</button>
+                              onClick=${() => put(item, JSON.parse(draft))}>save<//>
                             ${changed && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300"
                               onClick=${() => setEdits(s => { const n = { ...s }; delete n[item.key]; return n; })}>discard edit</button>`}
                           </div>
                         </div>`
                       : item.secret
                       ? html`<div class="flex items-center gap-2">
-                          <input type="password" autocomplete="off" spellcheck=${false} value=${changed ? draft : ''}
+                          <${UiInput} type="password" autocomplete="off" spellcheck=${false} value=${changed ? draft : ''}
                             placeholder=${item.set ? 'set (type to replace)' : 'not set'}
-                            class="input font-mono" style=${{ width: '16rem' }}
+                            style=${{ width: '16rem' }}
                             onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
-                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                          <${UiButton} variant="secondary"
                             disabled=${!changed || draft === '' || busy === item.key}
-                            onClick=${() => put(item, String(draft))}>save</button>
+                            onClick=${() => put(item, String(draft))}>save<//>
                         </div>`
                       : item.type === 'string'
                       ? html`<div class="flex items-center gap-2">
-                          <input type="text" spellcheck=${false} value=${cur ?? ''}
-                            class="input font-mono" style=${{ width: '16rem' }}
+                          <${UiInput} type="text" spellcheck=${false} value=${cur ?? ''}
+                            style=${{ width: '16rem' }}
                             onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
-                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                          <${UiButton} variant="secondary"
                             disabled=${!changed || busy === item.key}
-                            onClick=${() => put(item, String(draft))}>save</button>
+                            onClick=${() => put(item, String(draft))}>save<//>
                         </div>`
                       : html`<div class="flex items-center gap-2">
-                          <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
-                            class="input tabular-nums" style=${{ width: '7rem' }}
-                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
-                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                          <${NumberField} value=${cur} min=${item.min} max=${item.max} step="any" style=${{ width: '9rem' }}
+                            onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <${UiButton} variant="secondary"
                             disabled=${!changed || busy === item.key}
-                            onClick=${() => put(item, Number(draft))}>save</button>
+                            onClick=${() => put(item, Number(draft))}>save<//>
                         </div>`}
                   </td>
                   <td class=${'px-3 py-2 text-zinc-500 ' + (item.type === 'json' ? 'max-w-[14rem] truncate' : 'whitespace-nowrap')}
@@ -5319,31 +5340,30 @@ const BillingCreditsView = ({ token }) => {
       </div>
 
       <!-- per-org credit adjustment -->
-      <div class="frame p-3">
+      <${Frame} className="p-3">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">adjust credits</div>
         <div class="flex flex-wrap items-end gap-2">
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">org id</div>
-            <input value=${orgId} placeholder="org_…" spellcheck=${false}
-              class="input font-mono" style=${{ width: '16rem' }}
+            <${UiInput} value=${orgId} placeholder="org_…" spellcheck=${false}
+              style=${{ width: '16rem' }}
               onInput=${e => setOrgId(e.target.value)}
               onBlur=${() => loadOrg(String(orgId).trim())} />
           </div>
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
-            <input type="number" step="any" value=${amount} placeholder="25"
-              class="input tabular-nums" style=${{ width: '8rem' }}
-              onInput=${e => setAmount(e.target.value)} />
+            <${NumberField} value=${amount} step="any" placeholder="25" prefix="$" style=${{ width: '10rem' }}
+              onChange=${e => setAmount(e.target.value)} />
           </div>
           <div class="flex-1" style=${{ minWidth: '14rem' }}>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required)</div>
-            <input value=${reason} placeholder="goodwill credit · incident 2026-07-25"
-              class="input" style=${{ width: '100%' }}
+            <${UiInput} value=${reason} placeholder="goodwill credit · incident 2026-07-25"
+              style=${{ width: '100%' }}
               onInput=${e => setReason(e.target.value)} />
           </div>
-          <button class="btn-secondary" disabled=${saving} onClick=${submit}>
+          <${UiButton} variant="secondary" disabled=${saving} onClick=${submit}>
             ${saving ? 'applying…' : 'apply'}
-          </button>
+          <//>
         </div>
         <div class="text-[10px] text-zinc-600 mt-2">positive grants, negative deducts · audited · the balance changes immediately</div>
 
@@ -5380,7 +5400,7 @@ const BillingCreditsView = ({ token }) => {
                     </tr>`;
                   })}</tbody></table></div>`}
           </div>`}
-      </div>
+      <//>
     </div>`;
 };
 
@@ -5416,15 +5436,15 @@ const PayStateBadge = ({ state }) => html`
 // A labelled figure. `tone` colours the number, never the label — the eye should
 // land on the amount that is unusual, not on a wall of coloured text.
 const PayStat = ({ label, value, sub, tone = 'text-zinc-100' }) => html`
-  <div class="frame p-2.5">
+  <${Frame} className="p-2.5">
     <div class="text-[10px] uppercase tracking-wider text-zinc-500">${label}</div>
     <div class=${`text-base tabular-nums mt-0.5 ${tone}`}>${value}</div>
     ${sub && html`<div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>`}
-  </div>`;
+  <//>`;
 
 // One consequence of a refund: what happened, and the button that undoes it.
 const ConsequenceCard = ({ icon: Icon, label, tone = 'neutral', headline, detail, action }) => html`
-  <div class="frame p-2.5 flex flex-col gap-1.5">
+  <${Frame} className="p-2.5 flex flex-col gap-1.5">
     <div class="flex items-center gap-1.5">
       <div class=${`w-5 h-5 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
         <${Icon} className="w-3 h-3" strokeWidth=${1.5} />
@@ -5434,7 +5454,7 @@ const ConsequenceCard = ({ icon: Icon, label, tone = 'neutral', headline, detail
     <div class="text-[12px] text-zinc-200 leading-snug">${headline}</div>
     ${detail && html`<div class="text-[10px] text-zinc-500 leading-relaxed">${detail}</div>`}
     ${action && html`<div class="mt-auto pt-1">${action}</div>`}
-  </div>`;
+  <//>`;
 
 // The three things a clawback knocks over, each with its revert. Rendered inside
 // the detail modal after a refund AND standalone on any payment, because the
@@ -5512,8 +5532,8 @@ const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
             ? 'Every gate is open, so the next sweep reclaims this automatically. Click only to do it now.'
             : `Nothing will fix this on its own — ${!tier.enabled ? 'the tier engine is off fleet-wide'
                 : tier.mode !== 'enforce' ? 'the engine is in observe mode' : 'billing.tier_reclaim is off'}.`,
-          action: html`<button class="btn-danger" disabled=${busy === 'tier'} onClick=${reclaim}>
-            ${busy === 'tier' ? 'reclaiming…' : 'reclaim tier'}</button>`,
+          action: html`<${UiButton} variant="danger" disabled=${busy === 'tier'} onClick=${reclaim}>
+            ${busy === 'tier' ? 'reclaiming…' : 'reclaim tier'}<//>`,
         }
       : { tone: 'success', headline: `On ${tier.currentTier}, and still earns it`, detail: null, action: null };
 
@@ -5524,8 +5544,8 @@ const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
     ? {
         tone: 'warn', headline: 'Suspended',
         detail: at.suspended_reason || 'the circuit breaker is tripped',
-        action: html`<button class="btn-secondary" disabled=${busy === 'topup'} onClick=${() => topup('resume')}>
-          ${busy === 'topup' ? 'working…' : 're-arm'}</button>`,
+        action: html`<${UiButton} variant="secondary" disabled=${busy === 'topup'} onClick=${() => topup('resume')}>
+          ${busy === 'topup' ? 'working…' : 're-arm'}<//>`,
       }
     : at.will_recharge || at.would_recharge_if_enabled
       ? {
@@ -5536,8 +5556,8 @@ const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
           detail: at.will_recharge
             ? `Balance is under the ${centsUsd((at.threshold_usd ?? 0) * 100)} threshold with a card on file — the customer sees this refund and a fresh identical charge.`
             : at.note,
-          action: html`<button class="btn-danger" disabled=${busy === 'topup'} onClick=${() => topup('suspend')}>
-            ${busy === 'topup' ? 'working…' : 'suspend top-up'}</button>`,
+          action: html`<${UiButton} variant="danger" disabled=${busy === 'topup'} onClick=${() => topup('suspend')}>
+            ${busy === 'topup' ? 'working…' : 'suspend top-up'}<//>`,
         }
       : { tone: 'neutral', headline: at.enabled ? 'No re-charge due' : 'Off for this org', detail: at.note, action: null };
 
@@ -5630,15 +5650,15 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
   };
 
   return html`
-    <div class="frame p-3 space-y-2.5">
+    <${Frame} className="p-3 space-y-2.5">
       <div class="text-[11px] uppercase tracking-wider text-zinc-500">issue a refund</div>
       <div class="flex flex-wrap items-end gap-2">
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
-          <input type="number" step="0.01" min="0" value=${amount}
+          <${NumberField} step="0.01" min="0" value=${amount} prefix="$"
             placeholder=${refundable == null ? 'full' : (refundable / 100).toFixed(2)}
-            class=${'input tabular-nums ' + (overLimit || badAmount ? 'border-red-500/60' : '')}
-            style=${{ width: '9rem' }} onInput=${e => setAmount(e.target.value)} />
+            invalid=${!!(overLimit || badAmount)}
+            style=${{ width: '11rem' }} onChange=${e => setAmount(e.target.value)} />
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
@@ -5651,7 +5671,7 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
         </div>
         <div class="flex-1" style=${{ minWidth: '15rem' }}>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
-          <input value=${reason} placeholder="customer cancelled — ticket #1234" class="input"
+          <${UiInput} value=${reason} placeholder="customer cancelled — ticket #1234"
             style=${{ width: '100%' }} onInput=${e => setReason(e.target.value)} />
         </div>
       </div>
@@ -5666,12 +5686,12 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
           : `${centsUsd(refundable)} still refundable · blank amount refunds all of it`}
       </div>
       <div class="flex items-center gap-2 pt-0.5">
-        <button class="btn-danger-solid" disabled=${busy || refundable === 0} onClick=${submit}>
+        <${UiButton} variant="danger" disabled=${busy || refundable === 0} onClick=${submit}>
           ${busy ? 'refunding…' : 'refund'}
-        </button>
-        <button class="btn-secondary" disabled=${busy} onClick=${onCancel}>cancel</button>
+        <//>
+        <${UiButton} variant="secondary" disabled=${busy} onClick=${onCancel}>cancel<//>
       </div>
-    </div>`;
+    <//>`;
 };
 
 // The drill-down. One live Stripe read sits behind this screen; everything else
@@ -5727,7 +5747,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
         </div>
 
         <!-- identity -->
-        <div class="frame p-2.5 text-[11px] space-y-1">
+        <${Frame} className="p-2.5 text-[11px] space-y-1">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <${PayStateBadge} state=${p.state} />
             <span class="text-zinc-300">${p.org_name || '—'}</span>
@@ -5740,11 +5760,11 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
             ${p.order_id && html`<div>order · <span class="text-zinc-400">${p.order_id}</span></div>`}
             ${p.attempt_id && html`<div>attempt · <span class="text-zinc-400">${p.attempt_id}</span></div>`}
           </div>
-        </div>
+        <//>
 
         <!-- the reconciliation check: Stripe's number vs ours -->
         ${drift && html`
-          <div class="frame p-2.5 border-amber-500/40">
+          <${Frame} className="p-2.5 border-amber-500/40">
             <div class="flex items-start gap-2">
               <${AlertTriangle} className="w-3.5 h-3.5 text-amber-400 mt-0.5 shrink-0" strokeWidth=${1.5} />
               <div class="text-[11px] leading-relaxed">
@@ -5757,11 +5777,11 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                 </div>
               </div>
             </div>
-          </div>`}
+          <//>`}
 
         <!-- what a refund did / would knock over -->
         ${result && html`
-          <div class=${`frame p-2.5 ${result.applied ? 'border-emerald-500/40' : 'border-amber-500/40'}`}>
+          <${Frame} className=${`p-2.5 ${result.applied ? 'border-emerald-500/40' : 'border-amber-500/40'}`}>
             <div class="flex items-start gap-2">
               <${result.applied ? CheckCircle2 : AlertCircle} className=${`w-3.5 h-3.5 mt-0.5 shrink-0 ${result.applied ? 'text-emerald-400' : 'text-amber-400'}`} strokeWidth=${1.5} />
               <div class="text-[11px] leading-relaxed">
@@ -5785,7 +5805,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                 </div>
               </div>
             </div>
-          </div>`}
+          <//>`}
 
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5 px-0.5">
@@ -5801,10 +5821,10 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                    onDone=${afterRefund} onCancel=${() => setShowForm(false)} />`
           : html`
             <div class="flex items-center gap-2">
-              <button class="btn-danger" disabled=${!data.stripe_configured || !p.payment_intent || refundable === 0}
+              <${UiButton} variant="danger" disabled=${!data.stripe_configured || !p.payment_intent || refundable === 0}
                 onClick=${() => setShowForm(true)}>
                 <${RotateCcw} className="w-3 h-3 inline-block mr-1 -mt-0.5" strokeWidth=${1.5} /> refund…
-              </button>
+              <//>
               <span class="text-[10px] text-zinc-600">
                 ${!data.stripe_configured ? 'billing is not configured on this control plane'
                   : !p.payment_intent ? 'no PaymentIntent recorded — refund it in the Stripe dashboard'
@@ -5869,7 +5889,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
           <span class="text-[11px] uppercase tracking-wider text-zinc-400">
             payment ${p ? `· ${centsUsd(p.cash_cents)}` : ''}
           </span>
-          <button onClick=${onClose} class="icon-btn"><${X} className="w-3.5 h-3.5" strokeWidth=${1.5} /></button>
+          <${UiButton} onClick=${onClose} variant="ghost" size="sm" icon aria-label="Close"><${X} className="w-3.5 h-3.5" strokeWidth=${1.5} /><//>
         </div>
         <div class="modal-body">${body}</div>
       </div>
@@ -5899,8 +5919,8 @@ const PaymentsView = ({ token }) => {
       <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <div class="relative">
           <${Search} className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600" strokeWidth=${1.5} />
-          <input value=${qRaw} placeholder="org, name, pi_…, cs_…, order" spellcheck=${false}
-            class="input pl-7" style=${{ width: '20rem' }}
+          <${UiInput} value=${qRaw} placeholder="org, name, pi_…, cs_…, order" spellcheck=${false}
+            className="pl-7" style=${{ width: '20rem' }}
             onInput=${e => { setQRaw(e.target.value); setOffset(0); }} />
         </div>
         <!-- .input is width:100%, so these must be pinned or each select eats a
@@ -6110,7 +6130,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
         <${Field} label="credit amount (usd)">
           <div class="relative" style=${{ width: '140px' }}>
             <span class="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500">$</span>
-            <${Input} type="number" min="0" step="1" value=${creditUsd}
+            <${NumberField} min="0" step="1" value=${creditUsd}
               onChange=${(e) => setCreditUsd(e.target.value)} placeholder="25"
               className="tabular-nums" style=${{ paddingLeft: '1.4rem', width: '100%' }} />
           </div>
@@ -6138,7 +6158,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <${Field} label="credit lifetime (days)" hint="after each claim; blank = never expires">
-            <${Input} type="number" min="0" step="1" value=${ttlDays}
+            <${NumberField} min="0" step="1" value=${ttlDays}
               onChange=${(e) => setTtlDays(e.target.value)} placeholder="7"
               className="tabular-nums" style=${{ width: '140px' }} />
           <//>
@@ -6155,17 +6175,17 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
             : 'typed into Billing → promo code; refusals stay uniform'}</span>
         </label>
         <${Field} label="max total redemptions">
-          <${Input} type="number" min="1" step="1" value=${maxRedemptions}
+          <${NumberField} min="1" step="1" value=${maxRedemptions}
             onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
             className="tabular-nums" style=${{ width: '140px' }} />
         <//>
-        <div class="frame px-3 py-2 flex items-baseline justify-between">
+        <${Frame} className="px-3 py-2 flex items-baseline justify-between">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">maximum exposure</span>
           <span class="tabular-nums text-zinc-100">${exposureUsd == null ? '—' : usdCommas(exposureUsd)}</span>
-        </div>
+        <//>
         <${Field} label="internal notes" hint="not shown to customers">
-          <textarea value=${notes} onChange=${(e) => setNotes(e.target.value)} rows="2"
-            class="input" style=${{ width: '100%', height: 'auto', padding: '.4rem .6rem' }}></textarea>
+          <${UiTextarea} value=${notes} onChange=${(e) => setNotes(e.target.value)} rows="2"
+            style=${{ width: '100%', height: 'auto' }} />
         <//>
         <label class="flex items-center gap-2.5 cursor-pointer select-none">
           <button type="button" onClick=${() => setEnabled((v) => !v)}
@@ -6394,9 +6414,9 @@ const ProfitabilityView = ({ token }) => {
   };
   // segmented control — dashboard chrome (crisp white active segment).
   const seg = (opts, val, on) => html`
-    <div class="inline-flex frame bg-black/40 overflow-hidden">
-      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
-    </div>`;
+    <${Frame} className="inline-flex bg-black/40 overflow-hidden">
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+    <//>`;
   const chart = (data.series && data.series.points || []).map((pt) => ({
     label: data.series.bucket === 'hour' ? new Date(pt.bucket).toISOString().slice(11, 16) + 'Z' : new Date(pt.bucket).toISOString().slice(5, 10),
     revenue: Number(pt.revenue_usd) || 0,
@@ -6444,7 +6464,7 @@ const ProfitabilityView = ({ token }) => {
           : ''}
       </div>
 
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
         <div>
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">profit · ${winLabel}</div>
           <div class=${'text-4xl tabular-nums ' + mColor(cur.margin_pct)}>${usd(cur.profit_usd)}</div>
@@ -6453,9 +6473,9 @@ const ProfitabilityView = ({ token }) => {
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
           <div class=${'text-2xl tabular-nums ' + mColor(cur.margin_pct)}>${mpct(cur)}</div>
         </div>
-      </div>
+      <//>
 
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">revenue history</div>
           <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
@@ -6464,27 +6484,27 @@ const ProfitabilityView = ({ token }) => {
           ${chart.length ? html`<${RevenueChart} chart=${chart} ct=${ct} costLine=${costLine} />
           ` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no billed usage in this window</div>`}
         </div>
-      </div>
+      <//>
 
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame">
+      <${Frame} className="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900">
         ${gridCards.map(([label, big, sub]) => html`
           <div key=${label} class="bg-black px-4 py-3.5">
             <div class="text-[11px] uppercase tracking-wider text-zinc-500">${label}</div>
             <div class="text-2xl text-zinc-100 mt-1 tabular-nums">${big}</div>
             <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
           </div>`)}
-      </div>
+      <//>
 
       ${data.inference ? html`
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-2">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-2">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500 basis-full">inference · ${winLabel} · external orgs</div>
         <div><div class="text-[10px] text-zinc-600">revenue</div><div class="text-xl tabular-nums">${usd(data.inference.revenue_usd)}</div></div>
         <div><div class="text-[10px] text-zinc-600">upstream cost</div><div class="text-xl tabular-nums text-zinc-400">${usd(-data.inference.upstream_cost_usd)}</div></div>
         <div><div class="text-[10px] text-zinc-600">margin</div><div class=${'text-xl tabular-nums ' + mColor(data.inference.margin_pct)}>${usd(data.inference.margin_usd)} <span class="text-[13px]">${data.inference.revenue_usd > 0 ? num(data.inference.margin_pct, 1) + '%' : '—'}</span></div></div>
-      </div>` : ''}
+      <//>` : ''}
 
       ${intl.orgs && intl.orgs.length ? html`
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5">
         <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 mb-3">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">internal spend · ${winLabel}</div>
           <div class="text-[10px] text-zinc-600">excluded from revenue · valued at current rates</div>
@@ -6500,9 +6520,9 @@ const ProfitabilityView = ({ token }) => {
               <span class="tabular-nums text-zinc-300 shrink-0">${usd(o.spend_usd)}</span>
             </div>`)}
         </div>
-      </div>` : ''}
+      <//>` : ''}
 
-      <div class="frame p-4 sm:p-5">
+      <${Frame} className="p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · competitor vs platinum <span class="text-zinc-600">($/hr)</span></div>
           <div class="text-[12px] text-zinc-600 tabular-nums">target = ${p.factor.toFixed(2)} × competitor</div>
@@ -6510,9 +6530,9 @@ const ProfitabilityView = ({ token }) => {
         ${ladder('vCPU', 'hr', p.usd_per_hour.competitor.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_competitor.cpu)}
         ${ladder('RAM', 'GiB·hr', p.usd_per_hour.competitor.ram, p.usd_per_hour.current.ram, p.usd_per_hour.target.ram, p.pct_of_competitor.ram)}
         ${ladder('storage', 'GB·hr', p.usd_per_hour.competitor.storage, p.usd_per_hour.current.storage, p.usd_per_hour.target.storage, p.pct_of_competitor.storage)}
-      </div>
+      <//>
 
-      <div class="frame p-4 sm:p-5">
+      <${Frame} className="p-4 sm:p-5">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-3">P&L · ${winLabel}</div>
         <table class="w-full text-[13px]">
           <thead><tr class="border-b border-zinc-800 text-[10px] uppercase tracking-wider text-zinc-500">
@@ -6528,9 +6548,9 @@ const ProfitabilityView = ({ token }) => {
             ${pnlRow('margin', (d) => html`<span class=${mColor(d.margin_pct)}>${mpct(d)}</span>`)}
           </tbody>
         </table>
-      </div>
+      <//>
 
-      <div class="frame p-4 sm:p-5">
+      <${Frame} className="p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-1">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">infra cost · per host</div>
           <div class="text-[10px] text-zinc-600">set real $/hr — feeds the P&L above</div>
@@ -6556,7 +6576,7 @@ const ProfitabilityView = ({ token }) => {
             </div>`)}
           ${(data.hosts || []).length === 0 ? html`<div class="py-3 text-zinc-600 text-[12px]">no live hosts</div>` : ''}
         </div>
-      </div>
+      <//>
     </div>`;
 };
 
@@ -6615,7 +6635,7 @@ const OrgPicker = ({ token, mode, setMode, orgId, setOrgId, orgName, setOrgName 
       ${mode === 'existing' ? html`
         <div class="search-wrap">
           <${Search} />
-          <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search orgs by name or slug…" class="input" />
+          <${UiInput} value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search orgs by name or slug…" />
         </div>
         <div class="border border-zinc-800 max-h-56 overflow-y-auto divide-y divide-zinc-900">
           ${loading ? html`<div class="p-3 text-center"><${Spinner} /></div>` :
@@ -6767,8 +6787,8 @@ const InvitesTab = ({ token }) => {
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="search-wrap flex-1 max-w-md min-w-[240px]">
           <${Search} />
-          <input value=${q} onChange=${(e) => setQ(e.target.value)}
-                 placeholder="search email…" class="input" />
+          <${UiInput} value=${q} onChange=${(e) => setQ(e.target.value)}
+                 placeholder="search email…" />
         </div>
         <div class="flex gap-1">
           ${STATES.map((s) => html`
@@ -6994,14 +7014,14 @@ const WorkerCellRow = ({ c, token, onAction, onLogs }) => {
 const WorkerLogs = ({ id, token }) => {
   const [source, setSource] = useState('celld');
   const { data, err } = useFetch(`/v1/sandboxes/${id}/logs?source=${source}&tail=300`, token, 10000);
-  return html`<div class="frame bg-black/40 p-3">
+  return html`<${Frame} className="bg-black/40 p-3">
     <div class="flex items-center gap-3 mb-2 text-[11px] text-zinc-500">
       <span class="font-mono">${id}</span>
       ${['celld', 'boot'].map((s) => html`<button key=${s} onClick=${() => setSource(s)} class=${source === s ? 'text-violet-300' : 'hover:text-zinc-200'}>${s}</button>`)}
       ${data?.truncated ? html`<span>last 300 lines</span>` : ''}
     </div>
     <pre class="text-[11px] leading-4 text-zinc-300 max-h-80 overflow-auto whitespace-pre-wrap">${err ? err : (data?.lines || []).join('\n') || '(no lines)'}</pre>
-  </div>`;
+  <//>`;
 };
 
 const WorkerDetail = ({ w, token }) => {
@@ -7059,7 +7079,7 @@ const WorkersView = ({ token }) => {
     <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
       <div class="search-wrap flex-1 max-w-md min-w-[240px]">
         <${Search} />
-        <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search worker · org…" class="input" />
+        <${UiInput} value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search worker · org…" />
       </div>
       <${PlatinumSelect} value=${flag} onChange=${(e) => setFlag(e.target.value)} className="input" style=${{ width: 'auto' }}>
         ${['all', ...WORKER_FLAGS].map((f) => html`<option key=${f} value=${f}>${f}</option>`)}
@@ -7101,9 +7121,9 @@ const InferenceAdminView = ({ token }) => {
   const ms = (n) => (n == null ? '—' : Number(n) >= 1000 ? (Number(n) / 1000).toFixed(2) + ' s' : Math.round(Number(n)) + ' ms');
   const mColor = (m) => (m >= 30 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
   const seg = (opts, val, on) => html`
-    <div class="inline-flex frame bg-black/40 overflow-hidden">
-      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
-    </div>`;
+    <${Frame} className="inline-flex bg-black/40 overflow-hidden">
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+    <//>`;
   if (loading && !data) return html`<div class="fade-in space-y-3"><${SkelChart} height=${220} /><${SkelStatRow} n=${6} cols=${6} /></div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
@@ -7168,7 +7188,7 @@ const InferenceAdminView = ({ token }) => {
         <span class="sm:ml-auto text-[11px] text-zinc-500 tabular-nums">${asOf ? `as of ${asOf.toISOString().slice(11, 16)} UTC` : 'building the first rollup…'}${filling ? ` · history from ${new Date(data.covered_from).toISOString().slice(0, 10)}, still filling` : ''}</span>
       </div>
 
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-3">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-x-8 gap-y-3">
         <div>
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">charged · ${winLabel} · all orgs</div>
           <div class="text-4xl tabular-nums text-zinc-100">${usd(t.charge_usd)}</div>
@@ -7182,18 +7202,18 @@ const InferenceAdminView = ({ token }) => {
           <div class="text-[13px] tabular-nums text-zinc-300">${usd(data.pnl.revenue_usd)} revenue · ${usd(-data.pnl.upstream_cost_usd)} cost</div>
           <div class=${'text-[13px] tabular-nums ' + mColor(data.pnl.margin_pct)}>${usd(data.pnl.margin_usd)} · ${data.pnl.revenue_usd > 0 ? num(data.pnl.margin_pct, 1) + '%' : '—'}</div>
         </div>` : ''}
-      </div>
+      <//>
 
-      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-zinc-900 frame">
+      <${Frame} className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-zinc-900">
         ${tiles.map(([label, big, sub]) => html`
           <div key=${label} class="bg-black px-4 py-3.5">
             <div class="text-[11px] uppercase tracking-wider text-zinc-500">${label}</div>
             <div class="text-2xl text-zinc-100 mt-1 tabular-nums">${big}</div>
             <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
           </div>`)}
-      </div>
+      <//>
 
-      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+      <${Frame} className="bg-zinc-950/40 p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">requests by upstream</div>
           <div class="text-[10px] text-zinc-600">per ${data.bucket} · <span class="text-red-400/80">red = not served</span></div>
@@ -7201,9 +7221,9 @@ const InferenceAdminView = ({ token }) => {
         <div style=${{ width: '100%', height: 220 }}>
           ${t.requests ? html`<${InferenceChart} chart=${chart} ct=${ct} ups=${ups} palette=${palette} />` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no inference requests in this window</div>`}
         </div>
-      </div>
+      <//>
 
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">upstreams · ${winLabel}</div>
         ${table(['upstream', 'share', 'requests', 'tokens', 'revenue', 'cost', 'margin', 'ttft p50 / p95', 'total p50 / p95', 'concurrency avg / peak'],
           (data.upstreams || []).map((u) => html`<tr key=${u.upstream} class="border-b border-zinc-900">
@@ -7214,9 +7234,9 @@ const InferenceAdminView = ({ token }) => {
             <td class=${tdr}>${ms(u.ttft_p50)} / ${ms(u.ttft_p95)}</td><td class=${tdr}>${ms(u.total_p50)} / ${ms(u.total_p95)}</td>
             <td class=${tdr}>${num(u.avg_concurrency, 1)} / ${num(u.peak_minute_concurrency, 1)}</td>
           </tr>`), 'no served requests')}
-      </div>
+      <//>
 
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">models · ${winLabel}</div>
         ${table(['model', 'requests', 'not served', 'failed over', 'input', 'cached', 'output', 'revenue', 'margin', 'ttft p50 / p95'],
           (data.models || []).map((m) => html`<tr key=${m.model} class="border-b border-zinc-900">
@@ -7226,10 +7246,10 @@ const InferenceAdminView = ({ token }) => {
             <td class=${tdr}>${usd(m.charge_usd)}</td><td class=${tdr + ' ' + mColor(margin(m))}>${num(margin(m), 1)}%</td>
             <td class=${tdr}>${ms(m.ttft_p50)} / ${ms(m.ttft_p95)}</td>
           </tr>`), 'no requests')}
-      </div>
+      <//>
 
       ${(cap.configured || []).length ? html`
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">capacity · own GPUs fill first, overflow to the vendor chain</span>
           <span class="text-[10px] text-zinc-600">in-flight + peak: node ${cap.node} · utilization: busy time over ${winLabel}, all nodes</span>
@@ -7237,19 +7257,19 @@ const InferenceAdminView = ({ token }) => {
         ${table(['upstream', 'in flight', 'peak', 'capacity / node', 'used now', 'avg concurrency', 'peak minute'], capRows,
           'no upstream has served on this node yet')}
         ${(cap.configured || []).length ? '' : html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-600">no own GPUs configured — add one with PT_INFERENCE_SELF_UPSTREAMS (docs/internal/inference-router.md)</div>`}
-      </div>
+      <//>
       ` : ''}
 
-      <div class="frame">
+      <${Frame}>
           <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">errors · requests not served</div>
           ${table(['class', 'http', 'count'], (data.errors || []).map((e, i) => html`<tr key=${i} class="border-b border-zinc-900">
             <td class=${td}>${(e.error_class || '—').replace('_', ' ')}</td><td class=${tdr}>${e.http_status}</td><td class=${tdr}>${num(e.n)}</td></tr>`), 'no errors')}
-        </div>
+        <//>
 
-      <details class="frame">
+      <${Frame} render=${html`<details />`}>
         <summary class="px-3 py-2 text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer select-none">diagnostics · breakers, time to first token, failovers</summary>
         <div class="space-y-3 p-3 border-t border-zinc-800">
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">circuit breakers · a failing upstream is skipped, then probed</span>
           <span class="text-[10px] text-zinc-600">node ${(data.breakers || {}).node || '—'} · opens after 5 consecutive or ≥50% of ≥10 failures in 30 s · cooldown 30 s → 5 min</span>
@@ -7264,9 +7284,9 @@ const InferenceAdminView = ({ token }) => {
         ${((data.breakers || {}).transitions || []).length ? html`<div class="px-3 py-2 border-t border-zinc-900 text-[11px] text-zinc-500 space-y-0.5">
           ${(data.breakers.transitions || []).slice(0, 10).map((t, i) => html`<div key=${i}><span class="tabular-nums text-zinc-600">${new Date(t.at).toLocaleTimeString()}</span> <span class="font-mono">${t.key}</span> ${t.from} → ${t.to} <span class="text-zinc-600">${t.reason}</span></div>`)}
         </div>` : ''}
-      </div>
+      <//>
 
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 flex flex-wrap items-baseline justify-between gap-2">
           <span class="text-[11px] uppercase tracking-wider text-zinc-500">where time to first token goes · ms from arrival, p50 / p90</span>
           <span class="text-[10px] text-zinc-600">proxy = middleware + parse + gate + prep · upstream = headers + peek</span>
@@ -7276,23 +7296,23 @@ const InferenceAdminView = ({ token }) => {
             <td class=${td}><span class="font-mono">${p.upstream}</span></td><td class=${tdr}>${num(p.n)}</td>
             ${['middleware', 'parse', 'gate', 'prep', 'upstreamHeaders', 'peek', 'ttft'].map((k) => html`<td key=${k} class=${tdr}>${num(p[k + '_p50'], 1)} / ${num(p[k + '_p90'], 1)}</td>`)}
           </tr>`), 'no timed requests in this window')}
-      </div>
+      <//>
 
-        <div class="frame">
+        <${Frame}>
           <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">failover reasons · attempts that did not serve</div>
           ${table(['upstream', 'outcome', 'status', 'count'], (data.failovers || []).map((f, i) => html`<tr key=${i} class="border-b border-zinc-900">
             <td class=${td}><span class="font-mono">${f.upstream}</span></td><td class=${tdr}>${f.outcome.replace('_', ' ')}</td>
             <td class=${tdr}>${f.status ?? '—'}</td><td class=${tdr}>${num(f.n)}</td></tr>`), 'no failovers')}
+        <//>
         </div>
-        </div>
-      </details>
+      <//>
 
-      <div class="frame">
+      <${Frame}>
         <div class="px-3 py-2 border-b border-zinc-800 text-[11px] uppercase tracking-wider text-zinc-500">top orgs · ${winLabel}</div>
         ${table(['org', 'requests', 'tokens', 'revenue', 'cost'], (data.orgs || []).map((o) => html`<tr key=${o.org_id} class="border-b border-zinc-900">
           <td class=${td}>${o.name || html`<span class="font-mono">${o.org_id}</span>`}</td><td class=${tdr}>${num(o.requests)}</td>
           <td class=${tdr}>${fmtCount(o.tokens)}</td><td class=${tdr}>${usd(o.charge_usd)}</td><td class=${tdr}>${usd(o.upstream_cost_usd)}</td></tr>`), 'no requests')}
-      </div>
+      <//>
     </div>`;
 };
 
@@ -7393,7 +7413,7 @@ const PtxpBetaView = ({ token }) => {
     <div class="p-3 border-t border-zinc-800 mt-3">
       <div class="search-wrap max-w-md">
         <${Search} />
-        <input value=${q} onChange=${(e) => setQ(e.target.value)} class="input"
+        <${UiInput} value=${q} onChange=${(e) => setQ(e.target.value)}
           placeholder="find an org: id, slug, name or member email…" aria-label="find an org" />
       </div>
     </div>
@@ -7452,6 +7472,7 @@ const NAV = [
     { id: 'live', label: 'live' },
     { id: 'orgs', label: 'orgs · usage' },
     { id: 'abuse', label: 'abuse' },
+    { id: 'cache', label: 'cache storage' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
@@ -7606,6 +7627,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
         return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
       case 'runners':
+        if (activeSub === 'cache') return html`<${Card} title="runners · shared cache storage, durable and not yet uploaded"><${RunnersAdminView} key="cache" token=${token} view="cache" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         if (activeSub === 'abuse') return html`<${Card} title="runners · abuse flags and refused fork pull requests"><${RunnersAdminView} key="abuse" token=${token} view="abuse" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         if (activeSub === 'orgs') return html`<${Card} title="runners · usage per org"><${RunnersAdminView} key="orgs" token=${token} view="orgs" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
         return html`<${Card} title="runners · live VMs, queue, spawn failures, webhook health"><${RunnersAdminView} key="live" token=${token} view="live" apiFetch=${apiFetch} uiPrompt=${uiPrompt} /><//>`;
@@ -7732,13 +7754,13 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           <span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>
           <div class="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <div class="inline-flex frame overflow-hidden" role="group" aria-label="Color theme">
+            <${Frame} className="inline-flex overflow-hidden" role="group" aria-label="Color theme">
               ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
                 <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
                   class=${'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200')}>
                   <${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
                 </button>`)}
-            </div>
+            <//>
             ${identity?.email && html`
               <span key="identity-label" class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
               <span key="identity-email" class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>

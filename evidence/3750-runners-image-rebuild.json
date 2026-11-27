@@ -1,0 +1,41 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-image-rebuild",
+  "pr": 3750,
+  "commit": "9919c5899308bae260ea23e0d4bee48b88b7fe59",
+  "claim": "Runner images rebuild on their own when a pinned tool or the runner moves, and a build is booted only after its boot check passes.",
+  "metrics": [
+    {
+      "name": "operator image endpoints answering (overview, rebuild, promote, rollback, leader-only refusal)",
+      "unit": "endpoints",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "giga admin.runners_images against this branch's control plane on 127.0.0.1:3097 (scratch DB pt_jumbo4, seeded org key, ADMIN_TOKEN): PASS; before: main be62d1bc8 has no /internal/admin/runners/images routes"
+    },
+    {
+      "name": "a build that fails its boot check is promoted",
+      "unit": "yes (0/1)",
+      "before": 1,
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "apps/api/src/runners/images/pipeline.int.test.ts 6/6 on pt_jumbo4 with a fake build/VM backend: a failed check leaves the promoted template booting; before: main be62d1bc8 boots whatever template the recipe names, with no check"
+    }
+  ],
+  "tests": [
+    {"id": "apps/api/src/runners/images/pipeline.int.test.ts", "kind": "integration", "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_jumbo4 bun test src/runners/images/pipeline.int.test.ts: 6/6", "result": "pass", "fails_without_change": true, "without_change": "the pipeline does not exist on main"},
+    {"id": "apps/api/src/runners/images/pipeline.test.ts", "kind": "unit", "command": "bun test src/runners/images/pipeline.test.ts: 8/8", "result": "pass", "fails_without_change": true, "without_change": "the pipeline does not exist on main"},
+    {"id": "apps/api/src/runners/images/versions.test.ts", "kind": "unit", "command": "bun test src/runners/images/versions.test.ts: 6/6", "result": "pass", "fails_without_change": false},
+    {"id": "apps/api/src/runners/images/recipe.test.ts", "kind": "unit", "command": "bun test src/runners/images/recipe.test.ts: 11/11 (pinned spec byte-identical)", "result": "pass", "fails_without_change": false},
+    {"id": "verify/giga/checks_runners.py::admin.runners_images", "kind": "giga", "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --match admin.runners_images: pass", "result": "pass", "fails_without_change": true, "without_change": "the routes 404 on main"}
+  ],
+  "eval": [
+    {"kind": "ci", "commit": "9919c5899308bae260ea23e0d4bee48b88b7fe59", "result": "pass", "detail": "api tsc 0; migration lint clean (295 files); versions 6, pipeline 8, pipeline.int 6, recipe 11, controller.int 25, adminRunners.int 5, sheddingBrake.lanes 15, ownership 5, audit-coverage 7; giga admin.runners_images, admin.runners_view, admin.runners_cache_storage pass on a local branch CP", "source": "local runs on scratch Postgres pt_jumbo4 and a branch control plane on 127.0.0.1:3097"}
+  ],
+  "rollback": "git revert of the squash. Migration 0207 only adds tables the reverted code never reads. With nothing promoted, VMs already boot the pinned recipe's template, which is what main boots.",
+  "not_measured": [
+    {"what": "a real build and boot check on a host", "why": "a template build takes 40+ minutes on a host; the first scheduled run on Development proves it after merge"}
+  ]
+}

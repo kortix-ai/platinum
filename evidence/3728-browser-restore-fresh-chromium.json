@@ -1,0 +1,126 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-restore-fresh-chromium",
+  "pr": 3728,
+  "commit": "5b74a2fedc192a4abb3e58d394d660e0fa6bfcd0",
+  "claim": "POST /v1/browsers restores the template's memory image and starts a fresh Chromium per browser: create p50 1978 ms to 634 ms on the dev rig, randomness distinct in 5 of 5 browsers.",
+  "metrics": [
+    {
+      "name": "POST /v1/browsers to a running browser, p50",
+      "unit": "ms",
+      "before": 1978,
+      "after": 634,
+      "n_before": 3,
+      "n_after": 10,
+      "where": "dev",
+      "source": "Timed POST /v1/browsers from a Mac control plane to the allen-metal host over a 155 ms tailnet hop, 2026-11-24. Before: cold boot (no memory image on the host). After: this commit, every create answered via restore, each browser deleted after."
+    },
+    {
+      "name": "host restoreClone for a browser create, fastest of 10",
+      "unit": "ms",
+      "after": 104,
+      "n": 10,
+      "where": "dev",
+      "source": "host-agent journal on allen-metal for the same 10 restored creates; range 104-145 ms."
+    },
+    {
+      "name": "10 concurrent POST /v1/browsers, p50",
+      "unit": "ms",
+      "before": 3144,
+      "after": 1119,
+      "n": 10,
+      "where": "dev",
+      "source": "10 creates started together on the same rig. Before: cold boot with the readiness probe awaited. After: this commit, 10 of 10 ok, p90 1582 ms."
+    },
+    {
+      "name": "concurrent restored browsers with distinct TLS client random, key share and page randomness",
+      "unit": "count",
+      "after": 5,
+      "n": 5,
+      "where": "dev",
+      "source": "5 concurrent restored browsers on the rig, each asked for a TLS ClientHello capture and page randomness in its first tab and a new tab. An image captured with Chromium running gave the same crypto.getRandomValues() bytes and Math.random() value in 3 of 3 browsers."
+    },
+    {
+      "name": "browser back after its Chromium was killed",
+      "unit": "ms",
+      "after": 1100,
+      "n": 1,
+      "where": "dev",
+      "source": "kill -9 of Chromium's browser process in a restored browser on the rig, timed until GET /v1/browsers/{id} read running with a new Chromium."
+    },
+    {
+      "name": "pause / resume of a restored browser",
+      "unit": "ms",
+      "after": 482,
+      "n": 1,
+      "where": "dev",
+      "source": "POST /v1/browsers/{id}/pause on a restored browser on the rig: 482 ms; the resume took 1016 ms and kept the profile (the pause is disk-only, hosts/host-agent/cmd/host-agent/pause.go:1181)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/image.test.ts::the template is captured held before Chromium, with the builder env, never with a running Chromium",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/image.ts from origin/main bc59cd579: 9 pass, 1 fail, BROWSER_TEMPLATE_BUILD.capture expected 'stateful', received undefined. With the change: 10 pass, 1 skip."
+    },
+    {
+      "id": "verify/giga/test_browser_pids.py::BrowserPids::test_a_child_forked_but_not_yet_execed_is_not_a_second_browser_process",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browser_pids",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With verify/giga/checks_browsers.py from origin/main bc59cd579 the guest snippet reported ['330', '418'] for one browser process and a child it had forked but not yet exec'd; with the change ['330']. 5 of 5 pass."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.lifecycle",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.survive",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.survive",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.memory_pressure",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.memory_pressure",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "5b74a2fedc192a4abb3e58d394d660e0fa6bfcd0",
+      "result": "pass",
+      "detail": "Mac control plane on this commit with the allen-metal host: 10 restored creates p50 634 ms, a burst of 10 with 10 of 10 ok (p50 1119, p90 1582 ms), 5 of 5 restored browsers with distinct TLS and page randomness, the cold path 1924 ms and unchanged, Chromium killed and back in 1.1 s, pause 482 ms and resume 1016 ms.",
+      "source": "dev rig allen-metal (Scaleway EM-B130E-NVMe) driven from a Mac control plane over Tailscale, 2026-11-24."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browsers.lifecycle, browsers.survive and browsers.memory_pressure on the load lane",
+      "why": "The Benchmaxxer / dynamic run of this PR's head gives the lane values."
+    },
+    {
+      "what": "open tabs across a pause of a restored browser",
+      "why": "Not kept by design: a restored browser pauses disk-only (pause.go:1181), so a resume keeps the profile and loses open tabs."
+    }
+  ],
+  "rollback": "Revert the PR. The template name carries the recipe, so the previous cold-boot template serves creates again; browsers restored from the new template keep running until deleted."
+}

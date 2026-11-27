@@ -14,15 +14,37 @@
 // a template already ready (or building) under the recipe's name is adopted,
 // not rebuilt (found by name first), so this is safe to run on every deploy. A global template needs
 // the platform admin token. arm64 images are refused: no host builds them.
+//
+// The rebuild pipeline (src/runners/images/pipeline.ts) instead, as the
+// runner-images workflow runs it: the control plane's region leader builds
+// with refreshed tool versions, boot-checks and only then promotes, and the
+// controller switches to a template only once it is promoted.
+//
+//   bun scripts/runner-images.ts --names --latest   each image's name with today's latest versions (and what was looked up)
+//   PT_API_URL=... PT_ADMIN_TOKEN=... bun scripts/runner-images.ts --request [--force] [--by schedule] [image ...]
+//       ask for a rebuild (built only when the spec changed or the promoted build
+//       is a week old, unless --force), then wait for each image's outcome
 import { parseArgs } from 'node:util';
 import { recipe } from '../src/runners/images/recipe';
+import { latestVersions, type ToolVersions } from '../src/runners/images/versions';
+import { DEFAULT_RUNNER_FLAVOR } from '../src/runners/images/options';
 import { IMAGES } from '../src/runners/labels';
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { 'dry-run': { type: 'boolean' }, names: { type: 'boolean' }, stamp: { type: 'string' }, 'wait-min': { type: 'string', default: '60' } },
+  options: {
+    'dry-run': { type: 'boolean' }, names: { type: 'boolean' }, latest: { type: 'boolean' }, stamp: { type: 'string' }, 'wait-min': { type: 'string', default: '60' },
+    request: { type: 'boolean' }, force: { type: 'boolean' }, by: { type: 'string', default: 'workflow' },
+  },
 });
-const recipeOf = (image: string) => recipe(image, { env: process.env, stamp: values.stamp });
+let versions: ToolVersions | undefined;
+if (values.latest) {
+  const l = await latestVersions(fetch, undefined, process.env.PT_RUNNER_FLAVOR || DEFAULT_RUNNER_FLAVOR);
+  versions = l.versions;
+  console.error(`latest: ${JSON.stringify(l.versions)}`);
+  for (const n of l.notes) console.error(`note: ${n}`);
+}
+const recipeOf = (image: string) => recipe(image, { env: process.env, stamp: values.stamp, versions });
 const images = positionals.length ? positionals : Object.keys(IMAGES).filter((i) => IMAGES[i]!.arch === 'x64');
 
 if (values.names) {
@@ -92,6 +114,52 @@ async function build(image: string): Promise<boolean> {
   console.log(JSON.stringify({ image, id, name: r.name, state }));
   return state === 'ready';
 }
+
+/**
+ * Ask the control plane's leader to rebuild, then wait for each image: its
+ * request served and either a version made since that is promoted (ok),
+ * failed or interrupted (not ok), or none made (the spec is unchanged: ok).
+ */
+async function request(): Promise<boolean> {
+  const asked = Date.now() - 60_000; // the server's clock may run behind ours
+  const q = await call('POST', '/internal/admin/runners/images/rebuild', { images, force: !!values.force, by: values.by });
+  if (q.status !== 202) {
+    console.error(`rebuild request answered ${q.status}: ${JSON.stringify(q.body).slice(0, 400)}`);
+    return false;
+  }
+  console.error(`asked to rebuild ${images.join(', ')}${values.force ? ' (forced)' : ''}`);
+  const deadline = Date.now() + Number(values['wait-min']) * 60_000;
+  const left = new Set(images);
+  let ok = true;
+  while (left.size) {
+    if (Date.now() > deadline) {
+      console.error(`still waiting for ${[...left].join(', ')} after ${values['wait-min']} min; the build goes on (GET /internal/admin/runners/images.json)`);
+      return false;
+    }
+    await Bun.sleep(30_000);
+    const g = await call('GET', '/internal/admin/runners/images.json').catch((e) => ({ status: 0, body: String(e) }));
+    if (g.status === 0 || g.status >= 500) continue;
+    if (g.status >= 400) throw new Error(`GET /internal/admin/runners/images.json answered ${g.status}`);
+    const pending = new Set<string>((g.body.requests ?? []).map((r: any) => r.image));
+    for (const image of [...left]) {
+      if (pending.has(image)) continue;
+      const img = (g.body.images ?? []).find((x: any) => x.image === image);
+      const mine = (img?.versions ?? []).filter((v: any) => new Date(v.createdAt).getTime() >= asked);
+      const newest = mine[0];
+      if (newest && (newest.status === 'building' || newest.status === 'testing')) continue;
+      left.delete(image);
+      if (!newest) { console.log(JSON.stringify({ image, outcome: 'unchanged', boots: img?.promoted ?? img?.pinned })); continue; }
+      console.log(JSON.stringify({ image, outcome: newest.status, version: newest.version, template: newest.template, error: newest.error ?? undefined }));
+      if (newest.status !== 'promoted' && newest.status !== 'retired') {
+        ok = false;
+        if (newest.smoke?.output) console.error(String(newest.smoke.output).slice(-4000));
+      }
+    }
+  }
+  return ok;
+}
+
+if (values.request) process.exit((await request()) ? 0 : 1);
 
 let ok = true;
 // One at a time: each build holds a build slot on a host for a long while.

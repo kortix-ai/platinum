@@ -113,3 +113,39 @@ export function visibleVms(vms: RunnerVm[], f: { org?: string; state?: string; p
     .filter((v) => (!f.org || v.org_id === f.org) && (!f.state || v.state === f.state) && (!f.pool || v.pool === f.pool))
     .sort((a, b) => Number(!!b.stuck) - Number(!!a.stuck) || b.age_ms - a.age_ms);
 }
+
+// ─── shared runner cache (GET /internal/admin/runners/cache-storage.json) ───
+// Shapes of apps/api/src/runners/sharedcache/policy.ts: every org (no ?org),
+// or one org's nodes, repositories and retention. Times are epoch ms.
+
+export interface CacheTotals {
+  entries: number; bytes: number; durableEntries: number; durableBytes: number;
+  pendingEntries: number; pendingBytes: number; oldestPendingAt: number | null;
+}
+export interface CacheNode {
+  node: string; entries: number; bytes: number; pendingEntries: number; pendingBytes: number;
+  oldestPendingAt: number | null; lastError: string | null;
+}
+export interface CacheRepo { repoId: number; repo: string | null; entries: number; bytes: number; durableBytes: number; pendingEntries: number; lastUsedAt: number | null }
+export interface CacheOrg extends CacheTotals { orgId: string; orgName: string | null; retentionDays: number | null }
+export interface CachePolicy { retentionDays: number; plan: string | null; updatedAt: number }
+export interface CacheOverview { totals: CacheTotals; nodes: CacheNode[]; orgs: CacheOrg[] }
+export interface CacheOrgState { orgId: string; totals: CacheTotals; nodes: CacheNode[]; repos: CacheRepo[]; policy: CachePolicy | null }
+
+export const isCacheOverview = (v: unknown): v is CacheOverview => obj(v) && obj(v.totals) && Array.isArray(v.nodes) && Array.isArray(v.orgs);
+export const isCacheOrgState = (v: unknown): v is CacheOrgState => obj(v) && typeof v.orgId === 'string' && obj(v.totals) && Array.isArray(v.nodes) && Array.isArray(v.repos);
+
+/** Bytes in binary units, one decimal past bytes: 0 B, 512 B, 1.5 KiB, 3.2 GiB. */
+export function fmtBytes(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n) || n < 0) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
+}
+
+/** How long ago, from epoch ms: "4m 12s ago", or "—". */
+export const sinceMs = (t: number | null | undefined, now: number): string => (t == null || !Number.isFinite(t) ? '—' : `${dur(now - t)} ago`);
+
+/** The share of some bytes that is in object storage. */
+export const durablePct = (durable: number, total: number): string => (total > 0 ? pct(durable / total) : '—');

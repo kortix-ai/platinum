@@ -54,7 +54,7 @@ const SECTIONS = [
   { id: 'voice', label: 'Voice' },
 ];
 
-const MONO = "var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace";
+const MONO = "var(--font-mono), ui-monospace, Menlo, monospace";
 const ONE_LINER = 'Platinum is the sandbox cloud for AI agents.';
 const SHORT = 'Platinum is the sandbox cloud for AI agents: small, powerful computers that stop and resume at any time and bill by the second. It is built by Kortix.';
 
@@ -141,7 +141,7 @@ export default async function DesignSystemPage() {
 
           {/* ── LOGO ── */}
           <Section id="logo" label="Logo" title="One mark: a flat square."
-            lead="The wordmark is the square and PLATINUM set in JetBrains Mono. Use it wherever it fits. Use the square alone where it does not: avatars, favicons, provider lists.">
+            lead="The wordmark is the square and PLATINUM set in Obel Mono. Use it wherever it fits. Use the square alone where it does not: avatars, favicons, provider lists.">
             <LogoGrid logos={LOGOS} svgText={svgText} />
           </Section>
 
@@ -165,7 +165,7 @@ export default async function DesignSystemPage() {
                 <text x="-66" y="27" fontSize="9" textAnchor="end">1</text>
                 <path className="dim" d="M0 108 V114 M-48 108 V114 M-48 111 H0" />
                 <text x="-24" y="124" fontSize="9" textAnchor="middle">clear 1</text>
-                <text x="449" y="124" fontSize="9" textAnchor="end">JetBrains Mono 400 · tracking 0.22em · caps centred on the square</text>
+                <text x="449" y="124" fontSize="9" textAnchor="end">Obel Mono 400 · tracking 0.22em · caps centred on the square</text>
               </svg>
               <figcaption>Wordmark. The dashed line is the clear space: one square on every side.</figcaption>
             </figure>
@@ -179,7 +179,7 @@ export default async function DesignSystemPage() {
             <ul className="pt-ds-facts">
               <li><b>Square</b><span>The side is the type size: 12 px on this site, 48 px in the SVG files.</span></li>
               <li><b>Gap</b><span>One square between the square and the P.</span></li>
-              <li><b>Letters</b><span>JetBrains Mono Regular, uppercase, tracked 0.22em, caps centred on the square. Outlined in the files.</span></li>
+              <li><b>Letters</b><span>Obel Mono Regular, uppercase, tracked 0.22em, caps centred on the square. Outlined in the files.</span></li>
               <li><b>Clear space</b><span>One square on every side. Nothing else enters it.</span></li>
               <li><b>Color</b><span>Ink #0a0a0a or paper #fafafb, the whole logo in one of them.</span></li>
             </ul>
@@ -338,13 +338,13 @@ export default async function DesignSystemPage() {
 
           {/* ── TYPE ── */}
           <Section id="type" label="Type" title="Mono for the machine, Inter for prose."
-            lead="JetBrains Mono sets everything a machine could print: headlines, labels, buttons, numbers, code. Inter sets sentences.">
+            lead="Obel Mono sets everything a machine could print: headlines, labels, buttons, numbers, code. Inter sets sentences.">
             <div className="pt-ds-grid2">
               <div className="pt-ds-family">
-                <span className="pt-label">JetBrains Mono</span>
+                <span className="pt-label">Obel Mono</span>
                 <div className="glyphs" style={{ fontFamily: MONO }}>Aa 0123 {'{ }'}</div>
                 <p>Regular 400 and Medium 500. The wordmark, h1–h3, labels, tabs, buttons, prices, code.{' '}
-                  <a href="https://www.jetbrains.com/lp/mono/" target="_blank" rel="noopener noreferrer">jetbrains.com/lp/mono</a></p>
+                  <a href="https://typographic.systems/obel-mono" target="_blank" rel="noopener noreferrer">typographic.systems/obel-mono</a></p>
               </div>
               <div className="pt-ds-family">
                 <span className="pt-label">Inter</span>

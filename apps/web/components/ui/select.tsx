@@ -1,10 +1,9 @@
 'use client';
 
-// Custom listbox select on Radix (typeahead, arrow keys, Home/End, Escape, focus return).
+// Custom listbox select (typeahead, arrow keys, Home/End, Escape, focus return).
 // Use it when an option needs more than a word (a hint, a price); otherwise NativeSelect.
 
-import * as S from '@radix-ui/react-select';
-import { Check, ChevronDown } from 'lucide-react';
+import { Select as BaseSelect, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '@/components/base/select';
 import type { ReactNode } from 'react';
 import { cx } from './cx';
 import { usePortalContainer } from './portal';
@@ -29,26 +28,22 @@ export function Select({
 }) {
   const container = usePortalContainer();
   return (
-    <S.Root value={value} defaultValue={defaultValue} onValueChange={onValueChange} disabled={disabled}>
-      <S.Trigger id={id} className={cx('ui-select-trigger', className)} aria-label={ariaLabel}
-        aria-describedby={describedBy} aria-invalid={invalid || undefined}
-        style={invalid ? { borderColor: 'var(--ui-danger)' } : undefined}>
-        <S.Value placeholder={placeholder} />
-        <S.Icon asChild><ChevronDown strokeWidth={1.5} /></S.Icon>
-      </S.Trigger>
-      <S.Portal container={container}>
-        <S.Content position="popper" sideOffset={4} collisionPadding={8} className="ui-layer ui-listbox ui-motion">
-          <S.Viewport>
-            {options.map(o => (
-              <S.Item key={o.value} value={o.value} disabled={o.disabled} className="ui-option">
-                <S.ItemIndicator className="ui-option-check"><Check strokeWidth={2} /></S.ItemIndicator>
-                <S.ItemText>{o.label}</S.ItemText>
-                {o.hint && <span className="ui-option-hint">{o.hint}</span>}
-              </S.Item>
-            ))}
-          </S.Viewport>
-        </S.Content>
-      </S.Portal>
-    </S.Root>
+    <BaseSelect
+      value={value === undefined ? undefined : value === '' ? null : value}
+      defaultValue={defaultValue === '' ? null : defaultValue}
+      onValueChange={v => { if (v != null) onValueChange?.(String(v)); }}
+      disabled={disabled}
+      items={options.map(o => ({ value: o.value, label: o.label }))}
+    >
+      <SelectTrigger id={id} className={cx('ui-select-trigger', className)} aria-label={ariaLabel}
+        aria-describedby={describedBy} aria-invalid={invalid || undefined}>
+        <SelectValue placeholder={placeholder} />
+      </SelectTrigger>
+      <SelectPopup portalProps={{ container }} className="ui-listbox">
+        {options.map(o => (
+          <SelectItem key={o.value} value={o.value} disabled={o.disabled} hint={o.hint} className="ui-option">{o.label}</SelectItem>
+        ))}
+      </SelectPopup>
+    </BaseSelect>
   );
 }

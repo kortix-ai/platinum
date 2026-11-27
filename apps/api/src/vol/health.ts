@@ -409,14 +409,14 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
 }
 
 async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
-  // volume_pending_blocks_volume_idx (lost_at IS NULL); lost rows by
-  // volume_pending_blocks_lost_idx over the window they are reported for
-  // (they are few, and kept a week).
+  // The volume indexes of both pending tables (lost_at IS NULL); lost rows by
+  // the legacy lost index and a scan of the few per-commit rows, over the window
+  // they are reported for (they are few, and kept a week).
   const [[p], [l]] = await Promise.all([
     db.execute(sql`
       SELECT count(*)::int AS n, count(DISTINCT commit_id)::int AS commits, min(created_at) AS oldest, array_agg(DISTINCT host_id) AS hosts
-        FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL`),
-    db.execute(sql`SELECT count(*)::int AS n, max(lost_at) AS last FROM volume_pending_blocks
+        FROM volume_pending_rows WHERE volume_id = ${volumeId} AND lost_at IS NULL`),
+    db.execute(sql`SELECT count(*)::int AS n, max(lost_at) AS last FROM volume_pending_rows
        WHERE lost_at > now() - make_interval(secs => ${HEALTH_LIMITS.lostRecentS}) AND volume_id = ${volumeId}`),
   ]) as any[][];
   const hosts = Array.isArray(p?.hosts) ? p.hosts.filter(Boolean).map(String)

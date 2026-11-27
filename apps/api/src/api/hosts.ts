@@ -74,11 +74,12 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
+import { gitMirrorSource } from '../runners/caches';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -3106,6 +3107,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ acked });
   })
 
+  // POST /internal/hosts/:id/egress-flows {ask?: [sandboxId], flows?: [{sandboxId, ip, port, proto}]}
+  //
+  // The host's flow sampler (netflows.go): which of the asked sandboxes are
+  // runner VMs (the host records no one else's flows), and the runner VMs' new
+  // internet destinations for the mining-pool check (runners/egressFlows.ts).
+  .post('/:id/egress-flows', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { EgressFlowsBody, ingestEgressFlows } = await import('../runners/egressFlows');
+    const parsed = EgressFlowsBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid egress-flows body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { runners } = await ingestEgressFlows(id, parsed.data);
+    return c.json({ runners });
+  })
+
   // POST /internal/hosts/:id/residential-proxy {sandboxIds}
   //
   // The proxy URL, with Platinum's provider credential in it, for each
@@ -3282,6 +3298,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // vol_v 17: a host's flushed, meta-flushed and stored reports, batched
+  // (vol/hostApi.ts hostReports). The body may come zstd, as a commit's does.
+  .post('/:id/vol/reports', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { readCommitBody } = await import('../vol/commitBody');
+    const body = await readCommitBody(c.req.raw);
+    if (!body.ok) return c.json({ error: body.error, code: 'invalid_body' }, body.status);
+    const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
   // Shared volumes: a credential per volume this host serves an attachment
@@ -3551,6 +3578,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // or another, sees the sandbox running with its mounts still pending. A
     // state update refused above carries none.
     if (carried.length && body.sandboxStateUpdate) await applyCarriedMountReports(hostId, carried);
+    // Likewise a sync's head: the mount shows it before the command reads
+    // done, or a drive fan-out in between sends it another (vol/hostApi.ts).
+    await recordSyncedHead(origCmd, body);
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -6286,6 +6316,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!ip) return c.json({ error: 'ip must be an IPv4 address' }, 400);
     const binding = await cacheBindingFor(hostId, ip);
     return binding ? c.json({ binding }) : c.json({ error: 'not a runner vm' }, 404);
+  })
+  // RUNNER CACHE GIT SOURCE (apps/runner-cache src/gitmirror.ts): where the
+  // host's git warm cache fetches one (org, repository) from, and a token that
+  // reads only that repository's contents. Only for a repository the git warm
+  // cache is on for whose runner VMs ran on the asking host (runners/caches.ts
+  // gitMirrorSource); anything else is 404. The token is short-lived and the
+  // cache keeps it in memory.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/git-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per mirror per refresh (minutes), and caches the answer.
+    if (!rateAllow(`runner-cache-git-source:${hostId}`, envFloat('PT_RUNNER_CACHE_GIT_SOURCE_RATE_PER_S', 5), envInt('PT_RUNNER_CACHE_GIT_SOURCE_BURST', 50))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { orgId?: unknown; repoId?: unknown };
+    const orgId = typeof body?.orgId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(body.orgId) ? body.orgId : null;
+    const repoId = typeof body?.repoId === 'number' && Number.isSafeInteger(body.repoId) && body.repoId > 0 ? body.repoId : null;
+    if (!orgId || !repoId) return c.json({ error: 'orgId (an org id) and repoId (a GitHub repository id) are required' }, 400);
+    const source = await gitMirrorSource(hostId, orgId, repoId);
+    return source ? c.json(source) : c.json({ error: 'not mirrored for this host' }, 404);
   })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');

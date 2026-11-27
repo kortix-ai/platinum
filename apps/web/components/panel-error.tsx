@@ -61,7 +61,7 @@ export function PanelError({
         padding: 24,
         background: '#0a0a0a',
         color: '#e8e8ec',
-        fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
+        fontFamily: 'ui-monospace, Menlo, monospace',
       }}
     >
       <div style={{ maxWidth: 640, width: '100%', border: '1px solid #27272a', padding: 24 }}>

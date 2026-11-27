@@ -7,6 +7,7 @@
 // gets a Safari-style bottom bar + tab switcher.
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import {
   api, exec, listTmux, loadLayout, saveLayout, killTmux,
   type Sandbox, type Tab, type TabDesc,
@@ -502,8 +503,11 @@ export default function TabsPage() {
                     <span className="text-[var(--tb-mut,#6b6b72)]">{tabIcon(t.kind)}</span>
                     <span className="max-w-[9rem] truncate">{confirmKill === t.key ? '✕ again to kill' : displayTitle(t)}</span>
                   </span>
-                  <button className={'icon-btn tab-x' + (confirmKill === t.key ? ' danger !opacity-100' : '')} title={confirmKill === t.key ? 'click again — something is running here' : 'close'}
-                    onClick={(e) => { e.stopPropagation(); requestClose(t.key); }}>✕</button>
+                  <Button variant={confirmKill === t.key ? 'danger-ghost' : 'ghost'} size="sm" icon
+                    className={'tab-x' + (confirmKill === t.key ? ' !opacity-100' : '')}
+                    aria-label={confirmKill === t.key ? 'click again — something is running here' : 'close'}
+                    title={confirmKill === t.key ? 'click again — something is running here' : 'close'}
+                    onClick={(e) => { e.stopPropagation(); requestClose(t.key); }}>✕</Button>
                 </div>
               ))}
               {/* ＋ rides directly after the last tab (browser convention), but sticks
@@ -594,7 +598,7 @@ function Gate({ auth, onRetry }: { auth: Auth; onRetry: () => void }) {
             offline: 'Can’t reach the API — check your connection.',
             error: 'Missing or invalid ?id=<sandbox> in the URL.',
           }[auth as string]}</div>
-          {auth === 'offline' && <button onClick={onRetry} className="btn-secondary mt-4 h-8 px-3 text-[12px]">Retry</button>}
+          {auth === 'offline' && <Button variant="secondary" onClick={onRetry} className="mt-4">Retry</Button>}
           <div><a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a></div>
         </div>
       )}

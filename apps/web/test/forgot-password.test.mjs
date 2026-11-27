@@ -7,6 +7,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import React, { act, useState } from 'react';
 import { Window } from 'happy-dom';
+import { Button as UiButton } from '../components/ui/button.tsx';
 
 // react-dom decides at import whether the DOM fires `input` events, so a DOM
 // must exist first; imported statically, it never hears the typing.
@@ -30,8 +31,8 @@ async function mount(url, reply) {
     const { status = 200, json = {} } = reply(path) ?? {};
     return { ok: status < 400, status, json: async () => json };
   };
-  const { ForgotPassword } = new Function('h', 'useState', 'API', 'fetch', 'window',
-    block + '; return { ForgotPassword };')(React.createElement, useState, '', fetch, window);
+  const { ForgotPassword } = new Function('h', 'useState', 'UiButton', 'API', 'fetch', 'window',
+    block + '; return { ForgotPassword };')(React.createElement, useState, UiButton, '', fetch, window);
   const node = window.document.createElement('div');
   window.document.body.append(node);
   const root = createRoot(node);

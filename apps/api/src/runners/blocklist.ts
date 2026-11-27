@@ -2,11 +2,13 @@
 // what a sample says a runner VM connected to, and the addresses to deny on
 // its egress policy.
 //
-// Platinum keeps no flow log of a sandbox's connections, so the guard can
-// only match egress a producer reports (abuse.ts onEgressSample, e.g. an
-// agent in the runner image). Blocking does not need that: the controller
-// adds poolDenyCidrs() to a runner VM's egress deny list when it creates it.
-// Both are partial (a miner can dial an IP or a proxy directly).
+// The guard matches the egress a producer reports (abuseResponse.ts
+// onEgressSample): each host's flow sampler, through egressFlows.ts, reports
+// the destination addresses and ports of a runner VM's new connections, so
+// a pool is matched by address or stratum port, never by name. Blocking does
+// not need that: the controller adds poolDenyCidrs() to a runner VM's egress
+// deny list when it creates it; the sampler still sees a denied attempt. Both
+// are partial (a miner can dial an unlisted address or go through a proxy).
 import { readFileSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { join } from 'node:path';

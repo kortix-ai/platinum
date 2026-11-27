@@ -8,6 +8,7 @@ export * from './cx';
 export * from './data';
 export * from './feedback';
 export * from './field';
+export * from './number-input';
 export * from './menu';
 export * from './overlay';
 export * from './portal';

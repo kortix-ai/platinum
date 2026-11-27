@@ -4,8 +4,10 @@
 //
 // Renders the user's picture — a Google-OAuth `image` URL, or an uploaded
 // data: URL (see PATCH /v1/auth/profile) — as a square tile, and falls back to
-// a neutral head-and-shoulders silhouette "mugshot" placeholder when there's no
-// image (or it fails to load). Authored once here so BOTH consumers share one
+// the person's initials on a chalk tile when there's no image (or it fails to
+// load): a pastel fill, dark same-hue initials and a same-hue edge, all from a
+// hash of the email (else the name), so a person always gets the same tile
+// (lib/chalk-colors.ts). Authored once here so BOTH consumers share one
 // look: the typed OrganizationTab uses <Avatar/> directly, and the legacy
 // createElement dashboard (page.tsx) renders it via h(Avatar, …).
 //
@@ -14,6 +16,7 @@
 // like an actual mugshot frame.
 
 import React, { useEffect, useState } from 'react';
+import { chalkColors } from '@/lib/chalk-colors';
 
 export type AvatarUser = {
   name?: string | null;
@@ -63,28 +66,37 @@ export function Avatar({
           style={{ width: size, height: size, objectFit: 'cover', display: 'block' }}
         />
       ) : (
-        <PlaceholderHead size={size} />
+        <InitialsTile seed={user?.email || user?.name || ''} initials={initialsOf(user)} size={size} />
       )}
     </span>
   );
 }
 
-// Neutral "mugshot" placeholder: a head + shoulders silhouette on a flat tile.
-// Scales with the avatar; muted zinc tones so it sits quietly in the sidebar
-// and in member rows without competing with real photos.
-function PlaceholderHead({ size }: { size: number }) {
+/** "Jay Suthar" → "JS", "jay" → "J", no name → the email's first letter, nothing → "?". */
+export function initialsOf(user: AvatarUser): string {
+  const name = (user?.name || '').trim();
+  if (name) {
+    const words = name.split(/\s+/).filter(w => /\p{L}|\p{N}/u.test(w));
+    const first = [...(words[0] || '')][0] || '';
+    const last = words.length > 1 ? [...words[words.length - 1]][0] || '' : '';
+    if (first) return (first + last).toUpperCase();
+  }
+  const email = (user?.email || '').trim();
+  return email ? [...email][0].toUpperCase() : '?';
+}
+
+// Initials on a chalk tile: pastel fill, dark ink of the same hue, a 1px same-hue edge drawn inside the square.
+function InitialsTile({ seed, initials, size }: { seed: string; initials: string; size: number }) {
+  const c = chalkColors(seed.trim().toLowerCase());
+  const fontSize = initials.length > 1 ? 12.5 : 14;
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 32 32"
-      role="img"
-      aria-hidden="true"
-      style={{ display: 'block' }}
-    >
-      <rect width="32" height="32" fill="#e4e4e7" />
-      <circle cx="16" cy="12.5" r="6" fill="#52525b" />
-      <path d="M4.5 30c0-6.4 5.15-10.5 11.5-10.5S27.5 23.6 27.5 30Z" fill="#52525b" />
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" style={{ display: 'block' }}>
+      <rect x="0.5" y="0.5" width="31" height="31" fill={c.background} stroke={c.border} strokeWidth="1" />
+      <text x="16" y="16.5" textAnchor="middle" dominantBaseline="central" fill={c.foreground}
+        fontFamily="var(--font-inter), ui-sans-serif, system-ui, sans-serif" fontSize={fontSize} fontWeight={600}
+        letterSpacing="0.02em">
+        {initials}
+      </text>
     </svg>
   );
 }

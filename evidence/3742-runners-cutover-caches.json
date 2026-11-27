@@ -1,0 +1,43 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-cutover-caches",
+  "pr": 3742,
+  "commit": "85ae97c384dad3df9cda28124647a48d85dfbc02",
+  "claim": "A repository moves from the previous runner service with one command that can be dry-run, re-run and rolled back, and operators can read and set the shared runner cache per org.",
+  "metrics": [
+    {
+      "name": "cutover integration cases passing (dry run, refusal while a job runs, cutover, re-run no-op, rollback)",
+      "unit": "cases",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/scripts/runners-cutover.int.test.ts on scratch Postgres pt_jumbo2 (localhost:5432, db:migrate plus hand migrations); before: main 2bf299180 has no cutover script"
+    },
+    {
+      "name": "operator cache-storage endpoints answering (overview, one org, retention refusal)",
+      "unit": "endpoints",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "giga admin.runners_cache_storage against this branch's control plane on 127.0.0.1:3097 (scratch DB pt_jumbo2, seeded org key, ADMIN_TOKEN): PASS; before: main 2bf299180 has no /internal/admin/runners/cache-storage route"
+    }
+  ],
+  "tests": [
+    {"id": "apps/api/scripts/runners-cutover.int.test.ts", "kind": "integration", "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_jumbo2 bun test scripts/runners-cutover.int.test.ts: 5/5", "result": "pass", "fails_without_change": true, "without_change": "the script does not exist on main"},
+    {"id": "apps/api/scripts/runners-import.int.test.ts", "kind": "integration", "command": "same DB: 3/3", "result": "pass", "fails_without_change": false},
+    {"id": "apps/api/src/runners/sharedcache/sharedcache.int.test.ts", "kind": "integration", "command": "same DB: 5/5", "result": "pass", "fails_without_change": true, "without_change": "the module does not exist on main"},
+    {"id": "apps/api/src/api/adminRunners.int.test.ts", "kind": "integration", "command": "same DB: 5/5", "result": "pass", "fails_without_change": false},
+    {"id": "apps/api/src/runners/images/run-job.test.ts", "kind": "shell", "command": "cd apps/api && bun test src/runners/images/run-job.test.ts: 18/18", "result": "pass", "fails_without_change": false},
+    {"id": "verify/giga/checks_runners.py::admin.runners_cache_storage", "kind": "giga", "command": "GIGA_TARGETS=<local targets.json> python3 -I verify/giga/giga.py run --target local --check admin.runners_cache_storage", "result": "pass", "fails_without_change": true, "without_change": "the route 404s on main"}
+  ],
+  "eval": [
+    {"kind": "ci", "commit": "85ae97c384dad3df9cda28124647a48d85dfbc02", "result": "pass", "detail": "api tsc 0; migration lint clean (294 files); recipe 8/8, bundle 6/6, run-job 18/18, ownership 5/5; controller.int 24/24, ops.int 7/7, cutover.int 5/5, import.int 3/3, sharedcache.int 5/5, adminRunners.int 5/5; giga admin.runners_cache_storage pass", "source": "cd apps/api && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file; giga.py run --target local --check admin.runners_cache_storage"}
+  ],
+  "rollback": "git revert of the squash. Migration 0206 only adds tables the reverted code never reads, so it stays. The caches are off unless a CI_* switch is passed, and the cutover script only runs by hand.",
+  "not_measured": [
+    {"what": "the caches inside a real runner VM", "why": "the scripts were tested with stand-in caches; no controller sets the CI_* switches yet, so a VM runs exactly as before"},
+    {"what": "a cutover against the real source service", "why": "it needs the source's prod database; it is run by hand per repo with a dry run first"}
+  ]
+}

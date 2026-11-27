@@ -114,11 +114,18 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_test_tokens', 'runner_test_uploads', 'runner_test_cases', 'runner_test_results', 'runner_test_settings',
   // the Runners service's incidents: with the runner tables they describe
   'runner_incidents', 'runner_incident_updates',
+  // the shared runner cache's entries, counters, retention and sweep leases:
+  // written by this region's cache nodes beside the runner VMs they serve
+  'runner_cache_entries', 'runner_cache_repo_stats', 'runner_cache_policies', 'runner_cache_sweeps',
+  // runner image builds and rebuild requests: built from this region's templates by its leader
+  'runner_images', 'runner_image_requests',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
   // storage
   'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
+  // a volume cache entry names a volume of this region (volcache/schema.ts)
+  'volume_cache_entries',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
@@ -136,11 +143,11 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
-  'volume_chunks',
+  'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger
   // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
   // hand-off queue and lives with its producer)

@@ -14,6 +14,9 @@ const DIR = join(WEB, 'components/ui');
 const walk = (d: string): string[] =>
   readdirSync(d).flatMap(n => (statSync(join(d, n)).isDirectory() ? walk(join(d, n)) : [join(d, n)]));
 const files = walk(DIR).filter(f => /\.(tsx?|css)$/.test(f));
+// The base components (components/base) follow the same rule.
+const BASE = join(WEB, 'components/base');
+const baseFiles = walk(BASE).filter(f => /\.(tsx?|css)$/.test(f));
 
 /** Comments say things like "never a rounded tile"; only code counts. */
 const stripComments = (src: string, css: boolean) =>
@@ -44,8 +47,9 @@ test('components/ui exists and holds the primitives and their stylesheet', () =>
   assert.ok(names.filter(n => n.endsWith('.tsx')).length >= 8, `component files: ${names.join(', ')}`);
 });
 
-test('no file under components/ui rounds a corner', () => {
-  const bad = files.flatMap(f => roundings(readFileSync(f, 'utf8'), f.endsWith('.css')).map(h => `${relative(WEB, f)}:${h}`));
+test('no file under components/ui or components/base rounds a corner', () => {
+  assert.ok(baseFiles.length >= 50, `components/base files: ${baseFiles.length}`);
+  const bad = [...files, ...baseFiles].flatMap(f => roundings(readFileSync(f, 'utf8'), f.endsWith('.css')).map(h => `${relative(WEB, f)}:${h}`));
   assert.deepEqual(bad, [], 'corner radius is zero, everywhere');
 });
 
@@ -81,16 +85,11 @@ test('the detector catches every form of rounding and passes square code', () =>
   for (const [src, css] of square) assert.deepEqual(roundings(src, css), [], `should pass: ${src}`);
 });
 
-test('ui.css squares every primitive and its pseudo-elements, and cuts icon strokes square', () => {
+test('ui.css squares every primitive and its pseudo-elements', () => {
   const css = stripComments(readFileSync(join(DIR, 'ui.css'), 'utf8'), true);
   assert.match(css, /\[class\*='ui-'\],\s*\[class\*='ui-'\]::before,\s*\[class\*='ui-'\]::after\s*\{\s*border-radius:\s*0;\s*\}/);
-  assert.match(css, /\[class\*='ui-'\] svg\.lucide\s*\{\s*stroke-linecap:\s*square;\s*stroke-linejoin:\s*miter;\s*\}/);
-  // the native range thumb and track draw outside the class guard, so each sets its own zero
-  for (const part of ['::-webkit-slider-thumb', '::-moz-range-thumb', '::-webkit-slider-runnable-track', '::-moz-range-track']) {
-    const rule = css.match(new RegExp(`\\.ui-slider${part.replace(/[-:]/g, m => `\\${m}`)}\\s*\\{([^}]*)\\}`));
-    assert.ok(rule, `.ui-slider${part} rule`);
-    assert.match(rule![1], /border-radius:\s*0/, `.ui-slider${part} sets border-radius: 0`);
-  }
+  // Icons are Phosphor: filled glyphs, no strokes, so there are no stroke caps to square off.
+  // The slider is the base one (components/base/slider.tsx): its thumb and track are elements, held square by the scan above.
 });
 
 test('status and loader are squares: the loader has three cells and no rotation', () => {

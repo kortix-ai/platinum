@@ -2,9 +2,12 @@
 // blocks sit on the writer's NVMe and the L2 node, and the S3 PUTs follow.
 // The CP keeps the books so an ack is never silently lost:
 //
-//   volume_pending_blocks  one row per block not yet in S3, deleted when the
-//                          writer (or a volume.flush_l2 elsewhere) reports it
-//                          flushed;
+//   volume_pending_commits one row per (commit, writer) naming the blocks
+//                          not yet in S3; a flush report takes its blocks out
+//                          (the writer's, or a volume.flush_l2 elsewhere), and
+//                          the row goes with the last one. Read, with the
+//                          legacy per-block volume_pending_blocks, through the
+//                          volume_pending_rows view (one row per block);
 //   volumes.durable_seq    the highest head seq whose blocks are all in S3;
 //   volume.flush_l2        when the writer goes silent for 30 s, another host
 //                          copies its pending blocks from the L2 node to S3
@@ -18,10 +21,10 @@
 // then the gateway reads through L2). Only that job waits: the batch goes up
 // to it (pendingBlockWaits).
 
-import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
-import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingBlocks } from '../db/schema';
+import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingCommits } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { captureMessage } from '../observability';
@@ -32,6 +35,9 @@ import { VOL_V_INLINE_META } from './meta';
 const FAST_ACK_SILENT_MS = 30_000;
 /** A merge waits at most this long for a side commit's blocks to reach S3. */
 const MERGE_PENDING_WAIT_MS = 5_000;
+/** A text[] literal, sent as one parameter (each element quoted). */
+export const pgTextArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
+
 /** Most pending blocks one commit may name. */
 export const PENDING_BLOCKS_MAX = 65_536;
 /** Most blocks one volume.flush_l2 command carries. */
@@ -40,19 +46,30 @@ const FLUSH_L2_BATCH = 4096;
 type Tx = any;
 
 
-/** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
+/**
+ * The statement that records a fast-acked commit's pending blocks, unsent, for
+ * a batch: one row for the commit, its blocks in an array (each block once, at
+ * the node it was first named with). The node array is kept only when some
+ * block went elsewhere than c.l2Node.
+ */
 export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
   const node = new Map<string, string | null>();
   shas.forEach((sha, i) => { if (!node.has(sha)) node.set(sha, nodes?.[i] || c.l2Node); });
   const uniq = [...node.keys()];
-  const out = [];
-  for (let i = 0; i < uniq.length; i += 5000) {
-    out.push(tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
-      commitId: c.commitId, sha, orgId: c.orgId, volumeId: c.volumeId, hostId: c.hostId, l2Node: node.get(sha) ?? null,
-    }))).onConflictDoNothing());
-  }
-  return out;
+  const perBlock = uniq.map((sha) => node.get(sha) ?? null);
+  const spread = perBlock.some((n) => n !== c.l2Node);
+  return [tx.insert(volumePendingCommits).values({
+    commitId: c.commitId, hostId: c.hostId, orgId: c.orgId, volumeId: c.volumeId, l2Node: c.l2Node,
+    shas: uniq, nodes: spread ? perBlock : null,
+  }).onConflictDoNothing()];
 }
+
+/**
+ * Every pending block, one row each (commit_id, sha, org_id, volume_id,
+ * host_id, l2_node, created_at, lost_at): the per-commit rows unnested, and
+ * the legacy per-block rows written before them (migration 0210).
+ */
+export const PENDING_ROWS = sql.raw('volume_pending_rows');
 
 /** Most side commits a fork point's chain is walked through (as commits.ts GIVEN_CHAIN_MAX). */
 let FORK_CHAIN_MAX = 64;
@@ -95,20 +112,28 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
         -- row of the source is copied.
         NOT EXISTS (SELECT 1 FROM chain WHERE seq IS NOT NULL) AS unknown
     )
-    INSERT INTO volume_pending_blocks (commit_id, sha, org_id, volume_id, host_id, l2_node, created_at)
-    SELECT DISTINCT ON (b.sha) ${fork.commitId}, b.sha, b.org_id, ${fork.volumeId}, b.host_id, b.l2_node, b.created_at
-      FROM volume_pending_blocks b
-      JOIN volume_commits c ON c.id = b.commit_id
-      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
-      LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
-     WHERE b.volume_id = ${srcVolumeId} AND b.lost_at IS NULL
-       AND ((SELECT unknown FROM reach) OR b.commit_id IN (SELECT id FROM chain) OR COALESCE(c.seq, mc.seq) <= (SELECT seq FROM reach))
-     ORDER BY b.sha, b.created_at
+    , picked AS (
+      SELECT DISTINCT ON (b.sha) b.sha, b.org_id, b.host_id, b.l2_node, b.created_at
+        FROM ${PENDING_ROWS} b
+        JOIN volume_commits c ON c.id = b.commit_id
+        LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
+        LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
+       WHERE b.volume_id = ${srcVolumeId} AND b.lost_at IS NULL
+         AND ((SELECT unknown FROM reach) OR b.commit_id IN (SELECT id FROM chain) OR COALESCE(c.seq, mc.seq) <= (SELECT seq FROM reach))
+       ORDER BY b.sha, b.created_at
+    )
+    -- One row per writer of the copied blocks, aged as its oldest block: the
+    -- reconciler and the S3 check take a fork's row no later than the
+    -- source's.
+    INSERT INTO volume_pending_commits (commit_id, host_id, org_id, volume_id, l2_node, shas, nodes, created_at)
+    SELECT ${fork.commitId}, host_id, min(org_id), ${fork.volumeId}, NULL, array_agg(sha ORDER BY sha), array_agg(l2_node ORDER BY sha), min(created_at)
+      FROM picked GROUP BY host_id
     ON CONFLICT DO NOTHING
-    RETURNING 1
-  `) as unknown[];
-  if (copied.length) await recomputeDurableSeq(fork.volumeId, tx);
-  return copied.length;
+    RETURNING cardinality(shas) AS n
+  `) as Array<{ n: number }>;
+  const n = copied.reduce((a, r) => a + Number(r.n), 0);
+  if (n) await recomputeDurableSeq(fork.volumeId, tx);
+  return n;
 }
 
 /**
@@ -119,18 +144,30 @@ export async function copyPendingToFork(tx: Tx, srcVolumeId: string, at: { id: s
  * of the same format reads it as stored, and a format 2 fork of a format 1
  * source (every fork is made format 2) reads a whole block as well.
  */
-const forkCopyOf = (commitId: string) => sql`EXISTS (
+const forkCopyOf = (commitId: string, t: 'volume_pending_blocks' | 'volume_pending_commits') => {
+  const r = sql.raw(t);
+  return sql`EXISTS (
   SELECT 1 FROM volume_commits fc
     JOIN volumes cv ON cv.id = fc.volume_id
-    JOIN volumes bv ON bv.id = volume_pending_blocks.volume_id
+    JOIN volumes bv ON bv.id = ${r}.volume_id
    WHERE fc.id = ${commitId} AND bv.forked_from_volume_id IS NOT NULL
-     AND volume_pending_blocks.volume_id <> fc.volume_id AND volume_pending_blocks.org_id = fc.org_id
+     AND ${r}.volume_id <> fc.volume_id AND ${r}.org_id = fc.org_id
      AND (COALESCE(bv.vol_format, 1) = COALESCE(cv.vol_format, 1) OR (COALESCE(bv.vol_format, 1) = 2 AND COALESCE(cv.vol_format, 1) = 1))
      AND fc.volume_id IN (WITH RECURSIVE up(id, d) AS (
            SELECT bv.forked_from_volume_id, 1
            UNION ALL SELECT v.forked_from_volume_id, up.d + 1 FROM volumes v JOIN up ON v.id = up.id
             WHERE up.d < 32 AND v.forked_from_volume_id IS NOT NULL)
          SELECT id FROM up))`;
+};
+
+/** The commits of a volume with a block still pending (not lost), from both tables, each once. */
+const pendingCommitsOf = (volumeId: string) => sql`(
+  SELECT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL
+  UNION SELECT commit_id FROM volume_pending_commits WHERE volume_id = ${volumeId} AND lost_at IS NULL AND cardinality(shas) > 0)`;
+
+/** Whether a commit has a block still pending (not lost): two primary-key range probes. */
+export const commitHasPending = (commitId: SQL) => sql`(EXISTS (SELECT 1 FROM volume_pending_blocks WHERE commit_id = ${commitId} AND lost_at IS NULL)
+  OR EXISTS (SELECT 1 FROM volume_pending_commits WHERE commit_id = ${commitId} AND lost_at IS NULL AND cardinality(shas) > 0))`;
 
 /**
  * The lowest head seq a pending block of the volume holds back, or NULL.
@@ -150,7 +187,7 @@ const PENDING_MIN_SEQ_SQL = (volumeId: string) => sql`(SELECT min(p.seq) FROM (
     SELECT (SELECT COALESCE(c.seq, (SELECT (SELECT mc.seq FROM volume_commits mc WHERE mc.id = j.result_commit_id)
                                       FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done'))
               FROM volume_commits c WHERE c.id = b.commit_id) AS seq
-      FROM (SELECT DISTINCT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) b) p)`;
+      FROM ${pendingCommitsOf(volumeId)} b) p)`;
 
 /**
  * Sets the durable_seq a volume should have now: one below the lowest head seq
@@ -206,38 +243,97 @@ const recomputeDurableSeqSoon = (volumeId: string) => durableRecompute(volumeId,
 /**
  * The durable_seq to store with a head that just moved to `seq`, in the same
  * UPDATE: `seq` itself when nothing of the volume is pending, else unchanged.
- * Costs one index probe on a table that is empty unless fast ack is on.
+ * Costs an index probe on each table, both empty unless fast ack is on.
  */
 export const durableSeqOnAdvance = (volumeId: string, seq: number | SQL, ownPending: boolean) => ownPending
   ? sql`durable_seq`
-  : sql`CASE WHEN EXISTS (SELECT 1 FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) THEN durable_seq ELSE ${seq}::bigint END`;
+  : sql`CASE WHEN EXISTS (SELECT 1 FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL)
+      OR EXISTS (SELECT 1 FROM volume_pending_commits WHERE volume_id = ${volumeId} AND lost_at IS NULL AND cardinality(shas) > 0)
+      THEN durable_seq ELSE ${seq}::bigint END`;
 
 /**
  * A host reports blocks in S3. Only its own rows go (the writer's, or the
  * rows a volume.flush_l2 on it was asked to copy); durable_seq advances and a
- * merge that was waiting on them is dispatched.
+ * merge that was waiting on them is dispatched. With `settle`, the volumes
+ * are added to it instead, for the caller to settle once after several
+ * reports (settleFlushed).
  */
 export async function blocksFlushed(hostId: string, shas: string[], commitId?: string | null, fromHostId?: string | null,
-  scope?: { volumeId: string; orgId: string }): Promise<number> {
+  scope?: { volumeId: string; orgId: string }, settle?: Set<string>): Promise<number> {
   if (!shas.length) return 0;
   const owner = fromHostId ?? hostId;
-  const deleted: Array<{ volumeId: string }> = [];
+  const vols = new Set<string>();
+  let n = 0;
   for (let i = 0; i < shas.length; i += 5000) {
-    const part = shas.slice(i, i + 5000);
-    const where = [eq(volumePendingBlocks.hostId, owner), inArray(volumePendingBlocks.sha, part), isNull(volumePendingBlocks.lostAt)];
-    if (commitId) where.push(or(eq(volumePendingBlocks.commitId, commitId), forkCopyOf(commitId))!);
-    // A volume.flush_l2 speaks for one volume of one org: the same bytes
-    // pending for another org (or volume) of that writer are not its to clear.
-    if (scope) where.push(eq(volumePendingBlocks.volumeId, scope.volumeId), eq(volumePendingBlocks.orgId, scope.orgId));
-    deleted.push(...await db.delete(volumePendingBlocks).where(and(...where)).returning({ volumeId: volumePendingBlocks.volumeId }));
+    const part = [...new Set(shas.slice(i, i + 5000))];
+    const emptied: Array<{ commit_id: string; host_id: string }> = [];
+    for (const r of await db.execute(flushedSql(owner, part, commitId ?? null, scope ?? null)) as Array<{ volume_id: string; n: number; commit_id: string | null; host_id: string | null; remaining: number | null }>) {
+      vols.add(r.volume_id);
+      n += Number(r.n);
+      if (r.remaining === 0 && r.commit_id && r.host_id) emptied.push({ commit_id: r.commit_id, host_id: r.host_id });
+    }
+    // A row a concurrent report had already shrunk when this one took the
+    // rest is left empty (readers skip it, see volume_pending_rows): it goes now.
+    for (const e of emptied) {
+      await db.execute(sql`DELETE FROM volume_pending_commits WHERE commit_id = ${e.commit_id} AND host_id = ${e.host_id} AND cardinality(shas) = 0`);
+    }
   }
-  const vols = [...new Set(deleted.map((d) => d.volumeId))];
+  if (settle) for (const v of vols) settle.add(v);
+  else await settleFlushed(vols);
+  return n;
+}
+
+/** After blocks of these volumes were cleared: durable_seq moves on, and a merge waiting on them goes. */
+export async function settleFlushed(vols: Iterable<string>): Promise<void> {
   for (const v of vols) {
     await recomputeDurableSeqSoon(v);
     const { dispatchMerge } = await import('./commits');
     void dispatchMerge(v).catch((e) => console.warn(`[vol] merge dispatch ${v}: ${e?.message ?? e}`));
   }
-  return deleted.length;
+}
+
+/**
+ * One statement for one report: the legacy rows of these blocks go, a
+ * per-commit row whose blocks are all named goes, and every other row naming
+ * any of them has them taken out of its arrays. The arrays are recomputed
+ * from the row as it is when a concurrent report changed it first, so two
+ * reports of one commit never bring back each other's blocks; such a row can
+ * end empty (remaining = 0), and the caller deletes it. Answers (volume_id, blocks
+ * cleared, and for a shrunk row its key and what is left) per row touched.
+ */
+function flushedSql(owner: string, part: string[], commitId: string | null, scope: { volumeId: string; orgId: string } | null): SQL {
+  const arr = sql`${pgTextArray(part)}::text[]`;
+  const which = (t: 'volume_pending_blocks' | 'volume_pending_commits') => {
+    const r = sql.raw(t);
+    const w: SQL[] = [sql`${r}.host_id = ${owner}`, sql`${r}.lost_at IS NULL`];
+    if (commitId) w.push(sql`(${r}.commit_id = ${commitId} OR ${forkCopyOf(commitId, t)})`);
+    // A volume.flush_l2 speaks for one volume of one org: the same bytes
+    // pending for another org (or volume) of that writer are not its to clear.
+    if (scope) w.push(sql`${r}.volume_id = ${scope.volumeId}`, sql`${r}.org_id = ${scope.orgId}`);
+    return sql.join(w, sql` AND `);
+  };
+  return sql`WITH before AS (
+      SELECT commit_id, host_id, cardinality(shas) AS n FROM volume_pending_commits
+       WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas && ${arr} AND NOT volume_pending_commits.shas <@ ${arr}
+    ), legacy AS (
+      DELETE FROM volume_pending_blocks WHERE ${which('volume_pending_blocks')} AND volume_pending_blocks.sha = ANY(${arr})
+      RETURNING volume_id
+    ), done AS (
+      DELETE FROM volume_pending_commits WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas <@ ${arr}
+      RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n
+    ), part AS (
+      UPDATE volume_pending_commits SET
+        nodes = CASE WHEN volume_pending_commits.nodes IS NULL THEN NULL ELSE
+          (SELECT array_agg(u.node ORDER BY u.o) FROM unnest(volume_pending_commits.shas, volume_pending_commits.nodes) WITH ORDINALITY AS u(sha, node, o) WHERE u.sha <> ALL(${arr})) END,
+        shas = (SELECT COALESCE(array_agg(u.sha ORDER BY u.o), '{}') FROM unnest(volume_pending_commits.shas) WITH ORDINALITY AS u(sha, o) WHERE u.sha <> ALL(${arr}))
+       WHERE ${which('volume_pending_commits')} AND volume_pending_commits.shas && ${arr}
+         AND (volume_pending_commits.commit_id, volume_pending_commits.host_id) NOT IN (SELECT commit_id, host_id FROM done)
+      RETURNING commit_id, host_id, volume_id, cardinality(shas) AS n
+    )
+    SELECT volume_id, 1 AS n, NULL::text AS commit_id, NULL::text AS host_id, NULL::int AS remaining FROM legacy
+    UNION ALL SELECT volume_id, n, NULL, NULL, NULL FROM done
+    UNION ALL SELECT part.volume_id, GREATEST(COALESCE(before.n, 0) - part.n, 0), part.commit_id, part.host_id, part.n FROM part
+      LEFT JOIN before ON before.commit_id = part.commit_id AND before.host_id = part.host_id`;
 }
 
 /** S3 checks in flight at once (confirmInS3). */
@@ -288,16 +384,16 @@ const UNSCOPED_FLUSH_HEADS = 4096;
  * whose copy exists go, scoped to their volume. A row not confirmed (S3
  * unreachable, past the HEAD budget) stays for healStalePending.
  */
-export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>): Promise<number> {
+export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat?: (key: string) => Promise<unknown | null>, settle?: Set<string>): Promise<number> {
   if (!shas.length) return 0;
   const rows: Array<{ org_id: string; volume_id: string; sha: string; chunked: boolean }> = [];
   for (let i = 0; i < shas.length; i += 5000) {
     const part = shas.slice(i, i + 5000);
     rows.push(...await db.execute(sql`
       SELECT DISTINCT p.org_id, p.volume_id, p.sha, COALESCE(v.vol_format, 1) >= 2 AS chunked
-        FROM volume_pending_blocks p LEFT JOIN volumes v ON v.id = p.volume_id
+        FROM ${PENDING_ROWS} p LEFT JOIN volumes v ON v.id = p.volume_id
        WHERE p.host_id = ${hostId} AND p.lost_at IS NULL
-         AND p.sha IN (${sql.join(part.map((s) => sql`${s}`), sql`, `)})
+         AND p.sha = ANY(${pgTextArray(part)}::text[])
     `) as any[]);
   }
   if (!rows.length) return 0;
@@ -313,7 +409,7 @@ export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat
     groups.set(k, g);
   }
   let n = 0;
-  for (const g of groups.values()) n += await blocksFlushed(hostId, g.shas, null, null, { volumeId: g.volumeId, orgId: g.orgId });
+  for (const g of groups.values()) n += await blocksFlushed(hostId, g.shas, null, null, { volumeId: g.volumeId, orgId: g.orgId }, settle);
   return n;
 }
 
@@ -335,7 +431,7 @@ export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: 
     SELECT j.id, c.created_at FROM volume_merge_jobs j
       JOIN volume_commits c ON c.id = j.side_commit_id
      WHERE j.volume_id = ${volumeId} AND j.state = 'pending'
-       AND EXISTS (SELECT 1 FROM volume_pending_blocks b WHERE b.commit_id = j.side_commit_id AND b.lost_at IS NULL)
+       AND ${commitHasPending(sql`j.side_commit_id`)}
   `) as Array<{ id: string; created_at: string | Date }>;
   const out = new Map<string, number>();
   for (const r of rows) {
@@ -356,7 +452,7 @@ export async function mergeWaitUntil(volumeId: string, now = Date.now()): Promis
     SELECT c.created_at FROM (
       SELECT side_commit_id FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state = 'pending' ORDER BY seq LIMIT 1) j
       JOIN volume_commits c ON c.id = j.side_commit_id
-     WHERE EXISTS (SELECT 1 FROM volume_pending_blocks b WHERE b.commit_id = j.side_commit_id AND b.lost_at IS NULL)
+     WHERE ${commitHasPending(sql`j.side_commit_id`)}
   `) as Array<{ created_at: string | Date }>;
   if (!r) return null;
   const until = new Date(r.created_at).getTime() + MERGE_PENDING_WAIT_MS;
@@ -414,7 +510,7 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
   const bg = retentionDb();
   const groups = await bg.execute(sql`
     SELECT b.volume_id, b.org_id, b.host_id, b.l2_node, count(*)::int AS n
-      FROM volume_pending_blocks b
+      FROM ${PENDING_ROWS} b
       LEFT JOIN hosts h ON h.id = b.host_id
      WHERE b.lost_at IS NULL AND b.created_at < now() - make_interval(secs => ${FAST_ACK_SILENT_MS / 1000})
        AND (h.id IS NULL OR h.state = 'gone' OR (${judged}::boolean AND (h.state = 'lost' OR h.last_heartbeat IS NULL
@@ -444,10 +540,10 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
        ORDER BY random() LIMIT 1
     `) as Array<{ id: string }>;
     if (!target) continue; // vol_fast_ack_pending_age pages if this lasts
-    const rows = await bg.selectDistinct({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
-      .where(and(eq(volumePendingBlocks.volumeId, g.volume_id), eq(volumePendingBlocks.hostId, g.host_id), isNull(volumePendingBlocks.lostAt),
-        g.l2_node === null ? isNull(volumePendingBlocks.l2Node) : eq(volumePendingBlocks.l2Node, g.l2_node)))
-      .limit(FLUSH_L2_BATCH);
+    const rows = await bg.execute(sql`
+      SELECT DISTINCT sha FROM ${PENDING_ROWS}
+       WHERE volume_id = ${g.volume_id} AND host_id = ${g.host_id} AND lost_at IS NULL AND l2_node IS NOT DISTINCT FROM ${g.l2_node}
+       LIMIT ${FLUSH_L2_BATCH}`) as Array<{ sha: string }>;
     const { s3PrefixFor } = await import('./mounts');
     await enqueueHostCommand({
       hostId: target.id, sandboxId: null, op: 'volume.flush_l2',
@@ -493,10 +589,10 @@ export async function onFlushL2Complete(cmd: { id: string; hostId: string; paylo
  * next reconciler tick finds them missing again and retries it.
  */
 export async function fastAckLost(volumeId: string, fromHostId: string, missing: string[]): Promise<{ rewoundTo: string | null }> {
-  const rows = await db.select({ commitId: volumePendingBlocks.commitId, sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
-    .where(and(eq(volumePendingBlocks.volumeId, volumeId), eq(volumePendingBlocks.hostId, fromHostId),
-      inArray(volumePendingBlocks.sha, missing), isNull(volumePendingBlocks.lostAt)));
-  const asked = [...new Set(rows.map((l) => l.commitId))];
+  const rows = await db.execute(sql`
+    SELECT DISTINCT commit_id FROM ${PENDING_ROWS}
+     WHERE volume_id = ${volumeId} AND host_id = ${fromHostId} AND lost_at IS NULL AND sha = ANY(${pgTextArray(missing)}::text[])`) as Array<{ commit_id: string }>;
+  const asked = rows.map((l) => l.commit_id);
   if (!asked.length) return { rewoundTo: null };
   for (let attempt = 0; ; attempt++) {
     // The restore commit's files are copied from the planned target first,
@@ -583,10 +679,19 @@ async function planRewind(ex: Tx, volumeId: string, commitIds: string[]): Promis
  */
 async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, asked: string[], prepared: { targetId: string; commitId: string } | null) {
   await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR UPDATE`);
-  const claimed: Array<{ commitId: string }> = await tx.update(volumePendingBlocks).set({ lostAt: new Date() })
-    .where(and(eq(volumePendingBlocks.volumeId, volumeId), inArray(volumePendingBlocks.commitId, asked), isNull(volumePendingBlocks.lostAt)))
-    .returning({ commitId: volumePendingBlocks.commitId });
-  const commitIds = [...new Set(claimed.map((c) => c.commitId))];
+  const ids = sql`${pgTextArray(asked)}::text[]`;
+  const claimed = await tx.execute(sql`
+    WITH legacy AS (
+      UPDATE volume_pending_blocks SET lost_at = now()
+       WHERE volume_id = ${volumeId} AND commit_id = ANY(${ids}) AND lost_at IS NULL
+      RETURNING commit_id, 1 AS n
+    ), sets AS (
+      UPDATE volume_pending_commits SET lost_at = now()
+       WHERE volume_id = ${volumeId} AND commit_id = ANY(${ids}) AND lost_at IS NULL AND cardinality(shas) > 0
+      RETURNING commit_id, cardinality(shas) AS n
+    )
+    SELECT commit_id, n FROM legacy UNION ALL SELECT commit_id, n FROM sets`) as Array<{ commit_id: string; n: number }>;
+  const commitIds = [...new Set(claimed.map((c) => c.commit_id))];
   if (!commitIds.length) return null;
   const { vol, target, commits, jobs } = await planRewind(tx, volumeId, commitIds);
   for (const c of commits) {
@@ -629,7 +734,7 @@ async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, aske
     restore = await (await import('./service')).appendRestore(tx, vol, target, prepared!.commitId, { kind: 'system', id: null }, { rewind: true });
   }
   await recomputeDurableSeq(volumeId, tx);
-  return { rewoundTo: restore ? target!.id : null, restore, mounts, commitIds, lostRows: claimed.length };
+  return { rewoundTo: restore ? target!.id : null, restore, mounts, commitIds, lostRows: claimed.reduce((a, c) => a + Number(c.n), 0) };
 }
 
 /** A pending row this old is checked against S3 directly (see healStalePending). */
@@ -653,7 +758,7 @@ export async function healStalePending(stat?: (key: string) => Promise<unknown |
   // never stored.
   const rows = await db.execute(sql`
     SELECT p.org_id, p.volume_id, p.sha, p.host_id, COALESCE(v.vol_format, 1) >= 2 AS chunked
-      FROM volume_pending_blocks p LEFT JOIN volumes v ON v.id = p.volume_id
+      FROM ${PENDING_ROWS} p LEFT JOIN volumes v ON v.id = p.volume_id
      WHERE p.lost_at IS NULL AND p.created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
      GROUP BY p.org_id, p.volume_id, p.sha, p.host_id, v.vol_format
      ORDER BY p.org_id, p.sha LIMIT 200
@@ -680,12 +785,14 @@ export async function healStalePending(stat?: (key: string) => Promise<unknown |
 /** Lost rows are kept a week for the alert and forensics. */
 export async function reapLostPendingBlocks(): Promise<void> {
   await db.execute(sql`DELETE FROM volume_pending_blocks WHERE lost_at IS NOT NULL AND lost_at < now() - interval '7 days'`);
+  await db.execute(sql`DELETE FROM volume_pending_commits WHERE lost_at IS NOT NULL AND lost_at < now() - interval '7 days'`);
+  // Rows a report emptied and did not get to delete (it died in between).
+  await db.execute(sql`DELETE FROM volume_pending_commits WHERE cardinality(shas) = 0 AND created_at < now() - interval '10 minutes'`);
 }
 
 /** Pending block shas of an org (the sweep's live set). */
 export async function pendingBlockShas(orgId: string): Promise<Set<string>> {
-  const rows = await db.select({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
-    .where(and(eq(volumePendingBlocks.orgId, orgId), isNull(volumePendingBlocks.lostAt)));
+  const rows = await db.execute(sql`SELECT sha FROM ${PENDING_ROWS} WHERE org_id = ${orgId} AND lost_at IS NULL`) as Array<{ sha: string }>;
   return new Set(rows.map((r) => r.sha));
 }
 

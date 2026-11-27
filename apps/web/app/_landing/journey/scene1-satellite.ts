@@ -184,7 +184,7 @@ export class SatelliteScene implements JourneyScene {
     ctx.letterSpacing = `${Math.floor(H * 0.07)}px`;
     // shrink font until the text (with tracking) fits inside the padded width
     for (; font > 6; font--) {
-      ctx.font = `600 ${font}px "JetBrains Mono", ui-monospace, monospace`;
+      ctx.font = `600 ${font}px ui-monospace, monospace`;
       if (ctx.measureText(text).width <= W - pad * 2) break;
     }
     ctx.clearRect(0, 0, W, H);

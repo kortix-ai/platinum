@@ -2731,15 +2731,36 @@ async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolSharedfs
  * what the mounts run now: after a change to the setting, the level they
  * were opened with until each restarts.
  */
-export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
-  const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
-    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
-    .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
+export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<VolumeDurabilityEffective> {
+  const [r] = await ex.execute(sql`SELECT ${durabilityMountsSql(sql`${vol.id}`)} AS m`) as Array<{ m: unknown }>;
+  return durabilityEffectiveOf(vol, r?.m);
+}
+
+export type VolumeDurabilityEffective = { durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null };
+type DurabilityMount = Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'> & { hostVolV: number | null };
+
+/**
+ * The live writable mounts of the volume `volumeId` names, with what
+ * volumeDurabilityEffective reads of each and of its host, as one json array
+ * (a column of an outer query may be the id: vol/volumeView.ts).
+ */
+export function durabilityMountsSql(volumeId: SQL): SQL {
+  return sql`(SELECT COALESCE(json_agg(json_build_object(
+                 'mountPath', m.mount_path, 'readOnly', m.read_only, 'subPath', m.sub_path, 'exclusive', m.exclusive,
+                 'shareEffective', m.share_effective, 'hostId', m.host_id, 'openedDurability', m.opened_durability,
+                 'hostVolV', h.vol_v)), '[]'::json)
+                FROM volume_mounts m LEFT JOIN hosts h ON h.id = m.host_id
+               WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false)`;
+}
+
+/** volumeDurabilityEffective from what durabilityMountsSql read (the json, or its text). */
+export function durabilityEffectiveOf(vol: Pick<VolumeRecord, 'durability' | 'syncMode'>, raw: unknown): VolumeDurabilityEffective {
+  const rows = (typeof raw === 'string' ? JSON.parse(raw) : raw ?? []) as DurabilityMount[];
   if (!rows.length) {
     return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
   }
   for (const r of rows) {
-    const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
+    const d = mountDurability(r, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
     if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };
   }
   return { durability_effective: 'fsync', durability_fallback_reason: null };

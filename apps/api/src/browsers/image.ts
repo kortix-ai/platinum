@@ -78,6 +78,9 @@ const CHROMIUM_FLAGS = [
  * upgrade answers 404, and an upgrade that is not a WebSocket handshake (no `Upgrade: websocket`
  * or no Sec-WebSocket-Key) answers 400: this is the only listener reachable from outside the guest.
  */
+/** How long an upgrade waits for Chromium's DevTools server before answering 503. */
+const UPGRADE_WAIT_MS = 15_000;
+
 const CDP_PROXY_JS = String.raw`
 const http = require('http'), net = require('net');
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -96,7 +99,13 @@ srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  const path = await browserPath();
+  // Chromium still starting (a restored browser starts it as the create returns, or a restart):
+  // the upgrade waits for it rather than failing, up to UPGRADE_WAIT_MS.
+  let path = await browserPath();
+  for (const end = Date.now() + ${UPGRADE_WAIT_MS}; !path && Date.now() < end && !c.destroyed;) {
+    await new Promise((r) => setTimeout(r, 50));
+    path = await browserPath();
+  }
   if (!path) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:${CHROMIUM_CDP_PORT}\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) if (keep.has(q.rawHeaders[i].toLowerCase())) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
@@ -187,6 +196,55 @@ const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
   find /etc/ssl/certs -xtype l -delete
 fi`;
 
+/** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
+const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
+/** Written once the builder is ready to be captured: the template's capture condition. */
+const CAPTURE_READY = `${RUN_DIR}/warm`;
+/** Passed by every browser create (envFor). On a restore the host writes the create's env into
+ *  PT_ENV_FILE after it has reseeded the guest's kernel random pool, so seeing it there is the
+ *  captured guest's signal that it is a browser of its own now. The builder never has it. */
+const START_ENV = 'PT_BROWSER_START';
+const PT_ENV_FILE = '/etc/pt-env';
+/** The FIFO a captured guest also waits on; any CDP probe (cdpProbeCmd) writes to it, so a
+ *  host that did not write the env (an older agent) still starts Chromium on the first probe. */
+const CAPTURE_GO = `${RUN_DIR}/go`;
+/** The flags of a throwaway Chromium run in the builder: its own profile, never the customer's. */
+const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
+const WARM_FLAGS = CHROMIUM_FLAGS.map((f) => f.startsWith('--user-data-dir=') ? `--user-data-dir=${WARM_PROFILE}` : f);
+
+/**
+ * The capture builder never hands out its Chromium. A memory image is restored into every
+ * browser made from it, and whatever ran at capture resumes with the same in-process random
+ * state in each copy: the kernel's pool is reseeded on restore (host clone hygiene), Chromium's
+ * own generators are not. On the rig, 3 browsers restored from one image that still held
+ * Chromium returned the same crypto.getRandomValues() bytes and Math.random() values in a new
+ * tab (2026-11-24).
+ *
+ * So the builder runs Chromium once with a throwaway profile, only to fault its files into the
+ * page cache the image keeps, kills it, says it is ready, and waits. The image is taken there.
+ * A restored browser starts its own Chromium, seeded from the reseeded kernel, as soon as the
+ * host has written the create's START_ENV into PT_ENV_FILE (the last step of the restore, after
+ * the reseed), or the create's first CDP probe writes CAPTURE_GO, whichever is first. That
+ * overlaps Chromium's start with the restore's report to the control plane. A cold boot (no
+ * image on the host, or a failed restore) has no CAPTURE_ENV and starts Chromium at once.
+ */
+const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
+  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
+  ${AS_BROWSER} /usr/bin/chromium ${WARM_FLAGS.join(' ')} &
+  c=$! i=0
+  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+  kill -9 $c
+  for d in /proc/[0-9]*; do
+    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
+  done
+  rm -rf ${WARM_PROFILE}
+  mkfifo ${CAPTURE_GO}
+  : >${CAPTURE_READY}
+  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+  rm -f ${CAPTURE_GO}
+  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+fi`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -231,6 +289,7 @@ bash $R/watch.sh logs &
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
 done) &
+${CAPTURE_HOLD}
 while :; do
   for d in /proc/[0-9]*; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
@@ -249,43 +308,6 @@ done`;
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
 export const forDoubleQuotes = (s: string) => s.replace(/[\\"$`]/g, '\\$&');
-
-/** Everything that goes into the template. Any change to it is a new template (below). */
-const BROWSER_RECIPE = {
-  image: BROWSER_IMAGE,
-  entrypoint: forDoubleQuotes(BROWSER_SUPERVISOR),
-  default_cpu: BROWSER_SANDBOX.cpu,
-  default_ram_mb: BROWSER_SANDBOX.ram_mb,
-  default_disk_gb: BROWSER_SANDBOX.disk_gb,
-  size_mb: 4096,
-} as const;
-
-/** Every browser template's name starts with one of these, whatever its recipe: the current
- *  prefix, then the one before it, whose ready template serves creates until the current one
- *  is built (service.ts readyTemplateId). */
-export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const;
-
-/** The per-sandbox env a create passes for a template of this name. The current image takes
- *  none: everything is in its recipe. The previous image, whose ready template serves creates
- *  while the current one builds, read its profile path, extra flags and dropped flags from env;
- *  without them its profile would live in /tmp and its session recorder would load. */
-export function envFor(templateName: string): Record<string, string> | undefined {
-  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return undefined;
-  const recorder = '/app/api/extensions/recorder';
-  return {
-    CHROME_USER_DATA_DIR: PROFILE_DIR,
-    CHROME_ARGS: '--autoplay-policy=no-user-gesture-required',
-    FILTER_CHROME_ARGS: `--load-extension=${recorder} --disable-extensions-except=${recorder}`,
-  };
-}
-
-/** The global template, named from the pin and the recipe: an install already holding
- *  an older recipe's template builds this one rather than reusing the old one by name. */
-export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
-  createHash('sha256').update(JSON.stringify(BROWSER_RECIPE)).digest('hex').slice(0, 8)}`;
-
-/** Body for POST /v1/templates/from-image (global, admin only). */
-export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
 
 /** One look, no waiting: does a CDP client get through right now? What a read of a
  *  running browser asks the guest (browsers/service.ts checkedView). */
@@ -312,7 +334,8 @@ export const CDP_PROBE_INTERVAL_MS = 250;
 export function cdpProbeCmd(waitS: number): string[] {
   const s = Math.max(1, Math.ceil(waitS));
   return ['sh', '-c',
-    `exec node -e "const end=Date.now()+${s * 1000};`
+    `[ -p ${CAPTURE_GO} ] && timeout 1 sh -c 'echo >${CAPTURE_GO}'; `
+    + `exec node -e "const end=Date.now()+${s * 1000};`
     + 'const f=()=>{let done=0;'
     + `const w=new WebSocket('ws://127.0.0.1:${BROWSER_PORT}/');`
     + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
@@ -327,6 +350,49 @@ export function cdpProbeCmd(waitS: number): string[] {
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {
   return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }
+
+/** Everything that goes into the template. Any change to it is a new template (below). */
+const BROWSER_RECIPE = {
+  image: BROWSER_IMAGE,
+  entrypoint: forDoubleQuotes(BROWSER_SUPERVISOR),
+  default_cpu: BROWSER_SANDBOX.cpu,
+  default_ram_mb: BROWSER_SANDBOX.ram_mb,
+  default_disk_gb: BROWSER_SANDBOX.disk_gb,
+  size_mb: 4096,
+  // Stateful: each host boots the template once and keeps that VM's memory once it is held
+  // before Chromium (CAPTURE_HOLD); a create restores it instead of booting.
+  capture: 'stateful',
+  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_env: { [CAPTURE_ENV]: '1' },
+} as const;
+
+/** Every browser template's name starts with one of these, whatever its recipe: the current
+ *  prefix, then the one before it, whose ready template serves creates until the current one
+ *  is built (service.ts readyTemplateId). */
+export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const;
+
+/** The per-sandbox env a create passes for a template of this name. The current image takes
+ *  only START_ENV, which releases a browser restored from the template's image (CAPTURE_HOLD);
+ *  everything else is in its recipe. The previous image, whose ready template serves creates
+ *  while the current one builds, read its profile path, extra flags and dropped flags from env;
+ *  without them its profile would live in /tmp and its session recorder would load. */
+export function envFor(templateName: string): Record<string, string> | undefined {
+  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return { [START_ENV]: '1' };
+  const recorder = '/app/api/extensions/recorder';
+  return {
+    CHROME_USER_DATA_DIR: PROFILE_DIR,
+    CHROME_ARGS: '--autoplay-policy=no-user-gesture-required',
+    FILTER_CHROME_ARGS: `--load-extension=${recorder} --disable-extensions-except=${recorder}`,
+  };
+}
+
+/** The global template, named from the pin and the recipe: an install already holding
+ *  an older recipe's template builds this one rather than reusing the old one by name. */
+export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
+  createHash('sha256').update(JSON.stringify(BROWSER_RECIPE)).digest('hex').slice(0, 8)}`;
+
+/** Body for POST /v1/templates/from-image (global, admin only). */
+export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
 
 /** Chromium after a cold boot or a resume. */
 export const CDP_READY_TIMEOUT_MS = 90_000;

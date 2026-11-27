@@ -83,8 +83,8 @@ export function databaseTag(url: string): string {
 }
 
 /** The snapshot file in `dir` for the database at `url`. */
-export function fileSnapshotStore(dir: string, url: string, log: (m: string) => void = (m) => console.warn(m)): SnapshotStore {
-  const path = join(dir, `chunk-filter.v${VERSION}.${databaseTag(url)}.bin`);
+export function fileSnapshotStore(dir: string, url: string, log: (m: string) => void = (m) => console.warn(m), name = 'chunk-filter'): SnapshotStore {
+  const path = join(dir, `${name}.v${VERSION}.${databaseTag(url)}.bin`);
   return {
     async load() {
       let buf: Buffer;

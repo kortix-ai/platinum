@@ -737,8 +737,16 @@ func (d *Daemon) noteFlushed(commit, sha string) {
 	d.flushedMu.Unlock()
 }
 
-// flushedLoop reports fast-acked blocks that reached S3, in batches of one
-// commit's blocks.
+// Bounds of one batched report (the control plane's VOL_REPORT_ITEMS_MAX and
+// VOL_REPORT_SHAS_MAX allow more: the rest of a tick waits for the next send).
+const (
+	flushedBatchCommits = 64
+	flushedBatchShas    = 16_000
+)
+
+// flushedLoop reports fast-acked blocks that reached S3: every commit's in
+// one batched report per tick when the control plane takes them
+// (reportFlushedBatch), else in batches of one commit's blocks.
 func (d *Daemon) flushedLoop() {
 	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
@@ -750,6 +758,11 @@ func (d *Daemon) flushedLoop() {
 		}
 		bc, ok := d.cfg.CP.(BlocksCP)
 		if !ok {
+			continue
+		}
+		if bb, ok := d.cfg.CP.(BlocksBatchCP); ok && CPTakesReports() {
+			for d.reportFlushedBatch(bb) {
+			}
 			continue
 		}
 		for {
@@ -786,6 +799,85 @@ func (d *Daemon) flushedLoop() {
 			d.flushedMu.Unlock()
 		}
 	}
+}
+
+// reportFlushedBatch sends one batched report of the blocks noted flushed,
+// up to flushedBatchCommits commits and flushedBatchShas blocks, oldest
+// first. A block whose report was answered (or refused for good: 400, 404)
+// leaves the queue; the rest stay, ahead of the ones noted meanwhile. It
+// reports whether it sent a full batch with nothing left unanswered, so the
+// caller sends the next one at once.
+func (d *Daemon) reportFlushedBatch(bb BlocksBatchCP) bool {
+	d.flushedMu.Lock()
+	n := len(d.flushed)
+	if n == 0 {
+		d.flushedMu.Unlock()
+		return false
+	}
+	idx := map[string]int{}
+	var reports []FlushedReport
+	var owner []int // owner[i]: the report d.flushed[i] went in, -1 for none
+	total := 0
+	for _, f := range d.flushed[:n] {
+		i, ok := idx[f.commit]
+		if !ok && len(reports) < flushedBatchCommits && total < flushedBatchShas {
+			i, ok = len(reports), true
+			idx[f.commit] = i
+			reports = append(reports, FlushedReport{CommitID: f.commit})
+		}
+		if !ok || total >= flushedBatchShas || len(reports[i].Shas) >= flushedBatch {
+			owner = append(owner, -1)
+			continue
+		}
+		reports[i].Shas = append(reports[i].Shas, f.sha)
+		owner = append(owner, i)
+		total++
+	}
+	d.flushedMu.Unlock()
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	errs, err := bb.BlocksFlushedBatch(ctx, reports)
+	cancel()
+	if err != nil {
+		log.Printf("[vold] report flushed blocks of %d commits: %v (retrying)", len(reports), err)
+		return false
+	}
+	done := make([]bool, len(reports))
+	retry := 0
+	for i := range reports {
+		var e error
+		if i < len(errs) {
+			e = errs[i]
+		}
+		if e == nil || httpStatus(e) == 404 || httpStatus(e) == 400 {
+			done[i] = true
+			continue
+		}
+		retry++
+		if retry == 1 {
+			log.Printf("[vold] report %d flushed blocks of %s: %v (retrying)", len(reports[i].Shas), reports[i].CommitID, e)
+		}
+	}
+	d.flushedMu.Lock()
+	if len(d.flushed) < n {
+		// noteFlushed dropped the oldest half meanwhile (the queue overran):
+		// what was sent is no longer where it was. Kept as it is; a block
+		// reported twice is answered as cleared.
+		d.flushedMu.Unlock()
+		return false
+	}
+	keep := make([]flushedBlock, 0, len(d.flushed)-n+len(owner))
+	for j, f := range d.flushed[:n] {
+		if owner[j] < 0 || !done[owner[j]] {
+			keep = append(keep, f)
+		}
+	}
+	if len(d.flushed) > n {
+		keep = append(keep, d.flushed[n:]...)
+	}
+	d.flushed = keep
+	left := len(d.flushed)
+	d.flushedMu.Unlock()
+	return retry == 0 && left > 0 && left < n
 }
 
 // ---- volume.flush_l2 ----

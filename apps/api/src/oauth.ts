@@ -40,7 +40,10 @@ const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] a
 // registered OAuth client should not be able to ASK for a scope that spends an
 // org's credits on model inference behind nothing but a consent screen. It is
 // reachable only from a deliberately minted API key.
-export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference'] as const;
+// `caches` too: an entry decides what every later sandbox of the org starts
+// from, and the surface is granted per organization while it is experimental,
+// so it is reachable only from a deliberately minted API key or a session.
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference', 'caches'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [
   '*',
