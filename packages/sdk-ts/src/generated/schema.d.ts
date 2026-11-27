@@ -4569,7 +4569,7 @@ export interface operations {
                      * @default true
                      */
                     auto_resume?: boolean;
-                    /** @description Spend cap for this sandbox over its life, in dollars. When its own usage reaches it the sandbox is stopped, and start and resume answer 402 sandbox_budget_exhausted until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend. */
+                    /** @description Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend. */
                     max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;

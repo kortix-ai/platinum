@@ -40,3 +40,36 @@ def sandbox_max_cost(ctx):
     if code not in (200, 202):
         raise Fail(f"start under the raised cap -> {code}: {str(r)[:200]}")
     ctx.wait_state(sid, {"running"}, timeout=300)
+
+
+@check("billing.sandbox_max_cost_tree", "billing", kind="correctness", cost="heavy")
+def sandbox_max_cost_tree(ctx):
+    """A capped parent and an uncapped child of it (parent_id): the child's spend counts against the
+    parent's cap, so within a few minutes the reaper stops BOTH, start of the child answers 402
+    sandbox_budget_exhausted naming the parent (budget_sandbox_id), and a new child under the parent
+    is refused with the same 402. Raising the parent's cap lets the child start. Times
+    tree_cap_to_stopped_ms."""
+    t0 = clock()
+    parent, _ = ctx.create(max_cost_usd=CAP_USD)
+    kid, _ = ctx.create(parent_id=parent)
+    ctx.wait_state(kid, {"stopped"}, timeout=480)
+    ctx.wait_state(parent, {"stopped"}, timeout=120)
+    ctx.time("tree_cap_to_stopped_ms", (clock() - t0) * 1000)
+
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{kid}/start", {}, timeout=60)
+    if code != 402 or (r or {}).get("code") != "sandbox_budget_exhausted" or r.get("budget_sandbox_id") != parent:
+        raise Fail(f"start of the child past its parent's cap -> {code}: {str(r)[:200]}")
+    ctx.reserve(1)
+    code, r, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(None, None, None, False, parent_id=parent), timeout=60)
+    if code != 402 or (r or {}).get("budget_sandbox_id") != parent:
+        if isinstance(r, dict) and r.get("id"):
+            ctx.adopt(r["id"])
+        raise Fail(f"a new child under the exhausted parent -> {code}: {str(r)[:200]}")
+
+    code, p, _ = ctx.req("PATCH", f"/v1/sandboxes/{parent}", {"max_cost_usd": 10}, timeout=30)
+    if code != 200:
+        raise Fail(f"PATCH the parent's cap to 10 -> {code}: {str(p)[:160]}")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{kid}/start?wait_for_state=running", {}, timeout=240)
+    if code not in (200, 202):
+        raise Fail(f"start of the child under the raised cap -> {code}: {str(r)[:200]}")
+    ctx.wait_state(kid, {"running"}, timeout=300)
