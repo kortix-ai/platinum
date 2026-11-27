@@ -254,6 +254,23 @@ func (l *lease) readable() bool {
 	return l.active && !l.lost && (l.c.testNoFence || time.Since(l.renewedAt) < l.ttl)
 }
 
+// progressed: a wait for this lease's commits reached its deadline. If the
+// lease committed anything since *mark, the store is slow, not stalled: the
+// wait gets another request deadline from now (*deadline, *mark updated) and
+// this returns true. Only a full request deadline without a single commit
+// fails the wait with ETIMEDOUT. A backlog may hold more than one deadline's
+// worth of batches (backlogMax) when metad is far away or loaded, and an
+// fsync, a lock file's create or a read behind it must not fail while every
+// batch of it is still being committed. l.mu held.
+func (l *lease) progressed(mark *uint64, deadline *time.Time) bool {
+	if l.committed == *mark {
+		return false
+	}
+	*mark = l.committed
+	*deadline = l.c.deadline()
+	return true
+}
+
 // waitUntil waits on l.cond until woken or the deadline (l.mu held).
 func (l *lease) waitUntil(deadline time.Time) {
 	t := time.AfterFunc(time.Until(deadline), func() { l.mu.Lock(); l.cond.Broadcast(); l.mu.Unlock() })
@@ -313,13 +330,17 @@ func (c *Client) readBarrier(dir uint64, deadline time.Time) syscall.Errno {
 	defer l.mu.Unlock()
 	target := l.jseq
 	waited := false
+	mark := l.committed
 	for l.committed < target && !l.lost && !l.finished && !l.readable() {
 		if !waited {
 			waited = true
 			c.stats.readBarriers.Add(1)
 		}
 		if time.Now().After(deadline) {
-			return syscall.ETIMEDOUT
+			if !l.progressed(&mark, &deadline) {
+				return syscall.ETIMEDOUT
+			}
+			continue
 		}
 		l.waitUntil(deadline)
 	}
@@ -648,6 +669,11 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 	if len(dirs) == 0 {
 		return false, 0
 	}
+	if c.isGone() {
+		// the volume was deleted: nothing more is acknowledged from a lease
+		// (its queued ops can never commit), every call fails (gone.go)
+		return true, errnoGone
+	}
 	l := c.leaseFor(dirs[0])
 	if l == nil {
 		return false, 0
@@ -683,8 +709,9 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 			bp := track("c:backpressure")
 			l.kickFlush()
 			l.mu.Lock()
+			mark := l.committed
 			for l.active && !l.lost && (len(l.ops) >= backlogMax || l.bytes >= backlogMaxBytes) {
-				if time.Now().After(deadline) {
+				if time.Now().After(deadline) && !l.progressed(&mark, &deadline) {
 					l.mu.Unlock()
 					return true, syscall.ETIMEDOUT
 				}
@@ -939,14 +966,25 @@ func (l *lease) cancelPending(ino uint64) (bool, syscall.Errno) {
 // in metad (fsync, a dependent shared op, release). ETIMEDOUT after the
 // deadline (the ops stay queued); EIO if they were lost.
 func (c *Client) syncLease(l *lease, deadline time.Time) syscall.Errno {
+	return c.syncLeaseBy(l, deadline, true)
+}
+
+// syncLeaseBy: syncLease; extend = a deadline reached while the lease keeps
+// committing is extended (progressed). release passes false: its deadline
+// is the lease TTL, and past it the flush finishes in the background.
+func (c *Client) syncLeaseBy(l *lease, deadline time.Time, extend bool) syscall.Errno {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	target := l.jseq
 	l.force = max(l.force, target) // fsync, release, recall: held creates go too
+	mark := l.committed
 	for l.committed < target && !l.lost {
 		l.kickFlush()
 		if !deadline.IsZero() && time.Now().After(deadline) {
-			return syscall.ETIMEDOUT
+			if !extend || !l.progressed(&mark, &deadline) {
+				return syscall.ETIMEDOUT
+			}
+			continue
 		}
 		if deadline.IsZero() {
 			l.cond.Wait()
@@ -1564,7 +1602,7 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 	l.active = false
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	errno := c.syncLease(l, deadline)
+	errno := c.syncLeaseBy(l, deadline, false)
 	if errno == syscall.ETIMEDOUT {
 		if first {
 			c.logf("lease dir=%d gen=%d (%s): flush not done by the deadline; finishing in the background", l.dir, l.gen, why)

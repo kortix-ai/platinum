@@ -103,3 +103,46 @@ func TestVolumeDeletedUnderMount(t *testing.T) {
 		})
 	}
 }
+
+// A lease with nothing queued is not lost when the volume is deleted (no
+// batch of it fails), but nothing more is acknowledged from it either: a
+// create in the leased dir after the drop fails with ENODEV like every
+// other call, instead of being applied locally and never committed.
+func TestVolumeDeletedIdleLeaseRefusesOps(t *testing.T) {
+	metad.SetDropTimingForTest(300*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(func() { metad.SetDropTimingForTest(5*time.Second, time.Second) })
+	cfg := metad.DefaultConfig()
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
+	s, err := metad.New(cfg, metad.NewMemKV())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ol, _ := net.Listen("tcp", "127.0.0.1:0")
+	hl, _ := net.Listen("tcp", "127.0.0.1:0")
+	s.Serve(ol, hl)
+	t.Cleanup(s.Close)
+	c, err := New(Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "doomed", Cache: t.TempDir(),
+		ID: "m", Mountpoint: "/x", ReqTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	d, e := c.Mkdir(wire2.RootIno, "d", 0o755)
+	if e != 0 {
+		t.Fatalf("mkdir: %v", e)
+	}
+	waitLease(t, c, d.Ino)
+	if res, err := s.Drop("doomed", 0); err != nil || res.State != metad.DropDropped {
+		t.Fatalf("drop: %+v %v", res, err)
+	}
+	waitFor(t, func() bool { g, _ := c.Gone(); return g })
+	if _, _, e := c.Create(d.Ino, "late", 0o644, true, false); e != syscall.ENODEV {
+		t.Fatalf("create in the leased dir after the drop: %v, want ENODEV", e)
+	}
+	if _, e := c.Mkdir(d.Ino, "late-dir", 0o755); e != syscall.ENODEV {
+		t.Fatalf("mkdir in the leased dir after the drop: %v, want ENODEV", e)
+	}
+}
