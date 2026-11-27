@@ -548,7 +548,7 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 		return errno
 	}
 	for try := 0; ; try++ {
-		errno := c.loadDir1(dir)
+		errno := c.loadDir1(l, dir)
 		if errno == 0 {
 			l.mu.Lock()
 			l.loaded[dir] = true
@@ -565,8 +565,13 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 }
 
 // loadDir1: one read of dir's image from metad, written into the cache
-// unless a change to dir was applied meanwhile (EAGAIN: read it again).
-func (c *Client) loadDir1(dir uint64) syscall.Errno {
+// unless a change to dir was applied meanwhile (EAGAIN: read it again), or
+// unless another load of dir under l finished meanwhile: from then on the
+// cache is authoritative and may hold ops of l that metad has not committed
+// (a mkdir applied locally, its batch in flight), which this older listing
+// lacks. Installing it then wiped them for good: their events, being our
+// batch's, are skipped (ownBatchSkip).
+func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	v0 := c.dvers.get(dir) // an event in dir applied after this point makes the listing stale
 	all, plus, errno := c.readdirPlus(dir)
 	if errno != 0 {
@@ -624,6 +629,13 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		c.fillMu.RUnlock()
 		return syscall.EAGAIN
 	}
+	l.mu.Lock() // (lock order: l.mu before c.mu, as withLease)
+	if l.loaded[dir] {
+		l.mu.Unlock()
+		c.fillMu.RUnlock()
+		return 0 // loaded by a concurrent load: keep its (newer) state
+	}
+	l.loaded[dir] = true
 	c.mu.Lock()
 	if old := c.inodes[dir]; old == nil || old.Ver <= din.Ver {
 		cp := *din
@@ -643,6 +655,7 @@ func (c *Client) loadDir1(dir uint64) syscall.Errno {
 		}
 	}
 	c.mu.Unlock()
+	l.mu.Unlock()
 	c.fillMu.RUnlock()
 	c.dirLoaded(dir)
 	c.dl.lmu.Lock()
