@@ -494,6 +494,7 @@ func sharedfsStop(volumeID string) {
 	sharedfsForgetRefusal(volumeID)
 	delete(sharedfsBackoffs, volumeID)
 	delete(sharedfsRefusedNoted, volumeID)
+	sharedfsNoteStopped(volumeID)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
 
