@@ -5513,6 +5513,26 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
+	case "sandbox.memory_clone":
+		// A new sandbox from the memory image of a STOPPED one on this host (memclone.go):
+		// its processes continue from the source's last stop.
+		var p struct {
+			SandboxID       string             `json:"sandboxId"`
+			SourceSandboxID string             `json:"sourceSandboxId"`
+			Cpu             int                `json:"cpu"`
+			RamMb           int                `json:"ramMb"`
+			EnvVars         map[string]string  `json:"envVars"`
+			Egress          *egresspolicy.Wire `json:"egress,omitempty"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		ip, err := memoryCloneFromStopped(p.SandboxID, p.SourceSandboxID, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
+		if err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		}
+
 	default:
 		if res, msg, ok := handleVolCommand(ctx, c); ok {
 			result, errMsg = res, msg

@@ -627,6 +627,7 @@ var vmLifecycleOps = map[string]bool{
 	"sandbox.restore":             true,
 	"sandbox.restore_from_backup": true,
 	"sandbox.restore_clone":       true,
+	"sandbox.memory_clone":        true,
 	"sandbox.resize_boot":         true,
 	"sandbox.clone":               true,
 }
