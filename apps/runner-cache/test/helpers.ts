@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StaticBindings, hs256Verifier, type VmBinding } from '../src/auth.ts';
 import { createRunnerCache, type RunnerCacheConfig } from '../src/server.ts';
+import type { StoreOptions } from '../src/store.ts';
 import {
   contentTypeOf, decodeResponse, encodeRequest, TWIRP_PREFIX, type Encoding, type Method, type Req, type Res,
 } from '../src/twirp.ts';
@@ -62,8 +63,8 @@ export function tmp(prefix = 'runner-cache-test-'): string {
 
 export type Stack = Awaited<ReturnType<typeof startStack>>;
 
-export async function startStack(o: { cache?: Partial<RunnerCacheConfig>; store?: { leaseMs?: number; stagingGcMs?: number; maxEntryBytes?: number } } = {}) {
-  const dir = tmp();
+export async function startStack(o: { cache?: Partial<RunnerCacheConfig>; store?: Omit<StoreOptions, 'dir'>; dir?: string } = {}) {
+  const dir = o.dir ?? tmp();
   const bindings = new StaticBindings();
   bindings.set(VM_MAIN, binding());
   let current = VM_MAIN;
@@ -83,6 +84,11 @@ export async function startStack(o: { cache?: Partial<RunnerCacheConfig>; store?
     url: `http://127.0.0.1:${server.port}`,
     /** The VM the real toolkit calls as from now on. */
     setVm(ip: string) { current = ip; },
+    /** Stop serving and close the store; the disk stays (a restart reopens it). */
+    async halt() {
+      server.stop(true);
+      try { rc.close(); } catch { /* already closed */ }
+    },
     async stop() {
       server.stop(true);
       try { rc.close(); } catch { /* already closed */ }

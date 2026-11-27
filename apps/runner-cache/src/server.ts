@@ -4,7 +4,8 @@
 // host. Runs next to them and listens on the sandbox bridge.
 //
 // A runner VM's results URL points here (http://10.42.0.1:7470/). Cache calls
-// are served from this host's disk; every other results call (artifacts, step
+// are served from this host's disk (and, with an S3 tier, from S3 on a local
+// miss: replicate.ts); every other results call (artifacts, step
 // summaries) is passed to GitHub's results service unchanged, so the one URL
 // serves both.
 //
@@ -29,6 +30,7 @@ import { signBlobUrl, verifyBlobSig, type UrlHolder } from './hmac.ts';
 import { tokenFrom, type BindingResolver, type Claims, type TokenVerifier, type VmBinding } from './auth.ts';
 import { decideWrite, lookupPlan, readScopes, writeScope } from './scope.ts';
 import { parseBlockList, Store, StoreError, type StoreOptions, type Tenant } from './store.ts';
+import { Replicator, type ReplicatorOptions } from './replicate.ts';
 import type { GitMirrors } from './gitmirror.ts';
 import { parseReport, type ActionArchives } from './actions.ts';
 import type { ReleaseAssets } from './releases.ts';
@@ -54,7 +56,12 @@ export type RunnerCacheConfig = {
   repoBudgetBytes?: number;   // default 25 GB
   prShare?: number;           // default 0.3
   idleMs?: number;            // default 7 days
-  /** Cap on every entry this host holds (global LRU, PR first). */
+  /**
+   * Without an S3 tier: the cap on every entry this host holds (global LRU,
+   * PR first, entries deleted). With one: this host's disk budget for local
+   * copies (local LRU, entries kept in S3), unless replication.localMaxBytes
+   * is set.
+   */
   maxTotalBytes?: number;
   /** Saves stop while the filesystem under the store has less than this free. Unset: no floor. */
   minFreeBytes?: number;
@@ -74,6 +81,8 @@ export type RunnerCacheConfig = {
   releases?: ReleaseAssets;
   /** ESLint result cache: small per-ref files for the VM's preload. Unset: /eslint/* answers 404. */
   eslint?: LintCache;
+  /** Upload queue, index sync, local LRU and S3 retention options, when the store has an S3 tier. */
+  replication?: ReplicatorOptions;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
 };
 
@@ -168,6 +177,10 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   const store = cfg.store instanceof Store ? cfg.store : new Store({ log, ...cfg.store });
   const metrics = new Metrics();
   const rate = new RateLimiter();
+  const repl = store.s3
+    ? new Replicator(store, store.s3, { log, metrics, ...cfg.replication, localMaxBytes: cfg.replication?.localMaxBytes ?? cfg.maxTotalBytes })
+    : null;
+  const remote = repl ? (t: Tenant, scope: string, version: string) => repl.syncIndex(t, scope, version) : undefined;
   const buffered = new BodyBudget(cfg.bufferedMaxBytes ?? BUFFERED_MAX);
   const o = {
     repoBudgetBytes: cfg.repoBudgetBytes ?? 25e9,
@@ -273,6 +286,8 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     metrics.inc('bytes_saved_total', out.entry.size ?? 0);
     await store.count(ctx.tenant, 'saves', 1);
     await store.count(ctx.tenant, 'bytes_saved', out.entry.size ?? 0);
+    // On its way to S3 at once; until it lands this host's disk is the only copy.
+    repl?.kick();
     // Never the entry just saved; the default branch's newest entries stay too.
     const def = ctx.binding.defaultBranch;
     await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, tenant: ctx.tenant,
@@ -285,10 +300,16 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     if (keys.length > 10 || !keys.every(validKey) || !r.version) return notOk('GetCacheEntryDownloadURL');
     if (!rate.hit(`g:${tenantKey(ctx.tenant)}`, o.getsPerMin)) { metrics.inc('rate_limited_total'); return notOk('GetCacheEntryDownloadURL'); }
     const plan = lookupPlan(readScopes(ctx.claims.ac), r.key, r.restoreKeys);
-    const e = await store.lookup(ctx.tenant, r.version, plan);
+    const e = await store.lookup(ctx.tenant, r.version, plan, undefined, remote);
     if (!e) { metrics.inc('miss_total'); await store.count(ctx.tenant, 'misses', 1); return notOk('GetCacheEntryDownloadURL'); }
     metrics.inc('hit_total');
     await store.count(ctx.tenant, 'hits', 1);
+    if (repl) {
+      // Not on this host's disk: start copying it from S3 now, so the
+      // download that follows reads a file that is already filling.
+      if (e.where === 's3') { metrics.inc('s3_hit_total'); repl.fill(e); } else repl.touch(e);
+      repl.touchRemote(e);
+    }
     const exp = Math.floor(Date.now() / 1000) + o.downloadUrlTtlS;
     return { ok: true, signedDownloadUrl: signBlobUrl(cfg.urlKey, baseUrl(req), 'd', e.blob_id, ctx.holder, exp), matchedKey: e.key };
   }
@@ -391,7 +412,12 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const exp = Number(url.searchParams.get('exp')), sig = url.searchParams.get('sig') ?? '';
     if (!verifyBlobSig(cfg.urlKey, 'd', blobId, holder, exp, sig)) return azureError(404, 'BlobNotFound', 'not found');
     const e = await store.byBlobId(holder, blobId);
-    if (!e || !store.hasLocal(e)) return azureError(404, 'BlobNotFound', 'not found');
+    if (!e) return azureError(404, 'BlobNotFound', 'not found');
+    const local = store.hasLocal(e);
+    // Not here: only an entry already in S3 can be served (filled on the way).
+    if (!local && !(repl && e.s3_at != null)) return azureError(404, 'BlobNotFound', 'not found');
+    // Keep the local LRU off this copy until the body below has opened it.
+    if (local) repl?.touch(e);
     const file = Bun.file(store.blobPath(e));
     const size = e.size ?? file.size;
     const base = { 'accept-ranges': 'bytes', 'content-type': 'application/octet-stream', etag: `"${blobId}"`, 'x-ms-blob-type': 'BlockBlob', ...azureHeaders() };
@@ -401,10 +427,19 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const { start, end } = range ?? { start: 0, end: size - 1 };
     const n = end - start + 1;
     metrics.inc('blob_bytes_out_total', n);
+    let body: Blob | ReadableStream<Uint8Array> = range ? file.slice(start, end + 1) : file;
+    if (!local) {
+      const fill = repl!.fill(e);
+      // Fail before the headers when S3 cannot produce the object at all (a
+      // miss for the toolkit), not halfway through the body.
+      await fill.waitFor(Math.min(size, start + 1));
+      if (fill.error) return azureError(404, 'BlobNotFound', 'not found');
+      body = fill.stream(start, end);
+    }
     await store.count(holder, 'bytes_restored', n);
     const headers: Record<string, string> = { 'content-length': String(n), ...base };
     if (range) headers['content-range'] = `bytes ${start}-${end}/${size}`;
-    return new Response(range ? file.slice(start, end + 1) : file, { status: range ? 206 : 200, headers });
+    return new Response(body, { status: range ? 206 : 200, headers });
   }
 
   // ─── the caches beside actions/cache ───────────────────────────────────────
@@ -651,7 +686,10 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       if (!ip || !/^(127\.|::1$)/.test(normalizeIp(ip))) return new Response('not found\n', { status: 404 });
       const st = Object.entries(store.stats).map(([k, v]) => `runner_cache_store_${k.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`)} ${v}`).join('\n');
       const gauges = cfg.git ? Object.entries(cfg.git.gauges()).map(([k, v]) => `\nrunner_cache_git_${k} ${v}`).join('') : '';
-      return new Response(`${metrics.text()}${st}${gauges}\n`, { headers: { 'content-type': 'text/plain; version=0.0.4' } });
+      // What this host would lose if it died now (entries not in S3 yet).
+      const q = repl?.pending();
+      const pend = q ? `\nrunner_cache_s3_pending_entries ${q.entries}\nrunner_cache_s3_pending_bytes ${q.bytes}\nrunner_cache_s3_pending_oldest_age_seconds ${q.oldestAt ? Math.round((Date.now() - q.oldestAt) / 1000) : 0}` : '';
+      return new Response(`${metrics.text()}${st}${gauges}${pend}\n`, { headers: { 'content-type': 'text/plain; version=0.0.4' } });
     }
     return passthrough(req, url);
   }
@@ -662,15 +700,22 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     try { cfg.eslint?.sweep(now); } catch (e) { log('eslint cache sweep failed', { err: String(e).slice(0, 200) }); }
     const reaped = await store.reapLeases(now);
     const staged = await store.gcStaging(now);
-    const evicted = await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, maxTotalBytes: o.maxTotalBytes, now });
+    // With S3 the host-wide cap is a local disk budget, applied to copies
+    // (the local LRU below), not entries.
+    const evicted = await store.evict({ repoBudgetBytes: o.repoBudgetBytes, prShare: o.prShare, idleMs: o.idleMs, maxTotalBytes: repl ? undefined : o.maxTotalBytes, now });
     metrics.inc('leases_reaped_total', reaped);
     metrics.inc('evicted_total', evicted);
-    return { reaped, staged, evicted };
+    if (!repl) return { reaped, staged, evicted };
+    const localEvicted = await repl.trimLocal();
+    return { reaped, staged, evicted, localEvicted };
   }
 
+  // Resume whatever this host had not uploaded when it last stopped.
+  repl?.start();
+
   return {
-    fetch: fetchHandler, housekeeping, store, metrics,
-    close: () => { cfg.actions?.save(); cfg.releases?.save(); store.close(); },
+    fetch: fetchHandler, housekeeping, store, metrics, replicator: repl,
+    close: () => { repl?.stop(); cfg.actions?.save(); cfg.releases?.save(); store.close(); },
   };
 }
 

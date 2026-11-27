@@ -107,8 +107,42 @@ Why not the CAS yet: Platinum's CAS (`hosts/host-agent/internal/cas`) is
 fixed 1 MiB chunks with a global, cross-tenant dedupe namespace, owned by the
 host agent. Cache archives are compressed tarballs (little dedupe across
 saves), and a shared chunk namespace needs per-tenant reference accounting
-before cache bytes can go in. Sharing entries across hosts through the
-existing bucket is the follow-up below.
+before cache bytes can go in.
+
+### The S3 tier (optional)
+
+With `PT_RUNNER_CACHE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY` and `_SECRET_KEY`
+all set (`infra/runner-cache.env.example`), committed entries are also kept in
+a bucket (`src/s3.ts`, `src/replicate.ts`). Unset, nothing changes: no extra
+columns, no background work, the disk is the only copy.
+
+- **Upload queue.** Every entry committed on this host is copied in the
+  background: the blob to `blobs/<org>/<repo>/<blob>.bin`, then an index object
+  at `index/<org>/<repo>/<h(scope)>/<h(version)>/<blob>.json` (key, size,
+  sha256, trust). The queue is the SQLite rows with `s3_at` NULL, so it
+  survives a restart; failures back off 1 s to 5 min, jittered. An upload is
+  verified by the ETag S3 reports for exactly those bytes. Turning S3 on for a
+  host with entries queues them all.
+- **Cross-host lookups.** A lookup step that finds nothing in this host's
+  SQLite lists the tenant's index directory for that scope and version, takes
+  in the entries it has no row for, and looks again. The path carries the org
+  and the repository, so another tenant's entries are never listed.
+- **Fills.** A hit whose bytes are not on this disk streams from S3 into a
+  temp file once (single flight per blob); every download of it reads that
+  file as it grows. The sha256 recorded at upload is checked before the last
+  byte is served; a missing or corrupt object drops the entry here and in S3.
+- **Disk.** With S3, `PT_RUNNER_CACHE_MAX_TOTAL_GB` (or `_S3_LOCAL_MAX_GB`)
+  bounds local copies instead of entries: the oldest-used copies of entries
+  already in S3 go, never one whose only copy is here. The per-repository
+  budget and idle eviction still drop rows, on this host only: the S3 copy
+  stays for other hosts (and this one, through the index).
+- **S3 retention.** A hit re-writes the entry's index object at most once a
+  day, so its LastModified is its last use on any host. Every
+  `PT_RUNNER_CACHE_S3_SWEEP_H` hours each host removes index objects (and
+  their blobs) older than `PT_RUNNER_CACHE_S3_RETENTION_DAYS` (default: the
+  local retention), and blobs with no index object older than an hour.
+- **Metrics.** `runner_cache_s3_pending_entries` / `_bytes` /
+  `_oldest_age_seconds`: what this host would lose if it died now.
 
 ## The other caches
 
@@ -154,8 +188,7 @@ is enabled.
 ## Follow-ups
 
 - Controller: release a reaped VM's upload leases at once instead of at lease expiry.
-- Shared tier: committed entries copied to the region's bucket so a key saved
-  on one host restores on another (spillover across hosts), and a read-through
-  local copy.
+- S3 tier: a per-repository budget in the bucket (it is bounded by retention
+  only), and one host at a time running the S3 sweep.
 - Warming (pre-seeding the default branch's entries on a new host).
 - Usage and entries in the Runners dashboard (per-repository hits, bytes).
