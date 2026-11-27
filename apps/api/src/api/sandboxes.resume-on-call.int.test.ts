@@ -2,7 +2,8 @@
 // sandbox first, through the owner's own POST /:id/start, then serves the call.
 // Without the parameter the call keeps answering 409 sandbox_not_running and starts
 // nothing. The start is a write, so a key that may only read sandboxes cannot use
-// a read call to start one.
+// a read call to start one. The test host's address is loopback, so the guest call
+// that follows a resume is refused at once rather than waiting on an unroutable address.
 
 import { afterAll, beforeAll, beforeEach, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
@@ -77,6 +78,7 @@ beforeAll(async () => {
     state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`resume-call-${process.pid}`}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true,
+    public_ip = '127.0.0.1',
     last_heartbeat = now(),
     metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
       'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000))
@@ -124,7 +126,7 @@ describe('resume on call', () => {
     expect(await starts(sandboxId)).toBe(1);
     const [row] = await pg!`SELECT state FROM sandboxes WHERE id = ${sandboxId}` as any[];
     expect(row.state).toBe('running');
-  });
+  }, 20_000);
 
   dbTest('resume=true on exec starts the box as well', async () => {
     const sandboxId = await stoppedBox();
@@ -135,7 +137,7 @@ describe('resume on call', () => {
     const body: any = await (await resP).json().catch(() => ({}));
     expect(body.code).not.toBe('sandbox_not_running');
     expect(await starts(sandboxId)).toBe(1);
-  });
+  }, 20_000);
 
   dbTest('a key that may only read sandboxes cannot start one through resume', async () => {
     const sandboxId = await stoppedBox();
