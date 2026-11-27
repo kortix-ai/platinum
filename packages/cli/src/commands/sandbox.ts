@@ -1134,7 +1134,7 @@ export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
-async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
+export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
   const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
