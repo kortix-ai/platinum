@@ -3789,6 +3789,26 @@ const CREDIT_GATE_REUSE_MS = 2_000;
 // A running sandbox is refused: stop it first (its stop is what saves memory).
 const MEMORY_CLONE_MAX = 8;
 
+// The source's stop image IS the forks' memory until each fork has pinned it
+// (memclone.go pinStopImage hard-links it under the snapshot fence). A start of
+// the source consumes that image and a delete or an archive removes it, so one
+// that reaches the host before a fork's pin leaves the fork with nothing to
+// start from. The source's start claim, archive claim and delete admission hold
+// while a memory fork of it is still `resuming`, in the statement each already
+// runs (no extra round trip). Bounded: a fork the reaper has not moved in
+// 15 minutes holds nothing.
+const memoryForkPending = (id: string) => sqlExpr`EXISTS (
+  SELECT 1 FROM sandboxes mf
+   WHERE mf.forked_from_id = ${id} AND mf.state = 'resuming' AND mf.deleted_at IS NULL
+     AND mf.metadata->>'memoryClone' = 'true' AND mf.created_at > now() - interval '15 minutes')`;
+const memoryForkBusy = (c: any) => {
+  c.header('Retry-After', '2');
+  return err(c, 409, 'memory_fork_in_progress',
+    'a memory fork of this sandbox is still starting from its stop image; retry in a few seconds');
+};
+const memoryForkHolds = async (id: string) =>
+  !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
+
 async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
   const id = sbx.id as string;
   if (!cfgBool(K.MEMORY_CLONE)) {
@@ -8560,8 +8580,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
-    const commandId = sbx.hostId && await claimAndEnqueueSandboxArchive(db, { sandboxId: id, hostId: sbx.hostId });
-    if (!commandId) return c.json({ error: 'archive already in progress or placement changed', code: 'in_progress' }, 409);
+    const commandId = sbx.hostId && await claimAndEnqueueSandboxArchive(db, {
+      sandboxId: id, hostId: sbx.hostId, extraWhere: sqlExpr`NOT ${memoryForkPending(id)}`,
+    });
+    if (!commandId) {
+      if (await memoryForkHolds(id)) return memoryForkBusy(c);
+      return c.json({ error: 'archive already in progress or placement changed', code: 'in_progress' }, 409);
+    }
     invalidateSbx(id);
     await audit(auth, 'sandbox.archive', id, c);
     // A root-volume sandbox keeps nothing on its host: archived at once.
@@ -9148,6 +9173,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
+         AND NOT ${memoryForkPending(id)}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`;
     // Archived starts retain their billing settlement before any placement read.
@@ -9180,6 +9206,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const residentReady = residentFacts && residentBatch?.ready;
     timing.mark('claim');
     if (!(claimed as any[]).length) {
+      // A memory fork still pinning this box's stop image holds the claim.
+      if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
@@ -12259,11 +12287,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ), children AS MATERIALIZED (
             SELECT COALESCE(jsonb_agg(id), '[]'::jsonb) AS ids
               FROM sandboxes WHERE parent_id = ${id} AND deleted_at IS NULL
+          ), memory_forks AS MATERIALIZED (
+            SELECT ${memoryForkPending(id)} AS held
           )
           SELECT (SELECT row FROM target) AS sandbox, (SELECT ids FROM children) AS children,
+            (SELECT held FROM memory_forks) AS memory_fork_held,
             set_config('pt.delete_admitted', CASE
               WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL)
                AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
+               AND NOT (SELECT held FROM memory_forks)
               THEN ${id} ELSE '' END, true) AS admitted
         `;
     let billingPreparation: ReturnType<typeof prepareDeleteInterval> | undefined;
@@ -12343,6 +12375,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         error: 'sandbox has children', code: 'sandbox_has_children',
         detail: `${children.length} live child sandbox(es) must be deleted first`, children,
       }, 409);
+      if (prev?.memory_fork_held) return memoryForkBusy(c);
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
       if (hostId) wakeHost(hostId);

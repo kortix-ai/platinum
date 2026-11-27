@@ -126,6 +126,30 @@ describe('memory fork of a stopped sandbox', () => {
     expect(src.state).toBe('stopped');
   });
 
+  dbTest('the source cannot start, archive or delete while a memory fork still pins its stop image', async () => {
+    await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
+    const id = await box('stopped', true);
+    const res = await fork(id, { memory: true, count: 1 });
+    expect(res.status).toBe(201);
+    const [child] = ((await res.json()) as any).forks.map((f: any) => f.id);
+    const call = (method: string, path: string) => app.request(`/v1/sandboxes/${id}${path}`, {
+      method, headers: { 'content-type': 'application/json' }, body: method === 'DELETE' ? undefined : '{}',
+    });
+    for (const [method, path] of [['POST', '/start'], ['POST', '/archive'], ['DELETE', '']] as const) {
+      const r = await call(method, path);
+      expect(r.status, `${method} ${path || '/'}`).toBe(409);
+      expect(await r.json()).toMatchObject({ code: 'memory_fork_in_progress' });
+      expect(r.headers.get('retry-after')).toBe('2');
+    }
+    const [src] = await pg!`SELECT state, deleted_at FROM sandboxes WHERE id = ${id}` as any[];
+    expect(src).toMatchObject({ state: 'stopped', deleted_at: null });
+    // The fork pinned the image and runs: the source is its own again.
+    await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${child}`;
+    const archived = await call('POST', '/archive');
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ state: 'archiving' });
+  });
+
   dbTest('a fork without memory still takes the disk path', async () => {
     await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
     const id = await box('stopped', true);
