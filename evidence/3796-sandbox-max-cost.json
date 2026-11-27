@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-max-cost",
+  "pr": 3796,
+  "commit": "6353db71d99b4978e103f91495f73393801777ad",
+  "claim": "max_cost_usd caps one sandbox's lifetime spend: the reaper stops it at the cap and start and resume answer 402 until the cap is raised.",
+  "metrics": [
+    {
+      "name": "starts refused for a sandbox 50% over its $1 cap",
+      "unit": "refusals",
+      "before": 0,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "dev",
+      "source": "bun test src/sandboxBudget.int.test.ts in a Dev sandbox against postgres:16. before = gh/main's sandboxes.ts: POST /start went on to placement (503 on the test host), 0 of 1 refused. after = this commit: POST /start and POST /resume both 402 sandbox_budget_exhausted with max_cost_usd 1 and spent_usd 1.5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxBudget.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/sandboxBudget.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 of 4 fail against gh/main sandboxes.ts: start of an over-cap sandbox got 503 instead of 402, and PATCH max_cost_usd 0 got 200 instead of 400"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_budget.py::billing.sandbox_max_cost",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check billing.sandbox_max_cost, on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/openapi/requestBodies.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/openapi/",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6353db71d99b4978e103f91495f73393801777ad",
+      "result": "pass",
+      "detail": "api-int on this commit, including the four spend-cap integration tests and migration 0212 against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46046589304"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time from reaching the cap to stopped on a live API",
+      "why": "billing.sandbox_max_cost records cap_to_stopped_ms on the PR lane; added in a follow-up commit once that run reports"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; the column stays (nullable, unused), so no data change is needed"
+}
