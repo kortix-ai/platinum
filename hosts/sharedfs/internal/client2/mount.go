@@ -84,6 +84,9 @@ func Mount(cfg Config) error {
 		opts.NoOpendir = true
 		opts.MountOptions.ExtraCapabilities |= capNoOpendirSupport
 	}
+	// O_APPEND write handles are direct I/O (fs.go appendOpenFlags); let a
+	// shared mmap of one still work where the kernel allows it (6.6+)
+	opts.MountOptions.ExtraCapabilities |= fuse.CAP_DIRECT_IO_ALLOW_MMAP
 	if c.exp("writeback") {
 		opts.MountOptions.ExtraCapabilities |= fuse.CAP_WRITEBACK_CACHE
 	}
