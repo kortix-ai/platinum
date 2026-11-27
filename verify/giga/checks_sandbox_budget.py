@@ -15,9 +15,10 @@ def sandbox_max_cost(ctx):
     sandbox_budget_exhausted with spent_usd at or over max_cost_usd. PATCH max_cost_usd=10 lets it
     start and run. The uncapped sandbox is still running throughout. Times cap_to_stopped_ms."""
     t0 = clock()
-    sid, b = ctx.create(max_cost_usd=CAP_USD)
-    if (b or {}).get("max_cost_usd") != CAP_USD:
-        raise Fail(f"create echoed max_cost_usd={(b or {}).get('max_cost_usd')!r}, want {CAP_USD}")
+    sid, _ = ctx.create(max_cost_usd=CAP_USD)  # create() answers (id, ms), not the body
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+    if code != 200 or (b or {}).get("max_cost_usd") != CAP_USD:
+        raise Fail(f"GET after create -> {code}, max_cost_usd={(b or {}).get('max_cost_usd')!r}, want {CAP_USD}")
     control, _ = ctx.create()
 
     ctx.wait_state(sid, {"stopped"}, timeout=480)
