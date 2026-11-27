@@ -491,6 +491,24 @@ func (n *node) prepFile(fd *fileData, open bool) syscall.Errno {
 	return 0
 }
 
+// revalCheck: the close-to-open check of the OPEN retried after an ESTALE
+// (reval.go). rec, the retry's LOOKUP record, binds the name to ino; the
+// check itself is still a close-to-open getattr of ino, because that LOOKUP
+// is a plain read that another mount's lease does not fence: a close that
+// mount acknowledged under its lease, its batch not yet committed, is
+// missing from rec (a reader saw the file empty). If ino is gone by now
+// (replaced again), rec is what the handle opens (open-unlinked).
+func (c *Client) revalCheck(ino uint64, rec *wire2.Inode) (*wire2.Inode, syscall.Errno) {
+	in, errno := c.getattrAt(ino, true, true)
+	switch {
+	case errno == 0:
+		return in, 0
+	case errno == syscall.ENOENT || errno == syscall.ESTALE:
+		return rec, 0
+	}
+	return nil, errno
+}
+
 // testFuseOpenDelay: tests only: ns slept at the start of every FUSE OPEN
 // (widens the window between the kernel's LOOKUP and its OPEN).
 var testFuseOpenDelay atomic.Int64
@@ -511,7 +529,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	rec := c.revalOpen(ctx, n.ino) // the retry after an ESTALE: its LOOKUP's record (reval.go)
 	fd, errno := c.liveFD(n.ino, fd, func(fd *fileData) syscall.Errno {
 		if rec != nil {
-			fd.observe(rec)
+			in, errno := c.revalCheck(n.ino, rec)
+			if errno != 0 {
+				return errno
+			}
+			fd.observe(in)
 			return 0
 		}
 		return n.prepFile(fd, true)

@@ -34,13 +34,15 @@ import (
 //     sometimes GETATTR or ACCESS of it or, with O_CREAT, of P, OPEN);
 //   - use: T's next request is an OPEN of the node that LOOKUP returned (a
 //     GETATTR of that node may come first; it leaves the record in place):
-//     the OPEN uses the record as its close-to-open check instead of
-//     another getattr.
+//     the OPEN takes the record's binding of the name to that inode, and
+//     runs its close-to-open getattr on that inode (fs.go revalCheck). If
+//     the inode is gone by then, the handle opens the record's version
+//     (open-unlinked semantics).
 //
-// Sound because that LOOKUP is issued after this open(2) began, so its read
-// is newer than any close that completed before the open started (what
-// close-to-open requires); the handle then reads that version even if it is
-// replaced or unlinked right after (open-unlinked semantics).
+// The record alone is not a close-to-open check: that LOOKUP is a plain
+// metad read, not fenced by another mount's lease, so a close that mount
+// acknowledged under its lease (its batch not committed yet) is missing
+// from it. The getattr with CTO recalls or waits for that lease.
 //
 // Guards: a request with thread id 0 (a caller in another pid namespace, a
 // kernel-originated request) never arms, records or uses; any other request
