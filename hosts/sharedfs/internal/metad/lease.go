@@ -692,6 +692,8 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // renewal, which reads hot lock rows, runs in its own transaction after.
 func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	t0 := time.Now()
+	renewEnd := v.srv.live.renewBegin(t0) // the lease renewal only, not the lock renewal below
+	defer renewEnd()                      // (idempotent) a panic must not leave it open
 	var tStart, tRead time.Time
 	r, _, n, err := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		tStart = time.Now()
@@ -743,6 +745,7 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		}
 		return out, nil
 	})
+	renewEnd()
 	v.srv.live.renewDone(time.Since(t0), err)
 	if d := time.Since(t0); d > renewBound/2 {
 		log.Printf("metad slow renew %v attempts=%d grv=%v read=%v commit=%v", d.Round(time.Millisecond), n,

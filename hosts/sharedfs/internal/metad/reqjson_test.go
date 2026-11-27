@@ -40,7 +40,7 @@ func TestDecodeReqLMatchesJSON(t *testing.T) {
 		}
 	}
 	for n := 0; n < 200; n++ { // an open's check (getattr with its read hints)
-		in := wire2.ReqL{Req: wire2.Req{ID: r.Uint64(), Op: wire2.OGetattr, Ino: r.Uint64() >> 1, CTO: r.Intn(2) == 0, Dl: r.Int63()}, RB: r.Intn(2) == 0}
+		in := wire2.ReqL{Req: wire2.Req{ID: r.Uint64(), Op: wire2.OGetattr, Ino: r.Uint64() >> 1, CTO: r.Intn(2) == 0, Dl: r.Int63()}, RB: r.Intn(2) == 0, SO: r.Intn(2) == 0}
 		for i := r.Intn(6); i > 0; i-- {
 			in.Anc = append(in.Anc, r.Uint64()>>uint(r.Intn(64)))
 		}

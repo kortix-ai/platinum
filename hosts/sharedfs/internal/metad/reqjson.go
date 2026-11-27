@@ -295,6 +295,10 @@ func fastReqL(js []byte, r *wire2.ReqL) bool {
 			var ok bool
 			r.RB, ok = s.boolean()
 			return ok
+		case "so":
+			var ok bool
+			r.SO, ok = s.boolean()
+			return ok
 		case "scid":
 			var ok bool
 			r.SCid, ok = s.str()

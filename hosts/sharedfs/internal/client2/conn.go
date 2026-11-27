@@ -409,6 +409,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 		req.WallNs = WallNow()
 	}
 	req.RB = true // this client orders its own reads (readBarrier)
+	if _, ordered := k.c.metadOrdered.Load(req.ID); !ordered {
+		req.SO = true // and its shared mutations after the leases they follow (shared)
+	}
 	if !deadline.IsZero() && req.Op != wire2.OBatch {
 		// metad will not commit it after we answer ETIMEDOUT (lease
 		// batches are idempotent and resent until answered: no deadline)

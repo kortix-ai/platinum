@@ -178,6 +178,10 @@ type Client struct {
 	epoch string
 	k     *conn
 
+	// metadOrdered: request ids sent without ReqL.SO, for metad to order
+	// after the session's in-flight lease batches (sendAround)
+	metadOrdered sync.Map
+
 	omu   sync.Mutex
 	opens map[uint64]opOpen // request ids that may still be sent (opdone.go)
 

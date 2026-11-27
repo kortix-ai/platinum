@@ -1297,6 +1297,12 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	}
 	op := ops[k]
 	op.ID, op.DataLen = c.newOpenID(l, 0), 0 // one id for every resend (metad's op record answers a copy that committed)
+	// ordered by metad after every batch of the session in flight (no SO):
+	// the op is outside l because its inode's parent at metad is elsewhere
+	// (a hard link, a stale link count), possibly under another lease of
+	// ours with a batch in flight, which shared() does not see from here
+	c.metadOrdered.Store(op.ID, struct{}{})
+	defer c.metadOrdered.Delete(op.ID)
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
@@ -1700,6 +1706,7 @@ func (c *Client) onRecall(rc wire2.Recall) {
 // flushCovering waits until the leases covering any of dirs have committed
 // what they queued (before a shared op that depends on their subtree).
 func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno {
+	var ls []*lease
 	seen := map[*lease]bool{}
 	for _, d := range dirs {
 		if d == 0 {
@@ -1707,12 +1714,45 @@ func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno
 		}
 		if l := c.leaseFor(d); l != nil && !seen[l] {
 			seen[l] = true
-			if errno := c.syncLease(l, deadline); errno == syscall.ETIMEDOUT {
-				return errno
-			}
+			ls = append(ls, l)
 		}
 	}
+	if len(ls) == 1 {
+		if errno := c.syncLease(ls[0], deadline); errno == syscall.ETIMEDOUT {
+			return errno
+		}
+		return 0
+	}
+	// several leases: their flushes run at once, the wait is the slowest
+	var timedOut atomic.Bool
+	var wg sync.WaitGroup
+	for _, l := range ls {
+		wg.Add(1)
+		go func(l *lease) {
+			defer wg.Done()
+			if c.syncLease(l, deadline) == syscall.ETIMEDOUT {
+				timedOut.Store(true)
+			}
+		}(l)
+	}
+	wg.Wait()
+	if timedOut.Load() {
+		return syscall.ETIMEDOUT
+	}
 	return 0
+}
+
+// leaseRootsIn: the dirs of this client's leases whose parent is dir.
+func (c *Client) leaseRootsIn(dir uint64) []uint64 {
+	c.dl.lmu.RLock()
+	defer c.dl.lmu.RUnlock()
+	var out []uint64
+	for d := range c.dl.leases {
+		if c.dl.parent[d] == dir {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (c *Client) allLeases() []*lease {

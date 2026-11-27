@@ -51,6 +51,10 @@ type liveness struct {
 
 	renewN, renewErr, renewSlow atomic.Int64 // slow: > renewBound
 	renewMaxUs                  atomic.Int64
+	renewTickMaxUs              atomic.Int64 // slowest renew since the controller's last tick
+	renewMu                     sync.Mutex
+	renewOpen                   map[uint64]time.Time // renews in flight: start
+	renewSeq                    uint64
 	renews                      tring
 	sharedWaitUs                atomic.Int64
 	readWaitUs                  atomic.Int64
@@ -112,20 +116,28 @@ func (l *liveness) init() {
 	go l.control()
 }
 
-// control: AIMD on the two admission limits, from the commit latency EWMA.
-// Above commitTarget both shrink by a quarter (down to their floors); below
-// half of it they grow by one. Work beyond the limits waits at metad (slower
-// acks), so the commit path, which renew shares, stays near commitTarget.
+// control moves the two admission limits every tick by admCtl's verdict
+// (grow by one; shrink by a quarter; within the floors). Work beyond the
+// limits waits at metad (slower acks), so the commit path, which renew
+// shares, stays near commitTarget.
 func (l *liveness) control() {
-	for range time.Tick(200 * time.Millisecond) {
-		lat := time.Duration(commitEWMAus.Load()) * time.Microsecond
-		switch {
-		case lat > commitTarget:
-			l.groups.dec()
-			l.shared.lim.dec()
-		case lat < commitTarget/2:
+	var c admCtl
+	halv := groupHalvings.Load()
+	for range time.Tick(admTick) {
+		h := groupHalvings.Load()
+		v := c.step(admSample{
+			lat:      time.Duration(commitEWMAus.Load()) * time.Microsecond,
+			renewMax: max(time.Duration(l.renewTickMaxUs.Swap(0))*time.Microsecond, l.oldestRenew()),
+			timeouts: h - halv,
+		})
+		halv = h
+		switch v {
+		case admGrow:
 			l.groups.inc()
 			l.shared.lim.inc()
+		case admShrink:
+			l.groups.dec()
+			l.shared.lim.dec()
 		}
 		l.shared.mu.Lock()
 		l.shared.c.Broadcast()
@@ -133,7 +145,65 @@ func (l *liveness) control() {
 	}
 }
 
+const admTick = 200 * time.Millisecond
+
 var commitTarget = time.Duration(envInt("SFS_COMMIT_TARGET_MS", 300)) * time.Millisecond
+
+const admRenewRise = 2 // ticks of slow, rising renews before a shrink
+
+type admVerdict int
+
+const (
+	admHold admVerdict = iota
+	admGrow
+	admShrink
+)
+
+type admSample struct {
+	lat      time.Duration // commit latency EWMA
+	renewMax time.Duration // slowest renew answered this tick, or the oldest still in flight
+	timeouts int64         // lease groups that ran out of time this tick
+}
+
+// admCtl: the admission controller. Above commitTarget both limits shrink
+// by a quarter (down to their floors); below half of it they grow by one.
+// Measured on Postgres, the floor is where a busy volume wants to be: its
+// writes serialize on the volume's lock, and more group transactions in
+// flight only queue on it (lock wait, commit latency and renew latency all
+// rose with a higher floor and a hold band instead of the shrink).
+//
+// The limits also shrink on direct evidence that a renew is at risk, before
+// the commit EWMA, which lags, shows it: a lease group that ran out of its
+// time, a renew (answered, or still in flight) past renewBound/2, or renews
+// past renewBound/4 and slower each tick for admRenewRise ticks running. A
+// renew in flight ages by a tick every tick, so in effect any renew open
+// for more than about 0.7 s shrinks the limits: deliberately conservative.
+// Only the lease renewal counts (lease.go renew), not the lock renewal after
+// it, whose hot lock rows say nothing about the commit path's load.
+type admCtl struct {
+	renew time.Duration // the previous tick's renewMax
+	rise  int           // ticks running with renews past renewBound/4 and rising
+}
+
+func (c *admCtl) step(s admSample) admVerdict {
+	if s.renewMax > renewBound/4 && s.renewMax > c.renew {
+		c.rise++
+	} else {
+		c.rise = 0
+	}
+	c.renew = s.renewMax
+	if s.timeouts > 0 || s.renewMax > renewBound/2 || c.rise >= admRenewRise {
+		c.rise = 0
+		return admShrink
+	}
+	switch {
+	case s.lat > commitTarget:
+		return admShrink
+	case s.lat < commitTarget/2:
+		return admGrow
+	}
+	return admHold
+}
 
 type aimd struct {
 	cur, lo, hi atomic.Int64
@@ -175,6 +245,35 @@ func (s *dynSem) release() {
 	s.mu.Unlock()
 }
 
+// renewBegin records a renew in flight from t0; call the result when it
+// ends. The controller sees a renew that is slow before it finishes.
+func (l *liveness) renewBegin(t0 time.Time) (end func()) {
+	l.renewMu.Lock()
+	if l.renewOpen == nil {
+		l.renewOpen = map[uint64]time.Time{}
+	}
+	l.renewSeq++
+	id := l.renewSeq
+	l.renewOpen[id] = t0
+	l.renewMu.Unlock()
+	return func() {
+		l.renewMu.Lock()
+		delete(l.renewOpen, id)
+		l.renewMu.Unlock()
+	}
+}
+
+// oldestRenew: how long the oldest renew in flight has been running.
+func (l *liveness) oldestRenew() time.Duration {
+	l.renewMu.Lock()
+	defer l.renewMu.Unlock()
+	var d time.Duration
+	for _, t0 := range l.renewOpen {
+		d = max(d, time.Since(t0))
+	}
+	return d
+}
+
 func (l *liveness) renewDone(d time.Duration, err error) {
 	l.renewN.Add(1)
 	if err != nil {
@@ -184,10 +283,12 @@ func (l *liveness) renewDone(d time.Duration, err error) {
 		l.renewSlow.Add(1)
 	}
 	us := d.Microseconds()
-	for {
-		m := l.renewMaxUs.Load()
-		if us <= m || l.renewMaxUs.CompareAndSwap(m, us) {
-			break
+	for _, a := range []*atomic.Int64{&l.renewMaxUs, &l.renewTickMaxUs} {
+		for {
+			m := a.Load()
+			if us <= m || a.CompareAndSwap(m, us) {
+				break
+			}
 		}
 	}
 	l.renews.add(d)

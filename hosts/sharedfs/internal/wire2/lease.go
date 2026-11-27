@@ -31,7 +31,12 @@ type ReqL struct {
 	// itself (client2 readBarrier), so metad need not order this read after
 	// the session's lease batches. A client without it (an older build) is
 	// ordered as before.
-	RB  bool   `json:"rb,omitempty"`
+	RB bool `json:"rb,omitempty"`
+	// SO (shared-mode mutations): the sender sends a mutation only after the
+	// lease batches it depends on have committed (client2 shared), so metad
+	// need not order it after the session's other in-flight lease batches.
+	// A client without it (an older build) is ordered as before.
+	SO  bool   `json:"so,omitempty"`
 	Gen uint64 `json:"gen,omitempty"` // OBatch / OUnlease: lease generation
 	Ops []Req  `json:"ops,omitempty"` // OBatch: nested ops, applied in order
 	// ReclaimEp (OBatch / OUnlease): act as this earlier epoch of the same

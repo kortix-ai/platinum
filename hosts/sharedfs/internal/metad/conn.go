@@ -65,6 +65,7 @@ type flight struct {
 	keys  []ckey
 	done  chan struct{}
 	lease uint64 // OBatch: its lease dir (0 = not a batch)
+	at    time.Time
 }
 
 // mustWait: does a request (sess, keys, lease) arriving now wait for
@@ -87,9 +88,18 @@ type flight struct {
 //     recall of A. Batches of different leases commute (a batch may only
 //     touch its own leased subtree, and leases are disjoint), so a client
 //     flushing many leases gets one batch in flight per lease.
-//   - a shared-mode mutation waits for every earlier batch and release (they
-//     never wait for recalls, so this is bounded by a commit) and for earlier
-//     shared requests whose keys conflict.
+//   - a shared-mode mutation waits for earlier shared requests whose keys
+//     conflict and, from a client that does not order its own (selfOrdered),
+//     for every earlier batch and release (they never wait for recalls, so
+//     this is bounded by a commit). A client that sets ReqL.SO sends a
+//     mutation only once every lease covering the dirs and inode it names
+//     has committed what it queued (client2 shared: it waits for the batch
+//     answers, not just their sending), so none of its in-flight batches can
+//     be one the mutation depends on: batches of different leases touch
+//     disjoint subtrees, the ones it follows are answered already, and an
+//     op still queued in the client was never ordered by metad anyway.
+//     Waiting for all of them put every create of a host's sandboxes behind
+//     the slowest group commit of any of its hundreds of leases.
 //   - a client READ (lookup, getattr, readdir, getchunks, getxattrs, statfs)
 //     waits only for earlier shared requests whose keys conflict, never for
 //     the session's lease batches: a host client keeps a batch of one of its
@@ -102,9 +112,11 @@ type flight struct {
 //     dir not loaded) first waits in the client until that lease has no
 //     unacknowledged op (client2 readBarrier).
 //
-// read: a client read whose sender keeps read-your-writes itself
-// (readUnordered); any other read is ordered like a plain op.
-func mustWait(sess string, keys []ckey, lease uint64, read bool, f *flight) bool {
+// free: a client read whose sender keeps read-your-writes itself
+// (readUnordered) or a mutation whose sender orders it after the leases it
+// depends on (selfOrdered); any other request waits for the session's
+// in-flight batches.
+func mustWait(sess string, keys []ckey, lease uint64, free bool, f *flight) bool {
 	if f.sess != sess {
 		return false
 	}
@@ -112,7 +124,7 @@ func mustWait(sess string, keys []ckey, lease uint64, read bool, f *flight) bool
 	case lease != 0:
 		return f.lease == lease
 	case f.lease != 0:
-		return !read
+		return !free
 	}
 	return keysConflict(f.keys, keys)
 }
@@ -434,13 +446,14 @@ func (c *conn) reader() {
 			lease = reqL.Ino
 			keys = []ckey{{"L" + strconv.FormatUint(lease, 10), 'W'}}
 		}
-		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease}
-		read := readUnordered(reqL)
+		now := time.Now()
+		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease, at: now}
 		var waits []chan struct{}
 		c.smu.Lock()
+		free := readUnordered(reqL) || (selfOrdered(reqL) && mayOvertake(sess, c.inflight, now))
 		if len(keys) > 0 {
 			for _, f := range c.inflight {
-				if mustWait(sess, keys, lease, read, f) {
+				if mustWait(sess, keys, lease, free, f) {
 					waits = append(waits, f.done)
 				}
 			}
@@ -690,3 +703,37 @@ func (c *conn) endSession(cid, ep string) {
 // readBarrier). A read from an older client, which relied on metad's
 // ordering for read-your-writes during a lease release, is ordered as before.
 func readUnordered(r *wire2.ReqL) bool { return r.RB && isClientRead(r.Op) }
+
+// soOvertakeAge, soOvertakeMax: a self-ordered mutation overtakes its
+// session's lease batches only while the oldest of them in flight is younger
+// than soOvertakeAge and fewer than soOvertakeMax are in flight; otherwise
+// it waits for them as an older client's does. Overtaking is what makes a
+// shared create fast, but unbounded it starved the batches it skipped: at
+// 8 ms to the database, batch p99 rose from 3.6-9.5 s to ~11.7 s and
+// clients' pip and venv runs timed out. Only ever more ordering than
+// required, so correctness is that of selfOrdered.
+var (
+	soOvertakeAge = time.Duration(envInt("SFS_SO_OVERTAKE_MS", 1000)) * time.Millisecond
+	soOvertakeMax = envInt("SFS_SO_OVERTAKE_BATCHES", 32)
+)
+
+// mayOvertake: may a self-ordered mutation of sess arriving at now skip the
+// session's in-flight batches in fs? (c.smu held)
+func mayOvertake(sess string, fs []*flight, now time.Time) bool {
+	n := 0
+	for _, f := range fs {
+		if f.sess != sess || f.lease == 0 {
+			continue
+		}
+		if n++; n >= soOvertakeMax || now.Sub(f.at) >= soOvertakeAge {
+			return false
+		}
+	}
+	return true
+}
+
+// selfOrdered: a shared-mode mutation that need not wait for the session's
+// lease batches: the sender says it sends one only after the leases it
+// depends on committed (ReqL.SO, client2 shared). A mutation from an older
+// client is ordered as before.
+func selfOrdered(r *wire2.ReqL) bool { return r.SO && isMutation(r.Op) }

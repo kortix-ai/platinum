@@ -194,6 +194,58 @@ func (c *Client) rmdirEntry(parent uint64, name string) syscall.Errno {
 	return 0
 }
 
+// uncachedTargets: the dirs a rename onto p2/n2 may replace when that name
+// is not in the dentry cache. Such a dir matters only if it is one of our
+// lease roots directly in p2 (a dir deeper in a lease has p2 under that
+// lease too, which shared(p2) covers). None if we hold no lease root in p2
+// or p2's cached listing can be trusted to say the name is none of them;
+// otherwise metad
+// names what is at p2/n2 (one read, which does not wait for our batches),
+// and only a lease root of ours there is waited for. A rename to a fresh
+// name (tmp, then rename into place) never waits for the lease roots
+// beside it.
+func (c *Client) uncachedTargets(p2 uint64, n2 string) []uint64 {
+	roots := c.leaseRootsIn(p2)
+	if len(roots) == 0 {
+		return nil
+	}
+	// a complete listing is trusted only while the stream is caught up
+	// with our own results (fresh: a result settle gave up on may be
+	// missing from it, applyLate skipping under a fill) and only if it
+	// holds every one of those roots under some name: then n2, absent from
+	// it, is none of them
+	fresh := c.fresh()
+	c.mu.Lock()
+	d := c.dirs[p2]
+	trusted := fresh && d != nil && d.complete
+	if trusted {
+		listed := make(map[uint64]bool, len(roots))
+		for _, e := range d.ents {
+			listed[e.Ino] = true
+		}
+		for _, r := range roots {
+			trusted = trusted && listed[r]
+		}
+	}
+	c.mu.Unlock()
+	if trusted {
+		return nil
+	}
+	in, errno := c.lookupAt(p2, n2, true)
+	switch {
+	case errno == syscall.ENOENT:
+		return nil // nothing replaced
+	case errno != 0 || in == nil:
+		return roots // not known: every candidate
+	}
+	for _, r := range roots {
+		if r == in.Ino {
+			return []uint64{r}
+		}
+	}
+	return nil
+}
+
 func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32) syscall.Errno {
 	replaced := uint64(0)
 	if flags&2 == 0 {
@@ -208,7 +260,15 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 		}
 	}
 	// a rename into, out of or across leased subtrees depends on them: flush
-	done, errno := c.shared(p1, p2, c.childAny(p1, n1))
+	// (the target too: a dir replaced may be one this client emptied under
+	// its lease, and metad must see those unlinks first)
+	dirs := []uint64{p1, p2, c.childAny(p1, n1)}
+	if t := c.childAny(p2, n2); t != 0 {
+		dirs = append(dirs, t)
+	} else {
+		dirs = append(dirs, c.uncachedTargets(p2, n2)...)
+	}
+	done, errno := c.shared(dirs...)
 	if errno != 0 {
 		return errno
 	}
