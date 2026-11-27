@@ -12,7 +12,6 @@ import gutil as g
 from core import Fail, Skip, check, clock
 
 FLAG = "flags.memory_clone"
-FLAG_OPEN_S = 90  # the config refresh is ~20 s on every control-plane instance
 
 
 def _operator_key(ctx):
@@ -63,16 +62,14 @@ def memory_clone_processes_survive(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
         if (s or {}).get("memory_saved") is not True:
             raise Fail(f"the stop saved no memory (memory_saved={(s or {}).get('memory_saved')!r}); nothing to fork")
-        at_stop = None
-
+        ctx.reserve(2)  # the two forks count against the check and run budgets
         t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {"memory": True, "count": 2}, timeout=120)
         if code != 201 or len((b or {}).get("forks") or []) != 2:
             raise Fail(f"memory fork -> {code}: {str(b)[:240]}")
         forks = [f["id"] for f in b["forks"]]
         for f in forks:
-            ctx.sandboxes.append(f)
-            ctx.created += 1
+            ctx.adopt(f)
         addresses = set()
         for f in forks:
             ctx.wait_state(f, {"running"}, timeout=300)
@@ -82,7 +79,6 @@ def memory_clone_processes_survive(ctx):
                 raise Fail(f"fork {f}: no counter process or address: {out!r}")
             if out[0] != pid:
                 raise Fail(f"fork {f}: the counter runs as PID {out[0]}, the source ran it as {pid}: it restarted, the memory was not carried")
-            at_stop = at_stop or int(out[1])
             if int(out[1]) < 2:
                 raise Fail(f"fork {f}: the count is {out[1]}, reset instead of continuing")
             addresses.add(out[2])
