@@ -691,6 +691,69 @@ func TestPtGuardKillsTheHeaviestTabOfAPickedBrowser(t *testing.T) {
 	}
 }
 
+// A browser in the shape the current image runs it (the supervisor shell
+// started Chromium, whose zygote forks the tabs; the CDP server is a sibling)
+// with two heavy tabs stalled and a new tab paging itself in: the new tab
+// grows fastest and is the pick, but it is small (or not yet marked), so
+// nothing in its own tree is worth a kill. The browser's heaviest tab is
+// killed at once instead and nothing is slowed. Before, the new tab was
+// slowed, paused and killed a minute later while the heavy tabs held the
+// stall (release gate browsers.memory_pressure, 2026-11-27).
+func TestPtGuardKillsTheHeaviestTabWhenANewTabIsThePick(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct{ name, adj string }{
+		{"a small marked tab", "300"},
+		{"a tab not yet marked", "0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "70", "sh", "1", 256, "0", "666")
+			proc(t, root, "80", "node", "70", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+			proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+			proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+			proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+			proc(t, root, "95", "chromium", "91", 8192, c.adj, "900")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n70\n80\n90\n91\n92\n93\n95\n")
+			// The new tab grows 4 MiB every second; the stalled ones do not.
+			// The stall ends with the kill.
+			nap(t, root, decayAfterKill+`; echo "900000 $((8192 + (n + 1) * 1024)) 10 1 0 0 0" > $R/proc/95/statm`)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+				t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: something was slowed", got)
+			}
+			want := "stopped chromium (pid 93, 0.7 GB), a part of chromium (pid 90) its program marks as the first to give up memory."
+			if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, want) || strings.Contains(ev, "slowed") {
+				t.Errorf("events lack %q or slowed something:\n%s", want, ev)
+			}
+		})
+	}
+}
+
+// A pick that is the only process of its program (a runaway python3 under a
+// shell) finds nothing to climb to: it is slowed as ever, and a browser it
+// did not start is never touched.
+func TestPtGuardDoesNotClimbPastTheProgram(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "77", "python3", "70", 307200, "0", "700")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "92", "chromium", "90", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n70\n77\n90\n92\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only the runaway (77)", got)
+	}
+}
+
 // An agent leaking 1.2 GB that started a browser with a few small tabs: the
 // tabs together hold far less than the agent, so it is the hog, slowed,
 // paused and killed as ever, and no tab is touched.
