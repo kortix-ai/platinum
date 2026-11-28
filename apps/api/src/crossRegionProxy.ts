@@ -50,7 +50,7 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length',
 ]);
 
-export type ProxyDecision =
+type ProxyDecision =
   | { kind: 'local' }
   | { kind: 'proxy'; origin: string; region: string;
       /** The owner came from memory, not from this caller's discovery: deliver it with forwardRemembered(). */

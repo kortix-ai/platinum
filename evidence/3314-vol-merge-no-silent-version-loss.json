@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-merge-no-silent-version-loss",
+  "pr": 3314,
+  "commit": "8aee4d3271606545ea6e6846187f766c327516d4",
+  "claim": "A drive-mode merge keeps every concurrent version of one file: 24 writers leave 24 versions and 23 reported conflict copies, where a path kept 4 versions and 3 copies.",
+  "metrics": [
+    {
+      "name": "writers' versions on the merged head, 24 concurrent writers of one file",
+      "unit": "versions",
+      "before": 4,
+      "after": 24,
+      "n": 2,
+      "where": "local",
+      "source": "PT_VOLFS_TEST_HELPER=pt-volfs go test -count=1 -run TestDriveConcurrentWritersOfOneFileKeepEveryVersion ./internal/volgw/ on linux/amd64 (scratch box), writers=24, one batch and one merge per commit; versions counted by content sum in the merged head; before = the test file on origin/main 6ab054762"
+    },
+    {
+      "name": "conflict_copy reports, 24 concurrent writers of one file",
+      "unit": "reports",
+      "before": 3,
+      "after": 23,
+      "n": 2,
+      "where": "local",
+      "source": "Same run as above: JobResult.Overwritten entries with reason conflict_copy over every job (what GET /v1/volumes/{v}/conflicts lists)"
+    },
+    {
+      "name": "writers' versions on the merged head, 8 concurrent writers of one file",
+      "unit": "versions",
+      "before": 4,
+      "after": 8,
+      "n": 2,
+      "where": "local",
+      "source": "Same test, writers=8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volgw/merge_writers_test.go::TestDriveConcurrentWritersOfOneFileKeepEveryVersion",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=/path/pt-volfs go test -count=1 -run TestDriveConcurrentWritersOfOneFileKeepEveryVersion ./internal/volgw/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main merge.go: writers=2 passes; writers=5, 8, 24 fail in both runs: '3 conflict copies reported, want 23' and 'writer N's bytes are at [], want exactly one path' for 20 of 24 writers (head held contested.txt plus copies ' (conflict 2026-10-01 1944)', ' 2', ' 3')."
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/merge_writers_test.go::TestDriveConcurrentWritersKeepEveryVersion",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestDriveConcurrentWritersKeepEveryVersion ./internal/volimg/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main merge.go: writers=5, 8, 24 fail, one batch and one merge per merge: '3 conflict_copy reports, want 23 (one per copy)' and skipped '/contested.txt conflict_copy_limit'."
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/merge_test.go::TestDriveMergeRules",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestDriveMergeRules ./internal/volimg/",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.many_writers_one_file_keep_every_version",
+      "kind": "giga",
+      "command": "The PR's load-lane dynamic test (Benchmaxxer / dynamic) on head 83c25e34e18d: python3 verify/giga/giga.py run --check volume.deep.many_writers_one_file_keep_every_version",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8aee4d3271606545ea6e6846187f766c327516d4",
+      "result": "pass",
+      "detail": "volimg and volgw merge, drive, fold, resubmit and SQLite tests on linux/amd64 with pt-volfs, CPU-capped, as a non-root user, plus GOOS=linux go build and go vet of hosts/host-agent.",
+      "source": "go test -count=1 ./internal/volimg/ ./internal/volgw/ ./cmd/host-agent/ -run 'Merge|Drive|Conflict|Sync|Fold|Resubmit|SQLite|Sqlite' on the scratch box; GOOS=linux GOARCH=amd64 go vet ./..."
+    },
+    {
+      "kind": "giga",
+      "commit": "83c25e34e18d7fc45725fee2ed0456e078bed6b8",
+      "result": "pass",
+      "detail": "volume.deep.many_writers_one_file_keep_every_version passed on the load lane against this PR's head 83c25e34e18d (six drive-mode writers of one file; all_versions_settled_s 0.3), with the light suite 168/168 and heavy+destructive 102/102.",
+      "source": "Benchmaxxer / dynamic commit status on 83c25e34e18d7fc45725fee2ed0456e078bed6b8, posted 2026-11-13T18:06:05Z"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR. No schema or config change; conflict copies the fix made stay on the volume as ordinary files.",
+  "links": [
+    "hosts/host-agent/internal/volimg/merge.go",
+    "apps/api/src/vol/commits.ts"
+  ]
+}

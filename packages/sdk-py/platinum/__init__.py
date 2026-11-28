@@ -331,6 +331,18 @@ class ExecResult:
     #: True when ``timeout_ms`` above is a clamped-down version of what this
     #: call asked for. ``None`` whenever the request was honoured as sent.
     timeout_ms_clamped: Optional[bool] = None
+    #: run_code with ``context`` only: the cell's outputs, each ``{"type", "data"}``
+    #: (the last expression as text/plain, plus text/html, text/markdown or
+    #: image/png when it offers them; matplotlib figures as image/png, base64).
+    results: Optional[List[Dict[str, str]]] = None
+    #: run_code with ``context`` only: ``{"name", "value", "traceback"}`` of the
+    #: exception the cell raised, or None. ``ContextLost``: the interpreter exited.
+    exception: Optional[Dict[str, str]] = None
+    #: run_code with ``context`` only: this call started the context's
+    #: interpreter, so earlier state is gone (first use, reset, or a cold boot).
+    context_started: Optional[bool] = None
+    #: run_code with ``context`` only: the cell was interrupted at the deadline.
+    timed_out: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -392,6 +404,16 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
     labels = home_host.split(".")
     parent = ".".join(labels[1:]) if len(labels) > 2 else home_host
     return o if host == parent or host.endswith("." + parent) else None
+
+
+# Browser create and resume wait server-side for the sandbox (up to 120 s) and
+# then for CDP (up to 90 s), inside the API's 255 s request cap. The client waits
+# past that cap, or longer when its own timeout is longer.
+_BROWSER_WAIT_S = 260.0
+
+
+def _browser_wait(client: Any) -> float:
+    return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
 
 
 class Platinum:
@@ -460,6 +482,7 @@ class Platinum:
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
+        self.browsers = _Browsers(self)
         self.secrets = _Secrets(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -964,6 +987,10 @@ def _serialize_secret_attach(entry: Any) -> Any:
     out: Dict[str, Any] = {"secret": secret}
     if "alias" in e:
         out["alias"] = e["alias"]
+    # Placeholder mode: the env var the guest reads the placeholder from. The
+    # same field as ``alias`` on the server, spelled for what it is.
+    if "env" in e:
+        out["env"] = e["env"]
     if "header" in e:
         out["header"] = e["header"]
     return out
@@ -996,6 +1023,7 @@ def _to_secret(raw: Any) -> dict[str, Any]:
         "allow": _str_list(r.get("allow")),
         "headers": _str_list(r.get("headers")),
         "on_echo": "redact" if r.get("on_echo") == "redact" else "block",
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "created_at": _str_or_none(r.get("created_at")),
         "created_by": _str_or_none(r.get("created_by")),
         "last_used_at": _str_or_none(r.get("last_used_at")),
@@ -1035,7 +1063,7 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
     alias = _str(r.get("alias")) or _str(r.get("env_name"))
     state = r.get("state") if r.get("state") in ("armed", "arming") else "unavailable"
     on_echo = r.get("on_echo")
-    return {
+    out = {
         "binding_id": _str(r.get("binding_id")),
         "secret_id": _str(r.get("secret_id")),
         "secret_name": _str_or_none(r.get("secret_name")),
@@ -1043,10 +1071,19 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
         "env_name": alias,
         "hosts": _str_list(r.get("hosts")),
         "header": _str_or_none(r.get("header")),
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "on_echo": on_echo if on_echo in ("redact", "block") else None,
         "gen": r.get("gen") if isinstance(r.get("gen"), int) else None,
         "state": state,
     }
+    # Placeholder mode only: the env var holding the placeholder, and the
+    # headers it may be swapped in. Never the placeholder itself.
+    env = r.get("env")
+    if isinstance(env, str) and env:
+        out["env"] = env
+    if isinstance(r.get("headers"), list):
+        out["headers"] = _str_list(r.get("headers"))
+    return out
 
 
 def _to_sandbox_secrets(raw: Any) -> dict[str, Any]:
@@ -1128,22 +1165,31 @@ class _Secrets:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+    def create(self, name: str, value: str, *, allow: List[str],
+               headers: Optional[List[str]] = None,
                description: Optional[str] = None,
-               on_echo: Optional[str] = None) -> dict[str, Any]:
+               on_echo: Optional[str] = None,
+               mode: Optional[str] = None) -> dict[str, Any]:
         """POST /v1/secrets — store a credential. Returns metadata, never the value.
 
-        ``allow`` is EXACT hostnames (no wildcards) and ``headers`` is the
-        request headers the proxy may write the value into. Both are required
-        and non-empty: a secret with no destination, or nowhere to land, can
-        never be spent.
+        ``allow`` is EXACT hostnames (no wildcards). ``mode`` is ``"header"``
+        (the default: the proxy writes the value into one of ``headers``, which
+        is required) or ``"placeholder"`` (the sandbox env holds ``pt_secret_…``
+        under the binding's name and the proxy swaps it inside the header the
+        client put it in; ``headers`` defaults to ``["authorization",
+        "x-api-key"]``). In placeholder mode store the bare credential — the
+        client writes the scheme.
         """
         body: Dict[str, Any] = {"name": name, "value": value,
-                                "allow": _check_allow(allow), "headers": headers}
+                                "allow": _check_allow(allow)}
+        if headers is not None:
+            body["headers"] = headers
         if description is not None:
             body["description"] = description
         if on_echo is not None:
             body["on_echo"] = on_echo
+        if mode is not None:
+            body["mode"] = mode
         return _to_secret(self._c.request("POST", "/v1/secrets", json=body))
 
     def list(self, *, limit: Optional[int] = None,
@@ -1242,6 +1288,91 @@ class _Secrets:
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
+class _Browsers:
+    """Headless Chromium with a persistent profile, driven over CDP. Off until
+    the operator enables it; every call 404s while it is off."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.profiles = _BrowserProfiles(client)
+
+    def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
+               region: Optional[str] = None, idempotency_key: Optional[str] = None,
+               profile_id: Optional[str] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
+        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers",
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+                           "profile_id": profile_id}),
+            headers={"idempotency-key": idempotency_key} if idempotency_key else None,
+            timeout=_browser_wait(self._c)))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def pause(self, browser_id: str) -> dict[str, Any]:
+        """Closes every CDP WebSocket."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
+
+    def resume(self, browser_id: str) -> dict[str, Any]:
+        """Returns once CDP is ready again, with a fresh ``cdp_url``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
+
+    def delete(self, browser_id: str) -> dict[str, Any]:
+        """Deletes the profile permanently."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
+                rotate: Optional[bool] = None) -> dict[str, Any]:
+        """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
+            json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+    def save_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+        """Overwrite the profile with this running browser's cookies and
+        localStorage. Answers with counts, not values."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
+            json={"profile_id": profile_id}))
+
+
+class _BrowserProfiles:
+    """Saved browser profiles. A profile holds live session cookies: treat it as a credential."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+
+    def get(self, profile_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def delete(self, profile_id: str) -> dict[str, Any]:
+        """Browsers started from it keep what they loaded."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def upload(self, profile_id: str, state: dict[str, Any]) -> dict[str, Any]:
+        """Replace the state with a Playwright storageState (at most 4 MiB)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
+
+    def download(self, profile_id: str) -> dict[str, Any]:
+        """The state, ready for ``new_context(storage_state=...)``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -1256,6 +1387,7 @@ class _Health:
         self._c = client
 
     def check(self) -> dict[str, Any]:
+        """``status`` and ``ts``, plus ``version`` (``git:<sha>``) and ``commit`` (the sha, or None) of the build that answered."""
         return cast("dict[str, Any]", self._c.request("GET", "/health"))
 
 
@@ -1297,6 +1429,20 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
         out["host_id"] = s["hostId"]
     return out
 
+
+
+# ``resume=True`` on exec/run_code: the API starts a stopped sandbox before the
+# call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+# server, so the client's deadline grows by that much.
+_RESUME_SLACK_S = 60.0
+
+
+def _resume_query(resume: bool) -> str:
+    return "?resume=true" if resume else ""
+
+
+def _resume_slack_s(resume: bool) -> float:
+    return _RESUME_SLACK_S if resume else 0.0
 
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
@@ -1449,6 +1595,29 @@ class Sandbox:
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
+    def create_key(self, name: Optional[str] = None,
+                   expires_at: Any = None) -> dict[str, Any]:
+        """Mint an API key confined to this sandbox (scope ``sandbox:<id>``): it
+        acts on this sandbox and its direct children, and creates sandboxes only
+        as its children. Called with a key that is itself confined to a sandbox,
+        it works only on that sandbox's direct children, so each level of an
+        agent tree gets its own, narrower key. Expires in 24 h by default, at
+        most 30 days, never after the calling key. ``token`` is returned only here."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    def list_keys(self) -> list[dict[str, Any]]:
+        """The live keys confined to this sandbox that create_key() minted."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Revoke one of this sandbox's keys, and every key minted from it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Merge environment variables into this sandbox. A ``None`` value
         REMOVES that key; keys you do not mention are left untouched.
@@ -1546,18 +1715,20 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
-    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
-        plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        plain string (``"echo hi && ls"``, wrapped in sh -c by the API).
+        ``resume=True`` starts a stopped or archived sandbox first
+        (``?resume=true``) instead of the API answering 409 sandbox_not_running."""
         # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
         # by the API, which says so on the response — refusing it here would
         # break callers whose commands finish well inside the budget anyway.
         #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec{_resume_query(resume)}",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
-                            timeout=timeout_ms / 1000.0 + 10.0)
+                            timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         if r.get("error"):
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
@@ -1566,22 +1737,20 @@ class Sandbox:
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
-    def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
-        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
+    def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
-    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000) -> ExecResult:
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000, resume: bool = False,
+                 context: Optional[str] = None, reset: bool = False) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
-        ``language`` applies (server default: python)."""
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
-                            json=body, timeout=timeout_ms / 1000.0 + 10.0)
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+        ``language`` applies (server default: python). With ``context``, it runs
+        in that named Python interpreter, which keeps variables, imports and
+        loaded data between calls, and the result carries ``results`` and
+        ``exception``. ``reset=True`` starts the context fresh first."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
+                            json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
+        return _run_code_result(r)
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -2754,6 +2923,37 @@ class _SandboxSecrets:
 # ───────────────────────── template builder ─────────────────────────
 
 
+def _run_code_body(code: str, lang: Optional[str], timeout_ms: int,
+                   context: Optional[str], reset: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
+    if lang is not None:
+        body["lang"] = lang
+    if context is not None:
+        body["context"] = context
+    if reset:
+        body["reset"] = True
+    return body
+
+
+def _run_code_result(r: Dict[str, Any]) -> "ExecResult":
+    return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
+                      exit_code=r.get("exit_code", 0), error=r.get("error"),
+                      duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                      timeout_ms=r.get("timeout_ms"),
+                      timeout_ms_clamped=r.get("timeout_ms_clamped"),
+                      results=r.get("results"), exception=r.get("exception"),
+                      context_started=r.get("context_started"), timed_out=r.get("timed_out"))
+
+
+def _key_body(name: Optional[str], expires_at: Any) -> dict[str, Any]:
+    """POST /v1/sandboxes/:id/keys body: an ISO string, or a datetime made into one."""
+    if expires_at is not None and hasattr(expires_at, "isoformat"):
+        if getattr(expires_at, "tzinfo", None) is None:
+            raise ValueError("expires_at: pass a timezone-aware datetime or an ISO 8601 string with an offset")
+        expires_at = expires_at.isoformat()
+    return _compact({"name": name, "expires_at": expires_at})
+
+
 def _compact(d: dict[str, Any]) -> dict[str, Any]:
     """Drop None values so unset optionals are ABSENT on the wire — the API
     validates optional fields with schemas that reject explicit null."""
@@ -2844,6 +3044,7 @@ class Template:
     steps: list[dict[str, Any]] = field(default_factory=list)
     _entrypoint: Optional[str] = None
     _ready_cmd: Optional[str] = None
+    _capture: Optional[dict[str, Any]] = None
 
     # ── base image factories ──
     @staticmethod
@@ -2932,6 +3133,22 @@ class Template:
         self._ready_cmd = cmd
         return self
 
+    def stateful(self, when: Optional[dict[str, Any]] = None,
+                 env: Optional[dict[str, str]] = None) -> "Template":
+        """Capture the running builder, memory included, once ``when`` passes.
+
+        ``when`` is the API's capture condition: ``{"cmd": "..."}`` (capture
+        once it exits 0), ``{"http": {"port": 8000, "path": "/health"}}``
+        (capture once it returns 2xx), and an optional ``"timeoutSec"``
+        (default 180, at most 1800). With neither, the capture happens as soon
+        as the builder boots. Sandboxes created from the template start from
+        the capture with its processes running. ``env`` is set in the builder
+        only, and every sandbox inherits it through the capture. Needs
+        ``build()``: an inline ``image`` at sandbox create cannot be captured.
+        """
+        self._capture = {"when": when, "env": env}
+        return self
+
     # ── build ──
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
@@ -2950,6 +3167,9 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
+            "capture": "stateful" if self._capture is not None else None,
+            "capture_condition": (self._capture or {}).get("when"),
+            "capture_env": (self._capture or {}).get("env"),
         })
 
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
@@ -2958,6 +3178,9 @@ class Template:
                       size_mb: Optional[int] = None) -> dict[str, Any]:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
+        if self._capture is not None:
+            raise ValueError("stateful(): an inline image cannot be captured. "
+                             "Build a named template with build() and create from its name.")
         return _compact({
             "base_image": self.base,
             "steps": self.steps,

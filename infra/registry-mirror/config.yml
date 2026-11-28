@@ -1,0 +1,48 @@
+# Distribution registry 3.x as a Docker Hub pull-through cache for runner VMs
+# (infra/scripts/install-registry-mirror.sh). Credentials, when set, are a dedicated
+# Docker Hub account with no access to any private repository, so the mirror
+# can only ever hold public content, and pulls count against an authenticated
+# quota instead of the anonymous per-IP one.
+#
+# The listen address and the storage root are set per install, by the
+# environment (REGISTRY_HTTP_ADDR, REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY):
+# platinum-registry-mirror.service on a runner host, box/docker-compose.yml on
+# a dedicated box.
+version: 0.1
+log:
+  level: info
+  fields:
+    service: platinum-registry-mirror
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+  delete:
+    enabled: true
+  # No `cache: blobdescriptor: inmemory`. With it, a layer link whose blob
+  # data is gone is still answered from memory: 200, full Content-Length, an
+  # empty body, and every client fails with "short read". Without it the
+  # registry stats the file (local disk, microseconds), sees it missing and
+  # fetches the blob from Docker Hub again.
+  maintenance:
+    uploadpurging:
+      enabled: true
+      age: 24h
+      interval: 6h
+      dryrun: false
+http:
+  addr: :5000
+  headers:
+    X-Content-Type-Options: [nosniff]
+proxy:
+  remoteurl: https://registry-1.docker.io
+  # username / password come from REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD
+  # (registry-mirror.env); unset, pulls are anonymous.
+  #
+  # 0 turns the TTL scheduler off. Its expiry is per repository@digest but
+  # deletes the blob for everyone (registry/proxy/proxyregistry.go,
+  # OnBlobExpire: Vacuum.RemoveBlob), so a base layer pulled first through
+  # one image vanished from every other image that shares it, 7 days after
+  # that first pull, however often it was used since. The disk is bounded by
+  # mirror-cap.sh and a reference-counted garbage-collect instead.
+  # Needs 3.x: 2.8 ignores this key and always expires after 7 days.
+  ttl: 0

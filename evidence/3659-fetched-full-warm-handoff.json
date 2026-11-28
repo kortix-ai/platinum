@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "fetched-full-warm-handoff",
+  "pr": 3659,
+  "commit": "0079cdba87a7818649c7f679e267fa85ccaabad9",
+  "claim": "Fetched stop-snapshot restore improves7.5% across six interleaved pairs by overlapping the full-data warm with paused CH startup; all verification failures remain zero.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 236.5,
+      "after": 224.9,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Official paired runs20261121T002652-3c6ecc57370f-806 and20261121T010752-0079cdba87a7-8491; final pair of six interleaved controls/candidates. Climb paired estimate7.5%\u00b13.7%; whole restore is scored, not phase-only warm removal."
+    },
+    {
+      "name": "restore_client_ms",
+      "unit": "ms",
+      "before": 323.6,
+      "after": 303.0,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Same official paired runs002652 and010752; client request-to-verified-exec p50, all24 trials verified on each side."
+    },
+    {
+      "name": "restore_fails",
+      "unit": "failures",
+      "before": 0,
+      "after": 0,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Same official final paired runs; no trial failed verification."
+    },
+    {
+      "name": "resume_ms",
+      "unit": "ms",
+      "before": 163,
+      "after": 170,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "Additional matched holds20261121T024544-3c6ecc57370f-10211 and023401-0079cdba87a7-5806. Local total4.3%slower; independent gate must adjudicate, not an asserted passing hold."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/fetched_full_warm_test.go",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test -race ./cmd/host-agent -run TestFetchedFullWarm -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied exact new tests onto base3c6ecc57370f: build fails undefined fetchedFullWarm, withFetchedFullWarm and fetchedFullWarmKey. This is absence-of-new-abstraction evidence, not a behavioral base regression oracle; candidate tests exercise rename identity, fallback, per-call ownership and blocking join."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_paused_test.go::TestResumeAfterWarmRunsTheGuestOnlyOnceTheWarmIsDone",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test -race ./cmd/host-agent -run TestResumeAfterWarm -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "full touched host packages and vet",
+      "kind": "shell",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test -p 1 -timeout 20m ./cmd/host-agent ./internal/cas",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_seed.py::integrity.stop_start_keeps_ram_process_clock",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status integrity.stop_start_keeps_ram_process_clock 747a64b6369c",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "result": "pass",
+      "commit": "0079cdba87a7818649c7f679e267fa85ccaabad9",
+      "detail": "Climb x1 KEPT on whole restore: six interleaved pairs7.5%\u00b13.7%, recorded238\u2192217.7ms, client343\u2192309.4ms, fails0. Latest diff fetch110\u219299ms and resume122\u2192120ms; the warm phase is not a standalone claim.",
+      "source": "climb_measure x1; final official pair002652-3c6ecc57370f-806/010752-0079cdba87a7-8491 on20261121; preceding pairs in climb ledger."
+    },
+    {
+      "kind": "ci",
+      "result": "pass",
+      "commit": "747a64b6369ce928805f6357a4c1cd84911b083d",
+      "detail": "Local full go vet and serial touched cmd/host-agent plus CAS pass; focused race passes. Parallel full baseline suite timed out cmd/volimg and failed vold; isolated serial cmd tests pass473s. No CI lane result claimed.",
+      "source": "/tmp/a-fullwarm-ship-tests.log; /tmp/a-fullwarm-final-tests.log; /tmp/a-fullwarm-race.log; /tmp/a-renewed-base-tests.log."
+    },
+    {
+      "kind": "live-dev",
+      "result": "pass",
+      "commit": "747a64b6369ce928805f6357a4c1cd84911b083d",
+      "detail": "PASS integrity.stop_start_keeps_ram_process_clock34.1s, resume_to_first_exec611ms. Dev main verifies the public test, not candidate effect or remote handoff.",
+      "source": "giga run20261121T030618-98a5bd; bench giga-status integrity.stop_start_keeps_ram_process_clock747a64b6369c."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production and candidate lane latency",
+      "why": "No production access. Dynamic Dev run tests main; the independent lane must validate candidate release before merge."
+    },
+    {
+      "what": "Passing local resume hold",
+      "why": "Additional local pair163\u2192170ms is slower4.3%; no pass claimed. Gate sees all finished runs and may refuse shipping."
+    },
+    {
+      "what": "Behavioral negative control for new abstraction tests",
+      "why": "Base-negative fails compilation because helper is absent; this is not a behavioral before/after oracle. Performance evidence is official interleaved whole-total measurement."
+    }
+  ],
+  "rollback": "Revert0079cdba87a7; authoritative fetch again joins the same full-data read before publication. No migration, object format, guest or flag change.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/fetched_full_warm.go",
+    "hosts/host-agent/cmd/host-agent/fetched_full_warm_test.go",
+    "verify/giga/checks_seed.py"
+  ]
+}

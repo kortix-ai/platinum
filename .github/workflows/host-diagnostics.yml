@@ -13,10 +13,10 @@ on:
         description: Optional space-separated public IPs; blank uses the selected environment HOSTS variable
         required: false
       since:
-        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC)'
+        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC); also bounds the control planes'' non-operational status samples (else the last 24 h)'
         required: false
       until:
-        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
+        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC); also bounds the control planes'' non-operational status samples'
         required: false
       sandbox:
         description: 'Optional sandbox id: prints its host-agent journal (since/until window, else the last 24 h) and its CH log. Put its host in hosts: each host scans ~15-40 s'
@@ -288,6 +288,32 @@ jobs:
             | grep -vE '^platinum-host-agent\.service:|^Triggered OnFailure=' \
             | tail -n 80 || true
 
+          # The host edge (apps/edge, :80) serves every preview URL and exposed
+          # port, and this read none of its journal. Prod 2026-11-11 (#3249): the
+          # edge on two hosts hung every routed request for 15 min while its unit
+          # stayed active; its journal showed it at once (no forwarded request
+          # for 8 min, then ~1,700 completing together after 490 s). So: the
+          # unit, the watchdog's verdicts, forwarded requests per minute (a hang
+          # is a gap, a burst of 5xx is a failing guest) and every line that is
+          # not a request. Within the window, else the last 30 minutes.
+          edge_win=(--since -30min)
+          [ ${#window[@]} -eq 0 ] || edge_win=("${window[@]}")
+          redact() { sed -E 's#(postgres(ql)?://)[^ @]+@#\1REDACTED@#g; s#(Bearer )[A-Za-z0-9._-]+#\1REDACTED#g'; }
+          echo "edge_proxy_unit:"
+          sudo timeout 10 systemctl show platinum-edge-proxy -p ActiveState -p SubState -p ActiveEnterTimestamp -p NRestarts -p Result --no-pager 2>/dev/null || true
+          echo "edge_watchdog_timer: $(sudo timeout 10 systemctl is-active platinum-edge-watchdog.timer 2>/dev/null || true)"
+          echo "edge_watchdog_journal ${edge_win[*]}:"
+          sudo timeout 30 journalctl -u platinum-edge-watchdog "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -F '[edge-watchdog]' | tail -n 60 || true
+          echo "edge_proxy_requests_per_minute ${edge_win[*]} (minute forwarded 5xx):"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | awk '/\[edge\] [A-Z]+ /{m=substr($1,1,16); n[m]++; if ($0 ~ / 5[0-9][0-9] [0-9.]+ms$/) e[m]++} END{for (k in n) print k, n[k], e[k]+0}' \
+            | sort | tail -n 180 || true
+          echo "edge_proxy_other_lines ${edge_win[*]}:"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -vE '\[edge\] [A-Z]+ .* [0-9]{3} [0-9.]+ms$|untrusted peer' \
+            | redact | tail -n 200 | cut -c1-400 || true
+
           # One sandbox's trail: why a box the host reported started never
           # answered (the reconciler's "stuck starting, guest dead" records no
           # host event). The host-agent names the sandbox on every line it logs
@@ -403,12 +429,20 @@ jobs:
       - name: Inspect persisted host capability state
         env:
           CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
+          SINCE_INPUT: ${{ inputs.since }}
+          UNTIL_INPUT: ${{ inputs.until }}
         run: |
+          # The window reaches the remote shell inside single quotes, so it must
+          # be a plain value (the same check as the host step).
+          for w in "$SINCE_INPUT" "$UNTIL_INPUT"; do
+            [ -z "$w" ] || [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ ]] || {
+              echo "::error::since/until must look like 2026-09-24 15:25"; exit 1; }
+          done
           failed=""
           for pair in $CONTROL_PLANE_HOSTS; do
             alias="${pair%%=*}"
             echo "::group::control plane $alias"
-            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE' || failed="$failed $alias"
+            ssh -o ConnectTimeout=10 "$alias" "bash -s -- '$SINCE_INPUT' '$UNTIL_INPUT'" <<'REMOTE' || failed="$failed $alias"
           set -euo pipefail
           # The DATABASE_URL the CP service runs with: node.env and the active
           # colour's env override /etc/platinum.env (on the US CP that file still
@@ -436,6 +470,52 @@ jobs:
                     metadata->>'cordonReason' as cordon_reason
                from hosts
               order by last_heartbeat desc;"
+          # Every non-operational public status sample (one row per component per
+          # minute) in the since/until window (UTC), else the last 24 h: the
+          # minute a day bar on /status turned yellow or red, read without
+          # anyone's laptop. The rows are kept for 95 days.
+          psql "$database_url" -X -q -v ON_ERROR_STOP=1 -P pager=off -v since="${1:-}" -v until="${2:-}" <<'SQL'
+          set default_transaction_read_only = on;
+          set time zone 'UTC';
+          \echo non-operational status samples (UTC)
+          select ts, component, status
+            from status_samples
+           where status <> 'operational'
+             and ts >= coalesce(nullif(:'since', '')::timestamptz, now() - interval '24 hours')
+             and ts <  coalesce(nullif(:'until', '')::timestamptz, now())
+           order by ts
+           limit 500;
+          SQL
+          # The same window in this control plane's own journal (else the last
+          # 24 h, of which the journal keeps ~6). The sampler logs the cause a
+          # public sample cannot show: "[capability-lost] status.api: … (SELECT 1
+          # <ms>, re-check <ms>)", "[status] api probe stalled once …", the hosts
+          # it counted not ready. 2026-11-23: #3718 dated a yellow minute
+          # (13:39:54 api degraded), and nothing could read why. Fixed tags only;
+          # the db.* tags only as a count per minute and tag, because their
+          # lines carry statements and org ids that do not belong in a CI log.
+          jwin=(--since "${1:-24 hours ago}")
+          [ -z "${2:-}" ] || jwin+=(--until "$2")
+          journal() { sudo env TZ=UTC timeout 120 journalctl -u 'platinum-control-plane@*' "${jwin[@]}" -o short-iso --no-pager 2>/dev/null || true; }
+          echo "control-plane status lines (UTC)"
+          journal | grep -F -e '[status] ' -e '[capability-lost] status.' | tail -n 200 || true
+          echo "control-plane db.* lines per minute and tag (counts only)"
+          journal | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}.*\[db\.[a-z_.]+\]' \
+            | sed -E 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[(db\.[a-z_.]+)\]$/\1 \2/' \
+            | sort | uniq -c | tail -n 200 || true
+          # What each [db.silent] backend was doing, per minute: the line's outcome
+          # and wait event, never its statement (cut at "ms into:" or the first
+          # ": "). It tells our side from the provider's: "the server reports it
+          # active, waiting on IO/DataFileRead" or a Lock wait is a statement of
+          # ours; "the server did not answer the check" or a closed connection
+          # waiting on Client/ClientRead is the link or the server. 2026-11-23
+          # 13:38-13:39: 119 silences, and the counts alone could not say which.
+          echo "control-plane db.silent outcomes per minute (no statements)"
+          journal | grep -F '[db.silent] backend ' | sed -nE \
+              -e 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[db\.silent\] backend [0-9]+ left alone: (.*) \(quiet [0-9]+ms, checked=.*$/\1 left alone: \2/p' \
+              -e 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[db\.silent\] backend [0-9]+ is (.*), and its connection here received nothing.*$/\1 closed: \2/p' \
+            | sed -E 's/ \(Client\/ClientRead, .*$/ (Client\/ClientRead)/; s/, [0-9]+ms into.*$//; s/^([^ ]+ [^:]*: [^:]*): .*$/\1/' \
+            | sort | uniq -c | tail -n 100 || true
           REMOTE
             echo "::endgroup::"
           done

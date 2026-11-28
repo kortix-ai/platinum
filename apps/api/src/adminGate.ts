@@ -16,23 +16,16 @@
 // touch the DB. Hot-path cost is one IP parse + list scan (≤ 64 entries,
 // microseconds).
 //
-// Client-IP extraction is intentionally simple:
-//   - X-Forwarded-For leftmost  (Vercel + Caddy both populate this with
-//     the original client at position 0)
-//   - X-Real-IP                 (Caddy sets this from its peer when no
-//     XFF chain exists — direct-to-Caddy access)
-//   - fallback "0.0.0.0"        (will never match an allowlist; denies
-//     when the gate is active and headers are missing)
-//
-// Spoofing X-Forwarded-For requires the attacker to reach Bun without
-// going through Caddy. Bun binds 127.0.0.1 in our prod systemd unit; if
-// someone has shell on the box they've already won. This level of trust
-// matches Caddy/Vercel best-practice and keeps the surface tiny.
+// The client IP is rateLimit.ts clientIp: the TCP peer, or, behind one of
+// our own proxy layers, the hop that proxy recorded. Never the leftmost
+// X-Forwarded-For entry, which is whatever the caller typed. An address that
+// cannot be resolved is "0.0.0.0", which never matches an allowlist entry.
 
 import type { Context, MiddlewareHandler } from 'hono';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { auditEvents } from './db/schema';
+import { clientIp } from './rateLimit';
 
 type CidrV4 = { base: number; mask: number };
 type Rule   = { kind: 'cidr4'; v: CidrV4 } | { kind: 'exact'; v: string };
@@ -86,15 +79,8 @@ export function adminAllowlistEnabled(): boolean {
 }
 
 function extractClientIp(c: Context): string {
-  const xff = c.req.header('x-forwarded-for');
-  if (xff) {
-    // Leftmost = original client; rest are proxy hops added on the way in.
-    const left = xff.split(',')[0]?.trim();
-    if (left) return left;
-  }
-  const xri = c.req.header('x-real-ip');
-  if (xri) return xri.trim();
-  return '0.0.0.0';
+  const ip = clientIp(c.req.raw.headers);
+  return ip === 'unknown' ? '0.0.0.0' : ip;
 }
 
 // Fire-and-forget audit. Swallow errors — the admin gate MUST NOT fail
@@ -130,6 +116,49 @@ export function makeAdminGate(opts: { logHits: boolean }): MiddlewareHandler {
       return c.text('forbidden', 403);
     }
     if (opts.logHits) void logAdminHit(ip, path, true);
+    await next();
+  };
+}
+
+/**
+ * Whether an admin may act from this request's address: always while
+ * PT_ADMIN_IP_ALLOWLIST is unset. A refusal is logged; an allowed request is
+ * not (this runs on every admin-role request, not just the admin panel's).
+ *
+ * makeAdminGate only ever covered /internal/admin/*, while the strongest
+ * admin actions live elsewhere: host and cache-node bootstrap tokens and host
+ * deletes under /v1/admin, the CAS sweep under /internal/gc, admin-role
+ * cross-tenant /v1 access, and better-auth's /api/auth/admin/* (set-role,
+ * set-user-password, impersonate-user). With the allowlist set, a leaked
+ * admin session or token still had all of those from any address (review
+ * 2026-11-16). authMiddleware now asks this for every admin-role request, and
+ * server.ts puts adminIpGate in front of /api/auth/admin/*. Host and
+ * cache-node credentials are never role admin and are never held.
+ */
+export function adminIpAllowed(c: Context): boolean {
+  return adminIpAllowedFor(c.req.raw.headers, c.req.path);
+}
+
+/**
+ * adminIpAllowed for the paths that authenticate before Hono: the terminal
+ * WebSocket branch and the compat planes (authenticateCompat). An admin
+ * credential there reaches every tenant's sandboxes (a root shell, exec), so
+ * an allowlist that skipped them did not hold the thing it exists for.
+ * `headers` must be the ingress copy carrying x-pt-peer-ip (server.ts).
+ */
+export function adminIpAllowedFor(headers: Headers, path: string): boolean {
+  if (!ADMIN_RULES.length) return true;
+  const raw = clientIp(headers);
+  const ip = raw === 'unknown' ? '0.0.0.0' : raw;
+  if (ipMatches(ip, ADMIN_RULES)) return true;
+  void logAdminHit(ip, path, false);
+  return false;
+}
+
+/** Middleware form of adminIpAllowed, for routes that check the admin role themselves. */
+export function adminIpGate(): MiddlewareHandler {
+  return async (c, next) => {
+    if (!adminIpAllowed(c)) return c.text('forbidden', 403);
     await next();
   };
 }

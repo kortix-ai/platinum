@@ -15,6 +15,7 @@
 // from the keyring breaks exactly that many secrets.
 import { rewrapAll, countStale } from '../src/orgSecrets/rewrap';
 import { keyringAbsent } from '../src/orgSecrets/crypto';
+import { rewrapSourceKeys } from '../src/vol/source/keys';
 
 const args = new Set(process.argv.slice(2));
 const dryRun = args.has('--dry-run');
@@ -34,9 +35,12 @@ for (const [kid, n] of Object.entries(before.byKid).sort()) {
   console.log(`  ${kid.padEnd(12)} ${String(n).padStart(6)}${mark}`);
 }
 console.log(`stale (would break if their key is removed): ${before.stale}`);
+// Connected buckets' key pairs (volume_sources.keys_enc) are sealed with the same keyring.
+const srcBefore = await rewrapSourceKeys({ dryRun: true });
+console.log(`connected-bucket key pairs on a non-active kid: ${srcBefore.stale}`);
 
-if (statusOnly) process.exit(before.stale === 0 ? 0 : 2);
-if (before.stale === 0) { console.log('\nnothing to do.'); process.exit(0); }
+if (statusOnly) process.exit(before.stale === 0 && srcBefore.stale === 0 ? 0 : 2);
+if (before.stale === 0 && srcBefore.stale === 0) { console.log('\nnothing to do.'); process.exit(0); }
 
 console.log(`\n${dryRun ? 'DRY RUN — writing nothing' : 'rewrapping'} (batch ${batchSize})…`);
 const r = await rewrapAll({
@@ -62,4 +66,8 @@ console.log(`\nstale now: ${after.stale}`);
 if (after.stale === 0 && !dryRun) {
   console.log(`every stored value is on ${after.activeKid}. The previous key can now be removed from the keyring.`);
 }
-process.exit(r.failed > 0 ? 1 : 0);
+const src = srcBefore.stale ? await rewrapSourceKeys({ dryRun }) : srcBefore;
+if (srcBefore.stale) {
+  console.log(`connected-bucket key pairs: rewrapped=${src.rewrapped} conflicts=${src.conflicts} failed=${src.failed}`);
+}
+process.exit(r.failed > 0 || src.failed > 0 ? 1 : 0);

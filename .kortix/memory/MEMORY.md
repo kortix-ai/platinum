@@ -106,7 +106,7 @@ statement against it without being asked to.
   an environment-scoped GitHub secret.
 - **A Scaleway project SSH key becomes root on that project's Instances at their
   next boot.** `scw-fetch-ssh-keys` rewrites `/root/.ssh/authorized_keys` on the EU
-  CP, vulcan-app and kdrive-1. Add an install key to the project only for the
+  CP, the CI-runner app instance and kdrive-1. Add an install key to the project only for the
   install, then delete it. Put permanent keys in `/root/.ssh/instance_keys`.
 - **After onboarding a host, list its keys.** Run `ssh-keygen -lf` on root's and
   ubuntu's `authorized_keys` and compare with the fleet. `SHA256:OPYs…` (the old

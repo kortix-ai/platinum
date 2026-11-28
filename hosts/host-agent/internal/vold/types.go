@@ -61,6 +61,28 @@ type CommitRef struct {
 	SubPath   string `json:"subPath,omitempty"`
 }
 
+// cpTakesReports is what the newest commit answer said of POST vol/reports
+// (AckPolicy.Reports). Until a commit is answered, and after an answer
+// without it (a control plane rolled back), every report goes on its own
+// route, as before vol_v 17.
+var cpTakesReports atomic.Bool
+
+// CPTakesReports reports whether the host's reports may go batched.
+func CPTakesReports() bool { return cpTakesReports.Load() }
+
+// SetCPLacksReports records that the control plane answered the batched
+// route as unknown (404): the reports go one route each until a commit
+// answer says it takes them. It reports whether this call cleared it.
+func SetCPLacksReports() bool { return cpTakesReports.CompareAndSwap(true, false) }
+
+// NoteAckPolicy records what a commit answer's ack policy says of the
+// control plane (nil: an answer that carried none, which says nothing).
+func NoteAckPolicy(p *AckPolicy) {
+	if p != nil {
+		cpTakesReports.Store(p.Reports)
+	}
+}
+
 // cpRefusesZstd is set once the control plane has refused a zstd commit body
 // as unsupported (a control plane rolled back to a build without it), so the
 // commits after it go out plain at once instead of failing first. A mount
@@ -275,7 +297,13 @@ const (
 // commit past it puts what fits behind the ack, idle blocks are staged ahead);
 // the control plane sends a fork's explicit-commit mount the format 2 policy,
 // where it sends whole blocks to a host below 16 (VOL_V_CHUNK_BEHIND).
-const VolCapability = 16
+// 17: once a commit answer says the control plane takes them
+// (AckPolicy.Reports), the host's blocks-flushed, meta-flushed and chunk
+// stored reports go together in one POST vol/reports per send (every commit
+// and upload on the host, cmd/host-agent vol_reports.go), each item answered
+// as its own route answers it; the old routes stay for hosts below 17 and for
+// a control plane without the batched one.
+const VolCapability = 17
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -294,10 +322,6 @@ const VolChunkV = 3
 // Policy.DenseRecipes only while every host that can mount volumes advertises
 // it, so no host is handed a recipe it would reject.
 const VolRecipeSpansV = 1
-
-// VolCapabilityNoReplica is what a host whose daemon could not set node
-// replicas up advertises: everything VolCapability holds but them.
-const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -599,6 +623,10 @@ type CommitResp struct {
 type AckPolicy struct {
 	L2      bool `json:"l2"`
 	FastAck bool `json:"fastAck"`
+	// Reports: the control plane takes POST vol/reports, the flushed,
+	// meta-flushed and stored reports of every commit on the host in one
+	// request (CPTakesReports). Absent from one that does not.
+	Reports bool `json:"reports,omitempty"`
 }
 
 // SupersededBy is the resubmission that carries a superseded job's changes:
@@ -635,6 +663,12 @@ type HeadResp struct {
 	Behind       bool   `json:"behind,omitempty"`
 	Deriving     bool   `json:"deriving,omitempty"`
 	HeadCommitID string `json:"headCommitId,omitempty"`
+	// FromLanded (a read that asked for it, fromLanded=1, of a mount without
+	// a sub_path): whether the commit named by from is on Head, as a head
+	// commit at or before it or a side commit whose merge landed at or
+	// before it. Ordered by the control plane's head sequence, never by
+	// commit ids. nil: the control plane did not say (one that predates it).
+	FromLanded *bool `json:"fromLanded,omitempty"`
 }
 
 type MountReport struct {
@@ -643,11 +677,14 @@ type MountReport struct {
 	Code string `json:"code,omitempty"`
 	// GuestCaps are the guest agent's capabilities, sent with a refusal for
 	// lack of support so the CP can mark the template.
-	GuestCaps    []string `json:"guestCaps,omitempty"`
-	DirtyBytes   int64    `json:"dirtyBytes"`
-	LastCommitID string   `json:"lastCommitId,omitempty"`
-	LastCommitAt string   `json:"lastCommitAt,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	GuestCaps  []string `json:"guestCaps,omitempty"`
+	DirtyBytes int64    `json:"dirtyBytes"`
+	// DroppedBlocks: with code mount_fenced, the 1 MiB blocks DirtyBytes
+	// (the unsaved bytes the fenced generation dropped) lie in.
+	DroppedBlocks int64  `json:"droppedBlocks,omitempty"`
+	LastCommitID  string `json:"lastCommitId,omitempty"`
+	LastCommitAt  string `json:"lastCommitAt,omitempty"`
+	Error         string `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -690,6 +727,20 @@ type CommitLookupCP interface {
 type BlocksCP interface {
 	// BlocksFlushed reports blocks of one commit ("" when not known).
 	BlocksFlushed(ctx context.Context, commitID string, shas []string) error
+}
+
+// FlushedReport is one commit's blocks in a batched blocks-flushed report
+// (CommitID "" for blocks whose commit is not known).
+type FlushedReport struct {
+	CommitID string
+	Shas     []string
+}
+
+// BlocksBatchCP reports the flushed blocks of several commits in one request
+// (vol_v 17, CPTakesReports). errs[i] is reports[i]'s answer, as BlocksFlushed
+// would have answered it; err (errs nil) when none was recorded.
+type BlocksBatchCP interface {
+	BlocksFlushedBatch(ctx context.Context, reports []FlushedReport) (errs []error, err error)
 }
 
 // ErrMetaNotFound: the control plane holds no such metadata object.
@@ -755,6 +806,13 @@ type L2 interface {
 	Get(ctx context.Context, sha string) ([]byte, error)
 	Put(ctx context.Context, sha string, encoded []byte) error
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
 }
 
 // ImageView is a read-only view of an image at a point in time.

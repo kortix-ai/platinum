@@ -33,6 +33,15 @@
 // adds; platformCookies.test.ts asserts it against the names the configured
 // better-auth instance actually emits, so a prefix change cannot drift silently.
 //
+// The web's referral cookies are ours too: pt_ref (who brought this browser,
+// read at sign-up) and pt_ref_hit (the landing marker the page reads), both
+// Domain=.platinum.dev (apps/web/lib/referral.ts). A guest that set its own
+// `pt_ref=<its code>; Domain=platinum.dev; Path=/api/auth` was sent first at
+// sign-up and paid the referral of whoever really brought the user. By exact
+// name, not a `pt_` prefix: guest apps have cookies of their own that start
+// that way. (Guest JavaScript can still write document.cookie; the API refuses
+// two disagreeing pt_ref values, apps/api/src/referrals.ts refFromCookieHeader.)
+//
 // Everything else a browser sends (the guest app's own cookies) passes
 // byte-for-byte: guest apps rely on them. The real fix is serving previews
 // from a separate registrable domain so the browser never sends the session in
@@ -46,13 +55,16 @@ export const PLATFORM_COOKIE_PREFIX = 'pt';
 // and over-matching here only ever drops a cookie named like ours.
 const BROWSER_NAME_PREFIXES = ['__secure-', '__host-'];
 
+/** The platform's cookies outside better-auth, by exact name (apps/web/lib/referral.ts). */
+export const PLATFORM_COOKIE_NAMES: ReadonlySet<string> = new Set(['pt_ref', 'pt_ref_hit']);
+
 /** Is `name` (a cookie name as a browser sends or a server sets it) one of ours? */
 export function isPlatformCookieName(name: string): boolean {
   let n = name.trim().toLowerCase();
   for (const p of BROWSER_NAME_PREFIXES) {
     if (n.startsWith(p)) { n = n.slice(p.length); break; }
   }
-  return n.startsWith(`${PLATFORM_COOKIE_PREFIX}.`);
+  return n.startsWith(`${PLATFORM_COOKIE_PREFIX}.`) || PLATFORM_COOKIE_NAMES.has(n);
 }
 
 /**

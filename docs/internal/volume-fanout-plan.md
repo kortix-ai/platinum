@@ -150,9 +150,8 @@ Where the remaining time goes, from the parent's host commands
 applied p50 40-140 ms. The rest is on the writer: a drive-log mount spaces its
 flush commits by `driveLogFlushGap` (500 ms per merge still waiting, at most
 2 s), so with 1-4 merges pending a child's `sync` waits 0.5-2 s before its
-commit starts. That spacing is now a control-plane setting
-(`vol.drive_log_flush_gap_min_ms` / `_max_ms`), to be tuned against merge load
-on dev.
+commit starts. That spacing is fixed in code (`DRIVE_LOG_FLUSH_GAP_MS` in
+`apps/api/src/vol/policy.ts`; 0 leaves the host's own 500 ms / 2 s).
 
 The tighter gap helps sub_path writers and hurts whole-volume ones: a sub_path
 commit's merge syncs nobody else (markSubCurrent), a whole-volume one syncs

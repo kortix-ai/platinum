@@ -172,7 +172,6 @@ type coldFixture struct {
 	root   string
 	org    string
 	shas   []Sha
-	tr     *reqTrace
 }
 
 func newColdClient(t *testing.T) (*minio.Client, *reqTrace, string) {
@@ -356,7 +355,7 @@ func (f *coldFixture) mount(t *testing.T) (*Mount, *volimg.S3Store) {
 	m.st.OrgID = f.org
 	m.st.Policy.Format = FormatChunked
 	base := EmptyImage(int64(len(f.shas)) * BlockSize)
-	copy(base.Blocks, f.shas)
+	base.setRange(0, f.shas)
 	m.ls.Store(&layerSet{active: m.ls.Load().active, base: base})
 	return m, st
 }

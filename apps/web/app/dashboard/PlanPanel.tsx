@@ -21,6 +21,9 @@
 // synthesise a rung's numbers, and never print a grid of blanks.
 
 import React, { useEffect, useState } from 'react';
+import { Badge } from '@/components/ui/feedback';
+import { Button } from '@/components/ui/button';
+import { SettingsGroup, SettingsRow } from './AccountTab';
 import type { OrgApi } from './OrganizationTab';
 
 // ── server shapes (mirror TierStatus in apps/api/src/tierUpgrade.ts) ───────
@@ -116,10 +119,10 @@ function bundleLine(l: TierLimits | undefined, kind: 'pool' | 'box'): string | n
   const disk = fmtInt(kind === 'pool' ? l.poolDiskGb : l.maxDiskGb);
   const parts = [
     cpu != null ? cpu + ' vCPU' : null,
-    ram != null ? ram + ' GiB' : null,
-    disk != null ? disk + ' GB' : null,
+    ram != null ? ram + ' GiB RAM' : null,
+    disk != null ? disk + ' GB disk' : null,
   ].filter((p): p is string => p !== null);
-  return parts.length ? parts.join(' · ') : null;
+  return parts.length ? parts.join(', ') : null;
 }
 
 function errText(e: unknown): string {
@@ -127,20 +130,6 @@ function errText(e: unknown): string {
   const s = String(m ?? e ?? '').trim();
   return s || 'unavailable';
 }
-
-// ── icons — vendored Lucide paths (MIT, https://lucide.dev) ────────────────
-// Inline so the dashboard bundles no icon runtime; same 24×24 viewBox and
-// stroke weight as the `Ico` set in page.tsx, rendered small. Neutral tone
-// only: an icon here labels a number, it never carries meaning by colour.
-const svg = (size: number, children: React.ReactNode) => (
-  <svg
-    viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8}
-    strokeLinecap="round" strokeLinejoin="round" width={size} height={size} aria-hidden="true"
-  >
-    {children}
-  </svg>
-);
-
 
 // What a tier is called on screen. The keys are config names (limits.tiers),
 // and the bottom rung's key is 'free' — a name for its CEILINGS, not a price:
@@ -153,100 +142,8 @@ export function tierLabel(tier: string | null | undefined): string {
   return tier.charAt(0).toUpperCase() + tier.slice(1);
 }
 
-const Icon = {
-  // cpu
-  cpu: (s = 14) => svg(s, <>
-    <rect x="4" y="4" width="16" height="16" rx="2" />
-    <rect x="9" y="9" width="6" height="6" rx="1" />
-    <path d="M9 2v2" /><path d="M15 2v2" /><path d="M9 20v2" /><path d="M15 20v2" />
-    <path d="M2 9h2" /><path d="M2 15h2" /><path d="M20 9h2" /><path d="M20 15h2" />
-  </>),
-  // memory-stick
-  ram: (s = 14) => svg(s, <>
-    <path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z" />
-    <path d="M2 15h20" />
-    <path d="M6 19v-3" /><path d="M10 19v-3" /><path d="M14 19v-3" /><path d="M18 19v-3" />
-  </>),
-  // hard-drive
-  disk: (s = 14) => svg(s, <>
-    <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-    <path d="M22 12H2" />
-    <path d="M6 16h.01" /><path d="M10 16h.01" />
-  </>),
-  // box
-  box: (s = 14) => svg(s, <>
-    <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-    <path d="m3.3 7 8.7 5 8.7-5" />
-    <path d="M12 22V12" />
-  </>),
-  // layers
-  layers: (s = 14) => svg(s, <>
-    <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
-    <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
-    <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
-  </>),
-  // check
-  check: (s = 12) => svg(s, <path d="M20 6 9 17l-5-5" />),
-  // lock
-  lock: (s = 12) => svg(s, <>
-    <rect x="3" y="11" width="18" height="11" rx="2" />
-    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-  </>),
-  // circle
-  circle: (s = 12) => svg(s, <circle cx="12" cy="12" r="9" />),
-  // mail
-  mail: (s = 12) => svg(s, <>
-    <rect x="2" y="4" width="20" height="16" rx="2" />
-    <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-  </>),
-  // credit-card
-  card: (s = 12) => svg(s, <>
-    <rect x="2" y="5" width="20" height="14" rx="2" />
-    <path d="M2 10h20" />
-  </>),
-  // wallet
-  wallet: (s = 12) => svg(s, <>
-    <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" />
-    <path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
-  </>),
-};
-
-// ── small presentational pieces ────────────────────────────────────────────
-type Stat = { icon: React.ReactNode; value: string; unit: string };
-
-// One ceiling: icon, number, unit. Hairline only, no fill, so a row of these
-// reads as a spec strip rather than a row of buttons.
-function StatChip({ icon, value, unit }: Stat) {
-  return (
-    <span className="frame inline-flex items-center gap-1.5 px-2 py-1">
-      <span className="text-zinc-600">{icon}</span>
-      <span className="text-[12px] text-zinc-200 tabular-nums">{value}</span>
-      <span className="text-[11px] text-zinc-500">{unit}</span>
-    </span>
-  );
-}
-
-// A labelled strip of chips. The label is the whole point: "per sandbox" and
-// "org-wide" are different ceilings and must never blur into one row.
-function StatRow({ label, stats }: { label: string; stats: Stat[] }) {
-  if (!stats.length) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5">
-      <span className="w-[76px] shrink-0 text-[10px] uppercase tracking-wider text-zinc-500">{label}</span>
-      {stats.map((s) => <StatChip key={s.unit} {...s} />)}
-    </div>
-  );
-}
-
-function PlanFrame({ children }: { children: React.ReactNode }) {
-  return <div className="frame p-4 mb-4 bg-zinc-950/40">{children}</div>;
-}
-
-function PlanLabel() {
-  return <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">plan</div>;
-}
-
 // ── panel ──────────────────────────────────────────────────────────────────
+// Rows on the Organization page's settings surface (AccountTab.tsx SettingsGroup / SettingsRow).
 export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   const [status, setStatus] = useState<TierStatus | null>(null);
   const [err, setErr] = useState('');
@@ -254,7 +151,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
 
   useEffect(() => {
     // Members never reach the endpoint: the server 403s them, so asking would
-    // only log a denial and show them an error for a card they can't see.
+    // only log a denial and show them an error for a group they can't see.
     if (!canManage) { setStatus(null); setErr(''); return; }
     let cancelled = false;
     // Reset so an org switch shows the skeleton instead of the previous org's plan.
@@ -268,193 +165,71 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
   if (!canManage) return null;
 
   if (err) return (
-    <PlanFrame>
-      <PlanLabel />
-      <div className="text-[12px] text-amber-400/90">
-        Plan details unavailable right now.{' '}
-        <button type="button" onClick={() => setRetry((n) => n + 1)} className="underline text-amber-300">retry</button>
-      </div>
-    </PlanFrame>
+    <SettingsGroup id="plan" label="Plan">
+      <SettingsRow title="Tier" error="Plan details are unavailable right now.">
+        <Button variant="secondary" size="sm" onClick={() => setRetry((n) => n + 1)}>Retry</Button>
+      </SettingsRow>
+    </SettingsGroup>
   );
 
   if (!status) return (
-    <div className="frame p-4 mb-4 bg-zinc-950/40 fade-in">
-      <span className="skeleton skel-line block" style={{ width: '40px', marginBottom: '0.6rem' }} />
-      <span className="skeleton skel-value block" style={{ width: '90px', marginBottom: '0.9rem' }} />
-      <div className="space-y-1.5">
-        {[0, 1].map((row) => (
-          <div key={row} className="flex items-center gap-1.5">
-            <span className="skeleton skel-line block" style={{ width: '64px' }} />
-            {[0, 1, 2].map((i) => (
-              <span key={i} className="skeleton block" style={{ width: '84px', height: '1.75rem' }} />
-            ))}
-          </div>
-        ))}
-      </div>
-    </div>
+    <SettingsGroup id="plan" label="Plan">
+      {[0, 1].map((i) => (
+        <SettingsRow key={i} title={<span className="skeleton block" style={{ width: '96px', height: '0.875rem' }} />}>
+          <span className="skeleton block" style={{ width: '160px', height: '0.875rem' }} />
+        </SettingsRow>
+      ))}
+    </SettingsGroup>
   );
 
   const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
   const showProgress = enabled && managed && Array.isArray(ladder);
-  const rungs: TierRung[] = Array.isArray(ladder) ? ladder : [];
-  // The per-rung bundle is a newer, optional field. Show the resource columns
-  // only when at least one rung actually carries one.
-  const showRungLimits = rungs.some((r) => !!r.limits);
+  const rungs: TierRung[] = Array.isArray(ladder) ? [...ladder].sort((a, b) => Number(a.rank) - Number(b.rank)) : [];
+  const perBox = bundleLine(limits, 'box');
+  const inflight = fmtInt(limits?.inflight);
 
-  const keep = (stats: (Stat | null)[]): Stat[] => stats.filter((s): s is Stat => s !== null);
-  const stat = (icon: React.ReactNode, value: string | null, unit: string): Stat | null =>
-    value == null ? null : { icon, value, unit };
-
-  const perBox = keep([
-    stat(Icon.cpu(), fmtInt(limits?.maxCpu), 'vCPU'),
-    stat(Icon.ram(), fmtGiB(limits?.maxRamMb), 'GiB RAM'),
-    stat(Icon.disk(), fmtInt(limits?.maxDiskGb), 'GB disk'),
-  ]);
-  const orgWide = keep([
-    stat(Icon.cpu(), fmtInt(limits?.poolCpu), 'vCPU'),
-    stat(Icon.ram(), fmtGiB(limits?.poolRamMb), 'GiB RAM'),
-    stat(Icon.disk(), fmtInt(limits?.poolDiskGb), 'GB disk'),
-    stat(Icon.box(), fmtInt(limits?.inflight), 'sandboxes in flight'),
-    stat(Icon.layers(), fmtInt(limits?.templates), 'templates'),
-  ]);
+  // Manual / enterprise orgs and deployments with automatic upgrades off: the tier does not move on its own.
+  // Say that, and show no ladder and no upgrade language.
+  const tierNote = !managed
+    ? 'Set by hand. It does not change on its own.'
+    : !enabled ? 'Automatic upgrades are off on this deployment.' : undefined;
 
   return (
-    <PlanFrame>
-      <div className="mb-3">
-        <PlanLabel />
-        <div className="flex items-center gap-2">
-          <span className="text-2xl text-zinc-100 leading-none">{tierLabel(currentTier)}</span>
-          {showProgress && <span className="badge b-mut">automatic</span>}
-        </div>
-      </div>
+    <>
+      <SettingsGroup id="plan" label="Plan">
+        <SettingsRow title={<span className="dx-org-title">{tierLabel(currentTier)}{showProgress && <Badge variant="outline">Automatic</Badge>}</span>}
+          description={tierNote} />
+        {perBox && <SettingsRow title="Largest sandbox"><span className="dx-srow-value">{perBox}</span></SettingsRow>}
+        {inflight && <SettingsRow title="Sandboxes starting at once"><span className="dx-srow-value dx-num">{inflight}</span></SettingsRow>}
+      </SettingsGroup>
 
-      {/* Ceilings, split by what they govern. One sandbox can be this big; the
-          org as a whole can run this much. Both, always labelled. */}
-      <div className="space-y-1.5">
-        <StatRow label="per sandbox" stats={perBox} />
-        <StatRow label="org-wide" stats={orgWide} />
-      </div>
-
-      {/* Manual / enterprise / internal org: the tier does not move on its own.
-          Say that, and show no ladder, no next rung, no upgrade language. */}
-      {!managed && (
-        <div className="text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900">
-          This plan is managed directly and does not change automatically.
-        </div>
-      )}
-
-      {/* Automatic upgrades switched off deployment-wide: the server sends no
-          ladder at all, so the tier table below cannot render. Say so instead of
-          showing nothing, which reads as a missing feature rather than an
-          operator setting. Deliberately no upgrade language: with the flag off,
-          nothing here would ever fire. */}
-      {managed && !enabled && (
-        <div className="text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900">
-          Automatic tier upgrades are switched off on this deployment, so this plan does not
-          change on its own and there is no tier ladder to show.
-        </div>
-      )}
-
-      {showProgress && (
-        <>
-          {rungs.length > 0 && (
-            <div className="mt-4 pt-4 border-t border-zinc-900">
-              <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">tiers</div>
-              <div className="frame overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-600">
-                      <th scope="col" className="font-normal px-2.5 py-1.5">tier</th>
-                      {showRungLimits && <th scope="col" className="font-normal px-2.5 py-1.5">org-wide</th>}
-                      {showRungLimits && <th scope="col" className="font-normal px-2.5 py-1.5">per sandbox</th>}
-                      {/* w-full on the last column: the others then hug their
-                          content instead of the tier column eating the slack. */}
-                      <th scope="col" className="font-normal px-2.5 py-1.5 w-full">unlocks at</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-900">
-                    {[...rungs].sort((a, b) => Number(a.rank) - Number(b.rank)).map((r) => {
-                      const tone = r.current ? 'text-zinc-300' : 'text-zinc-500';
-                      return (
-                        <tr key={r.tier} className={r.current ? 'bg-brand-500/[0.06]' : undefined}>
-                          <td className="px-2.5 py-1.5 whitespace-nowrap">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className={r.met ? 'text-emerald-400' : 'text-zinc-700'} title={r.met ? 'requirements met' : 'not unlocked yet'}>
-                                {r.met ? Icon.check() : Icon.lock()}
-                              </span>
-                              <span className={'text-[12px] ' + (r.current ? 'text-zinc-100' : r.met ? 'text-zinc-400' : 'text-zinc-500')}>
-                                {tierLabel(r.tier)}
-                              </span>
-                              {r.current && (
-                                <span className="text-[9px] uppercase tracking-wider text-brand-400">current</span>
-                              )}
-                            </span>
-                          </td>
-                          {showRungLimits && (
-                            <td className={'px-2.5 py-1.5 whitespace-nowrap text-[11px] tabular-nums ' + tone}>
-                              {bundleLine(r.limits, 'pool')}
-                            </td>
-                          )}
-                          {showRungLimits && (
-                            <td className={'px-2.5 py-1.5 whitespace-nowrap text-[11px] tabular-nums ' + tone}>
-                              {bundleLine(r.limits, 'box')}
-                            </td>
-                          )}
-                          <td className="px-2.5 py-1.5 whitespace-nowrap text-[11px] text-zinc-500">
-                            {rungRequires(r)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          <div className="mt-4">
-            {next ? (
-              <>
-                <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">unlock {tierLabel(next.tier)}</div>
-                {next.missing.length ? (
-                  <div className="space-y-1">
-                    {next.missing.map((m, i) => (
-                      <div key={i} className="flex items-center gap-2 text-[12px] text-zinc-400">
-                        <span className="text-zinc-700">{Icon.circle()}</span>
-                        {m}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2 text-[12px] text-emerald-400">
-                    <span>{Icon.check()}</span>
-                    You qualify for {tierLabel(next.tier)}. It applies on the next sync.
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="text-[12px] text-zinc-500">You are on the highest tier.</div>
+      {showProgress && rungs.length > 0 && (
+        <SettingsGroup id="tiers" label="Tiers">
+          {rungs.map((r) => {
+            const pool = bundleLine(r.limits, 'pool');
+            return (
+              <SettingsRow key={r.tier}
+                title={<span className="dx-org-title">{tierLabel(r.tier)}{r.current && <Badge tone="info" variant="outline">Current</Badge>}</span>}
+                description={`Unlocks at ${rungRequires(r)}`}>
+                <span className="dx-srow-value">{pool ?? (r.met ? 'Unlocked' : 'Locked')}</span>
+              </SettingsRow>
+            );
+          })}
+          <SettingsRow title={next ? `Next: ${tierLabel(next.tier)}` : 'Highest tier'}
+            description={next
+              ? (next.missing.length ? `Still needed: ${next.missing.join(', ')}` : 'You qualify. It applies on the next sync.')
+              : 'You are on the highest tier.'}>
+            {signals && (
+              <span className="dx-srow-value">
+                {[signals.emailVerified ? 'Email verified' : 'Email not verified',
+                  signals.hasCard ? 'card on file' : 'no card',
+                  `${fmtUsd(signals.cashPaidUsd)} paid`].join(', ')}
+              </span>
             )}
-          </div>
-
-          {/* Signals the ladder is judged on. State is in the words, not only
-              in the colour, so one icon per item is enough. */}
-          {signals && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-3 text-[11px]">
-              <span className={'inline-flex items-center gap-1.5 ' + (signals.emailVerified ? 'text-emerald-400' : 'text-zinc-600')}>
-                {Icon.mail()} {signals.emailVerified ? 'email verified' : 'email not verified'}
-              </span>
-              <span className={'inline-flex items-center gap-1.5 ' + (signals.hasCard ? 'text-emerald-400' : 'text-zinc-600')}>
-                {Icon.card()} {signals.hasCard ? 'card on file' : 'no card on file'}
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-zinc-500 tabular-nums">
-                {Icon.wallet()} {fmtUsd(signals.cashPaidUsd)} paid to date
-              </span>
-            </div>
-          )}
-        </>
+          </SettingsRow>
+        </SettingsGroup>
       )}
-    </PlanFrame>
+    </>
   );
 }
 

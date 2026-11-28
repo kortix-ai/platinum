@@ -31,6 +31,40 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+test('runCode with a context sends context and reset, and returns results and exception', async () => {
+  const { dn, calls } = client(() => json(200, {
+    stdout: '', stderr: '', exit_code: 1, lang: 'python', context: 'main', context_started: false,
+    results: [{ type: 'text/plain', data: '42' }], exception: { name: 'NameError', value: 'y', traceback: 'tb' },
+  }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const r = await sbx.runCode('x + 1', { context: 'main', reset: true });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ code: 'x + 1', timeout_ms: 30000, context: 'main', reset: true });
+  expect(r.results).toEqual([{ type: 'text/plain', data: '42' }]);
+  expect(r.exception?.name).toBe('NameError');
+  expect(r.context_started).toBe(false);
+  await sbx.runCode('print(1)');
+  expect(JSON.parse(calls[1].body as string)).toEqual({ code: 'print(1)', timeout_ms: 30000 });
+});
+
+test('createKey, listKeys and revokeKey call the sandbox keys routes', async () => {
+  const key = { id: 'key_1', name: 'child', prefix: 'pt_live_ab', scopes: ['sandbox:sbx_1'], sandbox_id: 'sbx_1',
+    parent_key_id: 'key_0', created_at: '2026-11-28T00:00:00Z', expires_at: '2026-11-29T00:00:00Z' };
+  const { dn, calls } = client((c) =>
+    c.method === 'POST' ? json(201, { ...key, token: 'pt_live_ab_cd' })
+      : c.method === 'GET' ? json(200, { keys: [key] }) : json(200, { id: 'key_1', revoked: true }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const minted = await sbx.createKey({ name: 'child', expiresAt: new Date('2026-11-29T00:00:00Z') });
+  expect(minted.token).toBe('pt_live_ab_cd');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/keys');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'child', expires_at: '2026-11-29T00:00:00.000Z' });
+  await sbx.createKey();
+  expect(JSON.parse(calls[1].body as string)).toEqual({});
+  expect((await sbx.listKeys()).map((k) => k.id)).toEqual(['key_1']);
+  expect(await sbx.revokeKey('key_1')).toEqual({ id: 'key_1', revoked: true });
+  expect(calls[3].method).toBe('DELETE');
+  expect(calls[3].url.pathname).toBe('/v1/sandboxes/sbx_1/keys/key_1');
+});
+
 test('setEnv preserves null removals and the server application timing', async () => {
   const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_exec', detail: 'new commands see it now' };
   const { dn, calls } = client(() => json(200, receipt));
@@ -727,6 +761,34 @@ describe('Template builder', () => {
     expect('ready_cmd' in withEp.toImageSpec()).toBe(false);
   });
 
+  test('stateful() sends capture, capture_condition and capture_env to from-spec', async () => {
+    const plain = Template.fromAlpineImage('3.20').toSpec({ name: 'plain' });
+    expect('capture' in plain).toBe(false);
+    expect('capture_condition' in plain).toBe(false);
+    const spec = Template.fromAlpineImage('3.20')
+      .entrypoint('sh /app/serve.sh')
+      .stateful({ cmd: 'test -f /tmp/ready', timeoutSec: 300 }, { PROJECT: 'p1' })
+      .toSpec({ name: 'warm' });
+    expect(spec.capture).toBe('stateful');
+    expect(spec.capture_condition).toEqual({ cmd: 'test -f /tmp/ready', timeoutSec: 300 });
+    expect(spec.capture_env).toEqual({ PROJECT: 'p1' });
+    const bare = Template.fromAlpineImage('3.20').stateful().toSpec({ name: 'warm-now' });
+    expect(bare.capture).toBe('stateful');
+    expect('capture_condition' in bare).toBe(false);
+
+    const { dn, calls } = client((c) =>
+      c.method === 'POST' ? json(202, { id: 'tpl_w' }) : json(200, { id: 'tpl_w', state: 'ready' }));
+    await Template.fromAlpineImage('3.20').stateful({ http: { port: 8000, path: '/health' } })
+      .build(dn, { name: 'warm-http', wait_ms: 60_000 });
+    const post = calls.find((c) => c.method === 'POST')!;
+    expect(post.url.pathname).toBe('/v1/templates/from-spec');
+    expect(JSON.parse(post.body as string).capture_condition).toEqual({ http: { port: 8000, path: '/health' } });
+  });
+
+  test('stateful() refuses an inline image instead of dropping the capture', () => {
+    expect(() => Template.fromAlpineImage('3.20').stateful().toImageSpec()).toThrow(/inline image cannot be captured/);
+  });
+
   test('containerRuntime emits the explicit guest kernel module capability', () => {
     const spec = Template.fromNodeImage('22-bookworm')
       .containerRuntime()
@@ -1164,4 +1226,82 @@ test('events sends limit and before as query params and omits them when unset', 
   expect(calls[0].url.searchParams.get('before')).toBe('evt_9');
   await sbx.events();
   expect(calls[1].url.search).toBe('');
+});
+
+test('browser create, pause and resume wait out the server, or longer when the client allows it', async () => {
+  // The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+  // 255 s request cap; a client deadline under that turns a slow success into an error.
+  for (const [clientMs, want] of [[60_000, 260_000], [600_000, 600_000]] as const) {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs: clientMs });
+    const seen: (number | undefined)[] = [];
+    (dn as any).request = async (_m: string, _p: string, _b: unknown, o?: { timeoutMs?: number }) => { seen.push(o?.timeoutMs); return {}; };
+    await dn.browsers.create();
+    await dn.browsers.pause('brw_1');
+    await dn.browsers.resume('brw_1');
+    expect(seen).toEqual([want, want, want]);
+  }
+});
+
+test('browsers namespace sends method, path, body and the idempotency header', async () => {
+  const b = { id: 'brw_1', name: 'x', status: 'running', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' };
+  const { dn, calls } = client(() => json(200, b));
+  await dn.browsers.create({ name: 'x', idle_timeout_minutes: 5, idempotencyKey: 'key-12345' });
+  await dn.browsers.create();
+  await dn.browsers.list({ limit: 2, offset: 4 });
+  await dn.browsers.get('brw_1');
+  await dn.browsers.pause('brw_1');
+  await dn.browsers.resume('brw_1');
+  await dn.browsers.cdpUrl('brw_1', { ttlSeconds: 120, rotate: true });
+  await dn.browsers.delete('brw_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers', 'GET /v1/browsers', 'GET /v1/browsers/brw_1',
+    'POST /v1/browsers/brw_1/pause', 'POST /v1/browsers/brw_1/resume',
+    'POST /v1/browsers/brw_1/cdp-url', 'DELETE /v1/browsers/brw_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', idle_timeout_minutes: 5 });
+  expect(calls[0].headers!.get('idempotency-key')).toBe('key-12345');
+  expect(calls[1].headers!.get('idempotency-key')).toBeNull();
+  expect(calls[2].url.search).toBe('?limit=2&offset=4');
+  expect(JSON.parse(calls[6].body as string)).toEqual({ ttl_seconds: 120, rotate: true });
+  await expect(dn.browsers.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('browser profiles: create, list, get, upload, download, delete, save and create from one', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'bpf_1' }));
+  const state = { cookies: [{ name: 'a', value: 'b', domain: 'x.test' }], origins: [] };
+  await dn.browsers.profiles.create('work');
+  await dn.browsers.profiles.list({ limit: 3 });
+  await dn.browsers.profiles.get('bpf_1');
+  await dn.browsers.profiles.upload('bpf_1', state);
+  await dn.browsers.profiles.download('bpf_1');
+  await dn.browsers.saveProfile('brw_1', 'bpf_1');
+  await dn.browsers.create({ profile_id: 'bpf_1' });
+  await dn.browsers.profiles.delete('bpf_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles', 'GET /v1/browsers/profiles/bpf_1',
+    'PUT /v1/browsers/profiles/bpf_1/state', 'GET /v1/browsers/profiles/bpf_1/state',
+    'POST /v1/browsers/brw_1/save-profile', 'POST /v1/browsers', 'DELETE /v1/browsers/profiles/bpf_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'work' });
+  expect(calls[1].url.search).toBe('?limit=3');
+  expect(JSON.parse(calls[3].body as string)).toEqual(state);
+  expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
+  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
+  await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
+  const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  await sbx.exec('echo ok');
+  await sbx.exec(['echo', 'ok'], { resume: true });
+  await sbx.sh('echo ok', { resume: true });
+  await sbx.runCode('print(1)', { resume: true });
+  expect(calls.map((c) => c.url.pathname + c.url.search)).toEqual([
+    '/v1/sandboxes/sbx_1/exec',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/run-code?resume=true',
+  ]);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
 });

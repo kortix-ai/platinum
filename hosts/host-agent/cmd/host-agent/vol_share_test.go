@@ -64,8 +64,9 @@ func (d *volShareTestDaemon) status(t *testing.T) vold.ShareStatus {
 	return st
 }
 
-// volShareTestEnv gives a test its own data root, replica mount root, share
-// registry and share daemon, and puts the seams back afterwards.
+// volShareTestEnv gives a test its own data root (whose sharedfs/ holds each
+// shared volume's client mount, sharedfsRoot), share registry and share
+// daemon, and puts the seams back afterwards.
 func volShareTestEnv(t *testing.T) (mntRoot string) {
 	mntRoot, _ = volShareTestEnvDaemon(t)
 	return mntRoot
@@ -75,9 +76,8 @@ func volShareTestEnvDaemon(t *testing.T) (mntRoot string, d *volShareTestDaemon)
 	t.Helper()
 	oldRoot := dataRoot
 	dataRoot = t.TempDir()
-	mntRoot = t.TempDir()
-	t.Setenv("PT_VOL_REPLICA_MNT_ROOT", mntRoot)
-	oldGuest, oldReady, oldReport, oldSettle := volShareGuestFn, volShareReplicaReadyFn, volReportFn, volShareRemountSettle
+	mntRoot = filepath.Join(dataRoot, "sharedfs")
+	oldGuest, oldReady, oldReport, oldSettle := volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle
 	volSharesMu.Lock()
 	volShares = map[string]map[string]volShareAtt{}
 	volShareListening = map[string]bool{}
@@ -102,25 +102,27 @@ func volShareTestEnvDaemon(t *testing.T) (mntRoot string, d *volShareTestDaemon)
 		volClientMu.Unlock()
 		volShareLoaded.Store(wasLoaded)
 		dataRoot = oldRoot
-		volShareGuestFn, volShareReplicaReadyFn, volReportFn, volShareRemountSettle = oldGuest, oldReady, oldReport, oldSettle
+		volShareGuestFn, volShareSharedfsReadyFn, volReportFn, volShareRemountSettle = oldGuest, oldReady, oldReport, oldSettle
 	})
-	volShareReplicaReadyFn = func(context.Context, string) error { return nil }
+	volShareSharedfsReadyFn = func(context.Context, string) error { return nil }
 	return mntRoot, d
 }
 
 func TestVolMountsSplitIntoDevicesAndShares(t *testing.T) {
 	raw := json.RawMessage(`[
 	  {"mountId":"vm_A","volumeId":"vol_1","orgId":"o","mountPath":"/data","generation":2,"commit":{"commitId":"vc_1"}},
-	  {"share":"node","mountId":"vm_B","attachmentId":"vm_B","replicaId":"vnr_1","volumeId":"vol_1","orgId":"o","mountPath":"/shared","subPath":"kids/a","readOnly":true,"generation":1},
-	  {"share":"node","attachmentId":"vm_C","replicaId":"vnr_1","volumeId":"vol_1","mountPath":"/"}
+	  {"share":"node","kind":"sharedfs","mountId":"vm_B","attachmentId":"vm_B","volumeId":"vol_1","orgId":"o","mountPath":"/shared","subPath":"kids/a","readOnly":true,"generation":1},
+	  {"share":"node","kind":"sharedfs","attachmentId":"vm_C","volumeId":"vol_1","mountPath":"/"},
+	  {"share":"node","mountId":"vm_D","attachmentId":"vm_D","replicaId":"vnr_1","volumeId":"vol_1","orgId":"o","mountPath":"/replica","generation":1}
 	]`)
 	ms := volParseMounts(raw)
 	if len(ms) != 1 || ms[0].MountID != "vm_A" {
 		t.Fatalf("device mounts %+v", ms)
 	}
 	sh := volParseShares(raw)
-	want := volShareAtt{AttachmentID: "vm_B", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/shared", SubPath: "kids/a", ReadOnly: true}
-	// The root path is no data mount: refused.
+	want := volShareAtt{AttachmentID: "vm_B", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/shared", SubPath: "kids/a", ReadOnly: true}
+	// The root path is no data mount, and a block volume's node replica is
+	// not served: both refused.
 	if len(sh) != 1 || sh[0] != want {
 		t.Fatalf("shares %+v", sh)
 	}
@@ -128,8 +130,8 @@ func TestVolMountsSplitIntoDevicesAndShares(t *testing.T) {
 
 func TestVolShareGrantsGiveASandboxOnlyItsOwn(t *testing.T) {
 	mnt := volShareTestEnv(t)
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a", ReadOnly: true}})
-	volShareSet("sbx_B", []volShareAtt{{AttachmentID: "vm_2", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/b"}})
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a", ReadOnly: true}})
+	volShareSet("sbx_B", []volShareAtt{{AttachmentID: "vm_2", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/b"}})
 	grants := volShareGrants()
 	if len(grants) != 2 {
 		t.Fatalf("grants %+v", grants)
@@ -161,9 +163,9 @@ func volShareTestStatus(t *testing.T) vold.ShareStatus {
 
 func TestVolShareRegistrySurvivesARestart(t *testing.T) {
 	volShareTestEnv(t)
-	a := volShareAtt{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}
+	a := volShareAtt{AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a"}
 	volShareRegister("sbx_A", a)
-	volShareRegister("sbx_A", volShareAtt{AttachmentID: "vm_2", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/b"})
+	volShareRegister("sbx_A", volShareAtt{AttachmentID: "vm_2", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/b"})
 	volShareDeregister("sbx_A", "vm_2")
 	volSharesMu.Lock()
 	volShares = map[string]map[string]volShareAtt{}
@@ -183,28 +185,22 @@ func TestVolShareRegistrySurvivesARestart(t *testing.T) {
 func TestVolShareImageWithAnAttachmentNotServedHereColdBoots(t *testing.T) {
 	volShareTestEnv(t)
 	snap := t.TempDir()
-	a := volShareAtt{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}
+	a := volShareAtt{AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a"}
 	volShareSet("sbx_A", []volShareAtt{a})
 	volShareSnapshot("sbx_A", snap)
 	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "" {
 		t.Fatalf("still served, but %q", gone)
 	}
-	if volShareMovedInImage("sbx_A", snap) {
-		t.Fatal("served from the same replica, but reads as moved")
-	}
 	// Served differently: another path, another subdir, read-only, another volume.
 	for name, b := range map[string]volShareAtt{
-		"path":     {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/b"},
-		"subdir":   {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids"},
-		"readonly": {AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", ReadOnly: true},
-		"volume":   {AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_2", MountPath: "/a"},
+		"path":     {AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/b"},
+		"subdir":   {AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a", SubPath: "kids"},
+		"readonly": {AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a", ReadOnly: true},
+		"volume":   {AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_2", MountPath: "/a"},
 	} {
 		volShareSet("sbx_A", []volShareAtt{b})
 		if gone := volShareDetachedFromImage("sbx_A", snap); gone != "vm_1" {
 			t.Fatalf("%s changed: %q", name, gone)
-		}
-		if volShareMovedInImage("sbx_A", snap) {
-			t.Fatalf("%s changed, but reads as moved", name)
 		}
 	}
 	volShareSet("sbx_A", nil)
@@ -217,30 +213,12 @@ func TestVolShareImageWithAnAttachmentNotServedHereColdBoots(t *testing.T) {
 	}
 }
 
-// P7: an attachment moved to another replica of the same volume (a
-// cross-host move rehomed it onto this host's replica) is still served, so
-// the memory image resumes, and it reads as moved, so its relay is mounted
-// again at once.
-func TestVolShareImageMovedToAnotherReplicaResumes(t *testing.T) {
-	volShareTestEnv(t)
-	snap := t.TempDir()
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a"}})
-	volShareSnapshot("sbx_A", snap)
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_1", MountPath: "/a", SubPath: "kids/a"}})
-	if gone := volShareDetachedFromImage("sbx_A", snap); gone != "" {
-		t.Fatalf("moved replica cold-boots: %q", gone)
-	}
-	if !volShareMovedInImage("sbx_A", snap) {
-		t.Fatal("moved replica does not read as moved")
-	}
-}
-
 // The image's share record travels in the S3 sidecar, so the host that
 // resumes a memory image elsewhere reads the same record.
 func TestVolShareRecordTravelsInTheSidecar(t *testing.T) {
 	volShareTestEnv(t)
 	src := t.TempDir()
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}})
+	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", Kind: sharedfsKind, VolumeID: "vol_1", MountPath: "/a"}})
 	volShareSnapshot("sbx_A", src)
 	rec, err := os.ReadFile(filepath.Join(src, volShareSnapFile))
 	if err != nil {
@@ -261,7 +239,7 @@ func TestVolShareRecordTravelsInTheSidecar(t *testing.T) {
 		t.Fatalf("sidecar with the share record rejected: %v", err)
 	}
 	got := volShareImage(dst)
-	if len(got) != 1 || got[0].ReplicaID != "vnr_1" || got[0].MountPath != "/a" {
+	if len(got) != 1 || got[0].Kind != sharedfsKind || got[0].MountPath != "/a" {
 		t.Fatalf("share record after the sidecar: %+v", got)
 	}
 	found := false
@@ -270,52 +248,6 @@ func TestVolShareRecordTravelsInTheSidecar(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("vol-shares.json is not packed into the sidecar")
-	}
-}
-
-// A moved image's shares are mounted again within volShareMovedRemounts,
-// not after the 3 s settle of a same-host resume.
-func TestVolShareMovedImageRemountsPromptly(t *testing.T) {
-	volShareTestEnv(t)
-	snap := t.TempDir()
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_1", VolumeID: "vol_1", MountPath: "/a"}})
-	volShareSnapshot("sbx_A", snap)
-	volShareSet("sbx_A", []volShareAtt{{AttachmentID: "vm_1", ReplicaID: "vnr_2", VolumeID: "vol_1", MountPath: "/a"}})
-	oldSched, oldSettle := volShareMovedRemounts, volShareRemountSettle
-	volShareMovedRemounts = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
-	volShareRemountSettle = time.Hour
-	t.Cleanup(func() { volShareMovedRemounts, volShareRemountSettle = oldSched, oldSettle })
-	var mu sync.Mutex
-	var mounts []time.Time
-	volShareGuestFn = func(_ context.Context, _ string, r volGuestReq, _ time.Duration) (volGuestResp, error) {
-		if r.Op == "vol_share_mount" {
-			mu.Lock()
-			mounts = append(mounts, time.Now())
-			mu.Unlock()
-		}
-		return volGuestResp{OK: true}, nil
-	}
-	volReportFn = func(context.Context, string, vold.MountReport) error { return nil }
-	t0 := time.Now()
-	volAfterRestore("sbx_A", snap, false)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		mu.Lock()
-		n := len(mounts)
-		mu.Unlock()
-		if n >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("moved image: %d remounts within 2 s", n)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	mu.Lock()
-	first := mounts[0].Sub(t0)
-	mu.Unlock()
-	if first > time.Second {
-		t.Fatalf("first remount after %v", first)
 	}
 }
 
@@ -339,7 +271,7 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 	vmsMu.Unlock()
 	t.Cleanup(func() { vmsMu.Lock(); vms = oldVMs; vmsMu.Unlock() })
 
-	payload := `{"sandboxId":"sbx_A","attachmentId":"vm_1","replicaId":"vnr_1","volumeId":"vol_1","mountPath":"/shared","subPath":"","readOnly":false}`
+	payload := `{"sandboxId":"sbx_A","attachmentId":"vm_1","kind":"sharedfs","volumeId":"vol_1","mountPath":"/shared","subPath":"","readOnly":false}`
 	res, err := volCmdShareAttach(context.Background(), json.RawMessage(payload))
 	if err != nil || res.(map[string]any)["attachmentId"] != "vm_1" {
 		t.Fatalf("attach: %v %v", res, err)
@@ -373,15 +305,16 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 	if len(volSharesOf("sbx_A")) != 0 {
 		t.Fatal("a failed attach stayed registered")
 	}
-	// A replica that never mounts on this host fails the attach too.
+	// A shared volume whose client never mounts on this host fails the attach too.
 	fail = false
-	volShareReplicaReadyFn = func(context.Context, string) error { return errors.New("replica_not_open") }
+	volShareSharedfsReadyFn = func(context.Context, string) error { return errors.New("sharedfs_not_mounted") }
 	if _, err := volCmdShareAttach(context.Background(), json.RawMessage(payload)); err == nil {
-		t.Fatal("attach succeeded without its replica")
+		t.Fatal("attach succeeded without its client mount")
 	}
-	// Bad payloads.
-	for _, bad := range []string{`{}`, `{"sandboxId":"sbx_A","attachmentId":"vm_1","replicaId":"vnr_1","volumeId":"vol_1","mountPath":"/"}`,
-		`{"sandboxId":"sbx_A","attachmentId":"vm_1","replicaId":"vnr_1","volumeId":"../x","mountPath":"/a"}`} {
+	// Bad payloads, and a block volume's node replica, which is not served.
+	for _, bad := range []string{`{}`, `{"sandboxId":"sbx_A","attachmentId":"vm_1","kind":"sharedfs","volumeId":"vol_1","mountPath":"/"}`,
+		`{"sandboxId":"sbx_A","attachmentId":"vm_1","kind":"sharedfs","volumeId":"../x","mountPath":"/a"}`,
+		`{"sandboxId":"sbx_A","attachmentId":"vm_1","replicaId":"vnr_1","volumeId":"vol_1","mountPath":"/a"}`} {
 		if _, err := volCmdShareAttach(context.Background(), json.RawMessage(bad)); err == nil {
 			t.Fatalf("accepted %s", bad)
 		}
@@ -391,8 +324,8 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 // End to end without a VM: the share.attach handler registers the
 // attachment and opens the sandbox's share socket; the stand-in guest
 // mounts the real relay (the copy of invm-agent's) dialing that socket as
-// Cloud Hypervisor would forward vsock 18050; two sandboxes share one replica
-// directory, one through a read-only subdir; a detach ends the session.
+// Cloud Hypervisor would forward vsock 18050; two sandboxes share one shared
+// volume's directory, one through a read-only subdir; a detach ends the session.
 func TestVolShareEndToEndThroughTheAttachHandler(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to mount FUSE")
@@ -459,7 +392,7 @@ func TestVolShareEndToEndThroughTheAttachHandler(t *testing.T) {
 
 	attach := func(sid, att, path, sub string, ro bool) string {
 		t.Helper()
-		p, _ := json.Marshal(map[string]any{"sandboxId": sid, "attachmentId": att, "replicaId": "vnr_1", "volumeId": "vol_1", "mountPath": path, "subPath": sub, "readOnly": ro})
+		p, _ := json.Marshal(map[string]any{"sandboxId": sid, "attachmentId": att, "kind": "sharedfs", "volumeId": "vol_1", "mountPath": path, "subPath": sub, "readOnly": ro})
 		if _, err := volCmdShareAttach(context.Background(), p); err != nil {
 			t.Fatalf("attach %s: %v", att, err)
 		}
@@ -470,12 +403,12 @@ func TestVolShareEndToEndThroughTheAttachHandler(t *testing.T) {
 	parent := attach("sbx_P", "vm_parent", "/agents", "", false)
 	child := attach("sbx_C", "vm_child", "/out", "kids/a", true)
 
-	// The parent writes through its share; the host replica and the child see it at once.
+	// The parent writes through its share; the host directory and the child see it at once.
 	if err := volShareRawWrite(filepath.Join(parent, "kids", "a", "result"), "42"); err != nil {
 		t.Fatalf("parent write: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "kids", "a", "result")); err != nil || string(b) != "42" {
-		t.Fatalf("host replica: %q %v", b, err)
+		t.Fatalf("host directory: %q %v", b, err)
 	}
 	if b, err := volShareRawRead(filepath.Join(child, "result")); err != nil || b != "42" {
 		t.Fatalf("child read: %q %v", b, err)
@@ -508,10 +441,12 @@ func TestVolShareEndToEndThroughTheAttachHandler(t *testing.T) {
 	if err := volShareRawWrite(filepath.Join(parent, "after"), "y"); err != nil {
 		t.Fatalf("parent after detach: %v", err)
 	}
-	// The replica closing ends whatever still holds its root.
-	volShareReleaseRoot("vol_1")
+	// Detach the parent: no session is left.
+	if _, err := volCmdShareDetach(context.Background(), json.RawMessage(`{"sandboxId":"sbx_P","attachmentId":"vm_parent"}`)); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
 	if n := volShareTestStatus(t).Sessions; n != 0 {
-		t.Fatalf("%d sessions after the replica's root was released", n)
+		t.Fatalf("%d sessions after both detached", n)
 	}
 }
 
@@ -768,7 +703,7 @@ func TestVolShareWriterSurvivesAnAgentRestart(t *testing.T) {
 	t.Cleanup(func() { vmsMu.Lock(); vms = oldVMs; vmsMu.Unlock() })
 	g := newVolShareTestGuest(t, "sbx_W")
 
-	p, _ := json.Marshal(map[string]any{"sandboxId": "sbx_W", "attachmentId": "vm_w", "replicaId": "vnr_1", "volumeId": "vol_1", "mountPath": "/shared"})
+	p, _ := json.Marshal(map[string]any{"sandboxId": "sbx_W", "attachmentId": "vm_w", "kind": "sharedfs", "volumeId": "vol_1", "mountPath": "/shared"})
 	if _, err := volCmdShareAttach(context.Background(), p); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
@@ -848,7 +783,7 @@ func TestVolShareNewDaemonGetsTheRegistryAndRemounts(t *testing.T) {
 	vmsMu.Unlock()
 	t.Cleanup(func() { vmsMu.Lock(); vms = oldVMs; vmsMu.Unlock() })
 	g := newVolShareTestGuest(t, "sbx_N")
-	p, _ := json.Marshal(map[string]any{"sandboxId": "sbx_N", "attachmentId": "vm_n", "replicaId": "vnr_1", "volumeId": "vol_1", "mountPath": "/shared"})
+	p, _ := json.Marshal(map[string]any{"sandboxId": "sbx_N", "attachmentId": "vm_n", "kind": "sharedfs", "volumeId": "vol_1", "mountPath": "/shared"})
 	if _, err := volCmdShareAttach(context.Background(), p); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
@@ -880,7 +815,7 @@ func TestVolShareNewDaemonGetsTheRegistryAndRemounts(t *testing.T) {
 		t.Fatalf("write through the new mount: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "after")); err != nil || string(b) != "ok" {
-		t.Fatalf("host replica: %q %v", b, err)
+		t.Fatalf("host directory: %q %v", b, err)
 	}
 	if st := nd.status(t); st.Sessions != 1 || st.Peers != 1 {
 		t.Fatalf("new daemon: %+v", st)

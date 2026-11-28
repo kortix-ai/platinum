@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "memory-source-cache-clone",
+  "pr": 3277,
+  "commit": "a9d15c9b9606df10d831f96a8da14afba4553cd2",
+  "claim": "Verified staged-memory cache reflinks reduce remote memory materialization274 to149.5ms and host restore792.2 to611.6ms in a12-trial pair; generic uploads retain byte publication.",
+  "metrics": [
+    {
+      "name": "restore_phase_fetch_memory_materialize_ms",
+      "unit": "ms",
+      "before": 274,
+      "after": 149.5,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "Official guest runs20261112T093434-517e1589b990-25755 and20261112T094218-a9d15c9b9606-7885. Paired extension x2 across three pairs reports50.1% +/-9.4%; closure confirmation161ms does not establish the150ms target."
+    },
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 792.2,
+      "after": 611.6,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "bench result20261112T093434-517e1589b990-25755 and20261112T094218-a9d15c9b9606-7885; client953.7 to758ms; failures0 on both. Full run population judged by bench ship, not selected by this pair."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 146,
+      "after": 140,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Hold checks20261112T103431-517e1589b990-27193 and20261112T102457-a9d15c9b9606-18532; failures0, client292.2 to288.8ms. One pair is a correctness/hold check, not a claimed local-resume gain."
+    },
+    {
+      "name": "create_phase_host_excl_materialize_ms",
+      "unit": "ms",
+      "before": 434,
+      "after": 433,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Same solo:24,resume_cold_load:6 guest hold runs103431 and102457; guest-ready410ms on both; failures0; client535 to533.5ms. No create gain claimed."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/prime_source_test.go::TestUploadSourceCloneScopeOffsetsAndS3Ordering",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./internal/cas -run TestUploadSourceCloneScopeOffsetsAndS3Ordering -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "In isolated worktree at measured candidate, removing only source-clone dispatch while retaining all tests fails offsets [] (exit1). Restoring exact candidate passes, including scope exclusion and authoritative S3 ordering."
+    },
+    {
+      "id": "hosts/host-agent/internal/cas/prime_source_linux_test.go::TestPrimeSourceRangeKernelCoW",
+      "kind": "integration",
+      "command": "On isolated local XFS with reflink=1: . /workspace/bin/env.sh && cd hosts/host-agent && TMPDIR=\"$XFS_TMP\" go test ./internal/cas -run ^TestPrimeSourceRangeKernelCoW$ -count=1 -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_memory_cache_source.py::integrity.memory_cache_source_generations",
+      "kind": "giga",
+      "command": "bench giga-status integrity.memory_cache_source_generations f278337cdd35",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent full tests/vet and CAS source clone race tests",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./... && go test -race ./internal/cas -run Test\\(PrimeSourceRange\\|UploadSourceClone\\) -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "a9d15c9b9606df10d831f96a8da14afba4553cd2",
+      "result": "pass",
+      "detail": "x2 KEPT: memory phase50.1% +/-9.4% across three official paired runs, host total held and failures0. Standalone confirmation memory161ms means150ms goal is not confirmed. Create24/24 and cold-load6/6 verify; no hold regression in official metrics. Full host tests/vet and focused race pass. KernelCoW test executes without skip on isolated local XFS reflink filesystem.",
+      "source": "Ledger x2; bench results093434/094218; holds103431/102457; local XFS TestPrimeSourceRangeKernelCoW PASS, source mutation/truncate preserves cached bytes."
+    },
+    {
+      "kind": "giga",
+      "commit": "f278337cdd35c4f654fedb0b86053eef5c492da9",
+      "result": "pass",
+      "detail": "PASS integrity.memory_cache_source_generations34.8s on Development main, three distinct64MiB RAM generations and real stopped intervals with process/clock preservation. This proves the committed oracle, not the candidate deployed effect.",
+      "source": "giga run20261112T102545-975332; bench giga-status integrity.memory_cache_source_generations f278337cdd35"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployment and production latency",
+      "why": "Dev executes the oracle on main; paired official twin runs establish candidate performance. Release lane owns candidate deployment. No production access."
+    }
+  ],
+  "rollback": "Revert a9d15c9b9606df10d831f96a8da14afba4553cd2; no format, migration, durability or configuration change. Existing caches remain compatible and clone failures already fall back to byte writes."
+}

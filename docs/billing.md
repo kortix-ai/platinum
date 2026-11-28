@@ -4,7 +4,7 @@ title: Billing
 description: Prepaid credits, published rates, per-second metering, auto top-up, and spend limits for orgs and members.
 ---
 
-Platinum billing is prepaid. You buy credits, and metered usage draws down the org balance. Manage billing in the [dashboard](https://platinum.dev/dashboard#billing) or with the [`/v1/billing/*` endpoints](/docs/api).
+Platinum billing is prepaid. You buy credits, and metered usage draws down the org balance. Manage billing in the [dashboard](https://www.platinum.dev/dashboard#billing) or with the [`/v1/billing/*` endpoints](/docs/api).
 
 ## What is billed
 
@@ -57,7 +57,7 @@ A scratch disk bills the bytes its sparse file holds on the host (`st_blocks`), 
 
 **Worker storage is a new charge, and it is not charged yet.** Platinum measures and records it, but at $0: until the charge is announced, each Worker storage receipt and `volume.storage` event shows the GiB-hours with `unit_price_micros` 0, `amount_micros` 0 and nothing debited. Platinum announces the start date before it turns the charge on. Billing then starts at that moment; hours recorded before it stay at $0.
 
-Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
+Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage, and the parts of any unfinished multipart upload in it. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. An unfinished upload is aborted seven days after it starts. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
 
 ### Legacy volume snapshots
 
@@ -109,7 +109,7 @@ Only owners and admins can buy credits. The API lets any member read the balance
 
 To add credits:
 
-1. Open [dashboard → Billing](https://platinum.dev/dashboard#billing).
+1. Open [dashboard → Billing](https://www.platinum.dev/dashboard#billing).
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the Stripe-hosted checkout.
 
@@ -128,7 +128,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 ```
 
 ```python
-client.request("POST", "/v1/billing/auto-topup", {"enabled": True, "threshold_usd": 10, "target_usd": 50})
+client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 
 ```bash
@@ -150,11 +150,47 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 
 Send `{"enabled": false}` to turn auto top-up off.
 
+## Sandbox limits
+
+Limits cap the size of one sandbox and the total an org runs at once. They rise automatically as the org verifies and pays. Larger shapes and pools are available by arrangement: [contact us](https://www.platinum.dev/contact).
+
+| Tier | Reached by | Per sandbox | Org total, running at once | Templates |
+|---|---|---|---|---|
+| free | a new org | 2 vCPU, 2 GiB RAM, 10 GB disk | 4 vCPU, 8 GiB, 40 GB | 10 |
+| t1 | a verified email and $5 paid | 4 vCPU, 4 GiB, 20 GB | 10 vCPU, 10 GiB, 100 GB | 20 |
+| t2 | a verified email, a saved card and $25 paid | 8 vCPU, 16 GiB, 50 GB | 128 vCPU, 256 GiB, 2,000 GB | 50 |
+| t3 | $500 paid in total | 16 vCPU, 32 GiB, 100 GB | 256 vCPU, 512 GiB, 4,000 GB | 200 |
+| t4 | $2,000 paid in the last 30 days | 16 vCPU, 32 GiB, 100 GB | 512 vCPU, 1,024 GiB, 8,000 GB | 500 |
+
+Only running sandboxes count toward the org total: a stopped or archived sandbox frees its share. A create that would pass a limit is refused with the limit it hit. A refund that drops the org below a rung takes the tier back.
+
+Templates counts the org's ready and building templates, image builds included. A build past it answers `429 org_template_quota_exceeded`. Delete a template you no longer use to free a place.
+
+Read the org's tier, its caps and what it uses now:
+
+```ts
+// no SDK method: use the REST call in the cURL tab
+```
+
+```python
+# no SDK method: use the REST call in the cURL tab
+```
+
+```bash
+pt api GET /v1/auth/orgs/quota
+```
+
+```curl
+curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/orgs/quota
+```
+
+Owners and admins also see the next rung and what it still needs with `GET /v1/billing/tier`.
+
 ## Set spend limits
 
 Only owners and admins can set limits. Limits reset on the first day of each calendar month (UTC). A limit is independent of the balance: it blocks spend even when credits remain.
 
-An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, `/v1/billing/*`, and calls that only reduce cost (stop, pause, and archive a sandbox) stay open, so you can watch usage, shed cost, or raise the limit. A member's spend includes the volumes that member created.
+An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, `/v1/billing/*`, and calls that only reduce cost (stop, pause, and archive a sandbox) stay open, so you can watch usage, shed cost, or raise the limit. A member's spend includes the volumes that member created. A limit stops new spend through the API, Worker storage uploads included; it does not stop what is already running. Running sandboxes and Worker cells keep running, and a running cell keeps saving its own state. Stop or delete them to shed that cost.
 
 | Setting | Applies to | Notifies at | Blocks at |
 |---|---|---|---|
@@ -202,7 +238,7 @@ await client.request("PUT", "/v1/billing/limits", {
 ```
 
 ```python
-client.request("PUT", "/v1/billing/limits", {"usage_limit_usd": 200, "usage_alert_usd": 150})
+client.request("PUT", "/v1/billing/limits", json={"usage_limit_usd": 200, "usage_alert_usd": 150})
 ```
 
 ```bash
@@ -223,7 +259,7 @@ await client.request("PUT", `/v1/billing/user-limits/${userId}`, { limit_usd: 50
 ```
 
 ```python
-client.request("PUT", f"/v1/billing/user-limits/{user_id}", {"limit_usd": 50})
+client.request("PUT", f"/v1/billing/user-limits/{user_id}", json={"limit_usd": 50})
 ```
 
 ```bash
@@ -233,6 +269,29 @@ pt api PUT /v1/billing/user-limits/$USER_ID -d '{"limit_usd":50}'
 ```curl
 curl -X PUT "$PT_API_URL/v1/billing/user-limits/$USER_ID" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"limit_usd":50}'
+```
+
+### Cap one sandbox
+
+`max_cost_usd` caps what one sandbox's own usage may cost over its life: compute, storage and requests, the same figure `GET /v1/sandboxes/:id/usage` reports from its creation on. Use it when an agent starts sandboxes for itself and one must not spend the org's budget.
+
+When the usage reaches the cap, the sandbox is stopped. The stop keeps memory and disk like any other. `start` and `resume` then answer `402 sandbox_budget_exhausted` with `max_cost_usd` and `spent_usd`, preview requests included, until you raise or clear the cap. Usage is metered about once a minute, so a sandbox can run up to about two minutes past its cap.
+
+A fork or clone gets the same cap for its own spend and starts with nothing spent.
+
+A cap also covers the sandbox's children, and theirs: every sandbox created with `parent_id` pointing into the tree, which includes everything a [sandbox-scoped key](sandboxes.md#parent-and-child-sandboxes) creates. An agent that starts sub-agents in child sandboxes cannot spend past its own cap through them. When the tree's spend reaches the cap:
+
+- every running sandbox in the tree is stopped;
+- starting any of them answers `402 sandbox_budget_exhausted` with `budget_sandbox_id`, the sandbox whose cap was reached;
+- creating a new child under it answers the same 402.
+
+A child can also have a cap of its own, which covers its own subtree. Every capped ancestor applies, nearest first.
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"template": "pt-base", "max_cost_usd": 5}'
+curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"max_cost_usd": 10}'     # raise it; null removes it
 ```
 
 ## Query usage

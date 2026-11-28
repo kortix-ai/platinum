@@ -48,6 +48,9 @@ export function parseResumeMs(raw: string | undefined): number {
 // 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
 // box will not come up until the org frees compute, so polling only waits.
 export const REFUSED = [402, 403, 404, 429] as const;
+/** After a REFUSED /resume, requests for that sandbox fail fast this long without asking again. */
+export const REFUSED_COOLDOWN_MS = 10_000;
+const REFUSED_MEMO_MAX = 10_000;
 
 // The control plane's sandbox states, as a wake reads them (OpenAPI
 // SandboxState.state):
@@ -61,6 +64,12 @@ const ASLEEP = ['stopped', 'archived'];
 const COMING_UP = ['pending', 'provisioning', 'starting', 'resuming', 'restoring', 'unarchiving', 'migrating'];
 const FALLING_ASLEEP = ['stopping', 'archiving'];
 export const isDeadState = (state: string) => state.startsWith('failed') || state === 'lost' || state === 'deleted';
+/** A known state in which the sandbox has no serving guest: asleep, coming up, falling asleep, or dead. */
+export const isNotServingState = (state: string) =>
+  ASLEEP.includes(state) || COMING_UP.includes(state) || FALLING_ASLEEP.includes(state) || isDeadState(state);
+
+/** currentRoute's bound: it is asked while a request waits. */
+export const CURRENT_ROUTE_TIMEOUT_MS = 5_000;
 
 export function makeAutoResume(deps: AutoResumeDeps) {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -70,19 +79,25 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   const pollMs = deps.pollMs ?? 500;
   const wakingNow = new Map<string, Promise<ResumeRoute | null>>();   // dedup concurrent wakeups
   const lastPollStatus = new Map<string, number>();                    // last non-OK CP status per wake
+  // A refused wake was answered fast but not remembered: every request for a
+  // stopped preview (anonymous, any rate) cost one POST /resume to the control
+  // plane, which reads the sandbox, the org's credit and pool each time, and
+  // two log lines here. The refusal now holds for REFUSED_COOLDOWN_MS.
+  const refusedUntil = new Map<string, number>();
 
   // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
   // poll threw CONNECT_TIMEOUT on every host and silently killed auto-resume
   // fleet-wide (caught live 2026-06-10).
-  async function routeViaCP(fullId: string): Promise<ResumeRoute | null> {
+  async function routeViaCP(fullId: string, ask: { signal?: AbortSignal; refused?: (status: number) => void } = {}): Promise<ResumeRoute | null> {
     try {
-      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken } });
+      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken }, ...(ask.signal ? { signal: ask.signal } : {}) });
       if (!r.ok) {
         if (lastPollStatus.get(fullId) !== r.status) {
           lastPollStatus.set(fullId, r.status);
           log(`[auto-resume] ${fullId} state poll → ${r.status}`);
         }
+        ask.refused?.(r.status);
         return null;
       }
       lastPollStatus.delete(fullId);
@@ -99,6 +114,16 @@ export function makeAutoResume(deps: AutoResumeDeps) {
       };
     } catch { return null; }
   }
+  /**
+   * The sandbox as the control plane sees it now, for a request whose guest has
+   * not answered (staleRoute.ts). `gone` is a 404: deleted, or, for a host key,
+   * no longer placed on this host. null: no answer, or any other refusal.
+   */
+  async function currentRoute(fullId: string): Promise<ResumeRoute | 'gone' | null> {
+    let refused = 0;
+    const r = await routeViaCP(fullId, { signal: AbortSignal.timeout(CURRENT_ROUTE_TIMEOUT_MS), refused: (status) => { refused = status; } });
+    return r ?? (refused === 404 ? 'gone' : null);
+  }
 
   async function wakeIfNeeded(shortId: string, route: ResumeRoute): Promise<ResumeRoute | null> {
     if (route.state === 'running' && route.internalIp) return route;
@@ -109,6 +134,11 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     // from waking it either. The control plane's /resume refuses it as well.
     if (route.autoResume === false) return route;
     if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
+    const held = refusedUntil.get(shortId);
+    if (held !== undefined) {
+      if (now() < held) return null;
+      refusedUntil.delete(shortId);
+    }
     const p = (async () => {
       const t0 = now();
       let resumed = false;
@@ -125,7 +155,9 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           // org's pool is full. Fail fast; a
           // repeat hit fails fast again until /resume starts succeeding.
           if ((REFUSED as readonly number[]).includes(r.status)) {
-            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
+            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
+            if (refusedUntil.size >= REFUSED_MEMO_MAX) refusedUntil.clear();
+            refusedUntil.set(shortId, now() + REFUSED_COOLDOWN_MS);
             return false;
           }
         } catch (e: any) {
@@ -159,5 +191,5 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     return p;
   }
 
-  return { wakeIfNeeded, routeViaCP };
+  return { wakeIfNeeded, routeViaCP, currentRoute };
 }

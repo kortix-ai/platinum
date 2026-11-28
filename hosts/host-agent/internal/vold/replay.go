@@ -268,12 +268,11 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return res, err
 	}
 	zero := make([]byte, BlockSize)
-	for blk := range next.Blocks {
-		if blk < len(base.Blocks) && next.Blocks[blk] == base.Blocks[blk] {
-			continue
-		}
+	var changed []int64
+	next.EachChanged(base, func(blk int64, _, _ Sha) { changed = append(changed, blk) })
+	for _, blk := range changed {
 		data := zero
-		if s := next.Blocks[blk]; !s.IsZero() {
+		if s := next.At(blk); !s.IsZero() {
 			b, err := get(s.String())
 			if err != nil {
 				return res, fmt.Errorf("replay block %d (%s): %w", blk, s.String()[:12], err)

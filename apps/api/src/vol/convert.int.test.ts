@@ -516,14 +516,18 @@ dbTest('a flip with no live writer owes no finish', async () => {
 
 dbTest('live writer + parked rows + a lost row of a running sandbox: the lost row blocks; once it is gone the flip moves only the live writer', async () => {
   const { startConversion, onConvertCommandComplete } = await import('./convert');
+  const { listLiveCandidates } = await import('./convertLive');
   await liveCapable();
   const { volId, headId, imageSha } = await makeVolume();
   const live = await liveMount(volId, headId);
   for (let i = 0; i < 5; i++) await liveMount(volId, headId, { state: 'parked' });
   const lost = await liveMount(volId, headId, { state: 'lost' });
+  const candidate = async () => (await listLiveCandidates([orgId])).find((v) => v.id === volId);
+  expect(Number((await candidate())?.blocking)).toBe(1);
   expect(await startConversion(await volOf(volId))).toMatchObject({ ok: false, refusal: { code: 'volume_mounted' } });
   // The host-lost row is settled (its sandbox stopped): parked rows never hold the volume.
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${lost}`;
+  expect(Number((await candidate())?.blocking)).toBe(0);
   expect(await startConversion(await volOf(volId))).toMatchObject({ ok: true, state: 'queued' });
   const [cmd] = await convertCommands(volId);
   await moveHead(volId);

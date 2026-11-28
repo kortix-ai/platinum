@@ -30,10 +30,11 @@ const (
 	ext4MaxMetaBlocks   = 1 << 16 // 64 GiB of metadata blocks: never in practice
 	// The image is written by the guest, so the geometry is untrusted: a
 	// filesystem with more groups or a larger descriptor table than these
-	// (16 TiB of 4 KiB blocks has 131072 groups, 8 MiB of descriptors) is
-	// refused rather than allocated for.
-	ext4MaxGroups = 1 << 18
-	ext4MaxGDT    = 16 << 20
+	// (128 TiB of 4 KiB blocks has 1M groups, 64 MiB of descriptors; past
+	// 40 TiB mkempty makes clusters, and at most 2^18 groups, whatever the
+	// size) is refused rather than allocated for.
+	ext4MaxGroups = 1 << 20
+	ext4MaxGDT    = 64 << 20
 	// ext4MinPerGroup is the fewest blocks per group mke2fs makes.
 	ext4MinPerGroup = 256
 	// The directory scan reads at most this many extent tree nodes per
@@ -48,6 +49,14 @@ const (
 	ext4ExtentMagic     = 0xF30A
 	ext4ExtentMaxDepth  = 5
 	ext4ModeDir         = 0x4000
+)
+
+// bigalloc: block bitmaps of one bit a cluster of 2^n blocks.
+const (
+	ext4RoCompatBigalloc = 0x200
+	// ext4MaxClusterBits: the most blocks a cluster holds, as a power of
+	// two (mke2fs's own limit).
+	ext4MaxClusterBits = 16
 )
 
 // ext4Group is one block group's metadata, in filesystem blocks.
@@ -71,6 +80,9 @@ type ext4Geom struct {
 	groups    []ext4Group
 	first     int64 // the first data block (group 0 starts there)
 	perGroup  int64 // blocks per group
+	// cluster: filesystem blocks per allocation cluster (1 but for bigalloc,
+	// whose block bitmaps hold one bit a cluster).
+	cluster int64
 	// inodesPerGroup sizes each group's whole inode table.
 	inodesPerGroup int64
 	// journal: the internal journal's extents, in filesystem blocks, from
@@ -113,10 +125,18 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	perGroup := int64(le32(sb, 0x20))
 	inodesPerGroup := int64(le32(sb, 0x28))
 	inodeSize := int64(le16(sb, 0x58))
+	cluster := int64(1)
+	if le32(sb, 0x64)&ext4RoCompatBigalloc != 0 {
+		lc := le32(sb, 0x1C)
+		if lc < logBS || lc-logBS > ext4MaxClusterBits {
+			return nil, fmt.Errorf("ext4: cluster size 2^%d", 10+lc)
+		}
+		cluster = int64(1) << (lc - logBS)
+	}
 	pow2 := func(v int64) bool { return v > 0 && v&(v-1) == 0 }
 	// The kernel's own checks (ext4_fill_super), plus mke2fs's floor on the
 	// group size: every allocation below is sized from these.
-	if perGroup < ext4MinPerGroup || perGroup > 8*bs || inodesPerGroup <= 0 || inodesPerGroup > 8*bs ||
+	if perGroup < ext4MinPerGroup || perGroup > 8*bs*cluster || perGroup%cluster != 0 || inodesPerGroup <= 0 || inodesPerGroup > 8*bs ||
 		!pow2(inodeSize) || inodeSize < 128 || inodeSize > bs ||
 		int64(blocks) <= first || int64(blocks) > (size+bs)/bs {
 		return nil, fmt.Errorf("ext4: bad superblock")
@@ -132,7 +152,7 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
 	}
 	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize, first: first, perGroup: perGroup,
-		inodesPerGroup: inodesPerGroup}
+		cluster: cluster, inodesPerGroup: inodesPerGroup}
 	// s_jnl_backup_type 1 (EXT3_JNL_BACKUP_BLOCKS): s_jnl_blocks holds the
 	// journal inode's i_block, here an extent root.
 	if sb[0xFD] == 1 && le32(sb, 0xE0) != 0 {
@@ -258,7 +278,10 @@ func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte
 		if err := read(gr.blockBitmap*g.bs, bm); err != nil {
 			return nil, false, err
 		}
-		for j := int64(0); j < n; j++ {
+		// One bit a cluster (a block but for bigalloc): bit j is blocks
+		// [start+j*c, start+(j+1)*c).
+		c := max(g.cluster, 1)
+		for j := int64(0); j*c < n; j++ {
 			if j&7 == 0 && bm[j>>3] == 0 {
 				j += 7
 				continue
@@ -266,17 +289,19 @@ func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte
 			if bm[j>>3]&(1<<(j&7)) == 0 {
 				continue
 			}
-			fsb := start + j
+			fsb := start + j*c
 			if end := skipFixed(fsb); end > 0 {
-				j = end - start - 1
+				j = (end-start+c-1)/c - 1
 				continue
 			}
-			ib := fsb / perImg
-			set[ib] = true
+			for ib := fsb / perImg; ib <= (min(fsb+c, fsBlocks)-1)/perImg; ib++ {
+				set[ib] = true
+			}
 			if len(set) > limit {
 				return nil, false, nil
 			}
-			j = (ib+1)*perImg - start - 1 // the rest of this image block
+			last := (min(fsb+c, fsBlocks) - 1) / perImg
+			j = ((last+1)*perImg-start+c-1)/c - 1 // the rest of this image block
 		}
 	}
 	return set.sorted(), true, nil

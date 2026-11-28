@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -104,7 +105,12 @@ func (m *Mount) durability() string {
 
 // flushState is a mount's dirty-since-flush set and its flush chain.
 type flushState struct {
-	dirty    []uint64 // one bit per 1 MiB block, updated atomically
+	// dirty: one bit per 1 MiB block, updated atomically, in pages of
+	// flushPageWords words made on the first mark into one, so the set costs
+	// what was written: whole, it was 128 KiB per TiB of volume size, 1.2 GiB
+	// at 10,000 TiB, and every take scanned all of it.
+	dirty    []atomic.Pointer[[flushPageWords]uint64]
+	nBlocks  int64
 	overflow atomic.Bool
 	started  atomic.Uint64 // durable flushes begun
 
@@ -132,22 +138,34 @@ type flushState struct {
 	keepTimer *time.Timer
 }
 
+// flushPageWords: the words of one page of the dirty set (4 KiB, 32 GiB of
+// image).
+const flushPageWords = 512
+
 func newFlushState(nBlocks int64) *flushState {
-	return &flushState{dirty: make([]uint64, (nBlocks+63)/64)}
+	words := (nBlocks + 63) / 64
+	return &flushState{dirty: make([]atomic.Pointer[[flushPageWords]uint64], (words+flushPageWords-1)/flushPageWords), nBlocks: nBlocks}
 }
 
 // mark adds blocks [b0, b1] to the set. Called after the write's bytes are in
 // the overlay, before the write completes.
 func (f *flushState) mark(b0, b1 int64) {
 	for b := b0; b <= b1; b++ {
-		w := b / 64
-		if b < 0 || w >= int64(len(f.dirty)) {
+		if b < 0 || b >= f.nBlocks {
 			f.overflow.Store(true)
 			continue
 		}
+		w := b / 64
+		pg := &f.dirty[w/flushPageWords]
+		p := pg.Load()
+		if p == nil {
+			pg.CompareAndSwap(nil, new([flushPageWords]uint64))
+			p = pg.Load()
+		}
+		word := &p[w%flushPageWords]
 		bit := uint64(1) << (b % 64)
-		if atomic.LoadUint64(&f.dirty[w])&bit == 0 {
-			orWord(&f.dirty[w], bit)
+		if atomic.LoadUint64(word)&bit == 0 {
+			orWord(word, bit)
 		}
 	}
 }
@@ -155,18 +173,22 @@ func (f *flushState) mark(b0, b1 int64) {
 // take empties the set and returns its blocks, and whether it overflowed.
 func (f *flushState) take() ([]int64, bool) {
 	var out []int64
-	for w := range f.dirty {
-		if atomic.LoadUint64(&f.dirty[w]) == 0 {
+	for pi := range f.dirty {
+		p := f.dirty[pi].Load()
+		if p == nil {
 			continue
 		}
-		v := atomic.SwapUint64(&f.dirty[w], 0)
-		for v != 0 {
-			i := int64(0)
-			for v&(1<<i) == 0 {
-				i++
+		for k := range p {
+			if atomic.LoadUint64(&p[k]) == 0 {
+				continue
 			}
-			out = append(out, int64(w)*64+i)
-			v &^= 1 << i
+			v := atomic.SwapUint64(&p[k], 0)
+			w := int64(pi)*flushPageWords + int64(k)
+			for v != 0 {
+				i := int64(bits.TrailingZeros64(v))
+				out = append(out, w*64+i)
+				v &^= 1 << i
+			}
 		}
 	}
 	return out, f.overflow.Swap(false)
@@ -538,7 +560,7 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 		}
 		sha := sum(buf)
 		shas[i] = sha
-		if blk < int64(len(ls.base.Blocks)) && ls.base.Blocks[blk] == sha {
+		if blk < ls.base.NBlocks() && ls.base.At(blk) == sha {
 			return nil
 		}
 		l2, err := m.putFlushObject(ctx, sha.String(), buf)
@@ -763,12 +785,26 @@ func loadFlushManifests(head string, after int, get func(sha string) ([]byte, er
 // manifests of epochs up to baseEpoch are already in base.
 func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*ImageMap, error) {
 	next := base.Clone()
+	// The segments the manifests change are loaded first (lazymap.go).
+	var blks []int64
+	for _, mf := range mfs {
+		if mf.Epoch > baseEpoch {
+			for blk := range mf.Blocks {
+				blks = append(blks, blk)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), segLoadTimeout)
+	defer cancel()
+	if err := next.ReadyBlocks(ctx, blks); err != nil {
+		return nil, err
+	}
 	for _, mf := range mfs {
 		if mf.Epoch <= baseEpoch {
 			continue
 		}
 		for blk, s := range mf.Blocks {
-			if blk < 0 || blk >= int64(len(next.Blocks)) {
+			if blk < 0 || blk >= next.NBlocks() {
 				return nil, fmt.Errorf("manifest %d: block %d outside the image", mf.Seq, blk)
 			}
 			var sha Sha
@@ -779,7 +815,7 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 				}
 				sha = p
 			}
-			next.Blocks[blk] = sha
+			next.Set(blk, sha)
 			if seg := blk / SegmentBlocks; seg < int64(len(next.segShas)) {
 				next.segShas[seg] = nil
 			}

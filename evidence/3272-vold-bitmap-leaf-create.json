@@ -1,0 +1,179 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-bitmap-leaf-create",
+  "pr": 3272,
+  "commit": "9cc28fb8edc12a1bc5164e02ee91393b0202a5b4",
+  "claim": "New epoch bitmaps are created in the leaf layout, so bitmap disk follows the data written: 0.02 MiB at open instead of 65 MiB per epoch at 1 TiB; 16 KiB instead of 6.35 MiB on a 100 GiB rig mount.",
+  "metrics": [
+    {
+      "name": "host disk of a new epoch bitmap at open, 10 GiB image",
+      "unit": "MiB",
+      "before": 0.64,
+      "after": 0.02,
+      "n": 1,
+      "where": "local",
+      "source": "~/volgap-exp2/ev.sh on a scratch Ubuntu 24.04 host: VOLD_SIZESCALE_GIB=10 ./A.test and ./B.test -test.run ^TestSizeScale$ (A = cff005aa1, the read PR; B = this commit), TMPDIR on an XFS loop filesystem; bm_open"
+    },
+    {
+      "name": "host disk of a new epoch bitmap at open, 100 GiB image",
+      "unit": "MiB",
+      "before": 6.35,
+      "after": 0.02,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=100 ./A.test and ./B.test -test.run ^TestSizeScale$, TMPDIR on an XFS loop filesystem; bm_open"
+    },
+    {
+      "name": "host disk of a new epoch bitmap at open, 1 TiB image",
+      "unit": "MiB",
+      "before": 65.0,
+      "after": 0.02,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./A.test and ./B.test -test.run ^TestSizeScale$, TMPDIR on an XFS loop filesystem; bm_open"
+    },
+    {
+      "name": "epoch bitmap disk after 1000 random 4 KiB writes, 1 TiB image",
+      "unit": "MiB",
+      "before": 65.0,
+      "after": 11.41,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./A.test and ./B.test -test.run ^TestSizeScale$; bm_w1000"
+    },
+    {
+      "name": "epoch bitmap disk after 100000 random 4 KiB writes, 1 TiB image",
+      "unit": "MiB",
+      "before": 65.0,
+      "after": 64.18,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./A.test and ./B.test -test.run ^TestSizeScale$; bm_w100000"
+    },
+    {
+      "name": "epoch switch, 1 TiB image",
+      "unit": "ms",
+      "before": 1.195,
+      "after": 0.432,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./A.test and ./B.test -test.run ^TestSizeScale$; switch"
+    },
+    {
+      "name": "three epochs' bitmaps after 100000 writes, 1 TiB image",
+      "unit": "MiB",
+      "before": 195.01,
+      "after": 64.22,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./A.test and ./B.test -test.run ^TestSizeScale$; bm_all3"
+    },
+    {
+      "name": "host disk of a new epoch bitmap at open, 64 TiB image (earlier revision of this branch)",
+      "unit": "MiB",
+      "before": 4160.0,
+      "after": 0.13,
+      "n": 1,
+      "where": "local",
+      "source": "~/volgap-exp2/measure.sh: VOLD_SIZESCALE_GIB=65536 ./vold-base.test and ./vold-new.test -test.run ^TestSizeScale$ (trees ~/volgap-exp2/base and new, dense-creating and leaf-creating), XFS loop; measure2.log bm_open"
+    },
+    {
+      "name": "random state lookup on a 1 TiB bitmap, median of 3",
+      "unit": "ns/op",
+      "before": 22.35,
+      "after": 33.76,
+      "n": 3,
+      "where": "local",
+      "source": "./A.test and ./B.test -test.run ^$ -test.bench BitmapState -test.benchtime 1000000x -test.count 3 (runs 44.44/20.86/22.35 and 33.35/33.80/33.76), 0 allocs/op"
+    },
+    {
+      "name": "allocated host disk of a new mount's active epoch bitmap, 100 GiB volume (PTVL, apparent 6.26 MiB)",
+      "unit": "KiB",
+      "after": 16,
+      "n": 1,
+      "where": "bench",
+      "source": "giga volume.epoch_bitmap_leaf_sparse on the test rig (hosts at git:32235b1ab482), run 20261112T044903-21335b: stat -c %b x 512 of the newest epoch-N.bitmap under /var/platinum/data/vol/mounts/MOUNT_ID/gGEN"
+    },
+    {
+      "name": "allocated host disk of the mount's 2 epoch bitmaps after 256 MiB written and synced, 100 GiB volume",
+      "unit": "KiB",
+      "after": 80,
+      "n": 1,
+      "where": "bench",
+      "source": "giga volume.epoch_bitmap_leaf_sparse, run 20261112T044903-21335b: dd bs=1M count=256 conv=fsync in the guest, then the sum of stat -c %b x 512 over every epoch-N.bitmap of the mount's generation"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/bigimage_test.go::TestMountOfTheLargestSizeClass (bitmap allocation)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && ./B.test -test.run '^TestMountOfTheLargestSizeClass$' -test.v -test.count=1, and ./Boff.test (this commit with createLeaves set back to false)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "createLeaves false: bigimage_test.go:50: epoch-1.bitmap: size 68161536, allocated 68161536, want about 16384 / --- FAIL: TestMountOfTheLargestSizeClass. With the change: PASS."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/bitmap_alloc_test.go: TestLeafBitmapFullDiskIsAnError, TestLeafBitmapSurvivesKill, TestLeafBitmapCostsWhatIsWritten, TestDenseBitmapStillOpens; flushgolden_test.go::TestFlushCommitPolicyGolden",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && sudo ./B.test -test.run 'Leaf|Bitmap|LargestSizeClass|Golden' -test.count=1 -test.v (63 of 63 first writes into new leaves failed with ENOSPC on the full tmpfs; 50000 acknowledged units all present after kill -9)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/bitmap_xver_test.go::TestBitmapCrossVersion (PTVL file of this build opened by the read PR's build)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && VOLD_BM_XVER=create:xv/leaf.bm ./B.test -test.run '^TestBitmapCrossVersion$' && VOLD_BM_XVER=open:xv/leaf.bm ./A.test -test.run '^TestBitmapCrossVersion$'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vold_bitmap.py::volume.epoch_bitmap_leaf_sparse",
+      "kind": "giga",
+      "command": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_leaf_sparse --parallel 1 (meta.hosts_ssh = both rig sandbox hosts)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vold_bitmap.py::volume.epoch_bitmap_layout_served",
+      "kind": "giga",
+      "command": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_layout_served --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6a8caa6414687a359b2f3fb6769a3267fb963b82",
+      "result": "pass",
+      "detail": "volume.epoch_bitmap_leaf_sparse: 1 pass, 0 fail (8.8 s) on the test rig, whose 2 sandbox hosts run git:32235b1ab482 (contains this PR's 6a8caa641; its vold is byte for byte this branch's): a 100 GiB mount's active bitmap PTVL, 16 KiB allocated of 6.26 MiB apparent (dense 6.35 MiB); after 256 MiB written, 2 epoch bitmaps 80 KiB.",
+      "source": "rig control plane, run 20261112T044903-21335b: GIGA_TARGETS=$HOME/volgap-giga/targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_leaf_sparse --parallel 1 --out results.jsonl"
+    },
+    {
+      "kind": "giga",
+      "commit": "6a8caa6414687a359b2f3fb6769a3267fb963b82",
+      "result": "pass",
+      "detail": "volume.epoch_bitmap_layout_served: 1 pass, 0 fail (10.1 s) on the same rig: PTVL bitmap of a 100 GiB mount, 16 KiB allocated; 8 MiB written through the epoch committed and read back.",
+      "source": "rig control plane, run 20261112T044913-85b7f2: GIGA_TARGETS=$HOME/volgap-giga/targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_layout_served --parallel 1 --out results.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "volume.epoch_bitmap_leaf_sparse run against a host without the change",
+      "why": "both rig hosts run the combined build and were not rolled back for this; without the change the check fails at its PTVL assertion, the state TestMountOfTheLargestSizeClass records with createLeaves false"
+    },
+    {
+      "what": "the giga checks on the load lane",
+      "why": "ran on the test rig (evals above); the bench submits lane runs on its own"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run",
+      "why": "not deployed: the owner merges and deploys"
+    }
+  ],
+  "rollback": "Revert this PR onto the read PR's build (#3271), never below it: that build opens the PTVL epochs this one created. A build before #3271 refuses a PTVL bitmap, so a host goes below it only with no open volume mounts.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3272",
+    "hosts/host-agent/internal/vold/bitmap.go"
+  ]
+}

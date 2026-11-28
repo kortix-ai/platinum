@@ -10,8 +10,9 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
+import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
@@ -30,6 +31,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
@@ -56,7 +58,7 @@ import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
-import { pollTimingLine, type PollPhases } from '../hostPollTiming';
+import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -72,10 +74,12 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
+import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
+import { gitMirrorSource } from '../runners/caches';
 
 // Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
 // command-completion path locks and reads one sandbox row per lifecycle
@@ -610,6 +614,20 @@ const HeartbeatBody = z.object({
   // (recipes and packs), 2 once it also writes them. Sent on every beat with
   // volV; an agent that stops sending it stops getting format 2 volumes.
   volChunkV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared volumes: the host runs the shared-volume client (vol/sharedfs.ts).
+  sharedfsV: z.number().int().min(0).max(1_000_000).optional(),
+  // Shared-volume client health (host-agent sharedfs_health.go), read by
+  // alert-cron (sharedfsHealth.ts): restarts in the last hour, volumes not
+  // mounted for over a minute, acknowledged ops lost in the last 24 h,
+  // metad reachable from this host.
+  sharedfsHealth: z.object({
+    restarts: z.number().int().min(0).max(1_000_000),
+    unmounted: z.number().int().min(0).max(1_000_000),
+    serving: z.number().int().min(0).max(1_000_000).optional(),
+    lost: z.number().int().min(0).max(1_000_000_000),
+    metadUp: z.boolean(),
+    at: z.number().int().min(0),
+  }).optional(),
   // volume.gateway.convert (vol/convert.ts): 1 once the host runs the format 1
   // to 2 converter. Heartbeat-owned like volPrewarmV.
   volConvertV: z.number().int().min(0).max(1_000_000).optional(),
@@ -956,7 +974,7 @@ type BoundedJsonBody =
  * the same global stream ceiling itself.  Content-Length is only an early
  * refusal; every streamed body is counted and cancelled at the cap.
  */
-export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
   const declared = c.req.header('content-length');
   if (declared !== undefined) {
     const length = Number(declared);
@@ -1393,7 +1411,7 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
 // with a close timed out at 30 s).
 // Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
-export const STALE_DEFER_OPS = [
+const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
   'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
@@ -2023,7 +2041,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2041,6 +2059,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Heartbeat-owned and able to go down: a rolled-back agent omits it.
       if (body.volPrewarmV !== undefined) md.volPrewarmV = body.volPrewarmV;
       else if (body.volV !== undefined) delete md.volPrewarmV;
+      // A host that stops running the shared-volume client stops being sent shared mounts.
+      if (body.sharedfsV !== undefined) md.sharedfsV = body.sharedfsV;
+      else if (body.volV !== undefined) delete md.sharedfsV;
+      if (body.sharedfsHealth !== undefined) md.sharedfsHealth = body.sharedfsHealth;
+      else if (body.volV !== undefined) delete md.sharedfsHealth;
       // The same for format 2: a host rolled back to a binary that cannot
       // read chunked blocks must stop being placed format 2 volumes at once.
       if (body.volChunkV !== undefined) md.volChunkV = body.volChunkV;
@@ -2952,7 +2975,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const answer = (out: any[], waited: boolean): string => {
       const t = performance.now();
       const body = JSON.stringify(out);
-      if (out.length) console.log(pollTimingLine(id, out, phases, performance.now() - t, Buffer.byteLength(body), waited));
+      const jsonMs = performance.now() - t;
+      if (out.length && pollTimingWorthLogging(out, phases, jsonMs)) console.log(pollTimingLine(id, out, phases, jsonMs, Buffer.byteLength(body), waited));
       return body;
     };
 
@@ -3083,6 +3107,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ acked });
   })
 
+  // POST /internal/hosts/:id/egress-flows {ask?: [sandboxId], flows?: [{sandboxId, ip, port, proto}]}
+  //
+  // The host's flow sampler (netflows.go): which of the asked sandboxes are
+  // runner VMs (the host records no one else's flows), and the runner VMs' new
+  // internet destinations for the mining-pool check (runners/egressFlows.ts).
+  .post('/:id/egress-flows', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { EgressFlowsBody, ingestEgressFlows } = await import('../runners/egressFlows');
+    const parsed = EgressFlowsBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid egress-flows body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { runners } = await ingestEgressFlows(id, parsed.data);
+    return c.json({ runners });
+  })
+
   // POST /internal/hosts/:id/residential-proxy {sandboxIds}
   //
   // The proxy URL, with Platinum's provider credential in it, for each
@@ -3168,7 +3207,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from') });
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from'), fromLanded: c.req.query('fromLanded') });
     return c.json(r.body, r.status as any);
   })
   // The same long-poll as a POST, for an agent helper that only posts.
@@ -3203,6 +3242,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostReportMount(id, c.req.param('mountId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
+  })
+  // A writer's image carries ext4 features the host does not read (vol/ext4Features.ts).
+  .post('/:id/vol/mounts/:mountId/ext4-features', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await recordExt4Features(id, c.req.param('mountId'), await c.req.json().catch(() => null));
+    if (r === 'bad') return c.json({ error: 'features must list ext4 feature names', code: 'bad_request' }, 400);
+    if (r === 'denied') return c.json({ error: 'this host does not serve that mount', code: 'forbidden' }, 403);
+    // Before the migration: answered as a route not here yet, so the host asks
+    // again after its backoff rather than taking it as kept.
+    if (r === 'not_stored') return c.json({ error: 'ext4 feature reports are not stored yet', code: 'not_found' }, 404);
+    return c.json({}, 200);
   })
   .post('/:id/vol/merges/complete', async (c) => {
     const id = c.req.param('id');
@@ -3247,6 +3298,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // vol_v 17: a host's flushed, meta-flushed and stored reports, batched
+  // (vol/hostApi.ts hostReports). The body may come zstd, as a commit's does.
+  .post('/:id/vol/reports', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { readCommitBody } = await import('../vol/commitBody');
+    const body = await readCommitBody(c.req.raw);
+    if (!body.ok) return c.json({ error: body.error, code: 'invalid_body' }, body.status);
+    const r = await hostReports(id, body.json);
+    return c.json(r.body, r.status as any);
+  })
+  // Shared volumes: a credential per volume this host serves an attachment
+  // of, for its clients to present to metad (vol/sharedfsAccess.ts).
+  .post('/:id/vol/sharedfs/credentials', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostSharedfsCredentials } = await import('../vol/sharedfsAccess');
+    const r = await hostSharedfsCredentials(db, id, await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
   })
   // Format 2: the chunk catalog a commit dedups its new chunks against
@@ -3507,6 +3578,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // or another, sees the sandbox running with its mounts still pending. A
     // state update refused above carries none.
     if (carried.length && body.sandboxStateUpdate) await applyCarriedMountReports(hostId, carried);
+    // Likewise a sync's head: the mount shows it before the command reads
+    // done, or a drive fan-out in between sends it another (vol/hostApi.ts).
+    await recordSyncedHead(origCmd, body);
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -3521,7 +3595,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // build op is maxAttempts=1. We retry them HERE, on the explicit host 'failed'
     // completion (the build process has already exited → a rerun can't race a live
     // rootfs writer), UNLESS the failure is deterministic (isTerminalBuildFailure:
-    // bad image ref / boot-test fail / EPERM / ENOSPC). This is DELIBERATELY decoupled
+    // bad image ref / boot-test fail / EPERM / ENOSPC) or the tenant's own step
+    // hung past the host's active-time ceiling. This is DELIBERATELY decoupled
     // from hostCommandPolicy.maxAttempts (kept at 1) so the reconciler's
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
@@ -3759,7 +3834,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let sandboxStateUpdateCausallyOwned = false;
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
-    let appliedStateRow: { state: string } | undefined;
+    let appliedStateRow: { state: string; createMounts?: unknown } | undefined;
     // The metadata.last_start / last_stop record the transition UPDATE wrote, handed
     // to the waiters with the state (sandboxEvents.ts) so /start and /stop need not
     // read it back. Reset with each `upd`, so a retried transaction carries its own.
@@ -3772,6 +3847,43 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let supersededTarball: { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null = null;
     // The finalized row, handed to the command's waiters (notifyCommand).
     let finalizedRow: typeof hostCommands.$inferSelect | undefined;
+    // The snapshots row a done sandbox.snapshot records. It is written INSIDE
+    // the finalize transaction below (see the note there); it is BUILT here,
+    // before that transaction opens, because building it loads two modules
+    // lazily, and no lazy module load runs while the transaction holds the
+    // command row.
+    let snapshotRow: typeof snapshots.$inferInsert | null = null;
+    // Set inside the finalize transaction when its insert really wrote that
+    // row (RETURNING gave it back), read after the commit for snapshot.created.
+    let snapshotInserted = false;
+    if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
+      const payload = (origCmd.payload ?? {}) as any;
+      const snapId = payload.snapshotId as string | undefined;
+      if (snapId) {
+        const r = (body.result ?? {}) as any;
+        const { sign: sigSign } = await import('../snapshotSig');
+        const { snapshotMeterFields } = await import('../snapshotMetering');
+        const manifestHash = String(r.manifestHash ?? '');
+        const sizeBytes = r.sizeBytes ?? 0;
+        const envelope = manifestHash
+          ? sigSign({
+              v: 1, sandbox_id: origCmd.sandboxId, snapshot_id: snapId,
+              manifest_hash: manifestHash, size_bytes: sizeBytes,
+              ts: Math.floor(Date.now() / 1000),
+            })
+          : null;
+        snapshotRow = {
+          id: snapId,
+          sandboxId: origCmd.sandboxId,
+          manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
+          manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
+          sizeBytes,
+          // Only POST /:id/snapshot marks its command; a fork's source
+          // snapshot runs the same op unmarked and is never billed.
+          ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
+        };
+      }
+    }
     const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
       status: body.status,
       result: body.result,
@@ -3801,6 +3913,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // out together — one round trip instead of two on every completion. A
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
+      snapshotInserted = false;   // a re-run transaction reports its own insert
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -3839,10 +3952,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // handed a vsock-dependent attach, and recordHostEvent / the webhook / the
       // audit insert are best-effort network side effects behind dynamic imports
       // and `.catch(() => {})` that must never be able to roll a state change
-      // back (the sandbox.snapshot insert has its own dynamic imports too). This
-      // block is the only piece of pure, statically-imported, two-statement DB
-      // work in that tail, so it is the only one that can join the transaction without dragging a
-      // network call or a lazy module load inside a held row lock.
+      // back. This block was the only piece of pure, statically-imported,
+      // two-statement DB work in that tail, so it was the only one that could
+      // join the transaction without dragging a network call or a lazy module
+      // load inside a held row lock. (The sandbox.snapshot insert joined later,
+      // once its lazy imports moved out ahead of the transaction: see the note
+      // after this block.)
       //
       // A losing duplicate completion still skips this, exactly as it always
       // did — the old call site sat below the duplicate-race early return
@@ -3875,6 +3990,43 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           backupUpd.backupState = 'error';
         }
         await tx.update(sandboxes).set(backupUpd).where(eq(sandboxes.id, origCmd.sandboxId));
+      }
+
+      // sandbox.snapshot's snapshots row is written HERE, in the same commit
+      // as the command's done, for the same reason as the backup above. The
+      // completion has to write the row at all because POST /:id/snapshot can
+      // stop waiting (an 8 GiB snapshot takes 80-90 s) and then never writes
+      // it. But it used to write it AFTER the commit, behind the webhooks and
+      // the rest of the post-commit tail, and that gap let a deleted snapshot
+      // come back.
+      //
+      // Load lane, 2026-11-12 11:19:06Z (giga snapshot.list_and_delete,
+      // snap_01M77QQ5YVZ29N9Y9CYYNY1Y3Z): the commit woke POST's waiter, POST
+      // wrote the row and answered 200, and the client deleted the snapshot at
+      // once. DELETE removed the row and settled its bill, and the host
+      // removed the blob. Then this handler reached its late insert, found no
+      // row, and ON CONFLICT DO NOTHING had no conflict to stop it. The
+      // snapshot came back: listed 60 s later, pointing at a blob that no
+      // longer existed, and, as kind='user', billed by the snapshot storage
+      // meter until someone deleted it again.
+      //
+      // In the transaction, no reader sees the command done without the row,
+      // so a delete can only find a row that is already there, and this
+      // handler writes nothing after the commit. POST's own insert stays as
+      // the fallback; it runs before POST answers, so it is a no-op by the
+      // time a client holding that answer can delete. The values were built
+      // before the transaction opened (the lazy imports and the signature),
+      // so this is one statement on `tx`. Its foreign key takes the sandbox
+      // row after the command row, the order the backup above uses. A losing
+      // duplicate completion returned above and writes nothing.
+      //
+      // RETURNING says whether this statement wrote the row: snapshot.created
+      // fires after the commit only then. POST's and fork's fallback inserts
+      // of the same id fire on the same condition, so one snapshot fires once.
+      if (snapshotRow) {
+        const inserted = await tx.insert(snapshots).values(snapshotRow).onConflictDoNothing()
+          .returning({ id: snapshots.id });
+        snapshotInserted = inserted.length > 0;
       }
 
       // Lifecycle routes take the sandbox lock before touching attachment
@@ -4341,7 +4493,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state });
+          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+            // Carried host mount reports were applied before this transaction.
+            // Reuse its snapshot and flight, never the preboot command payload.
+            ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
+              && (origCmd.payload as any).volMounts.length
+              ? { createMounts: sandboxMountsEventProjection(u.sandboxId) } : {}),
+          });
         appliedStateRow = appliedState[0];
         if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
@@ -4608,18 +4766,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } catch {}
     }
 
-    // sandbox.backup's own result columns are written INSIDE the finalize
-    // transaction above, not here — see the note there for the 2026-08-29
-    // duplicate-claim window that separating the two commits opened.
+    // sandbox.backup's own result columns, and sandbox.snapshot's snapshots
+    // row, are written INSIDE the finalize transaction above, not here. See
+    // the notes there: the 2026-08-29 duplicate-claim window and the
+    // 2026-11-12 deleted snapshot that came back, both opened by writing a
+    // command's result in a second commit after its done.
     //
-    // sandbox.snapshot completion: INSERT the snapshots row here, in the
-    // complete handler, so the API timeout path can't lose the result.
-    // The /snapshot POST handler waits up to 60-180 s for done, but kortix
-    // 8 GiB snapshots can take 80-90 s. Old bug: API timed out → returned
-    // 504 → never INSERTed the snapshots row → on-disk snapshot existed
-    // but couldn't be restored (DB had no manifest entry). Now the row
-    // appears as soon as the host-agent reports success, regardless of
-    // whether the original HTTP request is still waiting.
+    // Only the webhook for that row fires here, after the commit, and only
+    // when the transaction's insert wrote it. A losing duplicate completion
+    // returned before the insert, so a replay fires nothing.
+    if (snapshotInserted && snapshotRow && origCmd) {
+      const created = {
+        snapshotId: snapshotRow.id, sandboxId: snapshotRow.sandboxId, sizeBytes: snapshotRow.sizeBytes,
+      };
+      const payload = origCmd.payload;
+      import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>
+        fireSnapshotCreated({ ...created, via: snapshotViaFromPayload(payload) })).catch(() => {});
+    }
     if (origCmd?.op === 'sandbox.grow_disk' && origCmd.sandboxId) {
       const { settleDiskGrow } = await import('../diskGrow');
       await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
@@ -4631,38 +4794,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { settleLiveResize } = await import('../liveResize');
       await settleLiveResize(origCmd as any, body.status, body.errorMessage, body.result)
         .catch((e: any) => console.warn(`[hosts] resize_live settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
-    }
-
-    if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
-      const r = (body.result ?? {}) as any;
-      const payload = (origCmd.payload ?? {}) as any;
-      const snapId = payload.snapshotId as string | undefined;
-      if (snapId) {
-        const { snapshots } = await import('../db/schema');
-        const { sign: sigSign } = await import('../snapshotSig');
-        const { snapshotMeterFields } = await import('../snapshotMetering');
-        const manifestHash = String(r.manifestHash ?? '');
-        const sizeBytes = r.sizeBytes ?? 0;
-        const envelope = manifestHash
-          ? sigSign({
-              v: 1, sandbox_id: origCmd.sandboxId, snapshot_id: snapId,
-              manifest_hash: manifestHash, size_bytes: sizeBytes,
-              ts: Math.floor(Date.now() / 1000),
-            })
-          : null;
-        // ON CONFLICT DO NOTHING: the /snapshot handler may have INSERTed
-        // already if it managed to complete before timeout.
-        await db.insert(snapshots).values({
-          id: snapId,
-          sandboxId: origCmd.sandboxId,
-          manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
-          manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
-          sizeBytes,
-          // Only POST /:id/snapshot marks its command; a fork's source
-          // snapshot runs the same op unmarked and is never billed.
-          ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
-        }).onConflictDoNothing();
-      }
     }
 
     // Template build completion: ratify state + persist buildLogs + content_hash.
@@ -5467,17 +5598,37 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | { snapVersion?: number };
-    if (!body || typeof body.snapVersion !== 'number') {
+    if (!body || typeof body.snapVersion !== 'number' || !Number.isSafeInteger(body.snapVersion)) {
       return c.json({ error: 'snapVersion required' }, 400);
+    }
+    // A replica row makes this host the WINNING /resume target for the
+    // sandbox (the replica picker in sandboxes.ts takes it outright), so only
+    // a host the CP actually asked to warm this sandbox at this snap_version
+    // may record one: its own sandbox.warm_chunks command (the agent posts
+    // this while that command is still in flight). Without it any host key —
+    // one compromised host — could name any sandbox in the region (ids are
+    // in the GC manifest listing) and have its next resume, RAM, disk and
+    // sealed secrets sent to itself. Admin keeps the operator's override.
+    if (auth.role !== 'admin') {
+      const [dispatched] = await db.execute(sql`
+        SELECT 1 FROM host_commands
+         WHERE sandbox_id = ${sbxId} AND host_id = ${hostId}
+           AND op = 'sandbox.warm_chunks'
+           AND payload->>'snapVersion' = ${String(body.snapVersion)}
+         LIMIT 1`) as any[];
+      if (!dispatched) {
+        return c.json({ error: 'no warm of this sandbox at this snap_version was sent to this host', code: 'not_dispatched' }, 409);
+      }
     }
     // Don't accept arrivals for versions older than the current sandbox
     // version — that peer warmed a stale snap (sandbox /stopped again
-    // before the warm finished) and isn't a fast-resume candidate.
+    // before the warm finished) and isn't a fast-resume candidate. The
+    // current version is not echoed back: the agent ignores the reply.
     const [sbx] = await db.select({ snapVersion: sandboxes.snapVersion })
       .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
     if (body.snapVersion < Number(sbx.snapVersion)) {
-      return c.json({ ok: true, ignored: 'stale snap_version', current: sbx.snapVersion, arrived: body.snapVersion });
+      return c.json({ ok: true, ignored: 'stale snap_version' });
     }
     await db.execute(sql`
       INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version, warmed_at)
@@ -5860,6 +6011,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const secretRows = secretIds.length ? await db.select({
       id: orgSecrets.id, orgId: orgSecrets.orgId, currentGen: orgSecrets.currentGen,
       allow: orgSecrets.allow, headers: orgSecrets.headers, onEcho: orgSecrets.onEcho,
+      mode: orgSecrets.mode,
       deletedAt: orgSecrets.deletedAt, valueEnc: orgSecretVersions.valueEnc,
     }).from(orgSecrets)
       .innerJoin(orgSecretVersions, and(
@@ -5891,7 +6043,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const s of secretRows) {
       secretMap.set(s.id, {
         id: s.id, orgId: s.orgId, currentGen: s.currentGen,
-        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, deletedAt: s.deletedAt,
+        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, mode: s.mode, deletedAt: s.deletedAt,
       });
       envelopes.set(s.id, s.valueEnc);
     }
@@ -5915,6 +6067,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return openSecret(env, {
             purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
             gen: secret.currentGen, allow: secret.allow, headers: secret.headers, onEcho: secret.onEcho,
+            mode: secret.mode,
           });
         } catch (e: any) {
           // NEVER log the value or the placeholder. The message from
@@ -6138,6 +6291,61 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     return c.json({ bindings: bindingsFromRows(rows) });
   })
+  // RUNNER CACHE BINDING (apps/runner-cache): the host's runner cache asks,
+  // with the host's own key, which runner VM is at a guest address on this
+  // host. Only ever about a sandbox placed on the caller's host: the host id
+  // comes from the key (`self`) or is pinned to it, and is in the SQL.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/binding', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per VM per few seconds; a burst of new VMs is the most.
+    if (!rateAllow(`runner-cache-binding:${hostId}`, envFloat('PT_RUNNER_CACHE_BINDING_RATE_PER_S', 50), envInt('PT_RUNNER_CACHE_BINDING_BURST', 200))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { ip?: unknown };
+    const ip = guestIp(body?.ip);
+    if (!ip) return c.json({ error: 'ip must be an IPv4 address' }, 400);
+    const binding = await cacheBindingFor(hostId, ip);
+    return binding ? c.json({ binding }) : c.json({ error: 'not a runner vm' }, 404);
+  })
+  // RUNNER CACHE GIT SOURCE (apps/runner-cache src/gitmirror.ts): where the
+  // host's git warm cache fetches one (org, repository) from, and a token that
+  // reads only that repository's contents. Only for a repository the git warm
+  // cache is on for whose runner VMs ran on the asking host (runners/caches.ts
+  // gitMirrorSource); anything else is 404. The token is short-lived and the
+  // cache keeps it in memory.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/runner-cache/git-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // A cache asks once per mirror per refresh (minutes), and caches the answer.
+    if (!rateAllow(`runner-cache-git-source:${hostId}`, envFloat('PT_RUNNER_CACHE_GIT_SOURCE_RATE_PER_S', 5), envInt('PT_RUNNER_CACHE_GIT_SOURCE_BURST', 50))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = await c.req.json().catch(() => ({})) as { orgId?: unknown; repoId?: unknown };
+    const orgId = typeof body?.orgId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(body.orgId) ? body.orgId : null;
+    const repoId = typeof body?.repoId === 'number' && Number.isSafeInteger(body.repoId) && body.repoId > 0 ? body.repoId : null;
+    if (!orgId || !repoId) return c.json({ error: 'orgId (an org id) and repoId (a GitHub repository id) are required' }, 400);
+    const source = await gitMirrorSource(hostId, orgId, repoId);
+    return source ? c.json(source) : c.json({ error: 'not mirrored for this host' }, 404);
+  })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');
     // HOST ONLY, and pinned to its own id, in the same fail-closed order as the
@@ -6212,12 +6420,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * there, so the row goes back to stopped: the next start cold-boots the kept
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
+ *
+ * BOTH host-loss marks, not one. §1.5 has two branches that leave the disk on
+ * the lost host: no backup ("host hardware unreachable ...") and a backup too
+ * old to trust ("backup too stale to restore ... disk left INTACT on that
+ * host"). Matching only the first stranded the second (prod us-east 2026-11-19:
+ * the hypervisor maintenance took the CP down 95 min, it came back and failed
+ * over every running box on a healthy host; the 5 with hourly backups sat in
+ * failed-start for 3 h with their disks intact until an operator walked them
+ * back by hand). The stale-backup row is the one that most needs this: its kept
+ * rootfs is newer than anything in S3.
  */
-export async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
+async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
   `) as any[];
   if (!marked.length) return [];
   const onDisk = new Set(dirs);
@@ -6230,7 +6448,7 @@ export async function returnHostLossRows(hostId: string, dirs: string[]): Promis
                              THEN NOW() ELSE stopped_at END
      WHERE id = ANY(${`{${back.join(',')}}`}::text[])
        AND host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
     RETURNING id
   `) as any[];
   for (const r of rows) {

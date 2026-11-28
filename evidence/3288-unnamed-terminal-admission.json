@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "unnamed-terminal-admission",
+  "pr": 3288,
+  "commit": "4179108f009bd439949a10ee9047f4507c01ab5a",
+  "claim": "Bounded unnamed unkeyed API-key CREATE takes2 sequential database round trips instead of3; all other12 official scenarios unchanged.",
+  "metrics": [
+    {
+      "name": "unnamed unkeyed create database round trips",
+      "unit": "RT",
+      "before": 3,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "Official default13 base20261112T135538-98f00eaf3d60-26670 versus candidate20261112T141238-4179108f009b-30452"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.terminal-gates.int.test.ts::unnamed terminal create persists NULL name and real host before one wake",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.terminal-gates.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied candidate suite onto measured base98f00eaf; named-filtered unnamed terminal create fails expect(reserve).not.toHaveBeenCalled: expected0, received1. Candidate suite32/32 passes on migrated local Postgres."
+    },
+    {
+      "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.create_unnamed_explicit 64b3538138bb",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.create_unnamed_explicit25.8s; giga run20261111T001035-a6e80e. Development main verifies the contract, not candidate effect. Check file byte-identical on candidate."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4179108f009bd439949a10ee9047f4507c01ab5a",
+      "result": "pass",
+      "detail": "Official default13 create3->2, other12 unchanged;93 local integration tests and typecheck pass. Negative control fails no-external-reservation assertion on base.",
+      "source": "20261112T135538-98f00eaf3d60-26670 and20261112T141238-4179108f009b-30452"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live contention and merged-main release runtime",
+      "why": "Prior Development contract PASS uses main, not candidate. Release lane must validate candidate."
+    },
+    {
+      "what": "Production wall clock latency",
+      "why": "Only sequential database round trips measured."
+    }
+  ],
+  "rollback": "Revert route name eligibility change and tests. No schema, host or guest changes."
+}

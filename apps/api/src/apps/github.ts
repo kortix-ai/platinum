@@ -6,53 +6,27 @@
 //                               just-in-time from the App private key
 // Removable with the apps feature (delete this file + the /connections routes).
 
-import { createSign } from 'crypto';
 import { decryptJson } from '../secrets';
 import { cfgString, K } from '../config';
+import { appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
 import type { gitConnections } from './schema';
 
 type Conn = typeof gitConnections.$inferSelect;
-const GH_API = 'https://api.github.com';
+const UA = 'Platinum-Apps';
 
 export function githubAppConfigured(): boolean {
   return !!cfgString(K.GITHUB_APP_ID) && !!cfgString(K.GITHUB_APP_PRIVATE_KEY);
 }
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
-// Thin fetch wrapper for api.github.com with a 10s timeout. `token` is a JWT
-// (App auth) or an access token — both go in the Bearer header.
-export async function callGitHub(path: string, token: string, opts: { method?: string; body?: any } = {}): Promise<any> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10_000);
-  try {
-    const res = await fetch(path.startsWith('http') ? path : GH_API + path, {
-      method: opts.method ?? 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
-        'user-agent': 'Platinum-Apps',
-      },
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-      signal: ctrl.signal,
-    });
-    const data: any = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`GitHub ${res.status}: ${data?.message ?? 'request failed'}`);
-    return data;
-  } finally { clearTimeout(timer); }
-}
+const callGitHub = (path: string, token: string, opts: { method?: string; body?: any } = {}): Promise<any> =>
+  callGitHubAs(path, token, { ...opts, userAgent: UA });
 
-// App JWT (RS256), iss = App id / client id, ≤10-min expiry (we use 9).
 function githubAppJwt(): string {
   const iss = cfgString(K.GITHUB_APP_ID);
-  const pem = cfgString(K.GITHUB_APP_PRIVATE_KEY).replace(/\\n/g, '\n');
+  const pem = cfgString(K.GITHUB_APP_PRIVATE_KEY);
   if (!iss || !pem) throw new Error('GitHub App not configured (github.app_id / github.app_private_key)');
-  const now = Math.floor(Date.now() / 1000);
-  const b64 = (o: any) => Buffer.from(JSON.stringify(o)).toString('base64url');
-  const head = b64({ alg: 'RS256', typ: 'JWT' });
-  const body = b64({ iss, iat: now - 60, exp: now + 540 });
-  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(pem, 'base64url');
-  return `${head}.${body}.${sig}`;
+  return appJwt(iss, pem);
 }
 
 // Mint a 1-hour installation token, scoped read-only. Cached in-memory until
@@ -82,16 +56,11 @@ export async function exchangeOAuthCode(code: string): Promise<string | null> {
   const clientId = cfgString(K.GITHUB_APP_CLIENT_ID) || cfgString(K.GITHUB_APP_ID);
   const clientSecret = cfgString(K.GITHUB_APP_CLIENT_SECRET);
   if (!clientId || !clientSecret) return null;
-  try {
-    const res = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': 'Platinum-Apps' },
-      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
-    });
-    const d: any = await res.json().catch(() => ({}));
-    return d?.access_token ?? null;
-  } catch { return null; }
+  return exchangeCodeAs(clientId, clientSecret, code, UA);
 }
+
+export const userHasInstallation = (userToken: string, installationId: number): Promise<boolean> =>
+  userHasInstallationAs(userToken, installationId, UA);
 
 // Resolve a connection → a usable git clone token (never persisted for App kind).
 export async function connectionToken(conn: Conn): Promise<string> {

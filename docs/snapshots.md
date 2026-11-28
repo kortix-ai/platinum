@@ -1,10 +1,10 @@
 ---
 icon: Camera
 title: Snapshots & persistence
-description: Snapshot, restore, clone, fork, and back up a sandbox. See what each operation keeps.
+description: Snapshot, restore, clone and fork a running Platinum sandbox, back it up, and see exactly what each operation keeps.
 ---
 
-A snapshot is a full copy of a sandbox disk at one point in time. Use snapshots to roll a sandbox back, clone it, fork it, or recover it. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://platinum.dev/dashboard#sandboxes) or with the API below.
+Fork a running Platinum sandbox in one call: the parent keeps running, and the fork boots from a copy of its disk. A snapshot is that copy, a full image of a sandbox's disk at one point in time. Restore rolls a sandbox back to it, and clone boots new sandboxes from it, as many as you need for parallel attempts. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) or with the API below.
 
 ## Take, list, restore, and delete snapshots
 
@@ -86,13 +86,15 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
+A clone or fork keeps the parent's `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` and `auto_resume`.
+
 Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](volumes.md). A volume keeps its own history. `clone` and `fork` fail with `volume_busy` while the source has volumes mounted: detach them first, then attach them to the new sandbox.
 
 ## Back up and restore from backup
 
 `backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.
 
-`restore-from-backup` **cold-boots** the latest backup. Files as of the backup survive. Process state does not.
+`restore-from-backup` **cold-boots** the latest completed backup, and answers `409` until one has completed. Files as of the backup survive. Process state does not.
 
 ```ts
 const b = await sbx.backup();
@@ -133,7 +135,7 @@ When a host is lost:
 
 | Operation | You get | Use when |
 |---|---|---|
-| [`stop` / `start`](sandboxes.md) | the same sandbox, memory and processes intact where possible | pause work, save compute |
+| [`stop` / `start`](sandboxes.md) | the same sandbox, its memory and running processes; `restore` says if only the disk came back | pause work, bill only the disk |
 | [`archive`](sandboxes.md#archive) | the same sandbox, restored on next `start` | stopped for days, keep it cheap |
 | `backup` → `restore-from-backup` | the same sandbox on a fresh host | host loss, disaster recovery |
 | `snapshot` → `restore` | the sandbox rolled back to a point in time | checkpoints, undo |
@@ -147,4 +149,5 @@ Only `stop`/`start` and `archive` keep memory and running processes. The other o
 - **[Sandboxes](sandboxes.md)** — stop/start, archive, `auto_archive_days`, lifecycle states
 - **[Templates](templates.md)** — build routes, stateful capture, warm spawns
 - **[Volumes](volumes.md)** — persistent, versioned disks shared across sandboxes
+- **[RL environments, cloned per rollout](/blog/rl-environments-fork)** — snapshot a prepared environment once, clone a sandbox per rollout
 - **[API reference](/docs/api)** — full request/response shapes

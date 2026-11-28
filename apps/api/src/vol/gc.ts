@@ -22,10 +22,12 @@ import { db, sql as rawSql } from '../db/client';
 // A namespace, not named imports: suites that mock db/client with a partial
 // stub would fail at load on a name their stub lacks (db/poolSize.ts).
 import * as dbClient from '../db/client';
-import { SWEEP_DB_MAX } from '../db/poolSize';
+import { SWEEP_DB_MAX, VOL_LOOP_DB_MAX } from '../db/poolSize';
+import { runInLane } from '../db/lane';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
-import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
+import { historyPolicy, rpoPolicy } from './policy';
+import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
@@ -43,6 +45,9 @@ import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, MET
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
+import { fencedDrops } from './fencedDrops';
+import { sharedfsReach } from './sharedfsReach';
+import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -177,8 +182,6 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
   if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
-  // A node replica's open commit and its last one: what its next commit diffs against.
-  for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
 }
 
@@ -213,8 +216,7 @@ export async function mountImagePins(volumeId: string, now = Date.now()): Promis
     .from(volumeSubimages)
     .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > ${new Date(now - SUBIMAGE_PIN_DAYS * DAY).toISOString()}::timestamptz`));
   if (!subs.length) return null;
-  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
-  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
+  const { retentionCommits: keepLast, retentionDays: days } = historyPolicy();
   const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
     createdAt: volumeCommits.createdAt, logical: volumeCommits.logicalBytes })
     .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
@@ -367,7 +369,8 @@ async function retentionDueVolumes(now: number, all: boolean, only?: string): Pr
 export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Promise<{ volumes: number; expired: number }> {
   const due = await retentionDueVolumes(now, false, volumeId);
   if (!due.length) return { volumes: 0, expired: 0 };
-  const expired = await retainVolume(volumeId, now, { keepLast: cfgNumber(K.VOL_RETENTION_COMMITS) || 50, days: cfgNumber(K.VOL_RETENTION_DAYS) || 7 });
+  const h = historyPolicy();
+  const expired = await retainVolume(volumeId, now, { keepLast: h.retentionCommits, days: h.retentionDays });
   return { volumes: 1, expired };
 }
 
@@ -377,9 +380,7 @@ export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Pro
  * `all` reads every one, for an operator's run.
  */
 export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume, opts: { all?: boolean } = {}): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
-  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
-  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const { retentionCommits: keepLast, retentionDays: days, trashMs } = historyPolicy();
   const vols = await retentionDueVolumes(now, opts.all === true);
   let expired = 0;
   const failed: string[] = [];
@@ -505,9 +506,9 @@ const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 
  * UNLANDED_HOLD_DAYS (reapEndedRows), so a pass that fails for good cannot
  * stop intent reaping.
  */
-export const COMMIT_FILES_QUIET_DAYS = 7;
-export const COMMIT_TRASH_DAYS = 7;
-export const UNLANDED_HOLD_DAYS = 2 * ROW_EOL_DAYS;
+const COMMIT_FILES_QUIET_DAYS = 7;
+const COMMIT_TRASH_DAYS = 7;
+const UNLANDED_HOLD_DAYS = 2 * ROW_EOL_DAYS;
 const UNLANDED_COMMIT_FILES = ['image.json', 'index.bin', BOOT_TRACE_FILE];
 const dayStamp = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -599,7 +600,7 @@ export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, no
  * its files are copied back (unless a newer copy is there) and the trash
  * entry goes. The trash holds only what the pass above moved.
  */
-export async function purgeCommitTrash(now = Date.now()): Promise<number> {
+async function purgeCommitTrash(now = Date.now()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
   const root = commitTrashRoot(s3.cfg);
@@ -918,9 +919,9 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
-export type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
+type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
 export { trashAction };
 
@@ -980,16 +981,37 @@ let billRetryWaitMs = [10_000, 20_000, 30_000];
 export function setSweepBillRetryWaits(ms: number[]): void { billRetryWaitMs = ms; }
 
 /** Bills a completed sweep run could not write yet: each volume's measurement as of its run's clock. */
-export const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
+const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
 /**
  * The org's dedup figure as its last completed sweep measured it (sweep.ts
  * HeadDedup), for the public status page. Not billing: unique_bytes is.
  */
 export const sweepDedupKey = (org: string) => `vol.gc.dedup.org.${org}`;
-export type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
-type PendingBill = { id: string; bytes: number; sweptAt: string };
+type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
+/**
+ * `fails` counts the retries (retryPendingSweepBills) whose write of this bill did not finish, and
+ * `retryAfter` is when the next retry may try it again. A meter hold is not a failure.
+ */
+type PendingBill = { id: string; bytes: number; sweptAt: string; fails?: number; retryAfter?: string };
 
-/** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
+/**
+ * How long a pending bill waits after its retry failed for the Nth time: the first failure retries on the
+ * next tick, the second waits an hour, any later one six hours. Prod 2026-11-18: three bills whose catch-up
+ * read never finished were retried every 10 minutes, each a 30 s statement on the request pool, about 9 of
+ * every 10 minutes, and user reads from those two orgs waited 3-11 s behind them.
+ */
+let pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
+/** Tests only. */
+export function setPendingBillBackoffForTests(ms: number[] | null): void { pendingBillBackoffMs = ms ?? [0, 60 * 60_000, 6 * 60 * 60_000]; }
+
+function backedOff(b: PendingBill, now: number): PendingBill {
+  const fails = (b.fails ?? 0) + 1;
+  const wait = pendingBillBackoffMs[Math.min(fails, pendingBillBackoffMs.length) - 1] ?? 0;
+  const { retryAfter: _was, ...rest } = b;
+  return wait > 0 ? { ...rest, fails, retryAfter: new Date(now + wait).toISOString() } : { ...rest, fails };
+}
+
+/** Add `bills` to the org's pending list; a volume keeps its newest run's figure (and its retry count). */
 async function savePendingBills(org: string, bills: PendingBill[]): Promise<void> {
   const key = sweepBillPendingKey(org);
   await db.transaction(async (tx: any) => {
@@ -997,7 +1019,12 @@ async function savePendingBills(org: string, bills: PendingBill[]): Promise<void
     const by = new Map<string, PendingBill>();
     for (const b of [...((row?.value?.bills ?? []) as PendingBill[]), ...bills]) {
       const had = by.get(b.id);
-      if (!had || had.sweptAt < b.sweptAt) by.set(b.id, b);
+      // A newer run's figure does not shorten the catch-up (it starts at the volume's swept_at), so the
+      // failures and the wait carry over to it.
+      if (!had) by.set(b.id, b);
+      else if (had.sweptAt < b.sweptAt) {
+        by.set(b.id, { ...b, ...(had.fails ? { fails: had.fails } : {}), ...(had.retryAfter ? { retryAfter: had.retryAfter } : {}) });
+      }
     }
     const value = { bills: [...by.values()] };
     await tx.insert(regionState).values({ key, value, updatedBy: hostname() })
@@ -1005,19 +1032,44 @@ async function savePendingBills(org: string, bills: PendingBill[]): Promise<void
   });
 }
 
-/** Record `bills` (each at its own run's clock); returns the ones still held. */
-async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBill[]> {
+/**
+ * Record `bills` (each at its own run's clock). `left` is every bill not written: the meter held it, or
+ * its write did not finish; `failed` names the latter.
+ */
+async function recordBills(org: string, bills: PendingBill[]): Promise<{ left: PendingBill[]; failed: Set<string> }> {
   const runs = new Map<string, PendingBill[]>();
   for (const b of bills) runs.set(b.sweptAt, [...(runs.get(b.sweptAt) ?? []), b]);
   const left: PendingBill[] = [];
+  const failed = new Set<string>();
   for (const [at, run] of runs) {
     for (let i = 0; i < run.length; i += RECORD_PAGE) {
       const part = run.slice(i, i + RECORD_PAGE);
-      const busy = new Set(await dbRetry(`${org} pending bill`, () => recordSweep(part, new Date(at))));
-      left.push(...part.filter((b) => busy.has(b.id)));
+      const write = async (bs: PendingBill[], windowed = false) =>
+        new Set(await dbRetry(`${org} pending bill`, () => recordSweep(bs, new Date(at), { windowed })));
+      try {
+        const busy = await write(part);
+        left.push(...part.filter((b) => busy.has(b.id)));
+      } catch (e) {
+        // A page the database will not finish: one bill and six hours of its
+        // commits a statement (a catch-up too long to read whole never gets
+        // shorter by being retried), and a bill that still will not finish
+        // stays pending instead of failing the retry for every other bill
+        // (see the sweep's own bill loop).
+        if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
+        for (const b of part) {
+          try {
+            if ((await write([b], true)).has(b.id)) left.push(b);
+          } catch (e1) {
+            if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
+            console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} did not finish (${(e1 as Error)?.message ?? e1}); still pending`);
+            left.push(b);
+            failed.add(b.id);
+          }
+        }
+      }
     }
   }
-  return left;
+  return { left, failed };
 }
 
 /**
@@ -1026,29 +1078,43 @@ async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBi
  * at that run's clock or by a later run, is skipped (a later run's measurement
  * covers it), and its growth is billed back only from the swept_at it still has.
  */
-export async function retryPendingSweepBills(): Promise<{ written: number; pending: number }> {
-  const out = { written: 0, pending: 0 };
+export async function retryPendingSweepBills(): Promise<{ written: number; pending: number; waiting: number }> {
+  const out = { written: 0, pending: 0, waiting: 0 };
   const rows = await db.execute(sql`SELECT key, value, updated_at::text AS v FROM region_state
     WHERE key LIKE ${sweepBillPendingKey('') + '%'}`) as Array<{ key: string; value: { bills?: PendingBill[] }; v: string }>;
   for (const row of rows) {
     const org = row.key.slice(sweepBillPendingKey('').length);
     const bills = row.value?.bills ?? [];
+    const now = Date.now();
+    // A bill whose last retries did not finish waits out its backoff untouched.
+    const waiting = bills.filter((b) => b.retryAfter && Date.parse(b.retryAfter) > now);
+    const due = bills.filter((b) => !waiting.includes(b));
+    out.waiting += waiting.length;
+    out.pending += waiting.length;
+    if (!due.length) continue;
     try {
-      const left = await recordBills(org, bills);
-      out.written += bills.length - left.length;
+      const { left, failed } = await recordBills(org, due);
+      out.written += due.length - left.length;
       out.pending += left.length;
+      const next = [...waiting, ...left.map((b) => (failed.has(b.id) ? backedOff(b, now) : b))];
+      for (const b of next) {
+        if (failed.has(b.id) && b.retryAfter) console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} failed ${b.fails} retries; next try after ${b.retryAfter}`);
+      }
       // Only the list read here: a sweep that added to it meanwhile keeps its own.
-      if (!left.length) await db.execute(sql`DELETE FROM region_state WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
-      else if (left.length < bills.length) {
-        await db.execute(sql`UPDATE region_state SET value = ${JSON.stringify({ bills: left })}::jsonb, updated_by = ${hostname()}, updated_at = now()
+      if (!next.length) await db.execute(sql`DELETE FROM region_state WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
+      else if (left.length < due.length || failed.size) {
+        await db.execute(sql`UPDATE region_state SET value = ${JSON.stringify({ bills: next })}::jsonb, updated_by = ${hostname()}, updated_at = now()
           WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
       }
     } catch (e: any) {
-      out.pending += bills.length;
+      out.pending += due.length;
       console.warn(`[vol-gc] pending sweep bills of ${org}: ${e?.message ?? e}`);
     }
   }
-  if (out.pending) console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still held by the meter; retried on the next tick`);
+  if (out.pending) {
+    console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still pending (held by the meter, or not finished)`
+      + `${out.waiting ? `; ${out.waiting} waiting out a backoff` : ''}; the rest retried on the next tick`);
+  }
   return out;
 }
 
@@ -1113,6 +1179,13 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
            WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
              AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
+          // A shared volume: no commits; its chunks (format 2, in this org's
+          // store) are what its metadata service names (sharedfsReach.ts).
+          // Ranked after every block volume, so an object both reach is
+          // billed to the block volume; the shared meter bills its own.
+          if (v.fsType === 'sharedfs') {
+            return { id: v.id, ageKey: `~~${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: true, sharedfs: true, logicalBytes: Number(v.logicalBytes ?? 0) };
+          }
           const chunked = Number(v.volFormat ?? 1) >= 2;
           // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
           // data volumes, not a sandbox's root disk.
@@ -1144,7 +1217,7 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           // A commit accepted without its index (ptxp-v2 P1) is rooted by its
           // image alone until the index lands: its pages are only uploaded
           // right before the host reports them.
-          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null });
+          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null, createdAtMs: Date.parse(c.at) });
         }
         if (page.length < ROOTS_PAGE) break;
         const last = page[page.length - 1]!;
@@ -1187,9 +1260,10 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       return body ? { packs: recipePacksRaw(body), chunks: () => recipeRefsRaw(body).chunks } : null;
     },
     async chunked() {
-      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
+      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`(${volumes.volFormat} >= 2 OR ${volumes.fsType} = 'sharedfs')`)).limit(1));
       return !!row;
     },
+    sharedReach: (v) => sharedfsReach(v.id),
     async forgetPacks(shas) { await dbRetry(`${org} forget packs`, () => forgetPacks(org, shas)); },
     // Held metadata and fast-acked blocks not in S3 yet are live whatever
     // the walk saw: a commit may reference them before they land.
@@ -1212,6 +1286,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
     trashKey: (kind, sha) => trashKey(s3.cfg, org, kind, sha),
     stat: (key) => statObject(s3, key),
     copy: async (src, dst) => { await copyObject(s3, src, dst); },
+    unreadable: (key) => objectBytesLost(s3, key),
+    transient: isTransientS3Error,
     del: async (key) => { await deleteObject(s3, key); },
     async loadProgress() {
       const [row] = await dbRetry(`${org} progress`, () => sdb.select().from(regionState).where(eq(regionState.key, progressKey)).limit(1));
@@ -1248,6 +1324,24 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
   }
 }
 
+/**
+ * Why this process cannot read the reach of an org's shared volumes (one
+ * live, or deleted within the trash window: the volumes the walk takes), or
+ * null when it can or the org has none: the shared volume service is not
+ * configured here (PT_SHAREDFS_FILES_URL / _TOKEN), or its file API does not
+ * answer. Read once per sweepOrg call; a service lost later in the walk still
+ * aborts the org (sharedfsReach.ts).
+ */
+async function sharedReachMissing(org: string, trashFrom: number): Promise<string | null> {
+  const [row] = await dbRetry(`${org} shared volumes`, () => db.execute(sql`
+    SELECT 1 AS x FROM volumes WHERE org_id = ${org} AND driver = 'vold' AND fs_type = 'sharedfs'
+       AND (deleted_at IS NULL OR deleted_at > ${new Date(trashFrom).toISOString()}::timestamptz) LIMIT 1`)) as any[];
+  if (!row) return null;
+  if (!sharedfsFilesConfigured()) return 'the org has shared volumes and this process is not connected to the shared volume service (PT_SHAREDFS_FILES_URL / PT_SHAREDFS_FILES_TOKEN unset)';
+  if (!(await sharedfsFilesReachable())) return 'the org has shared volumes and the shared volume service does not answer';
+  return null;
+}
+
 const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-reach.bin`;
 const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-head.bin`;
 
@@ -1263,7 +1357,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const trashMs = historyPolicy().trashMs;
   const io = orgSweepIO(s3, org, trashMs, now);
   if (opts.detached) {
     // Apart from the org's real runs: neither resumes their progress nor
@@ -1282,7 +1376,16 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
+    // A shared volume's chunks sit in this org's store, and only its
+    // metadata service can name them. Without it the org's block volumes are
+    // still walked and billed, and nothing is deleted (sweep.ts `keep`).
+    const keep = await sharedReachMissing(org, now - trashMs);
+    if (keep) {
+      res.kept = keep;
+      console.warn(`[vol-gc] sweep ${org}: ${keep}; billing as usual, deleting nothing this run`);
+      captureMessage('volume block sweep ran without deletes: shared volume service out of reach', 'warning', { alertKey: 'vol_sweep_shared_unreachable', org, reason: keep });
+    }
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, keep: !!keep, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
     res.walk = walk;
@@ -1332,14 +1435,33 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {
             for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
           } catch (e) {
-            // A page the database will not finish: one volume a statement.
-            if (part.length === 1 || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
-            for (const one of part) for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt))) busy.add(id);
+            // A page the database will not finish: one volume, and six hours
+            // of its commits, a statement. A volume whose catch-up is too long
+            // to read whole (2026-11-18: 13 days of commits, every try past
+            // statement_timeout) is billed in parts instead of never.
+            if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
+            for (const one of part) {
+              try {
+                for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt, { windowed: true }))) busy.add(id);
+              } catch (e1) {
+                // A volume whose own statement the database will not finish
+                // either is left pending like a held one, never fatal to the
+                // org: the walk and reclaim are done, and throwing here threw
+                // them away. Prod 2026-11-15: Kortix's bill of one volume hit
+                // statement_timeout on every try, the org aborted with nothing
+                // deleted, and each of the run's 4 retries re-walked Kortix
+                // (38-55 min) to fail the same way; its progress never cleared.
+                if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
+                console.warn(`[vol-gc] sweep ${org}: bill of ${one.id} did not finish (${(e1 as Error)?.message ?? e1}); left pending`);
+                busy.add(one.id);
+              }
+            }
           }
           held.push(...part.filter((p) => busy.has(p.id)).map((p) => ({ ...p, sweptAt: sweptAt.toISOString() })));
           opts.alive?.();
@@ -1349,13 +1471,13 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
         if (!held.length) break;
         await pause(ms);
         opts.alive?.();
-        held = await recordBills(org, held);
+        held = (await recordBills(org, held)).left;
       }
       if (held.length) {
         // Saved before the progress goes: the run is complete either way.
         await dbRetry(`${org} save pending bills`, () => savePendingBills(org, held));
         res.billPending = held.length;
-        console.warn(`[vol-gc] sweep ${org}: ${held.length} volume bill(s) held by the meter; left pending`);
+        console.warn(`[vol-gc] sweep ${org}: ${held.length} volume bill(s) left pending (held by the meter, or not finished)`);
       }
       await dbRetry(`${org} clear progress`, () => db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org))));
     }
@@ -1548,7 +1670,7 @@ function leaseKeeper(holder: string, onStall?: () => void, honorHalt = true) {
  * resumes in the next round, so it never holds up every org behind it.
  * Records its run in region_state.
  */
-export type BlockSweepOpts = {
+type BlockSweepOpts = {
   dryRun?: boolean;
   infraRetryWaitMs?: number[];
   /**
@@ -1705,9 +1827,9 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 // daily tick, so unique_bytes (the bill) stayed 0 and nothing was reclaimed.
 
 export const SWEEP_STATE = 'vol.gc.block_sweep';
-export const RETENTION_STATE = 'vol.gc.retention';
+const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[];
+type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[];
   /** The _platform sweep: the mode and cap its last success ran under, what it found, and the mode:cap its last attempt ran under. */
   mode?: string; cap?: number; result?: PlatformSweepSummary; tried?: string };
 
@@ -1784,7 +1906,52 @@ export function loopDue(st: LoopState, now: number, intervalMs: number, retryMs:
 export const reapDriveLog = () => compactDriveLog(10, 5000, sweepDb());
 export const reconcileLateIndexes = async () => (await import('./lateIndex')).reconcilePendingIndexes(sweepDb());
 
-export async function runReapers(): Promise<void> {
+/**
+ * How long one reaper statement may take, queue wait included, before the
+ * client cancels it (db/lane.ts withStatementDeadline). Each step's statements
+ * take tens to hundreds of milliseconds when the database is well; the slowest
+ * measured on prod was reapDeletedSandboxMounts at 1.4 s, before it read only
+ * recent deletes. A statement past 10 s is a stalled database, and the next
+ * minute's pass retries it.
+ */
+export const VOL_LOOP_STATEMENT_DEADLINE_MS = 10_000;
+
+/**
+ * The reapers' own client: VOL_LOOP_DB_MAX connections, named
+ * platinum-cp-vol-loops-<pid>, with VOL_LOOP_STATEMENT_DEADLINE_MS on each
+ * statement. runReapers runs in a lane on it (db/lane.ts), so every statement
+ * the steps send, through whichever module, lands here and never on the
+ * request pool: during a database stall on prod they held request connections
+ * for 40-48 s while user requests queued behind them.
+ */
+let volLoopClient: object | null | undefined;
+function volLoopDb(): object | null {
+  if (volLoopClient === undefined) {
+    // A test's partial stub of db/client has no makeClient: no lane, its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    volLoopClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, VOL_LOOP_DB_MAX, `platinum-cp-vol-loops-${process.pid}`, { statementDeadlineMs: VOL_LOOP_STATEMENT_DEADLINE_MS }).sql
+      : null;
+  }
+  return volLoopClient;
+}
+
+export function runReapers(): Promise<void> {
+  return runInLane(volLoopDb(), reapAll);
+}
+
+/**
+ * Run `fn` on the reapers' client (volLoopDb), for other background volume
+ * jobs that must not hold request connections (vol/chunkCatalogCopy.ts).
+ * Its statements get the same VOL_LOOP_STATEMENT_DEADLINE_MS. `fn` awaits its
+ * statements: a drizzle query returned unawaited is lazy, and runs where it is
+ * awaited, outside the lane.
+ */
+export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
+  return runInLane(volLoopDb(), fn);
+}
+
+async function reapAll(): Promise<void> {
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
   };
@@ -1807,6 +1974,12 @@ export async function runReapers(): Promise<void> {
      WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
        AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
+  // Deleted shared volumes: their metadata dropped, so their chunks can be
+  // collected (vol/sharedfsDrop.ts). Retried until the service says dropped.
+  await step('sharedfs-drops', async () => {
+    const r = await (await import('./sharedfsDrop')).runSharedfsDrops();
+    if (r.dropped || r.retired || r.failed.length) console.log(`[sharedfs] drops: due=${r.due} dropped=${r.dropped} retired=${r.retired} dropping=${r.dropping} failed=${r.failed.length}`);
+  });
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
@@ -1814,14 +1987,11 @@ export async function runReapers(): Promise<void> {
          AND m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
-    // And their node replicas, which the mounts query above does not see.
-    await (await import('./nodeReplicas')).fenceLostHostReplicas();
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
-  await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
@@ -1841,16 +2011,43 @@ export async function runReapers(): Promise<void> {
  * backup, or redelivered after a CP outage, finishes well past 10 minutes.
  * Waited on for an hour: a delete queued to a host that never polls again
  * must not keep the rows open for good.
+ *
+ * Each minute reads only the sandboxes deleted in the last 3 hours
+ * (sandboxes_deleted_at_idx), then their mounts: the hour's wait for a
+ * queued delete fits in that with room. Walking every open mount instead,
+ * and probing sandboxes for each, took 1.2-1.4 s every minute on prod (about
+ * 7,500 open mounts, 5,600 of them parked). Once an hour the pass reads every
+ * deleted sandbox, as it always did, for whatever the window missed: a
+ * control plane down for longer, an unflushed mount that turned lost later.
  */
-export async function reapDeletedSandboxMounts(): Promise<void> {
-  await db.execute(sql`
-    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-      FROM sandboxes s
-     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
-                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
-  `);
+const DELETED_MOUNTS_FULL_MS = 60 * 60_000;
+let deletedMountsFullAt = 0;
+export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): Promise<void> {
+  const full = opts.full ?? Date.now() - deletedMountsFullAt >= DELETED_MOUNTS_FULL_MS;
+  const pending = sql`NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')`;
+  if (full) {
+    await db.execute(sql`
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM sandboxes s
+       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+         AND ${pending}
+    `);
+  } else {
+    // Materialized, so the recent deletes are read on their own, by their
+    // deleted_at, and only their mounts are looked up.
+    await db.execute(sql`
+      WITH gone AS MATERIALIZED (
+        SELECT s.id FROM sandboxes s
+         WHERE s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes' AND s.deleted_at > now() - interval '3 hours'
+           AND ${pending})
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM gone g
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+    `);
+  }
+  if (full) deletedMountsFullAt = Date.now();
 }
 
 /**
@@ -1885,8 +2082,10 @@ async function settleStuckMountCommands(): Promise<void> {
  * between the two (its mount row not yet visible to the scan) committed and
  * then had the volume deleted under its running sandbox.
  */
+/** A temporary volume is deleted this long after its last heartbeat or live mount. */
+export const TEMP_VOLUME_TTL_S = 600;
 export async function reapTemporaryVolumes(): Promise<void> {
-  const ttl = cfgNumber(K.VOL_TEMP_TTL_S) || 600;
+  const ttl = retiredNumber(K.VOL_TEMP_TTL_S, TEMP_VOLUME_TTL_S) || TEMP_VOLUME_TTL_S;
   const stale = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'vold'), eq(volumes.temporary, true), isNull(volumes.deletedAt),
     sql`COALESCE(${volumes.tempHeartbeatAt}, ${volumes.createdAt}) < now() - make_interval(secs => ${ttl})`,
@@ -1990,6 +2189,7 @@ async function bootstrapEmptyImages(): Promise<void> {
   `) as any[];
   for (const r of fps) {
     for (const size of VOL_SIZE_CLASSES_GIB) {
+      if (size > VOL_EAGER_EMPTY_MAX_GIB) continue; // built on its first create
       if (!(await emptyImage(r.fp, size))) await ensureEmptyImage(r.fp, size, r.id);
     }
   }
@@ -2031,6 +2231,24 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (r.upserted || r.tombstoned) console.log(`[vol] directory: upserted=${r.upserted} tombstoned=${r.tombstoned}`);
   };
   every(5 * 60_000, 'directory', directory);
+  // Versions of shared volumes as their writes settle (vol/sharedfsCheckpoint.ts).
+  every(5_000, 'sharedfs-checkpoint', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsCheckpoint')).runSharedfsCheckpoints();
+    if (r.failed) console.log(`[sharedfs] checkpoints: read=${r.read} versioned=${r.versioned} failed=${r.failed}`);
+  });
+  // Shared volumes' counters, quotas and stored bytes (vol/sharedfsMeter.ts).
+  every(60_000, 'sharedfs-meter', async () => {
+    const r = await (await import('./sharedfsMeter')).meterSharedfs();
+    if (r.errors || r.busy) console.log(`[vol] sharedfs meter: volumes=${r.volumes} measured=${r.measured} billed=${r.billed} busy=${r.busy} errors=${r.errors}`);
+  });
+  // Volume caches (volcache/service.ts): expired entries, saves that never
+  // finished, and the volumes of evicted entries. One small table; empty, it
+  // is three reads of nothing.
+  every(10 * 60_000, 'cache-sweep', async () => {
+    const r = await (await import('../volcache/service')).sweepVolumeCaches();
+    if (r.expired || r.abandoned || r.dropped) console.log(`[cache] sweep: expired=${r.expired} abandoned=${r.abandoned} dropped=${r.dropped}`);
+  });
   // The mail at 70% and 90% of an org's stored-bytes budget (vol/storedBudgetAlerts.ts).
   every(15 * 60_000, 'stored-budget-alerts', async () => {
     const r = await (await import('./storedBudgetAlerts')).runStoredBudgetAlerts();
@@ -2050,16 +2268,28 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // with backoff and attached once they can be. A short tick: a held mount is
   // a sandbox running without a folder its caller asked for.
   every(5_000, 'optional-mounts', async () => { await (await import('./optionalMounts')).retryHeldMounts(); });
-  // flags.vol_node_share_drain: node attachments back to private (a no-op while it is off).
-  every(15_000, 'node-share-drain', async () => (await import('./nodeReplicas')).reconcileNodeShareDrain());
-  // flags.vol_node_share_rebalance (P7): consolidate node attachments onto fewer replica hosts (a no-op while it is off).
-  every(60_000, 'node-share-rebalance', async () => { await (await import('./nodeShareMove')).rebalanceNodeShares(); });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
     const r = await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
+  });
+  // Shared volumes' history (vol/sharedfsHistory.ts): an automatic commit
+  // per changed volume, expiry by the same rules as block commits, history
+  // GC at most hourly. Only where this control plane reaches the shared
+  // volume service.
+  every(10 * 60_000, 'sharedfs-history', async () => {
+    if (!(await import('./sharedfsFiles')).sharedfsFilesConfigured()) return;
+    const r = await (await import('./sharedfsHistory')).runSharedfsRetention();
+    if (r.auto || r.expired || r.collected || r.failed.length) {
+      console.log(`[sharedfs] retention: volumes=${r.volumes} auto=${r.auto} expired=${r.expired} collected=${r.collected} failed=${r.failed.length}`);
+    }
+  });
+  // Multipart uploads to the volume S3 API nobody completed or aborted (vol/s3Multipart.ts).
+  every(60 * 60_000, 's3-multipart-expiry', async () => {
+    const n = await (await import('./s3Multipart')).sweepExpiredUploads();
+    if (n) console.log(`[vol] s3 multipart: expired=${n}`);
   });
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
@@ -2138,8 +2368,8 @@ async function acquireOrgSweep(org: string, opts: { dryRun?: boolean; now?: numb
 // than a client waits. The admin endpoint starts the run and returns its id;
 // the run's record is in region_state, so any control plane answers the poll.
 
-export const adminGcRunKey = (id: string) => `vol.gc.admin_run.${id}`;
-export type AdminGcRun = {
+const adminGcRunKey = (id: string) => `vol.gc.admin_run.${id}`;
+type AdminGcRun = {
   id: string; state: 'running' | 'done' | 'failed'; org: string | null; dry_run: boolean; retention: boolean;
   started_at: string; finished_at?: string; retained?: unknown; sweeps?: OrgSweepResult[]; error?: string;
 };
@@ -2213,11 +2443,11 @@ export async function runBlockSweepIfDue(opts: Pick<BlockSweepOpts, 'onStall'> =
 // vol.gc.platform_sweep_max_quarantine objects a run).
 
 export const PLATFORM_SWEEP_STATE = 'vol.gc.platform_sweep';
-export const PLATFORM_SWEEP_PROGRESS = 'vol.gc.platform_sweep.progress';
+const PLATFORM_SWEEP_PROGRESS = 'vol.gc.platform_sweep.progress';
 
-export type PlatformSweepResult = OrgSweepResult & { dryRun: boolean; roots?: number; orgs?: number; capped?: number; wouldQuarantine?: DryRunCandidates; census?: Census };
+type PlatformSweepResult = OrgSweepResult & { dryRun: boolean; roots?: number; orgs?: number; capped?: number; wouldQuarantine?: DryRunCandidates; census?: Census };
 /** What the loop state keeps of a run, for whoever reads region_state. */
-export type PlatformSweepSummary = Pick<PlatformSweepResult, 'dryRun' | 'live' | 'listed' | 'quarantined' | 'skippedRelive' | 'trashDeleted' | 'trashRestored' | 'roots' | 'orgs' | 'capped' | 'wouldQuarantine'> & { at: number; unreferencedBytes?: number };
+type PlatformSweepSummary = Pick<PlatformSweepResult, 'dryRun' | 'live' | 'listed' | 'quarantined' | 'skippedRelive' | 'trashDeleted' | 'trashRestored' | 'roots' | 'orgs' | 'capped' | 'wouldQuarantine'> & { at: number; unreferencedBytes?: number };
 
 /**
  * One run of the _platform sweep (platformSweep.ts): every retained commit of
@@ -2233,7 +2463,7 @@ export async function sweepPlatform(opts: { dryRun?: boolean; now?: number; aliv
   const res: PlatformSweepResult = { org: PLATFORM_ORG, ran: false, dryRun, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
-  const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const trashMs = historyPolicy().trashMs;
   const sdb = sweepDb();
   const io = platformSweepIO(s3, {
     async orgs() {
@@ -2289,7 +2519,7 @@ export async function sweepPlatform(opts: { dryRun?: boolean; now?: number; aliv
 }
 
 /** The loop state's record of a run. */
-export function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): PlatformSweepSummary {
+function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): PlatformSweepSummary {
   const unreferencedBytes = r.census ? Object.values(r.census.kinds).reduce((n, k) => n + (k?.unreferenced ?? 0), 0) : undefined;
   return {
     at, dryRun: r.dryRun, live: r.live, listed: r.listed, quarantined: r.quarantined, skippedRelive: r.skippedRelive, trashDeleted: r.trashDeleted, trashRestored: r.trashRestored,
@@ -2298,9 +2528,10 @@ export function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): P
   };
 }
 
-/** vol.gc.platform_sweep_max_quarantine; 0 is no cap. */
+/** The most _platform objects one run quarantines while the mode is on (0 is no cap); the rest wait for the next run. */
+export const PLATFORM_SWEEP_MAX_QUARANTINE = 10_000;
 const platformQuarantineMax = (): number | undefined => {
-  const n = Math.max(0, Math.floor(cfgNumber(K.VOL_PLATFORM_SWEEP_MAX_QUARANTINE) || 0));
+  const n = Math.max(0, Math.floor(retiredNumber(K.VOL_PLATFORM_SWEEP_MAX_QUARANTINE, PLATFORM_SWEEP_MAX_QUARANTINE) || 0));
   return n > 0 ? n : undefined;
 };
 
@@ -2316,7 +2547,7 @@ export async function runPlatformSweepIfDue(opts: { onStall?: () => void | Promi
   if (mode === 'off') return null;
   const cap = mode === 'on' ? platformQuarantineMax() : undefined;
   const st = await readLoop(PLATFORM_SWEEP_STATE);
-  const every = Math.max(1, cfgNumber(K.VOL_PLATFORM_SWEEP_DAYS) || 7) * DAY;
+  const every = historyPolicy().platformSweepEveryMs;
   const sig = `${mode}:${cap ?? 0}`;
   // A mode or cap never tried yet runs at once (an operator's step of the
   // rollout); one tried and failed waits out the retry, as any run does.
@@ -2513,7 +2744,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
           AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true') AS host_fenced,
       (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_rows WHERE lost_at IS NULL) AS pending_oldest_s
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const rpo = await rpoMetricsLines().catch((e: any) => {
@@ -2553,6 +2784,8 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...counter('aec_vol_mount_fenced_drops_total', 'Mount generations a takeover fenced that reported dropping unsaved writes (this process)', fencedDrops.reports),
+    ...counter('aec_vol_mount_fenced_dropped_bytes_total', 'Unsaved bytes those fenced generations dropped (this process)', fencedDrops.bytes),
     ...rpo,
   ];
 }
@@ -2566,8 +2799,8 @@ const RPO_METRIC_MOUNTS = 50;
  * in volSave. Fleet gauges, plus one series per mount for the
  * RPO_METRIC_MOUNTS oldest that hold unsaved writes (bounded cardinality).
  */
-export async function rpoMetricsLines(): Promise<string[]> {
-  const targetS = volRpoLimits().targetS;
+async function rpoMetricsLines(): Promise<string[]> {
+  const targetS = rpoPolicy().targetS;
   const [f] = await db.execute(sql`
     SELECT
       COALESCE(max(EXTRACT(EPOCH FROM now() - unsaved_since)), 0)::int AS age_max,

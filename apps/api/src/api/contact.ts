@@ -9,7 +9,7 @@
 
 import { Hono } from 'hono';
 import { sendEmail } from '../email/client';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 
 const MAX = { name: 200, company: 200, email: 320, provider: 100, message: 4000 } as const;
@@ -19,9 +19,9 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 export const contactRoute = new Hono();
 
 contactRoute.post('/', async (c) => {
-  const ip = clientIpFromHeaders(c.req.raw.headers);
+  const ip = clientIp(c.req.raw.headers);
   // 3 burst, ~1 per 20s sustained — humans filling a form, not scripts.
-  if (!rateAllow(`contact:${ip}`, 0.05, 3)) {
+  if (!rateAllow(`contact:${rateIpKey(ip)}`, 0.05, 3)) {
     // Braked. Unauthenticated, in-memory, and answered without touching the
     // database or the mailer, so it is the cheapest refusal on the public
     // surface — exactly the shape that lets a flood set its own arrival rate.

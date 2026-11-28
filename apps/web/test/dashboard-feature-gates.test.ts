@@ -42,6 +42,7 @@ function bodyArm(tab: string): string {
 const GATED: Array<[string, string]> = [
   ['workers', 'cellRuntimeEnabled'],
   ['apps', 'appsEnabled'],
+  ['runners', 'runnersEnabled'],
 ];
 
 describe('a flag-gated tab is conditional in the sidebar', () => {
@@ -97,5 +98,14 @@ describe('the gate and the refusal read the same flag', () => {
     // drifting apart.
     assert.ok(auth.includes('cellRuntimeEnabled: cellRuntimeEnabled(auth.orgId)'),
       'auth.ts must serve cellRuntimeEnabled from the same predicate the refusal reads');
+  });
+  test('runnersEnabled is the switch every runner route 404s behind, and the App check they answer 503 behind', () => {
+    const auth = readFileSync(resolve(here, '../../api/src/api/auth.ts'), 'utf8');
+    const routes = readFileSync(resolve(here, '../../api/src/api/runners.ts'), 'utf8');
+    assert.ok(auth.includes('runnersEnabled: runnersOn() && runnerAppConfigured()'),
+      'auth.ts must serve runnersEnabled from runners.enabled and runnerAppConfigured');
+    assert.ok(routes.includes("runnersOn() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404)"),
+      'the runner routes must 404 on runners.enabled off');
+    assert.ok(routes.includes('if (!runnerAppConfigured())'), 'the runner routes must refuse on runnerAppConfigured');
   });
 });

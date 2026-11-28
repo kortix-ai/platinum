@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { cfgJson, cfgString } from './config';
 
 // The models /v1/inference serves by name, and the upstream chain behind each.
 //
@@ -22,7 +23,7 @@ import { createHmac } from 'node:crypto';
 // to ship). A host with no notice is not in the pool at all.
 
 /** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
-export type TokenPrice = { input: number; cachedInput: number; output: number };
+type TokenPrice = { input: number; cachedInput: number; output: number };
 
 export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
 
@@ -32,20 +33,27 @@ export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' |
  * concurrent requests ONE control-plane node may send it; `cost` is what a
  * token costs us there (amortized GPU cost, USD per 1M; default 0).
  */
-export type SelfStep = {
+type SelfStep = {
   upstream: 'self'; name: string; url: string; key: string; model: string; capacity: number; cost: TokenPrice;
 };
 
-export type ChainStep =
+type ChainStep =
   | SelfStep
-  /** Morph direct. `cost` is what Morph charges; it bills from this table. */
-  | { upstream: 'morph'; model: string; cost: TokenPrice }
+  /**
+   * Morph direct. `cost` is what Morph charges; it bills from this table.
+   * `reasoningEffort` pins the effort sent upstream, whatever the caller asked.
+   */
+  | { upstream: 'morph'; model: string; cost: TokenPrice; reasoningEffort?: string }
   /** Groq direct (OpenAI-compatible). `cost` is Groq's list price; it bills from this table. */
   | { upstream: 'groq'; model: string; cost: TokenPrice }
   /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
   | { upstream: 'google'; model: string; cost: TokenPrice }
-  /** OpenCode Zen. Serves the public id unchanged; reports no cost. */
-  | { upstream: 'zen'; cost: TokenPrice }
+  /**
+   * OpenCode Zen. Serves the public id unchanged, or `model` when set (a
+   * private id Zen does not know, served by a model Zen does). Reports no cost.
+   * `reasoningEffort` pins the effort sent upstream, as on Morph.
+   */
+  | { upstream: 'zen'; cost: TokenPrice; model?: string; reasoningEffort?: string }
   /** OpenRouter, confined to `pool`. Reports its own `usage.cost`. */
   | {
     upstream: 'openrouter';
@@ -77,7 +85,29 @@ export type InferenceModel = {
    * public model's chain is zero-retention (the header above).
    */
   zdr?: false;
+  /**
+   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL,
+   * for private models only, so it goes down with that vendor
+   * (inferenceVendorHealth.test.ts).
+   */
+  singleVendor?: string;
+  /**
+   * A step that is not the last one and has not answered (response headers)
+   * in this many ms is abandoned for the next step, streamed or not. Without
+   * it only a streamed request fails over on silence, after 30 s
+   * (PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS). For a realtime voice step a
+   * vendor that stalls 10 s is a dead call: Morph took over 10 s on 3 of 8
+   * voice-sized requests on 2026-11-11.
+   */
+  failoverAfterMs?: number;
 };
+
+/**
+ * The fewest distinct vendors behind every model and audio model
+ * (inference.vendors.test.ts). One vendor key that dies must never take a
+ * model down: Groq's did on 2026-11-11 and Kortix voice calls went silent.
+ */
+export const MIN_VENDORS_PER_MODEL = 2;
 
 const USD = (perMillion: number) => Math.round(perMillion * 1_000_000);
 const price = (input: number, cachedInput: number, output: number): TokenPrice =>
@@ -87,8 +117,40 @@ const price = (input: number, cachedInput: number, output: number): TokenPrice =
 // Parasail, Modal): 2026-10-18 + 30 + 7 days.
 const NOTICE_2026_10_18 = '2026-11-24';
 
+// The voice's two fast ids (qwen3.8-27b, gpt-oss-20b): DeepSeek V4.1 Flash on
+// two vendors, reasoning pinned off on both. See the note above those models.
+const VOICE_FAST_CHAIN: readonly ChainStep[] = [
+  // Zen's public price for DeepSeek V4.1 Flash (opencode.ai/docs/zen, 2026-10-21).
+  { upstream: 'zen', model: 'deepseek-v4.1-flash', cost: price(0.3, 0.006, 1.2), reasoningEffort: 'none' },
+  { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
+];
+const VOICE_FAILOVER_MS = 2_500;
+
 // Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
+  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), first:
+  // the preferred model (owner's call, 2026-11-26), so Kortix's platform
+  // default takes it. Sold at $3 / $0.35 / $16, above both vendors (owner's
+  // call, 2026-11-26: the one model not at its maker's list, Moonshot's $2 /
+  // $0.20 / $10), so every request earns margin whichever vendor serves it.
+  // Zen first, at that list (usage.cost on dev, 2026-11-26: 8,504 prompt tokens
+  // $0.017008, 7,680 of them cached $0.001536): 33% / 43% / 38%. Morph second as
+  // morph-kimik31 at Morph's $2.50 / $0.29 / $14 (morphllm.com, 2026-11-26):
+  // 17% / 17% / 13%. Thinking is always on (no `none`); Moonshot's default
+  // output cap is 131,072.
+  {
+    id: 'kimi-k3.1-pro',
+    name: 'Kimi K3.1 Pro',
+    contextLength: 1_048_576,
+    maxOutputTokens: 131_072,
+    vision: true,
+    reasoningEfforts: ['low', 'high', 'max'],
+    price: price(3, 0.35, 16),
+    chain: [
+      { upstream: 'zen', cost: price(2, 0.2, 10) },
+      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
+    ],
+  },
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
@@ -146,40 +208,48 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   },
   // ── Private: granted per org (the Kortix voice), absent for everyone else ──
   // A realtime voice makes several small calls per turn before its first word
-  // (end of turn, routing, a quick answer), so time to first token is the
-  // product. Groq's first token: 165 ms median for qwen/qwen3.8-27b and 96 ms
-  // for openai/gpt-oss-20b (n=10 each, from a Platinum box in eu-west,
-  // 2026-11-03); the fastest public model above, deepseek-v4.1-flash: 716 ms
-  // (n=5, prod, from a client in Belgrade, same day). Groq's list prices
-  // (console.groq.com/docs/models; Groq's cache read is half of input).
+  // (end of turn, routing, a quick answer). It asks for them by these two ids.
+  // Groq served both until 2026-11-11, when its key answered 401 and Groq was
+  // dropped as a vendor. Both ids are now DeepSeek V4.1 Flash, at DeepSeek V4.1
+  // Flash's price, with reasoning pinned off: a voice step asks for 4-60
+  // tokens, and `low` spent all 4 of them reasoning (content null,
+  // reasoning_tokens 4). Two vendors, so one dead key or empty balance never
+  // silences a call again: Zen first, Morph second. Voice-sized requests
+  // (JSON, 40 tokens, effort none), n=20 each, 2026-11-11: Zen p50 392 ms,
+  // 1/20 over 2.5 s (5.4 s); Morph p50 761 ms, 6/20 over 2.5 s (up to 13.7 s).
+  // A vendor that has not answered in 2.5 s is abandoned for the other. Zen
+  // bills DeepSeek at its list price, which is ours: margin-neutral, like GLM
+  // on Zen. The ids stay so the Kortix voice keeps working without a release;
+  // the efforts it sends stay accepted.
   {
     id: 'qwen3.8-27b',
-    name: 'Qwen3.8 27B',
+    name: 'DeepSeek V4.1 Flash (voice fast lane)',
     contextLength: 131_072,
     maxOutputTokens: 16_384,
     vision: true,
     reasoningEfforts: ['none', 'default', 'low', 'medium', 'high'],
-    price: price(0.8, 0.4, 4),
-    chain: [{ upstream: 'groq', model: 'qwen/qwen3.8-27b', cost: price(0.8, 0.4, 4) }],
+    price: price(0.3, 0.006, 1.2),
+    chain: VOICE_FAST_CHAIN,
+    failoverAfterMs: VOICE_FAILOVER_MS,
     private: true,
-    zdr: false,
   },
   {
     id: 'gpt-oss-20b',
-    name: 'gpt-oss 20B',
+    name: 'DeepSeek V4.1 Flash (voice router)',
     contextLength: 131_072,
     maxOutputTokens: 65_536,
     vision: false,
     reasoningEfforts: ['low', 'medium', 'high'],
-    price: price(0.075, 0.0375, 0.3),
-    chain: [{ upstream: 'groq', model: 'openai/gpt-oss-20b', cost: price(0.075, 0.0375, 0.3) }],
+    price: price(0.3, 0.006, 1.2),
+    chain: VOICE_FAST_CHAIN,
+    failoverAfterMs: VOICE_FAILOVER_MS,
     private: true,
-    zdr: false,
   },
   // Reads a shared screen. Google's own Gemini API first (it read a slide's
-  // churn figure in 0.86-1.13 s, 2026-11-03), then Google's endpoints through
-  // OpenRouter, zero retention by the pool's zdr filter. Private, so only the
-  // orgs that chose this host send it data; no other customer's data reaches it.
+  // churn figure in 0.86-1.13 s, 2026-11-03), then the same model on Zen, then
+  // Google's endpoints through OpenRouter, zero retention by the pool's zdr
+  // filter. Private, so only the orgs that chose this host send it data; no
+  // other customer's data reaches it.
   {
     id: 'gemini-3.5-flash-lite',
     name: 'Gemini 3.5 Flash-Lite',
@@ -188,7 +258,9 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     vision: true,
     reasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     price: price(0.3, 0.03, 2.5),
-    chain: [{ upstream: 'google', model: 'gemini-3.5-flash-lite', cost: price(0.3, 0.03, 2.5) }, {
+    chain: [{ upstream: 'google', model: 'gemini-3.5-flash-lite', cost: price(0.3, 0.03, 2.5) },
+      // Zen bills a model at its maker's list price (as for DeepSeek and GLM): Google's here.
+      { upstream: 'zen', model: 'gemini-3.5-flash-lite', cost: price(0.3, 0.03, 2.5) }, {
       upstream: 'openrouter',
       model: 'google/gemini-3.5-flash-lite',
       pool: [{ tag: 'google-vertex' }, { tag: 'google-ai-studio' }],
@@ -196,30 +268,83 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     }],
     private: true,
   },
+  // Abliterated: the same weights with their refusal directions removed
+  // (morphllm.com/models, 2026-11-27). Private, granted per org by a Platinum
+  // admin and never listed to anyone else (owner's call, 2026-11-27). Morph
+  // serves them only to accounts it approved by hand; Platinum's prod key is
+  // approved (200 on both, 2026-11-27). Morph is the only vendor, so they go
+  // down with it (`singleVendor`). Morph states no zero retention for them,
+  // so /models claims none. Sold about 20% above Morph's list (owner's call,
+  // 2026-11-27). Both read images and take the base model's efforts (prod
+  // key, 2026-11-27: "Red" for a red square; every listed effort 200).
+  {
+    id: 'kimi-k3.1-pro-abliterated',
+    name: 'Kimi K3.1 Pro Abliterated',
+    contextLength: 1_048_576,
+    maxOutputTokens: 131_072,
+    vision: true,
+    reasoningEfforts: ['low', 'high', 'max'],
+    price: price(6, 0.7, 34),
+    chain: [{ upstream: 'morph', model: 'morph-kimik3-abliterated', cost: price(5, 0.58, 28) }],
+    private: true,
+    zdr: false,
+    singleVendor: 'Morph alone serves the abliterated weights',
+  },
+  {
+    id: 'deepseek-v4.1-flash-abliterated',
+    name: 'DeepSeek V4.1 Flash Abliterated',
+    contextLength: 1_048_576,
+    maxOutputTokens: 65_536,
+    vision: true,
+    reasoningEfforts: ['none', 'low', 'high', 'max'],
+    price: price(0.36, 0.036, 1.44),
+    chain: [{ upstream: 'morph', model: 'morph-dsv41flash-abliterated', cost: price(0.3, 0.03, 1.2) }],
+    private: true,
+    zdr: false,
+    singleVendor: 'Morph alone serves the abliterated weights',
+  },
 ];
 
 /**
  * Audio models /v1/inference/audio/* serves by name. All private (granted per
  * org, like the private chat models). Transcription is priced per hour of
- * audio with Groq's 10 s minimum per request; speech per 1M input characters.
- * Groq and Inworld list prices (console.groq.com/docs/speech-to-text,
- * inworld.ai/pricing), sold at list like every model here.
+ * audio, whole seconds, at least `minSeconds` per request; speech per 1M input
+ * characters. Inworld list prices (inworld.ai/pricing: STT 1 $0.15/hr, TTS-2
+ * $25/1M chars), sold at list like every model here.
+ *
+ * Both transcription ids are Inworld STT 1 since 2026-11-11: Groq (Whisper)
+ * answered 401 and was dropped as a vendor. The Kortix voice asks for these
+ * ids, so they stay; the answer keeps Whisper's verbose_json shape.
+ *
+ * Every audio model has a second vendor (`fallback`), tried when Inworld
+ * fails before it answers (unreachable, a timeout, 401/402/403/404/408/429,
+ * 5xx, an unreadable answer). Google Gemini: transcription asks
+ * gemini-3.5-flash-lite for a structured {speech, transcript, language}, so
+ * silence and noise come back empty (asked for free text, it answered
+ * "Morgoth" to 2 s of silence, 2026-11-11); speech streams gemini TTS, 24 kHz
+ * 16-bit PCM, so only a pcm request at 24000 Hz (what the Kortix voice asks)
+ * can fall back. The caller pays the same list price either way.
  */
+type AudioFallback = { upstream: 'google'; model: string };
 export type AudioModel =
-  | { id: string; name: string; kind: 'transcription'; upstream: 'groq'; model: string;
-      /** µ$ per hour of audio. */ pricePerHour: number; minSeconds: number; private: true }
+  | { id: string; name: string; kind: 'transcription'; upstream: 'inworld'; model: string;
+      /** µ$ per hour of audio. */ pricePerHour: number; minSeconds: number; fallback: AudioFallback; private: true }
   | { id: string; name: string; kind: 'speech'; upstream: 'inworld'; model: string;
-      /** µ$ per 1M input characters. */ pricePerMillionChars: number; private: true };
+      /** µ$ per 1M input characters. */ pricePerMillionChars: number; fallback: AudioFallback; private: true };
+
+const STT_FALLBACK: AudioFallback = { upstream: 'google', model: 'gemini-3.5-flash-lite' };
+// First audio in 582 ms for a short sentence (2026-11-11), vs 780 ms for gemini-3.8-flash-tts.
+const TTS_FALLBACK: AudioFallback = { upstream: 'google', model: 'gemini-3.8-flash-lite-tts' };
 
 export const AUDIO_MODELS: readonly AudioModel[] = [
-  { id: 'whisper-large-v3', name: 'Whisper Large v3', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3',
-    pricePerHour: USD(0.111), minSeconds: 10, private: true },
-  { id: 'whisper-large-v3-turbo', name: 'Whisper Large v3 Turbo', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3-turbo',
-    pricePerHour: USD(0.04), minSeconds: 10, private: true },
+  { id: 'whisper-large-v3', name: 'Inworld STT 1', kind: 'transcription', upstream: 'inworld', model: 'inworld/inworld-stt-1',
+    pricePerHour: USD(0.15), minSeconds: 1, fallback: STT_FALLBACK, private: true },
+  { id: 'whisper-large-v3-turbo', name: 'Inworld STT 1', kind: 'transcription', upstream: 'inworld', model: 'inworld/inworld-stt-1',
+    pricePerHour: USD(0.15), minSeconds: 1, fallback: STT_FALLBACK, private: true },
   { id: 'inworld-tts-2', name: 'Inworld TTS-2', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2',
-    pricePerMillionChars: USD(25), private: true },
+    pricePerMillionChars: USD(25), fallback: TTS_FALLBACK, private: true },
   { id: 'inworld-tts-2-flash', name: 'Inworld TTS-2 Flash', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2-flash',
-    pricePerMillionChars: USD(15), private: true },
+    pricePerMillionChars: USD(15), fallback: TTS_FALLBACK, private: true },
 ];
 
 const AUDIO_BY_ID = new Map(AUDIO_MODELS.map((m) => [m.id, m] as const));
@@ -232,7 +357,70 @@ export function audioModel(id: unknown, kind: AudioModel['kind']): AudioModel | 
 const BY_ID = new Map(INFERENCE_MODELS.map((m) => [m.id, m] as const));
 
 export function inferenceModel(id: unknown): InferenceModel | undefined {
-  return typeof id === 'string' ? BY_ID.get(id) : undefined;
+  return typeof id === 'string' ? (BY_ID.get(id) ?? prototypes().get(id)?.model) : undefined;
+}
+
+/** Every named chat model: the ones in code, then the prototypes registered in app_config. */
+export function namedInferenceModels(): InferenceModel[] {
+  return [...INFERENCE_MODELS, ...[...prototypes().values()].map((p) => p.model)];
+}
+
+// ── Prototype models: registered live, not in code ──────────────────────────
+// A model on one of our GPU boxes can be tried without a code change or a
+// deploy: an admin adds it to app_config `inference.prototype_models` (config.ts
+// validatePrototypeModels) and grants it to an org (org_overrides
+// inferenceModels). Every node picks it up on its next config refresh.
+//   - Always private: listed and served only to the orgs granted it.
+//   - Never shadows a code model: an entry with a code model's id is ignored.
+//   - Its own box is the first step. `fallback` (a code model) puts that
+//     model's vendor chain behind it for overflow and box failures; without one
+//     the box is its only upstream, so the vendor-count rule
+//     (MIN_VENDORS_PER_MODEL) covers code models only.
+//   - The box authenticates with inference.prototype_key (a secret config key,
+//     redacted and never audited; PT_INFERENCE_PROTO_KEY is its default), one
+//     bearer for every prototype box, sent to no other upstream.
+type PrototypeConfig = {
+  id: string; name: string; url: string; model: string; capacity: number; contextLength: number; maxOutputTokens: number;
+  price: { input: number; cachedInput: number; output: number };
+  cost?: { input?: number; cachedInput?: number; output?: number };
+  fallback?: string; vision?: boolean;
+};
+type Prototype = { model: InferenceModel; step: SelfStep };
+let protoCache: { value: unknown; key: string; raw: string; byId: Map<string, Prototype> } | null = null;
+
+/** The registered prototypes. Hot path (every request): one identity check while the config is unchanged. */
+function prototypes(): Map<string, Prototype> {
+  const value = cfgJson<PrototypeConfig[]>('inference.prototype_models');
+  const key = cfgString('inference.prototype_key');
+  if (protoCache && protoCache.value === value && protoCache.key === key) return protoCache.byId;
+  // A config refresh hands over a new but equal object: keep the built map (and log nothing) unless it changed.
+  const raw = JSON.stringify(value ?? []);
+  if (protoCache && protoCache.raw === raw && protoCache.key === key) { protoCache.value = value; return protoCache.byId; }
+  const byId = new Map<string, Prototype>();
+  for (const p of Array.isArray(value) ? value : []) {
+    if (BY_ID.has(p.id)) {
+      console.error(`[inference] prototype model ${p.id} has the id of a model in code; ignored`);
+      continue;
+    }
+    const fallback = p.fallback ? BY_ID.get(p.fallback) : undefined;
+    if (p.fallback && !fallback) console.error(`[inference] prototype model ${p.id}: fallback ${p.fallback} is not a model in code; its box serves it alone`);
+    const c = p.cost ?? {};
+    byId.set(p.id, {
+      step: {
+        upstream: 'self', name: `proto-${p.id}`, url: p.url.replace(/\/+$/, ''), key,
+        model: p.model, capacity: p.capacity, cost: price(c.input ?? 0, c.cachedInput ?? 0, c.output ?? 0),
+      },
+      model: {
+        id: p.id, name: p.name, contextLength: p.contextLength, maxOutputTokens: p.maxOutputTokens, vision: p.vision === true,
+        reasoningEfforts: [], price: price(p.price.input, p.price.cachedInput, p.price.output),
+        chain: fallback ? fallback.chain : [], private: true,
+        // Listed as zero-data-retention unless its fallback's vendors are not (the box itself must not log prompts).
+        ...(fallback?.zdr === false ? { zdr: false } : {}),
+      },
+    });
+  }
+  protoCache = { value, key, raw, byId };
+  return byId;
 }
 
 const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
@@ -257,12 +445,15 @@ export function upstreamAccess(name: UpstreamName): { url: string; key: string }
   return { url, key };
 }
 
-// OpenRouter extensions a strict OpenAI-schema upstream (OpenCode Zen) answers
-// with 400 "Extra inputs are not permitted".
-const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier'];
+// OpenRouter extensions, and Groq's `reasoning_format`, that a strict
+// OpenAI-schema upstream (OpenCode Zen) answers with 400 "Extra inputs are not
+// permitted". Prod 2026-11-12: every Kortix voice step that sends
+// `reasoning_format: 'hidden'` (the fast lane, routing, bridge, deep, offer)
+// got 400 from Zen once Zen served the voice ids (#3266); Morph ignores it.
+const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier', 'reasoning_format'];
 
 /** A request body Zen accepts: OpenAI fields only, prior reasoning as `reasoning_content`. */
-export function toStrictChat(body: Record<string, any>): Record<string, unknown> {
+function toStrictChat(body: Record<string, any>): Record<string, unknown> {
   const out = { ...body };
   if (out.reasoning_effort === undefined && typeof out.reasoning?.effort === 'string') out.reasoning_effort = out.reasoning.effort;
   for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
@@ -289,7 +480,7 @@ export type UpstreamRequest = {
   url: string; headers: Record<string, string>; body: Record<string, unknown>;
 };
 
-export const stepLabel = (step: ChainStep) => (step.upstream === 'self' ? `self:${step.name}` : step.upstream);
+const stepLabel = (step: ChainStep) => (step.upstream === 'self' ? `self:${step.name}` : step.upstream);
 
 type SelfConfig = {
   name: string; url: string; key?: string; capacity: number;
@@ -324,8 +515,13 @@ export function selfUpstreams(): SelfConfig[] {
   return parsed;
 }
 
-/** The own-GPU steps that serve `modelId`. */
+/** The own-GPU steps that serve `modelId`: a prototype's own box first, then the configured boxes. */
 export function selfSteps(modelId: string): SelfStep[] {
+  const proto = prototypes().get(modelId)?.step;
+  return [...(proto ? [proto] : []), ...configuredSelfSteps(modelId)];
+}
+
+function configuredSelfSteps(modelId: string): SelfStep[] {
   return selfUpstreams().filter((b) => typeof b.models[modelId] === 'string').map((b) => {
     const c = b.cost?.[modelId] ?? {};
     return {
@@ -362,7 +558,7 @@ export function acquireSlot(label: string, capacity?: number): (() => void) | nu
 export function capacitySnapshot(): Array<{ upstream: string } & Load> {
   return [...loads].map(([upstream, l]) => ({ upstream, ...l }));
 }
-export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; }
+export function __resetCapacityForTest(): void { loads.clear(); selfCache = null; protoCache = null; }
 
 // Derive the upstream prompt-cache / affinity session id, SERVER-SIDE.
 //
@@ -432,13 +628,17 @@ export function upstreamRequest(
   const headers: Record<string, string> = { 'content-type': 'application/json', authorization: `Bearer ${access.key}` };
   const url = `${access.url}/chat/completions`;
   switch (step.upstream) {
-    case 'morph':
-      return { upstream: 'morph', step, url, headers, body: { ...body, model: step.model } };
+    case 'morph': {
+      const out: Record<string, unknown> = { ...body, model: step.model };
+      if (step.reasoningEffort) { out.reasoning_effort = step.reasoningEffort; delete out.reasoning; }
+      return { upstream: 'morph', step, url, headers, body: out };
+    }
     case 'groq': {
       // OpenAI fields plus Groq's own (`reasoning_format`); OpenRouter's
       // extensions answer 400 there, as on Zen.
       const out: Record<string, unknown> = { ...body, model: step.model };
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
+      if (body.reasoning_format !== undefined) out.reasoning_format = body.reasoning_format;
       return { upstream: 'groq', step, url, headers, body: out };
     }
     case 'google': {
@@ -447,12 +647,15 @@ export function upstreamRequest(
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
       return { upstream: 'google', step, url, headers, body: out };
     }
-    case 'zen':
+    case 'zen': {
+      const out = toStrictChat(step.model ? { ...body, model: step.model } : body);
+      if (step.reasoningEffort) out.reasoning_effort = step.reasoningEffort;
       return {
         upstream: 'zen', step, url,
         headers: { ...headers, 'x-opencode-session': session, 'user-agent': 'Platinum (https://platinum.dev)' },
-        body: toStrictChat(body),
+        body: out,
       };
+    }
     case 'openrouter': {
       const only = step.pool.filter((p) => !p.from || p.from <= today).map((p) => p.tag);
       if (!only.length) return null;

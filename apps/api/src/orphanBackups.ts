@@ -40,7 +40,7 @@ import { orphanBackups } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { s3Cfg, makeClient } from './s3';
 
-export type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
+type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
 
 /** `prod/backups/sbx_01ABC.tar.zst` → `sbx_01ABC`. Null for anything else. */
 export function sandboxIdFromBackupKey(key: string): string | null {
@@ -48,7 +48,7 @@ export function sandboxIdFromBackupKey(key: string): string | null {
   return m ? m[1] : null;
 }
 
-export type Classified = {
+type Classified = {
   orphans: (BackupObject & { sandboxId: string })[];
   /** objects a live row claims, by id or by explicit backup_s3_key. */
   claimed: number;
@@ -101,7 +101,7 @@ export function classifyBackupObjects(
  */
 export const ORPHAN_RETENTION_DAYS = 30;
 
-export type ManifestRow = {
+type ManifestRow = {
   s3Key: string; sandboxId: string; sizeBytes: number; orgId: string | null;
   firstSeenAt: Date; adoptedAt: Date | null; reapedAt: Date | null;
 };
@@ -235,17 +235,6 @@ export async function listOrphanBackups(): Promise<any[]> {
   return rows.map(r => ({ ...r, size_bytes: Number(r.size_bytes), reapable: reapable.has(r.s3_key) }));
 }
 
-// The manifest row's lifecycle, timestamp-encoded:
-//
-//   orphaned (adopted_at NULL, reaped_at NULL) ──adopt──▶ adopted
-//                                             └──reap───▶ reaped
-//
-// Both exits are terminal and mutually exclusive, and each side CLAIMS the row
-// before it touches the object: the reaper before its S3 delete, adopt before
-// it inserts the sandbox row. Whichever claim lands first wins and the other
-// is refused, so an object is never both handed to a sandbox and deleted.
-export const ORPHAN_BACKUP_STATES = ['orphaned', 'adopted', 'reaped'] as const;
-export const ORPHAN_BACKUP_TRANSITIONS = { adopted: ['orphaned'], reaped: ['orphaned'] } as const;
 
 /** orphaned -> reaped, only while nothing owns the object. True when this call moved it. */
 async function claimForReap(tx: { execute: (q: any) => Promise<any> }, s3Key: string, sandboxId: string): Promise<boolean> {
@@ -327,7 +316,7 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
   return { deleted, bytes, skipped, failed, candidates: candidates.length };
 }
 
-export type AdoptResult =
+type AdoptResult =
   | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; s3Key: string }
   | { ok: false; status: number; code: string; error: string };
 

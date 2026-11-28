@@ -6,10 +6,37 @@
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
 import { discoveryApiUrl, HOSTED_API_URL, publicApiUrl } from './publicUrl';
-import { buildServer, mcpFetch, Platinum } from '../../../packages/mcp/src/server.ts';
+import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
+import { matchSandboxHost } from './sandboxProxy';
+
+/**
+ * The browser tools' CDP sockets, dialled through this process's own listener.
+ *
+ * A CDP URL names the browser's preview host (wss://<port>-<id>.<PT_SBX_DOMAIN>),
+ * which this control plane serves itself (sandboxProxy, by Host header). Dialled
+ * as given, the socket leaves the machine to come back to it: it needs the public
+ * name to resolve from here, the path back in to be open, and this process to
+ * trust the certificate its own proxy presents. A self-hosted or lane control
+ * plane whose preview certificate comes from a private CA fails that last step,
+ * and every page tool answers "Could not open a CDP connection". Same path, same
+ * token, same Host: the proxy judges it exactly as it judges a client's socket.
+ * Any other host (or a refusal here) is dialled as given.
+ */
+export function loopbackCdpRoute(cdpUrl: string, port = Number(process.env.PORT ?? 3000)): CdpRoute | undefined {
+  let u: URL;
+  try { u = new URL(cdpUrl); } catch { return undefined; }
+  if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || !matchSandboxHost(u.host)) return undefined;
+  if (!Number.isInteger(port) || port <= 0) return undefined;
+  return { url: `ws://127.0.0.1:${port}${u.pathname}${u.search}`, headers: { Host: u.host } };
+}
+
+// One pool for every request this process serves: /mcp is stateless per POST,
+// so the connections (and each caller's chosen tab) live here, keyed by the
+// caller's API URL + key, not in the per-request server.
+const hostedBrowserPool = new BrowserPool({ nearRoute: (url) => loopbackCdpRoute(url) });
 
 const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
 
@@ -43,10 +70,24 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const token = authorization?.replace(/^Bearer\s+/i, '').trim();
   if (!token) return unauthorized();
 
+  // Stateless: every message is a POST. A GET used to open the transport's
+  // standalone SSE stream, which nothing here ever writes to or closes (a 15 s
+  // keepalive outlives the idle timeout), each one holding a whole server,
+  // transport and client (~733 KB): one key could open thousands. The MCP spec
+  // lets a server with no standalone stream answer 405, and SDK clients read it
+  // as "no stream". After auth, so an unauthenticated probe still gets the 401
+  // that points it at the OAuth metadata.
+  if (request.method !== 'POST') {
+    return Response.json(
+      { error: 'this MCP endpoint is stateless: send JSON-RPC messages with POST', code: 'method_not_allowed' },
+      { status: 405, headers: { allow: 'POST' } },
+    );
+  }
+
   const requestOrigin = new URL(request.url).origin;
   const apiUrl = publicApiUrl(process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : requestOrigin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
-  const server = buildServer(client);
+  const server = buildServer(client, { browserPool: hostedBrowserPool });
   const transport = newMcpTransport();
 
   await server.connect(transport);

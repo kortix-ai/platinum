@@ -6,7 +6,10 @@
 //
 // Run: `bun test src/api/sandboxes.reserved-metadata.test.ts`
 import { test, expect } from 'bun:test';
-import { stripReservedMetadata } from './sandboxes';
+import { readFileSync } from 'node:fs';
+import * as sandboxes from './sandboxes';
+
+const { stripReservedMetadata } = sandboxes;
 
 test('reserved keys are dropped, the caller\'s own keys are kept', () => {
   const out = stripReservedMetadata({
@@ -15,4 +18,36 @@ test('reserved keys are dropped, the caller\'s own keys are kept', () => {
     team: 'growth', lastStop: 'mine', nested: { last_stop: 1 },
   });
   expect(out).toEqual({ team: 'growth', lastStop: 'mine', nested: { last_stop: 1 } });
+});
+
+// browser_id marks the sandbox the browsers service made for a browser, and
+// deleting that browser deletes it (browsers/service.ts deleteSandboxes). It was
+// caller-settable on create, so a sandbox anyone tagged with a browser's id was
+// deleted with that browser, by a key that holds browsers:write and nothing on
+// sandboxes. Only the browsers service sets it now, through the in-process
+// dispatcher (compat/core/dispatch.ts internalRequest's `service`).
+test('a caller cannot tag a sandbox as a browser\'s: browser_id is reserved', () => {
+  expect(stripReservedMetadata({ browser_id: 'brw_01KZ00000000000000000000AA', team: 'growth' })).toEqual({ team: 'growth' });
+});
+
+test('the browsers service\'s marker is read from the dispatcher\'s env only, and only in its shape', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as ((c: unknown) => unknown) | undefined;
+  expect(typeof of).toBe('function');
+  const id = 'brw_01KZ00000000000000000000AA';
+  expect(of!({ env: { __serviceMetadata: { browser_id: id } } })).toEqual({ browser_id: id });
+  // An HTTP request's env is the Bun server; a test's is undefined; neither carries one.
+  expect(of!({ env: undefined })).toBeNull();
+  expect(of!({ env: {} })).toBeNull();
+  for (const bad of ['brw_x', 'sbx_01KZ00000000000000000000AA', `${id}/../x`, 42, null]) {
+    expect(of!({ env: { __serviceMetadata: { browser_id: bad } } })).toBeNull();
+  }
+  // Nothing but browser_id, whatever else rides along.
+  expect(of!({ env: { __serviceMetadata: { browser_id: id, pool: 'true' } } })).toEqual({ browser_id: id });
+});
+
+test('wiring: the create applies the marker right after the caller\'s metadata is stripped, and the dispatcher carries it', () => {
+  const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
+  expect(src).toMatch(/const raw = CreateBody\.parse\(createJson\);\s*(\/\/[^\n]*\n\s*)*const serviceMeta = serviceMetadataOf\(c\);\s*if \(serviceMeta\) raw\.metadata = \{ \.\.\.raw\.metadata, \.\.\.serviceMeta \};/);
+  const dispatch = readFileSync(new URL('../compat/core/dispatch.ts', import.meta.url), 'utf8');
+  expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{ __auth: auth, \.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\) \}\)/);
 });

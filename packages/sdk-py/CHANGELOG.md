@@ -1,6 +1,52 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.8.0
+
+### Added
+- `platinum.adk`: Google Agent Development Kit (`google-adk` 2.14 or later 2.x) tools that run in a Platinum sandbox,
+  installed with the `adk` extra. `PlatinumPlugin` is an ADK plugin whose `get_tools()` returns
+  `execute_command_in_platinum`, `execute_code_in_platinum`, `write_file_to_platinum`, `read_file_from_platinum`,
+  `list_files_in_platinum` and `delete_platinum_sandbox`, sharing one sandbox created on the first tool call; closing
+  the runner of an `App(plugins=[plugin])` deletes it. `PlatinumEnvironment` implements ADK's `BaseEnvironment`, so
+  ADK's `EnvironmentToolset` runs in a sandbox too. Commands: one `POST /exec` up to 80 s, a managed process beyond
+  that or without a timeout. `import platinum` does not import it. Guide: https://platinum.dev/docs/sdk/adk
+- `platinum.openai_agents`: a sandbox provider for the OpenAI Agents SDK (`openai-agents` 0.25.x), installed with
+  the `openai-agents` extra. `PlatinumSandboxClient`, `PlatinumSandboxClientOptions`, `PlatinumSandboxSession` and
+  `PlatinumSandboxSessionState` run `SandboxAgent`s on Platinum's own API: exec (one `POST /exec` up to 80 s, a
+  managed process beyond that or without a timeout), file read/write, tar workspace persist/hydrate, PTY sessions on
+  managed processes, exposed ports, and `resume`, which starts a stopped sandbox again. `secrets=[...]` attaches org
+  secrets, so tools call APIs with keys the sandbox never holds; `pause_on_exit=True` stops instead of deleting.
+  `import platinum` does not import it. Guide: https://platinum.dev/docs/sdk/openai-agents
+- `platinum.deepagents`: a sandbox backend for LangChain Deep Agents (`deepagents` 0.7.x), installed with the
+  `deepagents` extra. `PlatinumSandbox` subclasses `BaseSandbox`, so a deep agent's `execute`, `ls`, `read_file`,
+  `write_file`, `edit_file`, `glob` and `grep` tools run in a Platinum sandbox: `execute` (one `POST /exec` up to
+  80 s, a managed process beyond that or with `timeout=0`; exit code 124 on a timeout; output cut at
+  `max_output_bytes`, 1 MiB by default) and `upload_files`/`download_files` on the filesystem API.
+  `PlatinumSandbox.create()` makes a sandbox that `close()` (or leaving a `with` block) deletes;
+  `PlatinumSandbox(sandbox=...)` and `.connect(id)` wrap one that stays. A stopped sandbox is started again on the
+  next call. It passes LangChain's sandbox standard suite (`langchain-tests` 1.1.9) against Platinum Dev, apart from
+  seven tests that assert contracts `deepagents` 0.7 changed. `import platinum` does not import it.
+- `platinum.pydantic_ai`: a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x), installed with the `pydantic-ai` extra.
+  `PlatinumSandbox` is a capability whose `get_workspace` supplies a `PlatinumSandboxBackend`, which implements
+  `WorkspaceBackend` with `SupportsCommands`, `SupportsFilesystem` and `SupportsRealpath`, so the harness's `Coder`,
+  `Shell` and `FileSystem` tools run in a Platinum sandbox: commands (one `POST /exec` up to 80 s, a managed process
+  beyond that or without a timeout; `WorkspaceTimeoutError` with the output so far; a cancelled command is stopped),
+  the filesystem API with the builtin file errors, and attach by `WorkspaceRef`, which starts a stopped sandbox.
+  `PlatinumSandbox.destroy(ref)` deletes it. It passes Pydantic AI's `WorkspaceBackendSuite` against Platinum Dev.
+  `import platinum` does not import it.
+
+## 0.7.1
+
+### Fixed
+- The PyPI page's "Homepage" pointed at the source repository, which is private, so it returned 404 for every
+  visitor. It now points at platinum.dev, with a "Documentation" link to platinum.dev/docs/sdk/python.
+- The README gave the default `api_url` as `http://127.0.0.1:3000`; the client defaults to `https://api.platinum.dev`.
+  Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
+## 0.7.0
+
+Released 2026-11-14, the first release on PyPI since 0.5.0. It carries everything in 0.6.0 below, which was tagged
+on 2026-10-03 but never reached PyPI.
 
 ### Changed
 - The client retries a request the server refused before doing any work or asked to be
@@ -50,7 +96,7 @@
   sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane
   in the path. The direct address changes if the sandbox moves to another host.
 
-## 0.6.0
+## 0.6.0 (tagged 2026-10-03, never published to PyPI; shipped in 0.7.0)
 
 ### Changed
 - The default `api_url` is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).

@@ -480,20 +480,23 @@ dbTest('a departing mount that turns into a merge job during the wait is still w
   await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
 }, 30_000);
 
-dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
+dbTest('a lost host ends its live mounts but keeps the unflushed and parked ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
   const v = await volume();
-  const live = newMountId(), unflushed = newMountId();
-  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed']] as const) {
+  const live = newMountId(), unflushed = newMountId(), parked = newMountId();
+  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed'], [parked, 'parked']] as const) {
     await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
              VALUES (${id}, ${v.id}, ${orgId}, ${`sbx_lost_${id}`}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, ${state})`;
   }
   await markHostMountsLost(hostId);
-  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed})`;
+  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed}, ${parked})`;
   const st = new Map(rows.map((r: any) => [r.id, r.state]));
   expect(st.get(live)).toBe('lost');
   // Its overlays are durable on that host: a reboot brings them back.
   expect(st.get(unflushed)).toBe('unflushed');
+  // A stopped sandbox's mount: no VM went with the host, and nothing would
+  // ever bring a lost one back; its next start remounts it.
+  expect(st.get(parked)).toBe('parked');
 });
 
 dbTest('a deleted volume opens no upload intent', async () => {
@@ -607,16 +610,17 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   const { submitCommit } = await import('./commits');
   const v = await volume();
   await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
-  // Its row at '/': dispatch reads the given through it, and a root mount
-  // is given nothing removed copies are checked against.
+  // Its row, ended: dispatch reads the given through it. The removed copy is
+  // of the mount's own commit, which givenRemovedCopies keeps. (A single
+  // writer's ended row would not do: its save is never merged.)
   const mount = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, mounted_commit_id, state, unmounted_at)
-           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/', 1, ${v.head}, NULL, 'unmounted', now())`;
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/data', 1, ${v.head}, NULL, 'unmounted', now())`;
   const base = newCommitId();
   await commit(v.id, { id: base, baseId: v.head, mountId: mount });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;
   const [b] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${base}`;
-  const removed = [{ path: 'docs/a.txt', vid: '01J00000000000000000000000' }];
+  const removed = [{ path: 'docs/a.txt', vid: base.slice(3) }];
   const same = { volumeId: v.id, baseCommitId: base, mountId: mount, imageSha: b!.image_sha, indexSha: b!.index_sha,
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
 

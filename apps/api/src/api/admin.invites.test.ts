@@ -68,6 +68,7 @@ mock.module('../auth/schema', () => ({
 
 // Silence audit writes.
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw:  async () => undefined,
   ctxActor:  () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit:     async () => undefined,
@@ -89,6 +90,8 @@ mock.module('../email/templates/invite', () => ({
 // This is a WHOLE-module replacement, so it has to cover every helper anything
 // in adminRoute's import graph names — not just this file's own usage.
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { join: () => '' }),
   eq:  () => ({}),
   asc: () => ({}),

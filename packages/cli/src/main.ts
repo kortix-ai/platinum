@@ -27,6 +27,8 @@ import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
+import { browserCommand } from './commands/browser';
+import { runnerCommand } from './commands/runner';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
@@ -58,6 +60,8 @@ const main = defineCommand({
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
+    browser: browserCommand,
+    runner: runnerCommand,
     billing: billingCommand,
     audit: auditCommand,
     api: apiCommand,
@@ -122,6 +126,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
     ['pt app logs my-app', 'tail recent logs'],
     ['pt app rollback my-app', 'roll back to the previous release'],
+  ],
+  'pt runner': [
+    ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that job'],
+    ['pt runner ssh 456', 'the same, by GitHub job id'],
   ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],

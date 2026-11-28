@@ -341,3 +341,50 @@ impl Drop for ScratchDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// `u` may carry a bearer: https, or plain http only to this machine
+/// (loopback, `localhost`) or a name that never resolves on the internet
+/// (`.localhost`, `.test`, `.invalid`, RFC 6761). `PTXP_ALLOW_HTTP=1` lifts
+/// it for a self-hosted Platinum on a LAN without TLS. Anything else would
+/// send the user's Platinum key in clear text (a project `.envrc` that sets
+/// `PT_API_URL=http://…` is enough).
+pub fn bearer_url_ok(u: &str) -> bool {
+    let Ok(url) = url::Url::parse(u) else { return false };
+    match url.scheme() {
+        "https" | "wss" => true,
+        "http" | "ws" => {
+            if std::env::var("PTXP_ALLOW_HTTP").is_ok_and(|v| v == "1") {
+                return true;
+            }
+            match url.host() {
+                Some(url::Host::Ipv4(a)) => a.is_loopback(),
+                Some(url::Host::Ipv6(a)) => a.is_loopback(),
+                Some(url::Host::Domain(d)) => {
+                    let d = d.trim_end_matches('.').to_ascii_lowercase();
+                    d == "localhost" || [".localhost", ".test", ".invalid"].iter().any(|t| d.ends_with(t))
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod bearer_url_tests {
+    use super::bearer_url_ok;
+
+    #[test]
+    fn a_key_never_travels_in_clear_text_off_this_machine() {
+        assert!(bearer_url_ok("https://api.platinum.dev"));
+        assert!(bearer_url_ok("http://127.0.0.1:4010"));
+        assert!(bearer_url_ok("http://[::1]:4010"));
+        assert!(bearer_url_ok("http://localhost:3000"));
+        assert!(bearer_url_ok("http://ptxp-chaos.invalid"));
+        assert!(!bearer_url_ok("http://api.platinum.dev"));
+        assert!(!bearer_url_ok("http://10.0.0.5:3000"));
+        assert!(!bearer_url_ok("http://localhost.evil.com"));
+        assert!(!bearer_url_ok("ftp://api.platinum.dev"));
+        assert!(!bearer_url_ok("not a url"));
+    }
+}

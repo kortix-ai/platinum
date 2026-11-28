@@ -216,9 +216,11 @@ func (s *synthImage) metadata(n int, dirty map[int64]bool) {
 // commit writes the dirty blocks of s in format 2 over the previous commit's
 // recipes and checks every block of the image reads back.
 type synthCommit struct {
-	t       *testing.T
-	fail    func(format string, a ...any) // t.Fatalf unless set
-	st      *MemStore
+	t    *testing.T
+	fail func(format string, a ...any) // t.Fatalf unless set
+	st   *MemStore
+	// store, when set, is the write's store in place of st (st still reads).
+	store   ChunkWriteStore
 	cat     ChunkCatalog
 	org     string
 	shas    map[int64]SHA // the current image's blocks (zero: hole)
@@ -269,8 +271,12 @@ func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*syn
 	if pendingWait == 0 {
 		pendingWait = 2 * time.Second
 	}
+	var store ChunkWriteStore = c.st
+	if c.store != nil {
+		store = c.store
+	}
 	res, err := WriteChunked(ctx, ChunkedWrite{
-		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: c.st, Catalog: c.cat, Shas: newShas,
+		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: store, Catalog: c.cat, Shas: newShas,
 		PendingWait: pendingWait, Logf: testLogf(c.t), Reported: c.reported,
 		Plan: ChunkPlanIn{
 			Blocks: plan, CDC: c.cdc, SplitSpans: c.splitSpans,

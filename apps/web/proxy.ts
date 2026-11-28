@@ -9,6 +9,7 @@ import { ptxpGate } from '@/lib/ptxp-gate';
 import { isApiProxyPath } from '@/lib/api-proxy';
 import { API_ORIGIN } from '@/lib/site';
 import { RecentUserAgents } from '@/lib/user-agent-observation';
+import { REF_COOKIE, referralDecision } from '@/lib/referral';
 
 const recentUserAgents = new RecentUserAgents();
 
@@ -33,6 +34,18 @@ export async function proxy(request: NextRequest, event: NextFetchEvent) {
         recentUserAgents.forget(userAgent);
       }),
     );
+  }
+  // A referral link (lib/referral.ts): /r/CODE → /?r=CODE, and ?r=CODE on any
+  // page sets the first-touch pt_ref cookie and redirects to the URL without it.
+  // API rewrites never carry one.
+  if (!isApiProxyPath(pathname)) {
+    const ref = referralDecision(request.nextUrl, request.cookies.get(REF_COOKIE)?.value, request.method);
+    if (ref.kind === 'redirect') {
+      const res = NextResponse.redirect(new URL(ref.location, request.url), 307);
+      res.headers.set('cache-control', 'no-store');
+      for (const { name, value, ...opts } of ref.cookies) res.cookies.set(name, value, opts);
+      return res;
+    }
   }
   // PTXP is private (lib/ptxp-access.ts): 404 unless the caller's org has it.
   if (PTXP_PATHS.test(pathname)) return ptxpGate(request);

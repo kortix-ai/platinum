@@ -58,7 +58,7 @@ export type AdmissionDeps = {
   maxQueue(): number;
 };
 
-export type AdmissionResult =
+type AdmissionResult =
   | { admitted: true; waitedMs: number; queuedBehind: number }
   | { admitted: false; reason: 'start_queue_full' | 'start_queue_timeout'; waitedMs: number; retryAfterS: number };
 
@@ -197,10 +197,6 @@ export function _resetStartAdmissionForTests(): void {
   seqNo = 0;
 }
 
-/** For /v1/admin observability: waiters per host right now. */
-export function startAdmissionQueues(): Record<string, number> {
-  return Object.fromEntries([...queues].map(([h, w]) => [h, w.length]));
-}
 
 /**
  * The /start reservation for a box already on `hostId`. Flag off: exactly

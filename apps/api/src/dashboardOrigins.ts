@@ -50,8 +50,8 @@ export function isDashboardOrigin(origin: string): boolean {
  * a whole one or resume at the same commit, and a 429's Retry-After reads as
  * null. The SDK's resume is a Range request, so Range must pass the preflight.
  */
-export const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, Range, Idempotency-Key, X-Pt-Block-Codec';
-export const CORS_EXPOSE_HEADERS = [
+const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, Range, Idempotency-Key, X-Pt-Block-Codec';
+const CORS_EXPOSE_HEADERS = [
   'X-Pt-Commit', 'X-Pt-Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag',
   'Retry-After', 'X-Pt-Eof', 'X-Total-Bytes',
 ].join(', ');

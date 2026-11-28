@@ -32,9 +32,13 @@ for (const path of ['/usage', '/usage?series=day', '/usage?group=sandbox']) {
       const until = Date.now() + 10_000;
       let rows: any[] = [];
       while (Date.now() < until) {
-        // No text filter: the statement's text is cut off before the table's name.
+        // No text filter: the statement's text is cut off before the table's name. This database only:
+        // pg_stat_activity lists every database on the server, and the other integration files run beside
+        // this one in their own cloned slots. 2026-11-23 (Dev host roll 45089405590): a "postgres.js"
+        // session waiting on a lock in another file's database was counted, and two of these cases failed.
         rows = await pg!`SELECT application_name FROM pg_stat_activity
-                          WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()`;
+                          WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                            AND datname = current_database()`;
         if (rows.length) break;
         await Bun.sleep(25);
       }

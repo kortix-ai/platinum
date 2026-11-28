@@ -178,6 +178,18 @@ export function bindServerRequest(forwarded: Request, original: Request): void {
 }
 
 /**
+ * Set the idle timeout of the connection carrying `request` to `seconds`,
+ * clamped to Bun's 1..255 (0 would disable it, and a client that stops reading
+ * must still be cut). A no-op when `server` is not a Bun server.
+ */
+export function setServerRequestTimeout(server: unknown, request: Request, seconds: number): void {
+  const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
+  if (typeof timeout !== 'function') return;
+  const s = Math.max(1, Math.min(DRAIN_IDLE_TIMEOUT_S, Math.ceil(seconds)));
+  try { timeout.call(server, originals.get(request) ?? request, s); } catch {}
+}
+
+/**
  * Put `request`'s response under an idle timeout of `restoreSeconds` instead of
  * the server's; the returned function re-arms it on normal completion, or arms
  * a short timeout on failure to close a write-blocked downstream connection.
@@ -185,10 +197,8 @@ export function bindServerRequest(forwarded: Request, original: Request): void {
  * when `server` is not a Bun server (tests, other runtimes).
  */
 export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = DRAIN_IDLE_TIMEOUT_S): (failed: boolean) => void {
-  const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
-  if (typeof timeout !== 'function') return () => {};
-  const target = originals.get(request) ?? request;
-  const set = (seconds: number) => { try { timeout.call(server, target, seconds); } catch {} };
+  if (typeof (server as Partial<TimeoutServer> | null | undefined)?.timeout !== 'function') return () => {};
+  const set = (seconds: number) => setServerRequestTimeout(server, request, seconds);
   set(restoreSeconds);
   let restored = false;
   return (failed: boolean) => {

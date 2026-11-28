@@ -1,0 +1,48 @@
+# A dedicated Docker Hub mirror box, for a fleet that would rather pull
+# through one mirror than one per runner host (install-registry-mirror.sh):
+# the registry in proxy mode with Caddy in front for TLS, reachable only on
+# the private network (nftables.conf). Blobs live on the box's disk.
+#
+#   install -d /var/platinum/data/registry-mirror /var/platinum/data/registry-mirror-caddy /etc/platinum
+#   cp infra/registry-mirror.env.example /etc/platinum/registry-mirror.env     # fill in, chmod 600
+#   printf 'PT_MIRROR_HOST=mirror.<internal name>\nPT_MIRROR_BIND=<private ip>\n' > /etc/platinum/registry-mirror-box.env
+#   docker compose -f infra/registry-mirror/box/docker-compose.yml up -d
+#   nft -f infra/registry-mirror/box/nftables.conf                          # after adjusting @fleet
+#
+# Upkeep, from /opt/platinum: the same cap and sweep units as a runner host,
+# with this box's GC and restart commands:
+#   install -m 644 infra/registry-mirror/box/platinum-registry-gc.service \
+#     infra/systemd/platinum-registry-{cap,sweep}.{service,timer} /etc/systemd/system/
+#   printf 'REGISTRY_RESTART=/usr/bin/docker compose -f /opt/platinum/infra/registry-mirror/box/docker-compose.yml restart registry\n' \
+#     > /etc/platinum/registry-mirror-sweep.env
+#   printf 'MIRROR_CAP_PCT=40\n' > /etc/platinum/registry-mirror-cap.env
+#   systemctl daemon-reload && systemctl enable --now platinum-registry-cap.timer platinum-registry-sweep.timer
+#
+# TLS is Caddy's internal CA: build runner templates with PT_DOCKER_MIRROR=https://<PT_MIRROR_HOST>
+# and the CA as PT_CACHE_CA (docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt).
+#
+# The box holds cache, not truth: losing it means cold pulls, never lost data.
+name: platinum-registry-mirror
+
+services:
+  registry:
+    # 3.x: 2.8 ignores proxy.ttl (always 7 days, see ../config.yml).
+    image: registry:3.1.2
+    restart: unless-stopped
+    env_file: /etc/platinum/registry-mirror.env   # REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD
+    volumes:
+      - ../config.yml:/etc/distribution/config.yml:ro
+      - /var/platinum/data/registry-mirror:/var/lib/registry
+    ports: ["127.0.0.1:5000:5000"]
+
+  # Host networking so the host firewall (nftables.conf) sees Caddy's
+  # traffic on the input hook; Docker-published ports would bypass it.
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    network_mode: host
+    env_file: /etc/platinum/registry-mirror-box.env   # PT_MIRROR_HOST, PT_MIRROR_BIND
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /var/platinum/data/registry-mirror-caddy:/data
+    depends_on: [registry]

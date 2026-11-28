@@ -170,7 +170,19 @@ type HelloMsg struct {
 	Recv uint64
 	// Attachment names what to serve, as the caller's authorizer knows it.
 	Attachment string
+	// Features are what this relay does beyond version 1 (Feature*). A
+	// server that does not know a bit ignores it; an older relay sends 0.
+	Features uint32
 }
+
+// FeatureOrderedAttrInval: the relay hands the kernel a notification that
+// only invalidates an inode's attributes (FUSE_NOTIFY_INVAL_INODE with a
+// negative offset) before any reply that came after it on the wire. Such a
+// notification cannot block in the kernel (it takes no page or inode lock),
+// so the relay writes it in line; every other notification it still writes
+// from its own goroutine. The server relies on it to let the guest cache file
+// attributes briefly: it invalidates them ahead of every OPEN reply.
+const FeatureOrderedAttrInval uint32 = 1
 
 // MaxAttachment bounds an attachment id.
 const MaxAttachment = 1024
@@ -180,7 +192,7 @@ func (m HelloMsg) Encode() []byte {
 	b := make([]byte, 0, 2+2+4+8+16+8+2+len(m.Attachment))
 	b = binary.LittleEndian.AppendUint16(b, Version)
 	b = binary.LittleEndian.AppendUint16(b, 0)
-	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, m.Features)
 	b = binary.LittleEndian.AppendUint64(b, m.Session)
 	b = append(b, m.Token[:]...)
 	b = binary.LittleEndian.AppendUint64(b, m.Recv)
@@ -204,6 +216,7 @@ func DecodeHello(p []byte) (HelloMsg, error) {
 		return HelloMsg{}, ErrMalformed
 	}
 	var m HelloMsg
+	m.Features = binary.LittleEndian.Uint32(p[4:])
 	m.Session = binary.LittleEndian.Uint64(p[8:])
 	copy(m.Token[:], p[16:32])
 	m.Recv = binary.LittleEndian.Uint64(p[32:])
@@ -280,10 +293,29 @@ const (
 	OpForget      = 2
 	OpGetxattr    = 22
 	OpInit        = 26
+	OpIoctl       = 39
 	OpInterrupt   = 36
 	OpNotifyReply = 41
 	OpBatchForget = 42
 )
+
+// NotifyInvalInode is the FUSE_NOTIFY_INVAL_INODE code, carried in the
+// error field of a notification (unique 0); its body is fuse_notify_inval_inode_out
+// (ino u64, off i64, len i64).
+const NotifyInvalInode = 2
+
+// AttrOnlyInval reports whether notification p (a FUSE message with unique
+// 0) only invalidates an inode's attributes: FUSE_NOTIFY_INVAL_INODE with a
+// negative offset, which drops no pages.
+func AttrOnlyInval(p []byte) bool {
+	if len(p) < FuseOutHeaderLen+24 || binary.LittleEndian.Uint64(p[8:]) != 0 {
+		return false
+	}
+	if int32(binary.LittleEndian.Uint32(p[4:])) != NotifyInvalInode {
+		return false
+	}
+	return int64(binary.LittleEndian.Uint64(p[FuseOutHeaderLen+8:])) < 0
+}
 
 // NoReply says the kernel expects no reply to a request with this opcode.
 func NoReply(opcode uint32) bool {

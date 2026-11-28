@@ -101,7 +101,7 @@ export function sandboxNotificationVersion(sandboxId: string): number {
  * same UPDATE committed (startRestore.ts), present only when that write set it, so a
  * waited /start or /stop answers its restore fields without reading them back.
  */
-export type SandboxEventPayload = { state: string; lastStart?: unknown; lastStop?: unknown };
+export type SandboxEventPayload = { state: string; lastStart?: unknown; lastStop?: unknown; createMounts?: unknown };
 /**
  * A sandbox row changed (state, host, ip). Called after the write COMMITS.
  * Pass the committed `state` when the caller has it (the RETURNING row of the

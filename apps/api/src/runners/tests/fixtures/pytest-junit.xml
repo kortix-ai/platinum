@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="1" skipped="1" tests="5" time="3.204" timestamp="2026-10-14T09:31:40.551822+00:00" hostname="vm"><properties><property name="python" value="3.12.6"/></properties><testcase classname="tests.test_api" name="test_health" time="0.004" /><testcase classname="tests.test_api" name="test_create_user[postgres]" time="1.250" /><testcase classname="tests.test_api" name="test_create_user[sqlite]" time="0.220"><failure message="AssertionError: assert 500 == 201">client = &lt;FlaskClient&gt;
+
+    def test_create_user(client):
+&gt;       assert client.post("/users").status_code == 201
+E       AssertionError: assert 500 == 201
+
+tests/test_api.py:31: AssertionError</failure></testcase><testcase classname="tests.test_db" name="test_migrations" time="0.001"><skipped type="pytest.skip" message="needs docker">tests/test_db.py:8: needs docker</skipped></testcase><testcase classname="tests.test_db" name="test_seed" time="0.012"><error message="failed on setup with &quot;ConnectionRefusedError: [Errno 111]&quot;">ConnectionRefusedError: [Errno 111] Connection refused</error></testcase></testsuite></testsuites>

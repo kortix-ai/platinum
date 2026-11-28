@@ -73,7 +73,7 @@ export function generateCode(): string {
   return 'PT-' + groups.join('-');
 }
 
-export type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
+type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
 
 /** Computed lifecycle status. Order matters: disabled and expired outrank active. */
 export function promoStatus(p: {
@@ -105,7 +105,7 @@ export class BillingNotReadyError extends Error {
 // (email_unverified, sign_in_required) or about a PUBLIC code, whose existence
 // is printed (already_claimed, ended). A private code still answers every
 // code-side failure with PromotionUnavailableError.
-export type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
+type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
 const REFUSAL_TEXT: Record<PromotionRefusal, string> = {
   email_unverified: 'Verify your email address to claim this offer.',
   email_not_eligible: 'Use a permanent email address to claim this offer; disposable addresses are not eligible.',
@@ -118,7 +118,7 @@ export class PromotionRefusedError extends Error {
   constructor(public readonly code: PromotionRefusal) { super(REFUSAL_TEXT[code]); }
 }
 
-export interface RedeemResult {
+interface RedeemResult {
   applied: boolean;
   balanceMicros: number;
   creditMicros: number;
@@ -154,8 +154,6 @@ export async function promoGuardsReady(): Promise<boolean> {
   } catch { guardsOk = false; }
   return guardsOk;
 }
-/** Test seam: forget the cached answer. */
-export function _resetPromoGuardsForTest(): void { guardsOk = false; guardsCheckedAt = 0; }
 
 // One alert per group per hour: the breaker refuses every claim past the limit,
 // and each refusal must not page.
@@ -355,7 +353,7 @@ export async function publicPromotionPreview(raw: string): Promise<null | {
   };
 }
 
-export interface ClaimStatus {
+interface ClaimStatus {
   /** This person may not claim the offer again: redeemPromotion would answer already_claimed. */
   claimed: boolean;
   /** The claim that blocks it is on the asking org (else another org, user or account on the same inbox). */

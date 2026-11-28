@@ -30,11 +30,14 @@ mock.module('../hostCommandPolicy', () => ({
   stageCloneBudgetS: () => 0,
 }));
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit: async () => undefined,
 }));
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ...values: any[]) => {
     let out = strings[0] ?? '';
     for (let i = 0; i < values.length; i++) out += String(values[i]) + (strings[i + 1] ?? '');

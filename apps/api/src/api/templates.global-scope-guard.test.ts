@@ -56,15 +56,18 @@ test('GUARD: no template insert may mint a global by role — all go through the
   const buildHostPicks = (src.match(/pickBuildHost\(auth,/g) || []).length;
   const transactionInserts = (src.match(/tx\.insert\(templates\)/g) || []).length;
   const scoped  = (src.match(/orgId: (scope\.orgId|orgScope)\b/g) || []).length;
-  expect(transactionInserts, 'base-template admission must have one transaction insert').toBe(1);
+  // Two: base-template admission, and /derive, which counts its cap and
+  // inserts under the same per-org build lock.
+  expect(transactionInserts, 'base-template admission and derive must each have one transaction insert').toBe(2);
+  const deriveInserts = transactionInserts - 1;
   expect(
     admittedInserts,
     `every build-host pick must use atomic base-template admission (${buildHostPicks} picks vs ${admittedInserts} admissions)`,
   ).toBe(buildHostPicks);
   expect(
     scoped,
-    `every direct or admitted insert must set a resolved orgId (${directInserts} direct + ${admittedInserts} admitted vs ${scoped} scoped)`,
-  ).toBe(directInserts + admittedInserts);
+    `every direct, admitted or derive insert must set a resolved orgId (${directInserts} direct + ${admittedInserts} admitted + ${deriveInserts} derive vs ${scoped} scoped)`,
+  ).toBe(directInserts + admittedInserts + deriveInserts);
   // A global (org_id NULL) is minted in exactly ONE place: resolveTemplateScope.
   const nulls = (src.match(/return \{ orgId: null \}/g) || []).length;
   expect(nulls, 'a global (org_id null) is minted outside resolveTemplateScope').toBe(1);

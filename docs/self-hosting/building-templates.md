@@ -38,7 +38,7 @@ To build from the SDKs, the CLI or a spec, see [Templates](../templates.md) and 
 
 ## Follow the image rules
 
-- Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`. A version or an `@sha256:` digest works.
+- Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`, and so does an image with no tag, which means `latest`. A version or an `@sha256:` digest works.
 - A name with no registry resolves to Docker Hub.
 - Without [object storage](object-storage.md), a template exists only on the host that built it, and all its sandboxes land there.
 
@@ -64,7 +64,7 @@ curl -fsS -X POST https://api.example.com/v1/templates/from-build \
   -d "$(jq -n --arg key "$KEY" '{name: "myapp", context_s3_key: $key}')"
 ```
 
-`POST /v1/templates/from-build/presign` takes `{}` or `{"region": "eu-west"}` and answers `{"context_s3_key": "build-contexts/<id>.tar.gz", "upload_url": "<presigned PUT>"}`. The URL is valid for one hour. With no object store it answers `503` with `code: "unavailable"`.
+`POST /v1/templates/from-build/presign` takes `{}` or `{"region": "eu-west"}` and answers `{"context_s3_key": "build-contexts/<id>-<tag>.tar.gz", "upload_url": "<presigned PUT>"}`. The URL is valid for one hour. The key works only for the organization that asked for it: `from-build`, `from-patch` and an app's `source` answer `400` with `"build context key does not belong to this organization"` for another organization's key. With no object store it answers `503` with `code: "unavailable"`.
 
 `POST /v1/templates/from-build` answers `202` with `{"id": "tpl_…", "name": "myapp", "state": "building", "message": "…"}`. Poll `GET /v1/templates/<id>` until `state` is `ready` or `failed`, and read `buildLogs` from the same response.
 

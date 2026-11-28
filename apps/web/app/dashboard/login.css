@@ -1,0 +1,232 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Sign-in form side (Login + ForgotPassword in page.tsx). The launch pane on
+ * the left is app/dashboard/_launch/launch.css; this file styles only the
+ * right-hand column. Built on the components/ui primitives (ui.css).
+ *
+ * Dark-only: the sign-in screen never takes the light theme, but
+ * html.pt-boot-light can be on <html> while the session probe runs and during
+ * liftoff, and it would flip every --ui-* token to the light set under the
+ * form. The dark set is pinned here, on the screen itself.
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.pt-login {
+  --ui-page: #0a0a0c;
+  --ui-surface: #0e0e11;
+  --ui-raised: #16161a;
+  --ui-hair: #1e1e22;
+  --ui-edge: #36363c;
+  --ui-ctl: #777780;
+  --ui-head: #f4f4f7;
+  --ui-body: #d6d6db;
+  --ui-muted: #a4a4ac;
+  --ui-accent: #a78bfa;
+  --ui-ring: rgb(167 139 250 / .15);
+  --ui-ok: #84d6b0;
+  --ui-warn: #f1bd76;
+  --ui-danger: #ff9e9e;
+  --ui-info: #8fc6ef;
+  color-scheme: dark;
+}
+
+/* the column: a 360px form, centred in the space right of the pane */
+.pt-login .pt-login-main { padding: 96px 20px 64px; }
+.pt-login-form {
+  width: 100%;
+  max-width: 360px;
+  font-family: var(--ui-sans);
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--ui-body);
+}
+
+/* phones and small tablets: the lockup sits in the 60px top band the pane
+ * uses on desktop (hidden from 1024px by launch.css's .pt-login-mark rule) */
+.pt-login-top {
+  display: flex;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 60px;
+  align-items: center;
+  padding: 0 20px;
+  color: var(--ui-head);
+}
+
+.pt-login-head { margin-bottom: 32px; }
+.pt-login-title {
+  margin: 0;
+  font-family: var(--ui-mono);
+  font-weight: 500;
+  font-size: 24px;
+  line-height: 30px;
+  letter-spacing: -0.015em;
+  color: var(--ui-head);
+  text-wrap: balance;
+}
+.pt-login-sub {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--ui-muted);
+  text-wrap: pretty;
+}
+.pt-login-addr { font-family: var(--ui-mono); font-size: 13px; color: var(--ui-head); overflow-wrap: anywhere; }
+
+.pt-login-fields { display: flex; flex-direction: column; gap: 20px; }
+.pt-login-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+
+/* "Forgot password?" sits on the password label's line, right-aligned */
+.pt-login-pw { position: relative; }
+.pt-login-forgot {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  padding: 4px 0;
+  font-family: var(--ui-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ui-body);
+  text-decoration: underline;
+  text-decoration-color: var(--ui-ctl);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  transition: color var(--ui-t-press) var(--ui-ease), text-decoration-color var(--ui-t-press) var(--ui-ease);
+}
+
+/* the show-password toggle fills the input group's end cell */
+.pt-login .ui-input-group > .ui-addon:last-child { padding: 0; background: transparent; }
+.pt-login-reveal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  transition: color var(--ui-t-press) var(--ui-ease);
+}
+.pt-login-reveal svg { width: 16px; height: 16px; }
+/* keyboard focus on the toggle rings the toggle, inside the group, not the whole field */
+.pt-login-reveal:focus { outline: none; }
+.pt-login-reveal:focus-visible { box-shadow: inset 0 0 0 1px var(--ui-accent), inset 0 0 0 4px var(--ui-ring); }
+.pt-login .ui-input-group:has(.pt-login-reveal:focus-visible) { border-color: var(--ui-ctl); box-shadow: none; }
+
+/* the server's refusal: a square plus the sentence, above the button */
+.pt-login-error {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding-top: 20px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ui-danger);
+}
+.pt-login-error::before {
+  content: '';
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  background: currentColor;
+  transform: translateY(-1px);
+}
+
+.pt-login-submit { width: 100%; margin-top: 24px; }
+
+.pt-login-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 24px 0;
+  font-family: var(--ui-mono);
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ui-muted);
+}
+.pt-login-or::before,
+.pt-login-or::after { content: ''; flex: 1; height: 1px; background: var(--ui-hair); }
+
+.pt-login-providers { display: flex; flex-direction: column; gap: 8px; }
+.pt-login-provider { width: 100%; }
+
+/* the way to the other mode, under a hairline */
+.pt-login-switch {
+  margin: 32px 0 0;
+  padding-top: 20px;
+  border-top: 1px solid var(--ui-hair);
+  color: var(--ui-muted);
+}
+.pt-login-switch a,
+.pt-login-note a {
+  padding-block: 2px;
+  color: var(--ui-head);
+  text-decoration: underline;
+  text-decoration-color: var(--ui-ctl);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  transition: text-decoration-color var(--ui-t-press) var(--ui-ease);
+}
+
+/* invite and sign-ups-closed notes: one hairline frame, a mono label */
+.pt-login-note {
+  margin-bottom: 32px;
+  padding: 12px 14px;
+  border: 1px solid var(--ui-hair);
+  background: var(--ui-surface);
+  color: var(--ui-body);
+}
+.pt-login-note strong { font-weight: 500; color: var(--ui-head); }
+.pt-login-note-label {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--ui-mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ui-muted);
+}
+.pt-login-closed { margin: 32px 0 0; }
+
+.pt-login-forgot:focus,
+.pt-login-switch a:focus,
+.pt-login-note a:focus { outline: none; }
+/* an inline link's focus: the underline turns accent and thickens. No fill, no box cutting the
+ * glyphs; forced colours get a real outline below */
+.pt-login-forgot:focus-visible,
+.pt-login-switch a:focus-visible,
+.pt-login-note a:focus-visible {
+  text-decoration-color: var(--ui-accent); text-decoration-thickness: 2px; color: var(--ui-head);
+}
+@media (forced-colors: active) {
+  .pt-login-forgot:focus-visible,
+  .pt-login-switch a:focus-visible,
+  .pt-login-note a:focus-visible,
+  .pt-login-reveal:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pt-login-forgot:hover { color: var(--ui-head); text-decoration-color: var(--ui-head); }
+  .pt-login-switch a:hover,
+  .pt-login-note a:hover { text-decoration-color: var(--ui-head); }
+  .pt-login-reveal:hover { color: var(--ui-head); }
+}
+
+@media (min-width: 1024px) {
+  .pt-login .pt-login-main { padding: 64px 48px; }
+  .pt-login-title { font-size: 26px; line-height: 32px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pt-login-form *,
+  .pt-login-form *::before,
+  .pt-login-form *::after { transition-duration: 0s !important; }
+}
+
+/* a step with no field (the link is sent, the password changed): the button follows the heading directly */
+.pt-login-head + .pt-login-submit { margin-top: 0; }

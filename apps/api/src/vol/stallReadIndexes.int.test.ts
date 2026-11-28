@@ -31,6 +31,25 @@ dbTest('the minute reaper finds deleted sandboxes in sandboxes_deleted_id_idx, n
   expect(plan).toContain('sandboxes_deleted_id_idx');
 });
 
+dbTest('the minute reaper\'s usual pass reads recent deletes on their own, then only their mounts', async () => {
+  // vol/gc.ts reapDeletedSandboxMounts outside its hourly full pass, verbatim.
+  // Prod 2026-11-25: walking ~7,500 open mounts and probing sandboxes for each took 1.2-1.4 s a minute.
+  const plan = await planOf(`
+      WITH gone AS MATERIALIZED (
+        SELECT s.id FROM sandboxes s
+         WHERE s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes' AND s.deleted_at > now() - interval '3 hours'
+           AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour'))
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+        FROM gone g
+       WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed'`);
+  // The deletes come from an index on deleted rows, in a CTE of their own:
+  // prod's statistics pick sandboxes_deleted_at_idx for the range; on these
+  // empty tables either deleted-row index costs the same.
+  expect(plan).toContain('"Subplan Name":"CTE gone"');
+  expect(plan).toMatch(/"Subplan Name":"CTE gone".*?"Index Name":"sandboxes_deleted_(at|id)_idx"/);
+});
+
 dbTest('a read of one audit action over the last hour reads that action only (audit_events_action_created_idx)', async () => {
   // capacitySampler.ts loadCapacityPlans, verbatim; admin.ts capacity.json and billing.ts filter the same way.
   const plan = await planOf(`
@@ -151,4 +170,51 @@ dbTest('a create checks a mounted volume through the live partial indexes, not i
   expect(plan).toContain('volume_mounts_live_sole_idx');
   expect(plan).toContain('volume_mounts_live_volume_idx');
   expect(plan).not.toContain('volume_mounts_volume_state_idx');
+});
+
+// The minute reapers' two reads of volumes (migrations/2026-11-12-volumes-reaper-live-indexes.sql).
+// volumes rows are never removed, so a sequential scan grows with every volume ever made.
+dbTest('the minute reaper finds sandbox-owned volumes in volumes_vold_owned_live_idx, not every volume', async () => {
+  // vol/rootVolume.ts reapRootVolumes, taken from the source so the partial
+  // index and the predicate it must be implied by cannot drift apart.
+  const src = await Bun.file(new URL('./rootVolume.ts', import.meta.url)).text();
+  const fn = src.slice(src.indexOf('export async function reapRootVolumes'));
+  const m = fn.match(/const rows = await db\.execute\(sql`([\s\S]*?)`\)/);
+  expect(m, 'reapRootVolumes no longer has its SELECT').not.toBeNull();
+  const statement = m![1].replace('${only}', '');
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('volumes_vold_owned_live_idx');
+  const scans: string[] = [];
+  const walk = (n: any) => { if (n['Relation Name'] === 'volumes') scans.push(n['Node Type']); for (const c of n.Plans ?? []) walk(c); };
+  walk(JSON.parse(plan)[0].Plan);
+  expect(scans).not.toContain('Seq Scan');
+});
+
+dbTest('the minute reaper finds stale temporary volumes in volumes_vold_temp_live_idx, not every volume', async () => {
+  // vol/gc.ts reapTemporaryVolumes, as drizzle sends it (LIVE_MOUNT_STATES + parked, lost).
+  const { LIVE_MOUNT_STATES } = await import('./service');
+  const states = [...LIVE_MOUNT_STATES, 'parked', 'lost'].map((s) => `'${s}'`).join(', ');
+  const plan = await planOf(`
+    SELECT * FROM volumes WHERE driver = 'vold' AND temporary = true AND deleted_at IS NULL
+       AND COALESCE(temp_heartbeat_at, created_at) < now() - make_interval(secs => 600)
+       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND m.unmounted_at IS NULL
+             AND m.state IN (${states}))
+     LIMIT 500`);
+  expect(plan).toContain('volumes_vold_temp_live_idx');
+});
+
+dbTest('a billing flush finds a root mount, ended or not, in volume_mounts_sandbox_path_idx', async () => {
+  // billingFinalize.ts, the liveness read with its root_volume EXISTS, from the
+  // source. Ended mounts are kept 30 days and are most of the table; the live
+  // partial index cannot answer it (migrations/2026-11-09-volume-mounts-sandbox-path-index.sql).
+  const src = await Bun.file(new URL('../billingFinalize.ts', import.meta.url)).text();
+  const m = src.match(/tx\.execute\(sql`(\s*SELECT 1 AS ok, billable_since,[\s\S]*?)`\)/);
+  expect(m, 'billingFinalize no longer reads root_volume').not.toBeNull();
+  // The sandbox id under whatever name billingFinalize gives it: #3257 wrote this against ${spec.sandboxId}, #3258
+  // had renamed it ${sandboxId}, and every main deploy failed on the leftover placeholder (2026-11-13 22:17).
+  const statement = m![1].replace(/\$\{[\w.]*sandboxId\}/g, "'sbx_plan_probe'");
+  expect(statement).not.toContain('${');
+  const plan = await planOf(statement);
+  expect(plan).toContain('volume_mounts_sandbox_path_idx');
 });

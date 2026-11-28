@@ -9,6 +9,146 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 
+class SandboxScheduleRunStatus(Enum):
+    """
+    ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
+    """
+    ok = 'ok'
+    failed = 'failed'
+    timed_out = 'timed_out'
+    error = 'error'
+
+
+class SandboxScheduleLastRun(BaseModel):
+    at: AwareDatetime
+    status: SandboxScheduleRunStatus
+    exit_code: int | None
+    duration_ms: int | None
+    error: str | None
+
+
+class SandboxSchedule(BaseModel):
+    """
+    A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.
+    """
+    id: str
+    sandbox_id: str
+    cron: str = Field(..., description='Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.')
+    cmd: list[str]
+    timeout_s: int
+    stop_after: bool
+    next_run_at: AwareDatetime
+    running: bool = Field(..., description='A run of this schedule is in progress.')
+    last_run: SandboxScheduleLastRun | None = Field(..., description='The latest finished run (at = when it started); null before the first one finishes.')
+    created_at: AwareDatetime
+
+
+class SandboxKey(BaseModel):
+    """
+    An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.
+    """
+    id: str
+    name: str
+    prefix: str = Field(..., description='The leading part of the token, to tell keys apart.')
+    scopes: list[str]
+    sandbox_id: str
+    parent_key_id: str | None = Field(..., description='The key that minted this one; null when a session did.')
+    created_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class SandboxKeyMinted(SandboxKey):
+    """
+    A new sandbox key with its token. The token is returned once, here, and never again.
+    """
+    token: str
+
+
+class Status(Enum):
+    """
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+    """
+    starting = 'starting'
+    running = 'running'
+    unresponsive = 'unresponsive'
+    pausing = 'pausing'
+    paused = 'paused'
+    resuming = 'resuming'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class Browser(BaseModel):
+    id: str = Field(..., description='brw_<ulid>')
+    name: str | None
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
+    sandbox_id: str | None
+    region: str | None
+    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    last_error: str | None
+    created_at: str
+    updated_at: str
+
+
+class BrowserCdpUrl(BaseModel):
+    cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
+    expires_at: str
+
+
+class BrowserWithCdpUrl(Browser):
+    cdp_url: str
+    cdp_url_expires_at: str
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+
+
+class SameSite(Enum):
+    Strict = 'Strict'
+    Lax = 'Lax'
+    None_ = 'None'
+
+
+class Cookie(BaseModel):
+    name: str
+    value: str
+    domain: str
+    path: str | None = None
+    expires: float | None = Field(None, description='Unix seconds; -1 = a session cookie.')
+    httpOnly: bool | None = None
+    secure: bool | None = None
+    sameSite: SameSite | None = None
+
+
+class LocalStorageItem(BaseModel):
+    name: str
+    value: str
+
+
+class Origin(BaseModel):
+    origin: str = Field(..., description='e.g. https://example.com')
+    localStorage: list[LocalStorageItem]
+
+
+class BrowserStorageState(BaseModel):
+    """
+    Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.
+    """
+    cookies: list[Cookie] | None = None
+    origins: list[Origin] | None = None
+
+
 class Object(Enum):
     model = 'model'
 
@@ -358,6 +498,37 @@ class ExecResult(BaseModel):
     error: str | None = None
 
 
+class CellResult(BaseModel):
+    """
+    One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).
+    """
+    type: str
+    data: str
+
+
+class CellException(BaseModel):
+    """
+    The exception a context cell raised. ContextLost: the interpreter exited during the cell.
+    """
+    name: str
+    value: str
+    traceback: str
+
+
+class RunCodeResult(BaseModel):
+    stdout: str
+    stderr: str
+    exit_code: int
+    error: str | None = None
+    duration_ms: int | None = None
+    lang: str | None = None
+    context: str | None = Field(None, description='With a context: its name.')
+    results: list[CellResult] | None = Field(None, description="With a context: the cell's outputs.")
+    exception: CellException | None = Field(None, description='With a context: what the cell raised, or null.')
+    context_started: bool | None = Field(None, description='With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).')
+    timed_out: bool | None = Field(None, description='With a context: the cell was interrupted at timeout_ms; the context keeps its state.')
+
+
 class FsEntry(BaseModel):
     name: str
     size: int
@@ -423,7 +594,7 @@ class SandboxEvent(BaseModel):
     """
     id: str = Field(..., description='Opaque event id; pass the last one as ?before= for the next page.')
     time: AwareDatetime
-    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.')
+    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.')
     severity: Severity
     message: str = Field(..., description='A short sentence for people. Do not parse it; use `type`.')
     detail: dict[str, float] = Field(..., description='Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.')
@@ -497,30 +668,128 @@ class Kind(Enum):
     volume = 'volume'
 
 
+class Type1(Enum):
+    """
+    How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+    """
+    sharedfs = 'sharedfs'
+    block = 'block'
+
+
 class ForkedFrom(BaseModel):
     volume_id: str | None = None
     commit_id: str | None = None
 
 
-class Volume(BaseModel):
+class MountedByItem(BaseModel):
+    id: str
+    name: str | None
+
+
+class User(BaseModel):
+    id: str
+    name: str | None
+    email: str | None
+    image: str | None
+    sandboxes: int
+
+
+class MountSummary(BaseModel):
     """
-    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.
     """
-    id: str = Field(..., description='vol_<ulid>')
-    name: str
-    kind: Kind
-    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
-    head_commit_id: str | None
-    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
-    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
-    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
-    file_count: int | None = None
-    region: str | None = None
-    forked_from: ForkedFrom | None = None
+    sandboxes: int
+    read_only: int
+    user_count: int
+    users: list[User]
+
+
+class Direction(Enum):
+    import_ = 'import'
+    export = 'export'
+
+
+class State1(Enum):
+    queued = 'queued'
+    running = 'running'
+    done = 'done'
+    failed = 'failed'
+
+
+class Problem(BaseModel):
+    path: str
+    reason: str
+
+
+class Error1(BaseModel):
+    code: str | None = None
+    message: str | None = None
+
+
+class VolumeSourceRun(BaseModel):
+    """
+    One sync run of a connected bucket: what it copied, kept and refused.
+    """
+    id: str = Field(..., description='vsr_<ulid>')
+    direction: Direction
+    state: State1
     created_at: str
-    updated_at: str | None = None
-    last_commit_at: str | None = None
-    live_mounts: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    copied: int
+    copied_bytes: int | None = None
+    unchanged: int | None = None
+    skipped: int | None = Field(None, description='Keys that cannot be files, and paths only on one side (deletes are never copied).')
+    conflicts: int = Field(..., description='Changed in both the bucket and the volume since the last sync; neither side was written.')
+    failed: int | None = None
+    problems: list[Problem] | None = Field(None, max_length=100)
+    error: Error1 | None = None
+
+
+class Provider(Enum):
+    aws = 'aws'
+    r2 = 'r2'
+    gcs = 'gcs'
+    tigris = 'tigris'
+    custom = 'custom'
+
+
+class State2(Enum):
+    importing = 'importing'
+    exporting = 'exporting'
+    ready = 'ready'
+    error = 'error'
+
+
+class VolumeSource(BaseModel):
+    """
+    A bucket connected to a volume. Its access keys are never returned.
+    """
+    id: str = Field(..., description='vsrc_<ulid>')
+    provider: Provider
+    endpoint: str
+    region: str
+    bucket: str
+    prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
+    state: State2
+    error: Error1 | None = None
+    last_import_at: str | None = None
+    last_export_at: str | None = None
+    created_at: str
+    last_run: VolumeSourceRun | None = None
+
+
+class VolumeSourceInput(BaseModel):
+    """
+    A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint.
+    """
+    provider: Provider
+    bucket: str
+    prefix: str | None = None
+    region: str | None = Field(None, description='Default us-east-1 for aws, auto otherwise.')
+    endpoint: str | None = Field(None, description='https origin; r2 and custom only.')
+    access_key_id: str
+    secret_access_key: str
 
 
 class Legacy(Enum):
@@ -546,7 +815,7 @@ class LegacyVolume(BaseModel):
     created_at: str | None
 
 
-class Type1(Enum):
+class Type2(Enum):
     file = 'file'
     dir = 'dir'
     symlink = 'symlink'
@@ -554,13 +823,13 @@ class Type1(Enum):
 
 
 class VolumeDiffSide(BaseModel):
-    type: Type1
+    type: Type2
     size: int
     mode: int = Field(..., description='Permission bits (mode & 07777).')
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status(Enum):
+class Status1(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -568,17 +837,17 @@ class Status(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status
+    status: Status1
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
-    type: Type1
+    type: Type2
     before: VolumeDiffSide | None
     after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
-    type: Type1
+    type: Type2
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
 
@@ -655,7 +924,7 @@ class CommitResult(BaseModel):
     duration_ms: int | None = None
 
 
-class State1(Enum):
+class State3(Enum):
     pending = 'pending'
     mounted = 'mounted'
     pulling = 'pulling'
@@ -677,7 +946,7 @@ class Share(Enum):
 
 class ShareEffective(Enum):
     """
-    The share mode the mount actually runs.
+    What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
     """
     node = 'node'
     private = 'private'
@@ -685,7 +954,7 @@ class ShareEffective(Enum):
 
 class Durability(Enum):
     """
-    When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+    When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
     """
     commit = 'commit'
     node = 'node'
@@ -700,7 +969,7 @@ class VolumeMount(BaseModel):
     mount_path: str
     read_only: bool
     subdir: str | None = Field(None, description='"/" for the whole volume.')
-    state: State1
+    state: State3
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
@@ -711,10 +980,11 @@ class VolumeMount(BaseModel):
     unflushed: bool | None = None
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
     share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
-    share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
-    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
+    share_effective: ShareEffective | None = Field(None, description='What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise.')
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
-    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
+    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
+    durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
     exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
     required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
     code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
@@ -747,7 +1017,7 @@ class VolumeTag(BaseModel):
 
 class Share1(Enum):
     """
-    Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
+    Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
     """
     node = 'node'
     private = 'private'
@@ -755,7 +1025,7 @@ class Share1(Enum):
 
 class ShareFallback(Enum):
     """
-    What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+    Accepted for compatibility and ignored.
     """
     refuse = 'refuse'
     private = 'private'
@@ -766,11 +1036,11 @@ class SandboxVolumeSpec(BaseModel):
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
-    exclusive: bool | None = Field(False, description='Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.')
+    exclusive: bool | None = Field(False, description="Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.")
     delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
     required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
-    share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
-    share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.')
+    share: Share1 | None = Field('private', description='Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.')
+    share_fallback: ShareFallback | None = Field(None, description='Accepted for compatibility and ignored.')
 
 
 class ApiError(BaseModel):
@@ -830,14 +1100,7 @@ class Folder(BaseModel):
     mountable: bool | None
 
 
-class VolumeDetail(Volume):
-    limits: VolumeLimitsOfVolume
-    usage: Usage
-    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
-    transfer: VolumeTransfer
-
-
-class Type4(Enum):
+class Type5(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
     """
@@ -861,7 +1124,7 @@ class VolumeFolderUsage(BaseModel):
     """
     path: str
     commit_id: str
-    type: Type4 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    type: Type5 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
     bytes: int = Field(..., description='A lower bound when complete is false.')
     files: int
     dirs: int
@@ -871,11 +1134,11 @@ class VolumeFolderUsage(BaseModel):
     mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
-class State2(Enum):
+class State4(Enum):
     ready = 'ready'
 
 
-class Status1(Enum):
+class Status2(Enum):
     ready = 'ready'
 
 
@@ -885,17 +1148,17 @@ class TemplatePreparationReady(BaseModel):
     """
     template_id: str
     region: str
-    state: State2
-    status: Status1
+    state: State4
+    status: Status2
 
 
-class State3(Enum):
+class State5(Enum):
     absent = 'absent'
     replicating = 'replicating'
     failed = 'failed'
 
 
-class Status2(Enum):
+class Status3(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -907,12 +1170,12 @@ class TemplatePreparationPending(BaseModel):
     """
     template_id: str
     region: str
-    state: State3
-    status: Status2
+    state: State5
+    status: Status3
     retry_after_ms: conint(ge=1)
 
 
-class Status3(Enum):
+class Status4(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -921,7 +1184,7 @@ class Status3(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status3
+    status: Status4
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -950,9 +1213,11 @@ class Identity(BaseModel):
 class Health(BaseModel):
     status: str
     ts: str
+    version: str | None = Field(None, description='The build this process runs, as `git:<sha>`.')
+    commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
-class State4(Enum):
+class State6(Enum):
     resuming = 'resuming'
 
 
@@ -960,14 +1225,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State4
+    state: State6
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State4
+    state: State6
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -975,6 +1240,14 @@ class SandboxForkResult(BaseModel):
 class OnEcho(Enum):
     block = 'block'
     redact = 'redact'
+
+
+class Mode(Enum):
+    """
+    header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
+    """
+    header = 'header'
+    placeholder = 'placeholder'
 
 
 class Secret(BaseModel):
@@ -985,6 +1258,7 @@ class Secret(BaseModel):
     allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
     headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
     on_echo: OnEcho
+    mode: Mode | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
     created_at: str
     created_by: str | None = None
     last_used_at: str | None = None
@@ -1003,12 +1277,18 @@ class SecretBinding(BaseModel):
 
 class SecretAttach1(BaseModel):
     secret: str = Field(..., description='Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.')
-    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.')
+    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case).')
+    env: str | None = Field(None, description='Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`.')
     header: str | None = Field(None, description='Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.')
 
 
 class SecretAttach(RootModel[str | SecretAttach1]):
     root: str | SecretAttach1
+
+
+class Mode1(Enum):
+    header = 'header'
+    placeholder = 'placeholder'
 
 
 class OnEcho1(Enum):
@@ -1017,7 +1297,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State6(Enum):
+class State8(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1033,13 +1313,16 @@ class AttachedSecret(BaseModel):
     alias: str
     env_name: str = Field(..., description='Always equal to `alias`.')
     hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
-    header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
+    header: str | None = Field(None, description='Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.')
+    mode: Mode1 | None = None
+    env: str | None = Field(None, description='Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.')
+    headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State8 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State7(Enum):
+class State9(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1072,7 +1355,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State9 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
@@ -1124,6 +1407,41 @@ class SandboxCreated(BaseModel):
     volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
 
 
+class Volume(BaseModel):
+    """
+    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    """
+    id: str = Field(..., description='vol_<ulid>')
+    name: str
+    kind: Kind
+    type: Type1 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
+    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
+    head_commit_id: str | None
+    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
+    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
+    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
+    file_count: int | None = None
+    region: str | None = None
+    forked_from: ForkedFrom | None = None
+    created_at: str
+    updated_at: str | None = None
+    last_commit_at: str | None = None
+    live_mounts: int | None = None
+    mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
+    mount_summary: MountSummary | None = Field(None, description="GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.")
+    source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
+    durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
+    durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
+    durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')
+
+
+class VolumeDetail(Volume):
+    limits: VolumeLimitsOfVolume
+    usage: Usage
+    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
+    transfer: VolumeTransfer
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -1156,6 +1474,7 @@ class SandboxState(BaseModel):
     memory_saved: bool | None = Field(None, description='Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).')
     deletedAt: str | None = None
     autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
+    max_cost_usd: float | None = Field(None, description='Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")

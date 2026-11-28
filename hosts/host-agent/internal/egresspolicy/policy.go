@@ -61,9 +61,18 @@ type Wire struct {
 }
 
 // Rule is a per-host request transform.
+//
+// Headers are values the PROXY sets on every request to Host. Substitute is the
+// other half of org secrets, placeholder mode: request header names (lowercase)
+// in which a placeholder the GUEST put there may be swapped for the credential
+// it stands for. Substitute carries no value and no placeholder, only names —
+// which placeholder resolves, and to what, is the lease's business. Its
+// presence is what marks Host as a credential destination for this sandbox, so
+// the proxy terminates TLS for it before any lease has arrived.
 type Rule struct {
-	Host    string            `json:"host"`
-	Headers map[string]string `json:"headers"`
+	Host       string            `json:"host"`
+	Headers    map[string]string `json:"headers"`
+	Substitute []string          `json:"substitute,omitempty"`
 }
 
 // Policy is the validated, canonical form. Construct it only via Parse.
@@ -264,10 +273,14 @@ func Parse(w Wire) (*Policy, error) {
 			}
 			hdrs[k] = v
 		}
-		if len(hdrs) == 0 {
+		subst, err := parseSubstitute(host, r.Substitute)
+		if err != nil {
+			return nil, err
+		}
+		if len(hdrs) == 0 && len(subst) == 0 {
 			continue
 		}
-		p.Rules = append(p.Rules, Rule{Host: host, Headers: hdrs})
+		p.Rules = append(p.Rules, Rule{Host: host, Headers: hdrs, Substitute: subst})
 	}
 	if len(w.Bypass) > maxList {
 		return nil, fmt.Errorf("bypass: too many entries (%d max)", maxList)
@@ -295,6 +308,41 @@ func Parse(w Wire) (*Policy, error) {
 		return nil, fmt.Errorf("proxy=%v contradicts domains=%d rules=%d upstream=%v", p.Proxy, len(p.Domains), len(p.Rules), p.Upstream)
 	}
 	return p, nil
+}
+
+// parseSubstitute validates a rule's placeholder-substitution header names and
+// returns them lowercased, deduplicated and sorted, so the canonical form (and
+// therefore the fingerprint) does not depend on the order the CP wrote them in.
+//
+// A substitution grant is a CREDENTIAL destination, and a credential destination
+// is an exact hostname: a wildcard covers subdomains an attacker can register or
+// write to. The CP never emits one; refused here because `substitute` decides
+// where plaintext may go and "the other side checked" is not observable.
+func parseSubstitute(host string, names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if strings.HasPrefix(host, "*.") {
+		return nil, fmt.Errorf("rule %s: substitute requires an exact host, not a wildcard", host)
+	}
+	if len(names) > maxHeadersPerHost {
+		return nil, fmt.Errorf("rule %s: too many substitute headers (%d max)", host, maxHeadersPerHost)
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if err := ValidateHeaderName(n); err != nil {
+			return nil, fmt.Errorf("rule %s: substitute: %w", host, err)
+		}
+		n = strings.ToLower(n)
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func validateHeader(name, value string) error {
@@ -398,6 +446,55 @@ func (p *Policy) AllowsDomainAddress(addr netip.Addr) bool {
 	return true
 }
 
+// ResolvesRefusedNames reports whether the proxy may resolve the name of a
+// refused connection to look for an allowed address (AllowedAddress). Both
+// conditions are required:
+//
+//   - an explicit address allow exists. Without one no answer could match, and
+//     a refusal should not cost a lookup.
+//   - the guest can already resolve names itself: the policy opens DNS to the
+//     resolvers (every hostname allow-list does), or it is default-open.
+//     A default-deny policy with an address allow and only transform rules
+//     arms the proxy but grants no DNS. There, a lookup per refused server
+//     name would let the guest make the HOST query any name it likes, which
+//     is a DNS channel out of a sandbox whose policy grants none.
+func (p *Policy) ResolvesRefusedNames() bool {
+	return p != nil && len(p.Allow) > 0 && (len(p.AllowDNS) > 0 || !p.defaultDeny())
+}
+
+// AllowedAddress returns the first of addrs that an explicit address allow
+// covers. The proxy calls it for a NAMED :80/:443 connection that Decide
+// refused, with addrs being the host's own resolution of that name.
+//
+// The guest dials whichever address its own resolver ranked first, and a name
+// with several A records reaches the proxy at a different one from one request
+// to the next. dns.google answers 8.8.8.8 and 8.8.4.4 in rotating order, so
+// under allow ["8.8.8.8"] the same request was admitted or refused on a coin
+// flip: the docs verification of 2026-11-16 saw 2 of 5 refused, and a live
+// re-run 2 of 6, always the tries whose resolver put 8.8.4.4 first. When the
+// name resolves to an allowed address, the proxy dials that address instead of
+// the guest's choice.
+//
+// This widens nothing. The connection lands on an address the policy already
+// admits, one the guest could have dialed directly. A name that resolves to no
+// allowed address stays refused, and claiming a name still never reaches the
+// address the guest dialed. Allows keep their precedence over explicit denies,
+// the same as in Decide.
+func (p *Policy) AllowedAddress(addrs []netip.Addr) (netip.Addr, bool) {
+	if p == nil {
+		return netip.Addr{}, false
+	}
+	for _, a := range addrs {
+		a = canonical(a)
+		for _, pfx := range p.Allow {
+			if pfx.Contains(a) {
+				return a, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 // ValidateHeaderName reports whether name may be written by a transform. It is
 // the name half of the check Parse already runs over every rule; exported so
 // the secret store can run it at ARM time, where refusing costs nothing,
@@ -498,24 +595,41 @@ func (p *Policy) ViaUpstream(host string) bool {
 	return true
 }
 
+// exactRule returns the rule declared for exactly host.
+func (p *Policy) exactRule(host string) (Rule, bool) {
+	h := NormalizeHost(host)
+	for _, r := range p.Rules {
+		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
+			return r, true
+		}
+	}
+	return Rule{}, false
+}
+
 // ExactRuleFor returns the headers on a rule declared for exactly host, or nil.
 // Secret arming uses this stricter lookup so a wildcard transform can never be
 // mistaken for an exact credential-destination grant.
 func (p *Policy) ExactRuleFor(host string) map[string]string {
-	h := NormalizeHost(host)
-	for _, r := range p.Rules {
-		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
-			return r.Headers
-		}
-	}
-	return nil
+	r, _ := p.exactRule(host)
+	return r.Headers
 }
 
-// RuleFor returns the headers to inject for host, or nil. Exact rules win over
-// wildcard rules regardless of declaration order.
+// ExactSubstituteFor returns the placeholder-substitution header names granted
+// for exactly host, or nil. Only exact rules can carry them (Parse refuses a
+// wildcard), so there is no wildcard fallback to mirror RuleFor's.
+func (p *Policy) ExactSubstituteFor(host string) []string {
+	r, _ := p.exactRule(host)
+	return r.Substitute
+}
+
+// RuleFor returns the headers to inject for host, or nil. An exact rule wins
+// over wildcard rules regardless of declaration order, and whenever there is
+// one: also when it sets no header (a substitute-only grant), so a wildcard's
+// static header is never written over the header a guest put its placeholder
+// in for that host.
 func (p *Policy) RuleFor(host string) map[string]string {
-	if exact := p.ExactRuleFor(host); len(exact) > 0 {
-		return exact
+	if r, ok := p.exactRule(host); ok {
+		return r.Headers
 	}
 	h := NormalizeHost(host)
 	for _, r := range p.Rules {
@@ -693,7 +807,17 @@ func (p *Policy) Fingerprint() string {
 		for _, k := range keys {
 			parts = append(parts, k+"="+r.Headers[k])
 		}
-		rs = append(rs, r.Host+"["+strings.Join(parts, "|")+"]")
+		entry := r.Host + "[" + strings.Join(parts, "|") + "]"
+		// Substitute is part of what the policy enforces (it decides which
+		// hosts are terminated and where a credential may land), so a change to
+		// it alone must read as a changed policy and be re-applied. Appended
+		// only when present: a rule without it must fingerprint exactly as it
+		// did before the field existed, or every host roll would re-apply every
+		// sandbox's policy and tear down its live connections.
+		if len(r.Substitute) > 0 {
+			entry += "{" + strings.Join(r.Substitute, ",") + "}"
+		}
+		rs = append(rs, entry)
 	}
 	w("r=", rs)
 	w("b=", p.Bypass)

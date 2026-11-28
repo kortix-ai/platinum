@@ -12,11 +12,12 @@
 // buys real WHERE-clause semantics - without it the cross-org tests would pass
 // vacuously, which is the exact failure mode they exist to rule out.
 
-import { test, expect, mock } from 'bun:test';
+import { test, expect, mock, beforeEach } from 'bun:test';
+import { __resetBucketsForTest } from '../rateLimit';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
-import { sandboxes } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { ALL_TRAFFIC } from './network';
 
 // A live keyring, set BEFORE ./secrets is imported. The crypto is real: every
@@ -29,9 +30,9 @@ process.env.PT_SECRETS_KEY_K1 = 'a'.repeat(64);
 // ---------------------------------------------------------------------------
 
 type Row = Record<string, any>;
-const TABLES = [orgSecrets, orgSecretVersions, sandboxSecretBindings, sandboxes];
+const TABLES = [orgSecrets, orgSecretVersions, sandboxSecretBindings, sandboxes, hosts];
 const store: Record<string, Row[]> = {
-  org_secrets: [], org_secret_versions: [], sandbox_secret_bindings: [], sandboxes: [],
+  org_secrets: [], org_secret_versions: [], sandbox_secret_bindings: [], sandboxes: [], hosts: [],
 };
 
 /** Column object identity -> its JS property name, for the four tables in play.
@@ -107,7 +108,7 @@ const DEFAULTS: Record<string, Row> = {
  *  ('db' or 'tx<n>'). The one-transaction proof reads this. */
 type Write = { op: 'insert' | 'update'; table: string; via: string; rows?: Row[]; set?: Row; matched?: number; ids?: string[] };
 const writes: Write[] = [];
-const executed: Array<{ via: string; text: string; params: any[] }> = [];
+const executed: Array<{ via: string; text: string; params: any[]; raw?: any }> = [];
 
 function makeHandle(via: string) {
   const select = (proj?: any) => {
@@ -202,7 +203,7 @@ function makeHandle(via: string) {
     // exactly that and is not observable any other way.
     __via: via,
     select, insert, update,
-    execute: async (q: any) => { executed.push({ via, ...render(q) }); return []; },
+    execute: async (q: any) => { executed.push({ via, ...render(q), raw: q }); return []; },
   };
 }
 
@@ -226,6 +227,7 @@ mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
 
 const audits: Array<{ action: string; resourceId?: string | null; metadata?: Row; sync?: boolean }> = [];
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
 }));
 
@@ -263,7 +265,7 @@ const pushedRule = (host: string) =>
     ?.find((r) => r.host === host);
 const placeholders = () => store.sandbox_secret_bindings.map((b) => b.placeholder as string);
 
-const { secretsRoute, ERASED_ENVELOPE } = await import('./secrets');
+const { secretsRoute, ERASED_ENVELOPE, secretsPerOrgMax, DEFAULT_SECRETS_PER_ORG_MAX } = await import('./secrets');
 const { openSecret, SecretCryptoError } = await import('../orgSecrets/crypto');
 
 // ---------------------------------------------------------------------------
@@ -345,6 +347,11 @@ function reset() {
         proxy: true,
       } } },
   );
+  // h1 advertises the placeholder-mode datapath (secretsV 3); h_old only the
+  // header-mode one, as a host that has not been rolled yet would.
+  store.hosts.push({ id: 'h1', secretPolicyV: 3 }, { id: 'h_old', secretPolicyV: 2 });
+  store.sandboxes.push({ id: 'sbx_OLDHOST', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: 'h_old',
+    metadata: structuredClone(carrying) });
   currentAuth = OWNER_A;
 }
 
@@ -368,6 +375,9 @@ const epochBumps = () =>
 // ---------------------------------------------------------------------------
 // 1. A VALUE IS NEVER RETURNED
 // ---------------------------------------------------------------------------
+
+// The per-org binding pace (secretBindPace.ts) is in-memory; each test starts with a full bucket.
+beforeEach(() => __resetBucketsForTest());
 
 test('the value never appears in ANY response body: create, get, list, update, rotate, delete', async () => {
   reset();
@@ -398,7 +408,7 @@ test('create echoes back metadata only - no value, and no ciphertext', async () 
   const body = await jsonOf(r);
   expect(Object.keys(body).sort()).toEqual([
     'allow', 'created_at', 'created_by', 'current_gen', 'description',
-    'headers', 'id', 'last_used_at', 'name', 'on_echo',
+    'headers', 'id', 'last_used_at', 'mode', 'name', 'on_echo',
   ]);
   expect(body.current_gen).toBe(1);
   expect(body.allow).toEqual(['api.stripe.com']);
@@ -1446,4 +1456,248 @@ test('when the compensating push ALSO fails, the answer says the policy state is
   expect(body.restored).toBe(false);
   // Actionable, because the operator is the only one who can converge it now.
   expect(body.error).toContain('POST /v1/sandboxes/:id/network');
+});
+
+// ---------------------------------------------------------------------------
+// ORG SECRET COUNT LIMIT
+// ---------------------------------------------------------------------------
+
+async function withSecretsMax<T>(v: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.PT_SECRETS_PER_ORG_MAX;
+  if (v === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = v;
+  try { return await fn(); }
+  finally { if (prev === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = prev; }
+}
+
+test('the per-org secret cap defaults to 1000 (prod max is 49) and PT_SECRETS_PER_ORG_MAX overrides it', async () => {
+  expect(DEFAULT_SECRETS_PER_ORG_MAX).toBe(1000);
+  await withSecretsMax(undefined, async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('banana', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('0', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('5', async () => expect(secretsPerOrgMax()).toBe(5));
+});
+
+test('create at the cap is 409 secret_limit {limit, used}, and nothing is written', async () => {
+  reset();
+  await withSecretsMax('3', async () => {
+    for (const n of ['s1', 's2', 's3']) await seedSecret({ name: n });
+    const before = { secrets: store.org_secrets.length, versions: store.org_secret_versions.length };
+    as(OWNER_A);
+    const r = await post('/', { ...CREATE, name: 's4' });
+    expect(r.status).toBe(409);
+    const body = await jsonOf(r);
+    expect(body.code).toBe('secret_limit');
+    expect(body.limit).toBe(3);
+    expect(body.used).toBe(3);
+    expect(typeof body.error).toBe('string');
+    expect(JSON.stringify(body)).not.toContain(VALUE);
+    expect(store.org_secrets.length).toBe(before.secrets);
+    expect(store.org_secret_versions.length).toBe(before.versions);
+    expect(audits.filter((a) => a.action === 'secret.create').length).toBe(3);
+    // Another org has its own count.
+    as(OWNER_B);
+    expect((await post('/', { ...CREATE, name: 's1' })).status).toBe(201);
+  });
+});
+
+test('a deleted secret no longer counts toward the cap', async () => {
+  reset();
+  await withSecretsMax('2', async () => {
+    const a = await seedSecret({ name: 'a1' });
+    await seedSecret({ name: 'a2' });
+    as(OWNER_A);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(409);
+    expect((await del(`/${a}`)).status).toBe(200);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(201);
+  });
+});
+
+test('the count runs under a per-org advisory lock, in the same transaction as the insert', async () => {
+  reset();
+  await seedSecret({ name: 'locked' });
+  const lock = executed.find((e) => /pg_advisory_xact_lock\(hashtext\(/.test(e.text));
+  expect(lock).toBeDefined();
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  expect(new PgDialect().sqlToQuery(lock!.raw)).toMatchObject({
+    sql: 'SELECT pg_advisory_xact_lock(hashtext($1))', params: ['secret-create:org_a'],
+  });
+  expect(lock!.via).toMatch(/^tx\d+$/);
+  const insert = writes.find((w) => w.op === 'insert' && w.table === 'org_secrets');
+  expect(insert?.via).toBe(lock!.via);
+});
+
+test('a sandbox-scoped key binds and unbinds on its own sandbox only', async () => {
+  // Before: POST /bindings checked only that sandbox_id was in the org, so a key minted for sbx_A1 armed a
+  // credential on sbx_A2 (the id rides in the body, which the scope gate never sees).
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-bind' }))).id;
+  const other = await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'OTHER_BOX' });
+  expect(other.status).toBe(201);
+  const otherBinding = (await jsonOf(other)).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'K_OUT' })).status).toBe(404);
+  expect((await del(`/bindings/${otherBinding}`)).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+});
+
+test('a sandbox-scoped key never changes an org secret: create, PATCH, new version and delete are 403', async () => {
+  // Before: PATCH was not confined, so a key minted for sbx_A1 with secrets:write could add its own host to any
+  // org secret's allow-list, bind the secret to sbx_A1 and curl that host: the proxy injected the plaintext there.
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-patch' }))).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  const refused = [
+    await patch(`/${id}`, { allow: ['api.example.com', 'x.attacker.example'] }),
+    await post('/', { ...CREATE, name: 'scoped-new' }),
+    await post(`/${id}/versions`, { value: 'rotated-by-a-confined-key' }),
+    await del(`/${id}`),
+  ];
+  for (const r of refused) {
+    expect(r.status).toBe(403);
+    expect((await jsonOf(r)).code).toBe('sandbox_out_of_scope');
+  }
+  // Its own sandbox's bindings still work, and an unconfined key still edits.
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+  as(USE_KEY_A);
+  expect((await patch(`/${id}`, { description: 'unconfined edit' })).status).toBe(200);
+});
+
+
+// ---------------------------------------------------------------------------
+// Placeholder mode: the sandbox env holds pt_secret_…, the proxy swaps it where
+// the client put it (orgSecrets/placeholderEnv.ts, egresssecrets.go).
+// ---------------------------------------------------------------------------
+
+const PM_CREATE = { name: 'openai', value: 'sk-proj-THE_REAL_OPENAI_KEY_77', allow: ['api.stripe.com'], mode: 'placeholder' };
+const envOf = (id: string) => (store.sandboxes.find((s) => s.id === id)!.envVars ?? {}) as Record<string, string>;
+
+test('placeholder mode: create defaults the headers, reports the mode, and binds it into the AAD', async () => {
+  reset();
+  as(OWNER_A);
+  const r = await post('/', PM_CREATE);
+  const body = await jsonOf(r);
+  expect(r.status, JSON.stringify(body)).toBe(201);
+  expect(body.mode).toBe('placeholder');
+  expect(body.headers).toEqual(['authorization', 'x-api-key']);
+  const row = secretRow(body.id);
+  expect(row.mode).toBe('placeholder');
+  const env = liveVersions(body.id)[0].valueEnc;
+  const ctx = { purpose: 'org_secret.value' as const, orgId: 'org_a', secretId: body.id, gen: 1,
+    allow: row.allow, headers: row.headers, onEcho: row.onEcho };
+  // Opens under the placeholder AAD, and ONLY under it: a DB write flipping the
+  // column to header mode makes the CP build the other AAD and the tag fails.
+  expect(openSecret(env, { ...ctx, mode: 'placeholder' })).toBe(PM_CREATE.value);
+  expect(() => openSecret(env, ctx)).toThrow(SecretCryptoError);
+  // A header-mode secret keeps opening without the field — the AAD every
+  // existing envelope was sealed under is unchanged.
+  const hid = await seedSecret({ name: 'hdr' });
+  const hrow = secretRow(hid);
+  expect(openSecret(liveVersions(hid)[0].valueEnc, { purpose: 'org_secret.value', orgId: 'org_a', secretId: hid, gen: 1,
+    allow: hrow.allow, headers: hrow.headers, onEcho: hrow.onEcho })).toBe(VALUE);
+});
+
+test('placeholder mode: a value carrying a scheme is refused at store time, and the mode is immutable', async () => {
+  reset();
+  as(OWNER_A);
+  const bad = await post('/', { ...PM_CREATE, value: 'Bearer sk-proj-x' });
+  expect(bad.status).toBe(400);
+  expect((await jsonOf(bad)).code).toBe('value_has_scheme');
+  const bogus = await post('/', { ...PM_CREATE, mode: 'body' });
+  expect((await jsonOf(bogus)).code).toBe('invalid_mode');
+  // Header mode keeps accepting a full header value, scheme included.
+  expect((await post('/', { ...CREATE, name: 'withscheme', value: 'Bearer sk-live' })).status).toBe(201);
+
+  const id = await seedSecret(PM_CREATE);
+  const flip = await patch(`/${id}`, { mode: 'header', description: 'x' });
+  expect(flip.status).toBe(400);
+  expect((await jsonOf(flip)).code).toBe('mode_immutable');
+  expect((await patch(`/${id}`, { mode: 'placeholder', description: 'same mode is fine' })).status).toBe(200);
+  const rot = await post(`/${id}/versions`, { value: 'token abc' });
+  expect((await jsonOf(rot)).code).toBe('value_has_scheme');
+});
+
+test('placeholder mode: bind writes the env var, pushes a substitution grant, and puts no placeholder in the policy', async () => {
+  reset();
+  // headers left out (seedSecret merges CREATE's explicit list otherwise), so
+  // the placeholder-mode default applies.
+  const id = await seedSecret({ ...PM_CREATE, headers: undefined });
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env: 'OPENAI_API_KEY' });
+  const body = await jsonOf(r);
+  expect(r.status, JSON.stringify(body)).toBe(201);
+  const ph = store.sandbox_secret_bindings[0].placeholder;
+  expect(ph).toMatch(/^pt_secret_[0-9A-HJKMNP-TV-Z]{26}$/);
+  // The guest's variable: the placeholder, never the value.
+  expect(envOf('sbx_H1').OPENAI_API_KEY).toBe(ph);
+  expect(JSON.stringify(store.sandboxes)).not.toContain(PM_CREATE.value);
+  // The wire: a grant naming headers, no header value, no placeholder.
+  const rule = pushedRule('api.stripe.com') as any;
+  expect(rule).toEqual({ host: 'api.stripe.com', headers: {}, substitute: ['authorization', 'x-api-key'] });
+  expect(JSON.stringify(lastPush())).not.toContain(ph);
+  expect(lastPush().proxy).toBe(true);
+});
+
+test('placeholder mode: unbind and secret delete take the env var away and record it as unset', async () => {
+  reset();
+  const id = await seedSecret(PM_CREATE);
+  const b = await jsonOf(await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env: 'OPENAI_API_KEY' }));
+  expect(envOf('sbx_H1').OPENAI_API_KEY).toMatch(/^pt_secret_/);
+  expect((await del(`/bindings/${b.id}`)).status).toBe(200);
+  expect(envOf('sbx_H1').OPENAI_API_KEY).toBeUndefined();
+  expect(store.sandboxes.find((s) => s.id === 'sbx_H1')!.metadata.envUnset).toEqual(['OPENAI_API_KEY']);
+  // A tenant variable with an ordinary value is never touched by the sync.
+  store.sandboxes.find((s) => s.id === 'sbx_H2')!.envVars = { KEEP: 'mine' };
+  await post('/bindings', { sandbox_id: 'sbx_H2', secret_id: id, env: 'OPENAI_API_KEY' });
+  expect(envOf('sbx_H2').OPENAI_API_KEY).toMatch(/^pt_secret_/);
+  expect((await del(`/${id}`)).status).toBe(200);
+  expect(envOf('sbx_H2')).toEqual({ KEEP: 'mine' });
+});
+
+test('placeholder mode: a variable the tenant already set is never overwritten, and env names are validated', async () => {
+  reset();
+  const id = await seedSecret(PM_CREATE);
+  store.sandboxes.find((s) => s.id === 'sbx_H1')!.envVars = { OPENAI_API_KEY: 'tenant-value' };
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env: 'OPENAI_API_KEY' });
+  expect(r.status).toBe(409);
+  expect((await jsonOf(r)).code).toBe('env_name_conflict');
+  // Rolled back whole: no binding row, the tenant's value intact.
+  expect(store.sandbox_secret_bindings.filter((x) => !x.revokedAt).length).toBe(0);
+  expect(envOf('sbx_H1').OPENAI_API_KEY).toBe('tenant-value');
+  for (const env of ['openai-key', 'PATH', 'PT_TOKEN', 'NODE_EXTRA_CA_CERTS']) {
+    const rr = await post('/bindings', { sandbox_id: 'sbx_H2', secret_id: id, env });
+    expect(rr.status, env).toBe(400);
+    expect((await jsonOf(rr)).code).toBe('invalid_env_name');
+  }
+});
+
+test('placeholder mode: a host without the v3 datapath is refused before anything is written', async () => {
+  reset();
+  const id = await seedSecret(PM_CREATE);
+  const r = await post('/bindings', { sandbox_id: 'sbx_OLDHOST', secret_id: id, env: 'OPENAI_API_KEY' });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('secrets_unsupported_host');
+  expect(body.required_secrets_v).toBe(3);
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+  // A header-mode secret still binds there: only the new mode waits for the roll.
+  const hid = await seedSecret({ name: 'hdr' });
+  expect((await post('/bindings', { sandbox_id: 'sbx_OLDHOST', secret_id: hid, env_name: 'HDR' })).status).toBe(201);
+});
+
+test('placeholder mode: a transform binding and a placeholder grant never share a header on one host', async () => {
+  reset();
+  const hid = await seedSecret({ name: 'hdr' });                       // header mode, authorization
+  expect((await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: hid, env_name: 'HDR' })).status).toBe(201);
+  const pid = await seedSecret({ ...PM_CREATE, headers: ['authorization'] });
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: pid, env: 'OPENAI_API_KEY' });
+  expect(r.status).toBe(409);
+  expect((await jsonOf(r)).code).toBe('header_already_bound');
+  // A placeholder secret on a header no transform sets lands beside it.
+  const xid = await seedSecret({ ...PM_CREATE, name: 'anthropic', headers: ['x-api-key'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: xid, env: 'ANTHROPIC_API_KEY' })).status).toBe(201);
+  const rule = pushedRule('api.stripe.com') as any;
+  expect(Object.keys(rule.headers)).toEqual(['authorization']);
+  expect(rule.substitute).toEqual(['x-api-key']);
 });

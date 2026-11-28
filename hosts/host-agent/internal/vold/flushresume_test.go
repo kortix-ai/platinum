@@ -142,7 +142,7 @@ func TestFlushReplaySkipsCommittedManifests(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := make([]byte, size)
-	for blk, sha := range img.Blocks {
+	for blk, sha := range img.Range(0, img.NBlocks()) {
 		if sha.IsZero() {
 			continue
 		}

@@ -188,8 +188,8 @@ func TestMeterNftLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := listMeterState()
-	if err != nil || meterHealScript(st) != "" {
-		t.Fatalf("after install: err=%v repair=%q", err, meterHealScript(st))
+	if err != nil || meterHealScript(st) != "" || flowHealScript(st) != "" {
+		t.Fatalf("after install: err=%v repair=%q flows=%q", err, meterHealScript(st), flowHealScript(st))
 	}
 	meterBindTap("sbx_live", "pt-tap-test", "10.42.7.7")
 	b := meter.byTap["pt-tap-test"]

@@ -35,6 +35,24 @@ const NOISE = [
   'The operation was aborted', 'socket hang up',
 ];
 
+/**
+ * One journal line per event that leaves for Better Stack (apps/api/src/
+ * observability.ts sentEventLine, the same format): the host journal, and the
+ * watchdog's errwatch, hold what the dashboard holds, with no read token.
+ * stdout directly, never console.*, so a send cannot feed another.
+ */
+export function sentEventLine(event: { level?: string; message?: string; fingerprint?: string[];
+  exception?: { values?: Array<{ type?: string; value?: string }> } }): string {
+  const ex = event.exception?.values?.[event.exception.values.length - 1];
+  const what = ex ? `${ex.type ?? 'Error'}: ${ex.value ?? ''}` : (event.message ?? '');
+  const fp = event.fingerprint?.length ? ` fp=${event.fingerprint.join('/')}` : '';
+  return `[observability] sent ${event.level ?? 'error'}${fp}: ${what.replace(/\s+/g, ' ').slice(0, 300)}`;
+}
+
+function mirrorSentEvent(event: Parameters<typeof sentEventLine>[0]): void {
+  try { process.stdout.write(sentEventLine(event) + '\n'); } catch { /* never let the mirror stop a send */ }
+}
+
 export async function initObservability(): Promise<void> {
   const dsn = process.env.PT_SENTRY_DSN;
   const env = process.env.PT_SENTRY_ENV || process.env.PT_ENV || process.env.NODE_ENV || 'dev';
@@ -68,6 +86,7 @@ export async function initObservability(): Promise<void> {
         if (event.request.cookies) event.request.cookies = '[redacted]' as any;
         if (event.request.data != null) event.request.data = '[redacted]' as any;
       }
+      mirrorSentEvent(event);
       return event;
     },
   });

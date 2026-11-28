@@ -1,0 +1,17 @@
+# Drops the Docker Hub mirror's layer links whose blob data is gone and, only
+# when it removed one, restarts the registry
+# (infra/registry-mirror/sweep-dangling-layers.sh says why). A dedicated
+# docker-compose box overrides REGISTRY_V2 and REGISTRY_RESTART in
+# /etc/platinum/registry-mirror-sweep.env (infra/registry-mirror/box/docker-compose.yml).
+[Unit]
+Description=Platinum Docker Hub mirror: remove layer links whose blob is gone
+
+[Service]
+Type=oneshot
+Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
+Environment="REGISTRY_RESTART=/bin/systemctl restart platinum-registry-mirror"
+EnvironmentFile=-/etc/platinum/registry-mirror-sweep.env
+# Skip while a GC runs: GC deletes blobs before their links, and a restart
+# under it would bring the registry back as a concurrent writer.
+ExecCondition=/bin/sh -c '! systemctl is-active --quiet platinum-registry-gc.service'
+ExecStart=/bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh

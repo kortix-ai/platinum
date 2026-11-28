@@ -35,6 +35,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2200,7 +2201,19 @@ static errcode_t cmd_statfs(struct out *o)
 static errcode_t cmd_fsck(void)
 {
 	struct ext2_inode root;
+	/*
+	 * ext2fs_check_desc marks every group's metadata in a bitmap of every
+	 * block of the image, a bit array by default: 1 GiB at 32 TiB, 2 GiB at
+	 * 64 TiB, on top of the block bitmap the session already holds. The
+	 * host caps the helper at 2 GiB of address space (volfs.go), so from
+	 * 32 TiB up the check failed with ENOMEM on a sound image. The marks
+	 * are a few long runs per flex group, which a red-black tree of extents
+	 * holds in kilobytes.
+	 */
+	int bitmap_type = fs->default_bitmap_type;
+	fs->default_bitmap_type = EXT2FS_BMAP64_RBTREE;
 	errcode_t err = ext2fs_check_desc(fs);
+	fs->default_bitmap_type = bitmap_type;
 	if (err) {
 		errmsg = "group descriptors are inconsistent";
 		return err;
@@ -2222,8 +2235,13 @@ static errcode_t cmd_fsck(void)
 					 ext2fs_blocks_count(fs->super) - 1, &used);
 	if (err)
 		return err;
-	if (used + ext2fs_free_blocks_count(fs->super) !=
-	    ext2fs_blocks_count(fs->super) - fs->super->s_first_data_block) {
+	/*
+	 * In clusters: the count above is, and the superblock's free count is
+	 * in blocks (a whole number of clusters). They differ on bigalloc
+	 * images, which pt-volfs mkfs makes past 40 TiB.
+	 */
+	if (used + EXT2FS_B2C(fs, ext2fs_free_blocks_count(fs->super)) !=
+	    EXT2FS_NUM_B2C(fs, ext2fs_blocks_count(fs->super) - fs->super->s_first_data_block)) {
 		errmsg = "free block count disagrees with the bitmap";
 		return EUCLEAN;
 	}
@@ -2353,6 +2371,18 @@ static int serve(void)
 /* ------------------------------------------------------------------ */
 /* mkfs (canonical empty images; runs on trusted input only)            */
 
+/*
+ * The ext4 features of every volume, the same on every host whatever its
+ * e2fsprogs and mke2fs.conf: "none" clears the profile's list first. These
+ * are what Ubuntu 24.04's mke2fs.conf gave volumes before they were pinned.
+ * The host's readers handle each one; fast_commit, inline_data, encrypt
+ * and casefold, which they do not, are off.
+ */
+#define PT_VOLFS_FEATURES                                                  \
+	"none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent," \
+	"64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,"        \
+	"extra_isize,metadata_csum"
+
 static int mkfs(int argc, char **argv)
 {
 	const char *size = NULL, *out = NULL, *uuid = NULL;
@@ -2368,6 +2398,18 @@ static int mkfs(int argc, char **argv)
 		fprintf(stderr, "usage: pt-volfs mkfs --size BYTES --out FILE [--uuid UUID]\n");
 		return 2;
 	}
+	/*
+	 * mke2fs falls back to its built-in profile when MKE2FS_CONFIG names no
+	 * file, so neither /etc/mke2fs.conf nor the caller's environment can add
+	 * a feature, a default mount option or anything else to the image.
+	 * It must stay ahead of every mke2fs this function starts, a forked
+	 * first attempt included: one run without it reads the host's
+	 * mke2fs.conf, and the pinned features are lost without a word.
+	 */
+	if (setenv("MKE2FS_CONFIG", "/proc/self/pt-volfs-no-mke2fs.conf", 1) != 0) {
+		perror("pt-volfs mkfs: setenv");
+		return 1;
+	}
 	char *args[32];
 	int n = 0;
 	args[n++] = "mke2fs";
@@ -2379,10 +2421,55 @@ static int mkfs(int argc, char **argv)
 	args[n++] = "4096";
 	args[n++] = "-i";
 	args[n++] = "16384";
+	args[n++] = "-I";
+	args[n++] = "256";
 	args[n++] = "-m";
 	args[n++] = "0";
+	args[n++] = "-O";
+	args[n++] = (char *)PT_VOLFS_FEATURES;
 	args[n++] = "-E";
-	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
+	/*
+	 * The image is a fresh sparse file, so it reads as zeros already:
+	 * assume_storage_prezeroed has mke2fs mark the inode tables zeroed
+	 * without writing them, and the image comes out the same. Zeroing them
+	 * (lazy_itable_init=0 alone) made the host allocate ~1.6% of the image
+	 * (the inode tables at -i 16384) as zero extents on its scratch disk:
+	 * 514 GB for a 40 TiB class, which the scratch disk did not have. An
+	 * mke2fs older than 1.47.0 refuses the option and is run without it.
+	 */
+	int eopt = n;
+	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0,assume_storage_prezeroed=1";
+	/*
+	 * Past 40 TiB (the largest class made with the plain geometry, whose
+	 * images stay as they are) the per-group metadata is what grows with the
+	 * size: a group is 128 MiB of 4 KiB blocks, and each costs the guest's
+	 * kernel ~250 bytes at mount (its descriptor and its allocator state)
+	 * and the image a bitmap block every 16 groups. 10,000 TiB is 82M groups:
+	 * ~20 GB of guest memory to mount, and the descriptors no longer fit in
+	 * one group, so mke2fs spreads them over the whole disk (meta_bg), a
+	 * block every 8 GiB. bigalloc allocates in clusters of 2^k blocks and a
+	 * group is 32768 clusters: the cluster is the smallest that keeps the
+	 * filesystem at 2^18 groups (as a 32 TiB one has) or fewer, so 1,000 TiB
+	 * takes 128 KiB clusters and 10,000 TiB 2 MiB. sparse_super2 keeps two
+	 * backup superblocks instead of one per power of 3, 5 and 7, and flex
+	 * groups of 1024 put the bitmaps of 1024 groups together. A file takes
+	 * a cluster of the filesystem's space at least; what is stored is still
+	 * the 4 KiB blocks written.
+	 */
+	char cluster[32];
+	unsigned long long fsblocks = strtoull(size, NULL, 10) / 4096;
+	if (fsblocks > (40ULL << 40) / 4096) {
+		int k = 0;
+		while ((fsblocks >> 15 >> k) > (1ULL << 18) && k < 16)
+			k++;
+		snprintf(cluster, sizeof(cluster), "%llu", 4096ULL << k);
+		args[n++] = "-O";
+		args[n++] = "64bit,bigalloc,sparse_super2";
+		args[n++] = "-C";
+		args[n++] = cluster;
+		args[n++] = "-G";
+		args[n++] = "1024";
+	}
 	if (uuid) {
 		args[n++] = "-U";
 		args[n++] = (char *)uuid;
@@ -2398,6 +2485,24 @@ static int mkfs(int argc, char **argv)
 		return 1;
 	}
 	close(fd);
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("pt-volfs mkfs: fork");
+		return 1;
+	}
+	if (pid == 0) {
+		int null = open("/dev/null", O_WRONLY);
+		if (null >= 0)
+			dup2(null, 2); /* an old mke2fs's complaint about the option */
+		execvp("mke2fs", args);
+		execv("/usr/sbin/mke2fs", args);
+		execv("/sbin/mke2fs", args);
+		_exit(127);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		return 0;
+	args[eopt] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
 	execvp("mke2fs", args);
 	execv("/usr/sbin/mke2fs", args);
 	execv("/sbin/mke2fs", args);

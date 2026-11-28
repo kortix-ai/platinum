@@ -20,6 +20,7 @@ import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
 import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
+import { HOUR_MS, rollupCoverage } from './adminRollups';
 import { sql } from 'drizzle-orm';
 export { billingReadDb };
 import { ulid } from 'ulid';
@@ -41,7 +42,6 @@ import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
 import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
-export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -186,7 +186,7 @@ export function startBillingSampler(): void {
           lastWorkerStorageAt = Date.now();
           workerStorageRunning = true;
           void measureWorkerStorage()
-            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length} uploads=${r.uploads.seen} upload_bytes=${r.uploads.bytes} uploads_aborted=${r.uploads.aborted}${r.uploads.failed ? ` uploads_failed=${r.uploads.failed}` : ''}${r.uploads.listFailed ? ' uploads_unlisted' : ''}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
             .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
             .finally(() => { workerStorageRunning = false; });
         }
@@ -319,50 +319,6 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
   });
 }
 
-// The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
-// emitStorageRow that never had a caller). It is gone: interval metering is now a
-// single fenced primitive in billingFinalize.ts, shared by the sampler, the stop
-// flush and the terminal flush. Keeping a second flush path was how the two
-// diverged in the first place — that one re-read sandbox state AFTER the handler
-// had already overwritten it, so every delete billed to now().
-
-// Shared credit-debit for a computed µ$ amount, applied IN the transaction that
-// wrote the metering rows. It used to run afterwards, in its own transaction,
-// swallowing its errors: the watermark had already advanced, so a failure there
-// meant usage recorded with no debit and no way to reclaim it. Now a failed
-// debit rolls the whole batch back and the seconds are re-billed next cycle.
-//
-// Enforcement scoping is the caller's job (debitEnabledFor, resolved BEFORE the
-// transaction opens) — the same allowlist + internal-org scoping the spend gate
-// and the reaper honor. Without the org-level check, a pilot rollout
-// (allowlist=[org_x]) would silently drain the purchased balances of every
-// OUT-of-scope org each sampler cycle, while their dashboard shows
-// enforced=false and no banner.
-//
-// `meta` lands verbatim in credit_ledger.metadata. `idempotencyKey` names the
-// interval being paid for, so a replay collapses to one ledger row instead of
-// charging the customer twice. Per-sandbox cost attribution still lives in
-// billing_events.sandbox_id / user_id, which is what the usage readers and the
-// spend limits read.
-//
-// Returns whether the debit APPLIED. false means this exact key was already in
-// the ledger, so no money moved and the caller must not add it to
-// debited_micros either — see useCredits' own doc for what that column being
-// wrong costs.
-async function debitCredits(
-  tx: { execute: (q: any) => Promise<any> },
-  orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string,
-): Promise<boolean> {
-  if (!(Math.round(micros) > 0)) return false;
-  const res = await useCredits({
-    orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx,
-  });
-  if (!res.applied) {
-    console.warn(`[billing] debit already applied, not charging again org=${orgId} key=${idempotencyKey} ` +
-                 `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
-  }
-  return res.applied;
-}
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
 // The sampler bills REAL elapsed seconds, not a hard-coded 60. The "last
@@ -385,7 +341,7 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
@@ -404,8 +360,6 @@ import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampl
 // Now defined in billingSamplerCounters.ts so alert-cron can read the ceiling
 // without importing the sampler. Re-exported for the existing call sites here.
 import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── THE SCAN CURSOR, AND WHY IT IS PERSISTED ──────────────────────────────
@@ -433,7 +387,7 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
-export type SettlementClaim = {
+type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
 };
@@ -537,7 +491,7 @@ export type SampleCandidate = {
   storageAnchorSubMs?: 0 | 1;
 };
 
-export type SampleRow = {
+type SampleRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
@@ -1673,6 +1627,76 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
   return out;
 }
 
+// The rollup is final for an hour once the forward rebuild has stopped
+// re-writing it: adminRollups.ts redoes the last 2 hours every 30 minutes.
+export const USAGE_ROLLUP_SETTLE_MS = 3 * HOUR_MS;
+// Below this many rollup hours the raw read is cheap anyway.
+const USAGE_ROLLUP_MIN_SPAN_MS = 6 * HOUR_MS;
+
+/** This org's usage rows in [fromMs, toMs) (toMs null: up to now), grouped as getOrgUsage reports them. */
+async function rawUsageRows(orgId: string, fromMs: number, toMs: number | null, ex: { execute: (q: any) => Promise<any> }) {
+  return await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(${usageMicros()}) AS micros_total, COUNT(*)::int AS rows
+      FROM ${usageWindow(new Date(fromMs), toMs == null ? null : new Date(toMs), orgId)} usage_events
+     WHERE org_id = ${orgId}
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string | null; units: unknown; micros_total: unknown; rows: number }>;
+}
+
+/**
+ * getOrgUsage for GET /v1/billing/usage: the whole settled hours come from the
+ * hourly usage rollup, only the edges are read raw.
+ *
+ * Prod 2026-11-19: an org that calls the inference proxy has one raw
+ * billing_events row per request (inference rows are never compacted; only
+ * uptime goes to segments). org …KSF had 46,795 of them in 30 days, and every
+ * dashboard load re-aggregated all of them: 10-18 s per GET /v1/billing/usage.
+ *
+ * admin_usage_hourly (adminRollups.ts) is built by usageSeries(…, 'hour'), the
+ * same apportioned reader as usageWindow, so its whole hours add up to the
+ * window read (adminRollups.int.test.ts proves the sum on raw events and on a
+ * segment spanning hours). The read is three parts that tile [since, now):
+ * raw [since, lo), rollup [lo, hi) and raw [hi, now), with lo the first whole
+ * hour the rollup covers and hi the last hour it no longer re-writes. Without
+ * coverage, or with fewer than six such hours, it is getOrgUsage itself.
+ *
+ * Same answer, same shape. `rows` counts the records read raw (an operator
+ * number the customer view never shows); `rollup` names the hours served from
+ * the rollup. Only this route reads it: limits and the follower gate keep the
+ * raw read.
+ */
+export async function getOrgUsageFromRollup(orgId: string, sinceMs?: number,
+                                            ex: { execute: (q: any) => Promise<any> } = db, nowMs = Date.now()): Promise<any> {
+  const since = sinceMs ? sinceMs : nowMs - 30 * 24 * 60 * 60 * 1000;   // default 30d, as getOrgUsage
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const ceilHour = (ms: number) => Math.ceil(ms / HOUR_MS) * HOUR_MS;
+  const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
+  const lo = cov ? Math.max(ceilHour(since), ceilHour(cov.from)) : NaN;
+  const hi = cov ? Math.min(floorHour(cov.to), floorHour(nowMs) - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) return getOrgUsage(orgId, sinceMs, ex);
+
+  const out: any = { since: new Date(since).toISOString(), by_event: {}, total_micros: 0,
+                     rollup: { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() } };
+  const add = (type: string, cls: string | null, units: unknown, micros: unknown, rows: number) => {
+    const k = `${type}/${cls || '-'}`;
+    const e = out.by_event[k] ?? (out.by_event[k] = { units: 0, micros: 0, rows: 0 });
+    e.units += Number(units ?? 0);
+    e.micros += Number(micros ?? 0);
+    e.rows += rows;
+    out.total_micros += Number(micros ?? 0);
+  };
+  for (const r of await rawUsageRows(orgId, since, lo, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  const rolled = await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(micros) AS micros_total
+      FROM admin_usage_hourly
+     WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string; units: unknown; micros_total: unknown }>;
+  for (const r of rolled) add(r.event_type, r.size_class, r.units, r.micros_total, 0);
+  for (const r of await rawUsageRows(orgId, hi, null, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since, ex));
+  out.total_usd = out.total_micros / 1_000_000;
+  return out;
+}
+
 // Volumes keep their own receipts (volumeMetering.ts) and never write
 // usage_events, so the org readers add them as their own resource lines:
 // `units` is GiB-hours, `rows` is receipt-days.
@@ -1736,7 +1760,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
 
-export type SandboxUsage = {
+type SandboxUsage = {
   since: string;
   cpu_seconds: number;     // vCPU-seconds
   ram_mb_seconds: number;  // MB-seconds
@@ -1806,9 +1830,17 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // rows ~30d after soft-delete while these usage rows stay for audit, so
   // s.name is NULL for long-gone sandboxes (the client falls back to the id).
   // org_id exists on BOTH tables, so it must be qualified (be.org_id).
+  //
+  // A runner VM (runners/, the CI runners) is an ordinary sandbox of the org,
+  // billed like any other; its runner_vms row (keyed by sandbox id, written by
+  // the runner controller, never deleted) marks it, so its row carries the
+  // label and repository it ran for, and `runners` totals every runner VM in
+  // the window, past the row limit too.
   const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
+           rv.label AS runner_label,
+           rv.repo AS runner_repo,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
@@ -1817,20 +1849,30 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
+      LEFT JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
        AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
-     GROUP BY be.sandbox_id, s.name
+     GROUP BY be.sandbox_id, s.name, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
   `);
+  const [runners] = await ex.execute(sql`
+    SELECT count(DISTINCT be.sandbox_id)::int AS sandboxes, COALESCE(SUM(${usageMicros('be')}), 0) AS micros
+      FROM ${usageWindow(since)} be
+      JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
+     WHERE be.org_id = ${orgId}
+       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
+  `) as any[];
   const truncated = (rows as any[]).length > lim;
   return {
     since: since.toISOString(),
     truncated,
+    runners: { sandboxes: Number(runners?.sandboxes ?? 0), cost_usd: +(Number(runners?.micros ?? 0) / 1_000_000).toFixed(6) },
     by_sandbox: (rows as any[]).slice(0, lim).map((r) => ({
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
+      runner: r.runner_label ? { label: r.runner_label, repo: r.runner_repo } : null,
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),

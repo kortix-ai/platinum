@@ -11,6 +11,19 @@
   background: #0b0b0d;
   color: #f4f4f7;
 }
+/* Dark only, whichever theme the visitor picked on the landing or in the dashboard (both store pt-theme).
+ * html[data-pt-theme='light'] swaps .landing-root's tokens to paper, and the buttons here read those tokens
+ * while the page paints #0b0b0d itself: "Sign in" went #1f1f24 on #0b0b0d (1.2:1) and "Create an account"
+ * lost its platinum chip. So every token the light theme changes is restated at its dark value;
+ * test/brand-kit.test.ts fails if this drifts from landing.css's dark cascade or misses a token. */
+[data-pt-theme='light'] .landing-root.pt-claim {
+  --pt-50: #fafafb; --pt-100: #f4f4f7; --pt-200: #e8e8ec; --pt-300: #d6d6db; --pt-400: #c2c2c9;
+  --pt-500: #a4a4ac; --pt-600: #5e5e64; --pt-700: #3c3c42; --pt-800: #1e1e22; --pt-850: #16161a;
+  --pt-900: #0e0e11; --pt-950: #0a0a0c; --pt-machined: #36363c; --pt-accent: #a78bfa; --pt-bar: #0a0a0c;
+  --sh-fg: #e8e8ec; --sh-kw: #f4f4f7; --sh-str: #a78bfa; --sh-dim: #86868d; --sh-arg: #c8c8ce;
+  --ingot-a: #fafafb; --ingot-b: #c2c2c8; --ingot-c: #ececf0;
+}
+
 .pt-claim-top {
   display: flex;
   align-items: center;
@@ -99,7 +112,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3.2cqw;
-  font: 500 4.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 4.5cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.26em;
 }
 .pt-bar-brand i {
@@ -111,12 +124,12 @@
 }
 .pt-bar-value {
   margin: auto 0 0;
-  font: 500 27cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 27cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: -0.05em;
 }
 .pt-bar-kind {
   margin: 3.4cqw 0 auto;
-  font: 500 3.5cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 3.5cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.3em;
   text-transform: uppercase;
 }
@@ -126,7 +139,7 @@
   align-items: end;
   width: 100%;
   gap: 2cqw;
-  font: 500 3.6cqw/1.2 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 3.6cqw/1.2 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -139,7 +152,7 @@
   padding: 2.4cqw 4.4cqw;
   border: 0.7cqw solid #5a3fd0;
   color: #5a3fd0;
-  font: 600 6.4cqw/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 600 6.4cqw/1 var(--font-obel), ui-monospace, monospace;
   letter-spacing: 0.16em;
   text-shadow: none;
   text-transform: uppercase;
@@ -167,7 +180,7 @@
 .pt-claim-copy { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .pt-claim-copy h1 {
   margin: 0;
-  font: 500 clamp(36px, 4.1vw, 56px)/1.06 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  font: 500 clamp(36px, 4.1vw, 56px)/1.06 var(--font-obel), ui-monospace, monospace;
   letter-spacing: -0.04em;
   color: #f4f4f7;
   white-space: nowrap;

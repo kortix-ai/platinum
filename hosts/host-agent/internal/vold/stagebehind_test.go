@@ -199,7 +199,7 @@ func TestStagingStopsAtTheBound(t *testing.T) {
 	}
 	held := 0
 	for blk := int64(0); blk < 40; blk++ {
-		sha := m.ls.Load().base.Blocks[blk].String()
+		sha := m.ls.Load().base.At(blk).String()
 		if staged[sha] {
 			continue
 		}
@@ -341,7 +341,7 @@ func TestBehindL2RefusesSomeBlocks(t *testing.T) {
 	}
 	var refused, behind int
 	for blk := int64(2); blk < 8; blk++ {
-		sha := m.ls.Load().base.Blocks[blk].String()
+		sha := m.ls.Load().base.At(blk).String()
 		if l2.refuses(regionalcache.VolKey("org", sha)) {
 			refused++
 			if pending[sha] || !r.hasRecipe(sha) {
@@ -563,7 +563,7 @@ func TestSeedBlockRewrittenAfterTheSeed(t *testing.T) {
 	if r.hasRecipe(stale) {
 		t.Fatal("the seed recipe of overwritten content was stored")
 	}
-	if !r.hasRecipe(m.ls.Load().base.Blocks[7].String()) {
+	if !r.hasRecipe(m.ls.Load().base.At(7).String()) {
 		t.Fatal("the rewritten block has no recipe")
 	}
 	seedReadBack(t, r, model)
@@ -583,7 +583,7 @@ func TestSeedLostBeforeTheCommit(t *testing.T) {
 	}
 	r.waitIdle(t)
 	for blk := int64(2); blk < 22; blk++ {
-		rec, err := r.ms.GetRecipe(context.Background(), "org", m.ls.Load().base.Blocks[blk].String())
+		rec, err := r.ms.GetRecipe(context.Background(), "org", m.ls.Load().base.At(blk).String())
 		if err != nil {
 			t.Fatalf("block %d: %v", blk, err)
 		}

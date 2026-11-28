@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -22,8 +22,11 @@ const cfg: Config = {
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
   volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
   volRpoTargetS: 60, volRpoPageX: 5,
+  inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
+  runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
+  runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
 };
-const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -450,7 +453,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'unreachableReadyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
@@ -468,7 +471,9 @@ const CHECK_KEYS = [
   // the positional script above keeps binding every earlier check to the same
   // metric it always did.
   'billingSampleCeilingPct',
-  'billingUnsettledSec',
+  // billingUnsettledSec is split in two (#3290); foldDerived takes their max.
+  'billingUnsettledComputeSec',
+  'billingUnsettledStorageSec',
   // The spend-limit evaluator's heartbeat: the only database-visible evidence
   // that limits are being enforced at all.
   'spendGateStaleSec',
@@ -501,10 +506,20 @@ const CHECK_KEYS = [
   'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
   // A volume mount its host fenced (2026-11-07).
   'volFencedMounts', 'volFencedMountsLong',
+  // Where each host's edge takes its routes from (kortix-ai/platinum#3249, 2026-11-12).
+  'edgeRoutesFromDb', 'edgeRoutesDead', 'edgePreviewFailing',
+  // Runners: GitHub Actions jobs on Platinum VMs (2026-11-22).
+  'runnerQueueStuck', 'runnerQueueDetail', 'runnerSpawnFailed', 'runnerVmsLeaked', 'runnerWebhookSilentSec',
+  // The runner controller's last finished pass (runners/controller.ts heartbeat).
+  'runnerControllerAgeSec', 'runnerQueueP90Sec',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
 const isAdoption = (q: string) => q.startsWith('WITH marker AS');
+// run() reads the last-good map BEFORE gather() to pick the slow checks it
+// reuses (#3290). Bookkeeping, not a scripted check: answered empty, so these
+// mocks keep binding CHECK_KEYS by position and every slow check is sent.
+const isLastGoodRead = (q: string) => q.startsWith("SELECT value FROM region_state WHERE key = 'alert.last_good_metrics'");
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
@@ -516,6 +531,7 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
     // run() adopts the home region's legacy alert state before gather(); that
     // bookkeeping statement is not a scripted check (see isAdoption).
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
@@ -555,6 +571,7 @@ function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcom
     if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     const q = strings.join('?').replace(/\s+/g, ' ').trim();
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
     const key = CHECK_KEYS[checkN++];
@@ -695,6 +712,30 @@ describe('shadow-usage retention has to page on the silent failures', () => {
 
   test('a young outbox with no retention window is not yet a finding', () => {
     expect(evaluate({ ...base, usageExportUnprunedAgeSec: 3 * 86400 }, cfg)).toHaveLength(0);
+  });
+});
+
+describe('every host heartbeating yet unreachable from the CP is the CP\'s network', () => {
+  // prod us-east 2026-11-19 07:01-10:11: the CP's private NIC lost its address
+  // after a provider power cycle. The host kept heartbeating, so host_silent and
+  // readyHosts stayed green; the CP could not reach :18048 and placed nothing for
+  // 3 h. The only page was user_denied, which pointed at capacity.
+  const base: Metrics = { ...zero };
+
+  test('THE INCIDENT: the only ready host heartbeats but is unreachable → no_placeable_host, blaming the CP', () => {
+    const a = evaluate({ ...base, readyHosts: 1, unreachableReadyHosts: 1 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['no_placeable_host']);
+    expect(a[0].severity).toBe('critical');
+    expect(a[0].message).toContain(':18048');
+    expect(a[0].message).toContain('private interface');
+  });
+
+  test('one unreachable host among several is not this page (host events cover it)', () => {
+    expect(evaluate({ ...base, readyHosts: 3, unreachableReadyHosts: 1 }, cfg).map((x) => x.key)).not.toContain('no_placeable_host');
+  });
+
+  test('no ready hosts at all is not this page', () => {
+    expect(evaluate({ ...base, readyHosts: 0, unreachableReadyHosts: 0 }, cfg).map((x) => x.key)).not.toContain('no_placeable_host');
   });
 });
 
@@ -976,6 +1017,45 @@ describe('run', () => {
     expect(posts[0].payload.alerts[1].severity).toBe('critical');
   });
 
+  // 2026-11-11: four inference vendors failed in two weeks and none paged.
+  test('a refused inference vendor pages through run(); never outside production, never on a tick the database is down', async () => {
+    const refused = { key: 'inference_vendor_refused:zen', severity: 'critical' as const, count: 120,
+      message: 'inference vendor zen is out of balance (HTTP 402, seen by the probe).' };
+    let calls = 0;
+    const inference = async (_sql: unknown, c: { windowMin: number; unservedMin: number }) => {
+      calls += 1;
+      expect(c).toEqual({ windowMin: 10, unservedMin: 3 });
+      return [refused];
+    };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, inference });
+    expect(alerts.map((a) => a.key)).toEqual(['inference_vendor_refused:zen']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+
+    const off = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), { ...webhookCfg, inferenceCheckEnabled: false }, { ...deps().deps, inference });
+    expect(off).toHaveLength(0);
+    const down = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, inference });
+    expect(down.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+
+    // A check that throws costs only itself.
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, inference: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test('the inference checks run in production only, every 10 minutes of traffic, paging from 3 unserved requests', () => {
+    expect(readConfig({ PT_ENV: 'production' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).inferenceCheckEnabled).toBe(false);
+    expect(readConfig({}).inferenceCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_INFERENCE_FORCE: '1' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({}).inferenceWindowMin).toBe(10);
+    expect(readConfig({}).inferenceUnservedMin).toBe(3);
+    expect(readConfig({ PT_ALERT_INFERENCE_WINDOW_MIN: '30', PT_ALERT_INFERENCE_UNSERVED_COUNT: '1' })).toMatchObject({ inferenceWindowMin: 30, inferenceUnservedMin: 1 });
+  });
+
   test('all-clear stays silent', async () => {
     // fleetSlots is INVERTED — its healthy value is a big number, so the 'ok'
     // fallback of n:0 would mean a fleet with zero placement capacity and would
@@ -1005,7 +1085,10 @@ describe('run', () => {
     } });
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
-    expect(alerts.map(a => a.key)).toEqual(['host_silent']);
+    // This mock has no region_state, so the blind streak cannot be read and
+    // fails toward alerting (#3290): the run also says a check did not answer.
+    expect(alerts.map(a => a.key)).toEqual(['host_silent', 'alert_checks_blind']);
+    expect(alerts[1].message).toContain('stuckProvisioning');
     expect(posts).toHaveLength(1);
   });
 
@@ -1543,5 +1626,71 @@ describe('capacity plan alerts', () => {
 
   test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
     expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+});
+
+describe('runner controller alert', () => {
+  const run = (age: number) => evaluate({ ...zero, runnerControllerAgeSec: age } as Metrics, cfg, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_controller_stale');
+  test('a last pass over 10 minutes old → the controller stopped; no mark yet, or a fresh one → nothing', () => {
+    expect(run(0)).toBeUndefined();
+    expect(run(590)).toBeUndefined();
+    expect(run(900)).toMatchObject({ severity: 'warning', count: 15 });
+  });
+});
+
+describe('edge route source (kortix-ai/platinum#3249)', () => {
+  // Every prod host's edge answered previews from its own database until
+  // 2026-11-11, because the CP signed no route hint. A PlanetScale reset then
+  // hung two hosts' previews for 17 min. These pin the page for that drift.
+  test('an edge that refuses the route hint is a warning, naming the fix', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 2, edgeRoutesDead: 0 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_routes_from_database');
+    expect(hit?.severity).toBe('warning');
+    expect(hit?.count).toBe(2);
+    expect(hit?.message).toContain('EDGE_HMAC_SECRET');
+    expect(a.find((x) => x.key === 'edge_routes_dead')).toBeUndefined();
+  });
+  test('refused hint and a dead database lookup is critical, and replaces the warning', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 1, edgeRoutesDead: 1 } as any, cfg);
+    expect(a.find((x) => x.key === 'edge_routes_dead')?.severity).toBe('critical');
+    expect(a.find((x) => x.key === 'edge_routes_from_database')).toBeUndefined();
+  });
+  test('a host edge failing real previews is critical, naming the host-side repair', () => {
+    const a = evaluate({ ...zero, edgePreviewFailing: 1 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_preview_failing');
+    expect(hit?.severity).toBe('critical');
+    expect(hit?.message).toContain('platinum-edge-watchdog');
+  });
+  test('hosts on hints raise nothing', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 0, edgeRoutesDead: 0 } as any, cfg);
+    expect(a.some((x) => x.key.startsWith('edge_routes'))).toBe(false);
+  });
+});
+
+// guest_disk_full names why autogrow left a box full. Prod 2026-11-14: three boxes
+// paged for hours with "at its cap, its host short of disk, autogrow off, or a grow
+// that does not land"; each was an own-disk box under limits.disk_autogrow_max_gb = 0.
+describe('guestDiskReason mirrors config.ts diskAutogrowMaxGb', () => {
+  const box = (o: Partial<{ root: boolean; ownMaxGb: number | null; unsupported: boolean; diskGb: number }> = {}) =>
+    ({ root: false, ownMaxGb: null, unsupported: false, diskGb: 80, ...o });
+  test('an own disk under the fleet-wide 0 with no limit of its own: autogrow off, and says which knob', () => {
+    expect(guestDiskReason(box(), 0, true)).toBe('autogrow off: limits.disk_autogrow_max_gb is 0 and the box set no limit of its own');
+  });
+  test("the box's own limit wins both ways", () => {
+    expect(guestDiskReason(box({ ownMaxGb: 0 }), 200, true)).toBe('autogrow off: the box turned it off (diskAutogrow.maxGb 0)');
+    expect(guestDiskReason(box({ ownMaxGb: 200 }), 0, true)).toBeNull();
+    expect(guestDiskReason(box({ ownMaxGb: 80 }), 0, true)).toBe('at its autogrow cap of 80 GB');
+  });
+  test('the fleet limit is a cap once the disk reaches it', () => {
+    expect(guestDiskReason(box({ diskGb: 100 }), 100, true)).toBe('at its autogrow cap of 100 GB');
+    expect(guestDiskReason(box({ diskGb: 40 }), 100, true)).toBeNull();
+  });
+  test('a root volume follows limits.root_disk_autogrow; its plan cap is unknown here, so it says nothing', () => {
+    expect(guestDiskReason(box({ root: true }), 0, false)).toBe('autogrow off: limits.root_disk_autogrow is false');
+    expect(guestDiskReason(box({ root: true }), 0, true)).toBeNull();
+  });
+  test('a guest that cannot grow online says so first', () => {
+    expect(guestDiskReason(box({ unsupported: true }), 0, true)).toBe('its guest cannot grow its filesystem online');
   });
 });

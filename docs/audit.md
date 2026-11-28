@@ -4,7 +4,7 @@ title: Audit log
 description: The record of actions in your org — who did what, and when.
 ---
 
-The audit log records account and sandbox management actions in your org. Each event stores the actor, the action, the target, and the time. Read it in the dashboard [Audit tab](https://platinum.dev/dashboard#audit) or over REST.
+The audit log records account and sandbox management actions in your org. Each event stores the actor, the action, the target, and the time. Read it in the dashboard [Audit tab](https://www.platinum.dev/dashboard#audit) or over REST.
 
 ## Query the log
 
@@ -27,7 +27,7 @@ events = client.request(
 ```
 
 ```bash
-pt api /v1/audit --query "action=sandbox." --query "status=denied" --query "limit=100"
+pt api /v1/audit --query "action=sandbox.&status=denied&limit=100"
 ```
 
 ```curl

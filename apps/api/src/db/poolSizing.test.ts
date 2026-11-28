@@ -116,7 +116,7 @@ describe('a request connection is retired before the edge ends most of them', ()
   });
 
   test('the request pool draws it, and only the request pool', () => {
-    const request = SRC.slice(SRC.indexOf('export const sql = withReadOnlyRetry'), SRC.indexOf('export const db = drizzle(sql'));
+    const request = SRC.slice(SRC.indexOf('export const sql = laneRouted(withReadOnlyRetry'), SRC.indexOf('export const db = drizzle(sql'));
     expect(request).toContain('max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime)');
     const control = SRC.slice(SRC.indexOf('export const sqlControl'), SRC.indexOf('export const dbControl'));
     expect(control).not.toContain('max_lifetime');

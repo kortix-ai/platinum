@@ -10,7 +10,7 @@ All paths are absolute paths inside the sandbox.
 
 ## Read and write
 
-The API caps writes at 16 MiB and reads at 256 MiB. See [Limits](#limits) for larger files.
+One write carries at most 100 MiB (104,857,600 bytes) through `api.platinum.dev`, whose edge refuses a larger body; the API's own limit is 128 MiB less 4 KiB. One read returns at most 256 MiB. See [Limits](#limits) for larger files.
 
 ```ts
 await sbx.files.write("/workspace/app.py", "print('hello')");
@@ -156,9 +156,9 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
 
 | Limit | Value |
 |---|---|
-| Upload (`PUT /files`) | 16 MiB per request |
-| Download (`GET /files`) | 256 MiB per request |
-| RPC replies (stat, list, find, grep) | 16 MiB per call |
+| Upload (`PUT /files`) | 100 MiB per request (104,857,600 bytes) through `api.platinum.dev`: the edge answers a larger body with an HTML `413` before it reaches the API. The API's own limit is 128 MiB less 4 KiB (134,213,632 bytes): a larger body gets `413 payload_too_large` with the limit in `max_bytes`. Either way nothing is written. |
+| Download (`GET /files`) | 256 MiB per request. A larger file gets `413 file_too_large` with its `size` and the limit in `max_bytes`. Read it in ranges with `offset` and `limit` (up to 50 MiB per range). |
+| RPC replies (stat, list, find, grep) | 16 MiB per call. A directory whose listing is larger gets `413 list_too_large`; a larger `find` or `grep` result gets `413 reply_too_large`. |
 
 Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or upload them to a [volume](volumes.md) and mount it.
 
@@ -176,11 +176,13 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls
 | Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
 | A file where a directory is needed (mkdir or PUT under a file) | `409 not_a_directory` |
 | A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
+| A listing over the 16 MiB reply limit | `413 list_too_large`, not retryable. List a subdirectory, use `find` with `max`, or write `ls` output to a file with [exec](exec.md) and download it |
 | The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
-| Write response | `{ ok, size, mode }` |
+| Write response | `{ ok, size, mode }`. `mode` is octal: the mode the file has after the write |
 | Read response | Bytes; octal mode in `x-pt-mode` header |
-| `mode` on PUT / mkdir | Octal, HTTP-only, default `0644`; SDKs never set it |
-| `stat` response | `{ ok, size, mode, mtime }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` only when true |
+| `mode` on PUT | Octal (`0755`), HTTP-only; SDKs never set it. Applied exactly, to a new or an existing file. Without it, a new file is `0644` and an existing file keeps its mode. Not octal, or over `7777`: `400 invalid_mode` |
+| `mode` on mkdir | Octal, HTTP-only, default `0755` |
+| `stat` response | `{ ok, size, mode, mtime, is_dir }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` always present |
 | `max` on find / grep | Result cap — default 500, max 5000 |
 | Search timeouts | find 15 s, grep 30 s, replace 60 s |
 | `replace` response | `{ ok, stdout, stderr }`, no per-file change count. A failed `sed` (bad expression, unwritable file) is `422 replace_failed` with sed's output |
@@ -191,7 +193,7 @@ Exact request and response schemas are in the [API reference](/docs/api).
 
 ## Browse from the dashboard
 
-The sandbox detail view in the [dashboard](https://platinum.dev/dashboard#sandboxes) has a **Files** tab — browse, upload, download.
+The sandbox detail view in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) has a **Files** tab — browse, upload, download.
 
 ## See also
 

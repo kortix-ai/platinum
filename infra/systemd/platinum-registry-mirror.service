@@ -1,0 +1,39 @@
+[Unit]
+Description=Platinum Docker Hub mirror (pull-through registry for this host's runner VMs)
+Documentation=file:///opt/platinum/infra/scripts/install-registry-mirror.sh
+# Listens on the sandbox bridge (10.42.0.1), which the host agent brings up.
+After=network-online.target platinum-host-agent.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=platinum
+Group=platinum
+# REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD (a Docker Hub account with
+# no private repository access), kept by install-registry-mirror.sh, mode
+# 0600. Optional: without them pulls are anonymous.
+EnvironmentFile=-/etc/platinum/registry-mirror.env
+Environment=REGISTRY_HTTP_ADDR=10.42.0.1:5000
+Environment=REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY=/var/platinum/data/registry-mirror
+# Another port for this host (PT_REGISTRY_MIRROR_PORT at install): REGISTRY_HTTP_ADDR.
+EnvironmentFile=-/etc/platinum/registry-mirror.listen.env
+
+# The host input chain admits the guest subnet to the port. Re-asserted on every
+# start, so an `nft flush` or a reboot heals with the next (re)start.
+ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-mirror.sh --firewall
+ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml
+# The bridge may not exist yet right after boot: retry until it does.
+Restart=always
+RestartSec=3
+# A guest's VM is worth more than a mirror: under memory pressure this goes
+# first. Dockerd and BuildKit in the VMs fall back to Docker Hub meanwhile.
+OOMScoreAdjust=500
+MemoryMax=1G
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

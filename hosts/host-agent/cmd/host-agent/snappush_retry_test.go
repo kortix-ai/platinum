@@ -172,14 +172,14 @@ func TestEveryPushFailureBranchSchedulesARetry(t *testing.T) {
 			t.Fatalf("marker %q not found in pause.go", marker)
 		}
 		window := s[i:min(len(s), i+400)]
-		if strings.Index(window, "scheduleSnapPushRetry(") < 0 {
+		if !strings.Contains(window, "scheduleSnapPushRetry(") {
 			t.Fatalf("failure branch %q no longer schedules a retry", marker)
 		}
 	}
-	if strings.Index(s, "snapPushRetryForget(sandboxID)") < 0 {
+	if !strings.Contains(s, "snapPushRetryForget(sandboxID)") {
 		t.Fatal("a successful push must settle the retry bookkeeping")
 	}
-	if strings.Index(s, "snapPushRetrySupersede(sandboxID, token)") < 0 {
+	if !strings.Contains(s, "snapPushRetrySupersede(sandboxID, token)") {
 		t.Fatal("a new push must supersede a pending retry for an older capture")
 	}
 }

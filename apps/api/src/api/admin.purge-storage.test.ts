@@ -43,6 +43,7 @@ mock.module('../hostCommandPolicy', () => ({
 }));
 
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit:     async () => undefined,
@@ -58,6 +59,8 @@ mock.module('../audit', () => ({
 // (scheduler.ts reaching for `isNull` is what last broke it) means adding the
 // name here too.
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
   desc: () => ({}),

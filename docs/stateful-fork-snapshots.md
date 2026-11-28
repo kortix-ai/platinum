@@ -4,8 +4,7 @@ description: Fork from a fully-warmed memory image (shipped as stateful template
 ---
 
 Status: **shipped.** This page began as a proposal; the memory-warm path landed
-as **stateful templates** — [stateful-templates.md](stateful-templates.md) is
-the full guide. This page maps the shipped pieces and documents the one-shot
+as **stateful templates**. This page maps the shipped pieces and documents the one-shot
 `/fork` API and its limits.
 
 ## Two fork primitives — pick the right one
@@ -14,6 +13,7 @@ the full guide. This page maps the shipped pieces and documents the one-shot
 |---|---|---|
 | stateful-template fork (`capture: 'stateful'` → `restore_clone`) | disk **and** memory — processes resume mid-flight | warm session starts, per-project seeds |
 | `POST /v1/sandboxes/:id/fork` | disk only — the fork **cold-boots**; files survive, processes do not | point-in-time branching of a sandbox's filesystem |
+| `POST /v1/sandboxes/:id/fork` `{"memory": true, "count": N}` on a **stopped** sandbox (`flags.memory_clone`, off) | disk **and** memory of the last stop — processes continue under their PIDs | N warm copies of a prepared sandbox (evals, RL rollouts, parallel agents) |
 
 Sandbox snapshots — and therefore `/fork`, `/clone`, and `/restore` — are
 disk-only: the hypervisor cannot reliably re-snapshot the memory of a
@@ -52,8 +52,7 @@ What the shipped design settles:
 - **Per-session env and secrets.** At fork time the host writes the sandbox's
   own `envVars` into the guest's `/etc/pt-env` before boot; processes frozen
   in the snapshot keep their capture-time environment, so your app reads
-  `/etc/pt-env` (or re-execs) to adopt per-sandbox values — the env-replace
-  contract in [stateful-templates.md](stateful-templates.md).
+  `/etc/pt-env` (or re-execs) to adopt per-sandbox values.
 - **Process survival.** Proven end-to-end: a process started before capture is
   alive in the fork (older than the sandbox itself). The restored-VM network
   stall is fixed (`prefault=on` in `restore_clone`; `flags.ondemand_restore`
@@ -103,7 +102,7 @@ call. The parent keeps running.
   publishing a snapshot others will boot. Default is fork-faithful —
   everything is preserved.
 
-Full snapshot/restore/clone semantics: [persistence.md](persistence.md).
+Full snapshot/restore/clone semantics: [Snapshots & persistence](snapshots.md).
 
 ## Lifecycle caveat: warm-origin sandboxes stop disk-only
 
@@ -123,3 +122,33 @@ compatible; cross-microarch migration is refused. Stateful templates sidestep
 placement pinning entirely by baking the warm snapshot on every ready host.
 (`PT_STOP_SNAP_S3` gates S3 upload of **stop** snapshots — the
 pause/archive/migration path — it plays no part in fork.)
+
+## Memory fork of a stopped sandbox (`flags.memory_clone`)
+
+`POST /v1/sandboxes/:id/fork {"memory": true, "count": N}` (N from 1 to 8) on a sandbox that is
+`stopped` with `memory_saved: true` starts N new sandboxes on the same host from the memory image
+that stop saved. Host op `sandbox.memory_clone` (`hosts/host-agent/cmd/host-agent/memclone.go`):
+
+- **Pin:** under the source's snapshot lifecycle lock, the stop-snap's `config.json`, `state.json`
+  and `memory-ranges` are hard-linked into `<dataRoot>/memfork/<source>-<child>/` and the rootfs is
+  reflinked there. The source can then start (consuming its stop-snap) and stop again (removing it)
+  while the clone's on-demand memory keeps reading the pinned inodes. The pin is removed once the
+  clone's prefault completes (its uffd-session marker is gone), or after 30 minutes.
+- **Restore:** the same `restoreCloneFrom` a stateful-template spawn uses: a fresh IP, MAC and TAP,
+  the TAP detached until `reconfigure_net`, mandatory clone hygiene (CRNG reseed), and the guest
+  filesystem thawed (a stop freezes it).
+- **Isolation from the source:** the clone's bridge port never carries the source's own IP/MAC
+  (`bindBaked: false`): the source owns that pair and may start again.
+
+Refused (API): the flag off (403 `memory_clone_not_enabled`), a disk-only stop
+(409 `memory_not_saved`), a root-volume sandbox, mounted volumes, and a network policy (not carried
+yet).
+
+**A running source** (`forkFromRunningMemory`): the API stops it (`?wait_for_state=stopped`, 45 s),
+forks from that stop image as above, waits until every fork is past `resuming` (30 s; the source's
+start is held until then), and starts the source again. The answer carries `source_state`
+(`starting`, or `stopped` when the forks did not pin in time) and `source_paused_ms`. The source's
+processes pause for that span and continue: its own start restores the same memory. A refusal that
+needs no stop (flag, count, root volume, policy, credits, mounts) comes first and never pauses the
+source; one after the stop (a disk-only stop, capacity, the org pool) starts the source again.
+

@@ -52,7 +52,7 @@ export type PeriodParity = {
  * Ingest acceptance and query visibility are not the same event: the pipeline
  * runs through a log and a sink before an aggregate exists. Comparing a window
  * that is still filling would report lag as loss. */
-export const VISIBILITY_WATERMARK_MS = 120_000;
+const VISIBILITY_WATERMARK_MS = 120_000;
 
 export function periodIsSettled(periodEnd: string, now: number, watermarkMs = VISIBILITY_WATERMARK_MS): boolean {
   return new Date(periodEnd).getTime() + watermarkMs <= now;
@@ -77,7 +77,7 @@ export function sumWindows(rows: Array<{ windowStart: string; value: number }>, 
   return total;
 }
 
-export type WindowSize = 'MINUTE' | 'HOUR' | 'DAY';
+type WindowSize = 'MINUTE' | 'HOUR' | 'DAY';
 
 /** The aggregator's window must never be COARSER than the period being
  *  compared.
@@ -227,7 +227,7 @@ export async function orgsWithUsage(deps: ReconcileDeps, periodStart: string, pe
   return (rows as any[]).map(r => r.org_id);
 }
 
-export type ParityReport = {
+type ParityReport = {
   periodStart: string; periodEnd: string;
   periods: PeriodParity[];
   totals: Record<ParityStatus, number>;

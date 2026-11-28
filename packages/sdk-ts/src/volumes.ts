@@ -29,11 +29,19 @@ import { resumableBody } from './download.js';
 
 /** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
 export type SyncMode = 'drive' | 'git';
+/**
+ * `sharedfs`: one live file system every mount reads and writes at once, no
+ * commits. `block`: a private copy per mount, shared by commits (history, tags,
+ * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs` while a host serves shared volumes, `block` otherwise.
+ */
+export type VolumeType = 'sharedfs' | 'block';
 
 export interface VolumeData {
   id: string;
   name: string;
   kind: 'volume' | string;
+  /** Absent from older control planes, whose volumes are all block. */
+  type?: VolumeType;
   temporary: boolean;
   head_commit_id: string;
   size_limit_bytes: number;
@@ -47,10 +55,19 @@ export interface VolumeData {
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
    * the RPO) or 'fsync' (it survives losing the host, on a sandbox's root
-   * disk or an exclusive mount). Set with PATCH; applies from each mount's
-   * next start. Absent from older control planes.
+   * disk or an exclusive mount only; every other mount runs `'commit'`). Set
+   * with PATCH; applies from each mount's next start. Absent from older
+   * control planes.
    */
   durability?: 'async' | 'fsync';
+  /**
+   * GET and PATCH of one volume: what `durability` gets on the live writable
+   * mounts. `'fsync'` when every one runs `'peer'`, `'async'` when any runs
+   * `'commit'`, null when an `'fsync'` volume has none. Absent from an older API.
+   */
+  durability_effective?: 'async' | 'fsync' | null;
+  /** Why `durability_effective` is not `'fsync'` for an `'fsync'` volume (`'shared_mount'`, `'not_mounted'`, ...); null otherwise. */
+  durability_fallback_reason?: string | null;
   created_at: string;
   updated_at: string;
   last_commit_at: string | null;
@@ -63,6 +80,62 @@ export interface VolumeData {
   folders?: VolumeMountedFolder[];
   /** GET /v1/volumes/{v} only: request bytes on the file API in the answering process. */
   transfer?: VolumeTransfer;
+  /** The connected bucket, when one is (list rows carry it only when connected). */
+  source?: VolumeSource | null;
+}
+
+/** Where a connected bucket is. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; `custom` takes any https S3 endpoint. */
+export type VolumeSourceProvider = 'aws' | 'r2' | 'gcs' | 'tigris' | 'custom';
+
+/** A bucket to connect: its objects under `prefix` become the volume's files. The keys are sent once and never returned. */
+export interface VolumeSourceInput {
+  provider: VolumeSourceProvider;
+  bucket: string;
+  prefix?: string;
+  /** Default `us-east-1` for `aws`, `auto` otherwise. */
+  region?: string;
+  /** `r2` and `custom` only: an https origin. */
+  endpoint?: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+/** One sync run: what it copied, left alone and refused. */
+export interface VolumeSourceRun {
+  id: string;
+  direction: 'import' | 'export';
+  state: 'queued' | 'running' | 'done' | 'failed';
+  created_at: string; started_at: string | null; finished_at: string | null;
+  copied: number; copied_bytes: number; unchanged: number;
+  /** Keys that cannot be files, and paths on one side only (deletes are never copied). */
+  skipped: number;
+  /** Changed in both the bucket and the volume since the last sync: neither side was written. */
+  conflicts: number;
+  failed: number;
+  problems: Array<{ path: string; reason: string }>;
+  error: { code: string; message: string } | null;
+}
+
+/** A connected bucket, without its keys. */
+export interface VolumeSource {
+  id: string;
+  provider: VolumeSourceProvider;
+  endpoint: string; region: string; bucket: string; prefix: string;
+  state: 'importing' | 'exporting' | 'ready' | 'error';
+  error: { code: string; message: string } | null;
+  last_import_at: string | null; last_export_at: string | null; created_at: string;
+  last_run: VolumeSourceRun | null;
+}
+
+/** The wire shape of a source to connect. */
+export function sourceBody(s: VolumeSourceInput): Record<string, string> {
+  return {
+    provider: s.provider, bucket: s.bucket,
+    ...(s.prefix !== undefined ? { prefix: s.prefix } : {}),
+    ...(s.region !== undefined ? { region: s.region } : {}),
+    ...(s.endpoint !== undefined ? { endpoint: s.endpoint } : {}),
+    access_key_id: s.accessKeyId, secret_access_key: s.secretAccessKey,
+  };
 }
 
 /** The limits of one volume. */
@@ -219,9 +292,9 @@ export interface VolumeMount {
   unflushed: boolean;
   /** The share mode the attach asked for (`'private'` when it named none). */
   share?: VolumeShareMode;
-  /** The share mode the mount actually runs. */
+  /** What the mount runs: `'node'` for a sharedfs volume (shared), `'private'` for a block volume (its own disk). */
   share_effective?: VolumeShareMode;
-  /** Why a `'node'` request runs private; null otherwise. */
+  /** Why a `'node'` request runs private (`'block_private'`: a block volume mount is always private); null otherwise. */
   share_fallback_reason?: string | null;
   /**
    * The volume's head holds a commit this mount did not write and does not
@@ -229,8 +302,16 @@ export interface VolumeMount {
    * pinned or ended mounts. Absent from an older API.
    */
   stale?: boolean;
-  /** When a write through the mount survives the loss of its host; `'commit'` for every mount today. Absent from an older API. */
+  /** When a write through the mount survives the loss of its host. Absent from an older API. */
   durability?: VolumeDurability;
+  /**
+   * Why a mount of an `'fsync'` volume runs `'commit'`: `'read_only'`,
+   * `'sub_path'`, `'shared_mount'` (only a root disk or an exclusive mount is
+   * the volume's single writer), `'no_host'`, `'host_too_old'`,
+   * `'restart_pending'` (opened before the volume asked for `'fsync'`; its
+   * next start runs `'peer'`). null otherwise.
+   */
+  durability_fallback_reason?: string | null;
   /**
    * `false`: asked for with `required: false` (`VolumeMountSpec.optional()`):
    * the mount never fails its create or attach. While it cannot be mounted
@@ -253,25 +334,20 @@ export interface VolumeMount {
 
 /**
  * `'commit'`: a write is safe once a commit carrying it is stored, not when
- * fsync returns. `'node'` and `'peer'` are reserved for later levels.
+ * fsync returns. `'peer'`: an acknowledged fsync is already off the host (a
+ * root disk or exclusive mount of an `'fsync'` volume). `'node'` is reserved.
  */
 export type VolumeDurability = 'commit' | 'node' | 'peer';
 
 /**
- * Preview, off unless enabled for the organization. `'node'` asks for a mount
- * served from one shared copy of the volume per compute node; `'private'`
- * (the default) is the mount's own disk. A request: when node share cannot
- * serve it, `VolumeShareFallback` decides (see `VolumeMount.share_effective`).
+ * Accepted for compatibility and ignored: a block volume mount is always
+ * private (its own disk) and counts toward `max_mounts_per_sandbox`, `'node'`
+ * included; a sharedfs volume mount is always shared. See
+ * `VolumeMount.share_effective`.
  */
 export type VolumeShareMode = 'node' | 'private';
 
-/**
- * What a `'node'` request does when node share cannot serve it. `'refuse'`:
- * the API answers 409 `share_unavailable` and mounts nothing. `'private'`:
- * the mount runs on its own disk and `share_fallback_reason` says why. Unset:
- * `'refuse'` when the volume is node-shared anywhere now, else `'private'`
- * (always `'private'` while node share is switched off or draining).
- */
+/** Accepted for compatibility and ignored (see `VolumeShareMode`). */
 export type VolumeShareFallback = 'refuse' | 'private';
 
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
@@ -318,11 +394,11 @@ export interface VolumeLimits {
   /** Organization budget for stored volume bytes, history included. null = unlimited. */
   max_stored_bytes?: number | null;
   commits_per_minute: number;
-  /** Private mounts per sandbox: each is a disk in the VM. Mounts with share "node" do not count. */
+  /** Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
   max_mounts_per_sandbox: number;
-  /** Mounts per sandbox of any share. Absent from an API older than node-share counting. */
+  /** Mounts per sandbox of any engine. Absent from an older API. */
   max_total_mounts_per_sandbox?: number;
-  /** True when share "node" mounts can run node-shared for this organization now. Absent from an older API. */
+  /** Always false, kept for compatibility: a share "node" mount of a block volume runs private. */
   node_share?: boolean;
   /** The older name of `sub_path_max_bytes`. */
   subdir_max_bytes: number;
@@ -655,7 +731,7 @@ export class VolumeMountSpec {
     readonly isReadOnly: boolean = false,
     /** Unset = the server default (`'private'`). */
     readonly shareMode?: VolumeShareMode,
-    /** Unset = the server default (see `VolumeShareFallback`). */
+    /** Accepted for compatibility and ignored (see `VolumeShareFallback`). */
     readonly shareFallback?: VolumeShareFallback,
     /** `false`: the mount never fails its create or attach (see `optional()`). */
     readonly isRequired: boolean = true,
@@ -931,6 +1007,7 @@ export class Volume {
   get logicalBytes(): number { return this._data.logical_bytes; }
   get fileCount(): number { return this._data.file_count; }
   get syncMode(): SyncMode { return this._data.sync_mode ?? 'git'; }
+  get type(): VolumeType { return this._data.type ?? 'block'; }
   get region(): string | null { return this._data.region; }
   get forkedFrom(): VolumeData['forked_from'] { return this._data.forked_from; }
   get createdAt(): string { return this._data.created_at; }
@@ -975,7 +1052,7 @@ export class Volume {
   subdir(path: string): VolumeMountSpec { return new VolumeMountSpec(this.id).subdir(path); }
   /** Mount read-only. */
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
-  /** Ask for a share mode (preview; see `VolumeShareMode` and `VolumeShareFallback`). */
+  /** Name a share mode (accepted and ignored; see `VolumeShareMode`). */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode, fallback); }
   /** A mount of this volume that never fails its create or attach (`VolumeMountSpec.optional`). */
   optional(): VolumeMountSpec { return new VolumeMountSpec(this.id).optional(); }
@@ -1043,6 +1120,47 @@ export class Volume {
     volumeSegment(name);
     const d = await this.client.request<VolumeData>('POST', `${this.base}/fork`, { name, ...(opts?.at ? { at: opts.at } : {}) });
     return new Volume(this.client, d);
+  }
+
+  // ── a connected bucket ──
+
+  /** The connected bucket, or null when none is. */
+  async source(): Promise<VolumeSource | null> {
+    try {
+      return await this.client.request<VolumeSource>('GET', `${this.base}/source`);
+    } catch (e: any) {
+      if (e?.status === 404 && e?.code === 'source_not_found') return null;
+      throw e;
+    }
+  }
+
+  /** Connect a bucket (tested first) and start importing its objects. */
+  async connectSource(source: VolumeSourceInput): Promise<VolumeSource> {
+    return this.client.request<VolumeSource>('POST', `${this.base}/source`, sourceBody(source));
+  }
+
+  /** Test the connected bucket's stored keys. */
+  async testSource(): Promise<{ ok: true; objects_found: number; more: boolean }> {
+    return this.client.request('POST', `${this.base}/source/test`, {});
+  }
+
+  /**
+   * Start a sync run: `import` copies objects changed in the bucket into the volume, `export` copies
+   * files changed in the volume into the bucket. Changed on both sides is a conflict and neither side
+   * is written; deletes are never copied. One run at a time (409 `source_busy`).
+   */
+  async syncSource(direction: 'import' | 'export' = 'import'): Promise<VolumeSourceRun> {
+    return this.client.request<VolumeSourceRun>('POST', `${this.base}/source/sync`, { direction });
+  }
+
+  /** Recent sync runs, newest first. */
+  async sourceRuns(opts?: { limit?: number }): Promise<VolumeSourceRun[]> {
+    return (await this.client.request<{ runs: VolumeSourceRun[] }>('GET', `${this.base}/source/runs`, undefined, { query: { limit: opts?.limit } })).runs ?? [];
+  }
+
+  /** Disconnect the bucket: syncing stops, the keys are forgotten, the files stay. */
+  async disconnectSource(): Promise<void> {
+    await this.client.request('DELETE', `${this.base}/source`);
   }
 
   /** Live mounts of this volume across every sandbox. */
@@ -1445,20 +1563,34 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. */
+  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
     return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
   }
 
-  /** Create a volume (`syncMode` defaults to `drive`). Throws `VolumeExistsError` when the name is taken. */
-  async create(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /**
+   * Create a volume: `sharedfs` unless `type` says `block`, no host serves shared volumes, or `syncMode`
+   * is given (which asks for a block volume; one without it is `drive`). Where the operator has turned
+   * on one sync mode for your organization, the value of `syncMode` is ignored: every new block volume is `drive`.
+   * Throws `VolumeExistsError` when the name is taken.
+   * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
+   * objects are imported in the background: watch `volume.source()`.
+   */
+  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
     volumeSegment(name);
-    return this.wrap(await this.client.request('POST', '/v1/volumes', { name, ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) }));
+    return this.wrap(await this.client.request('POST', '/v1/volumes', {
+      name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+    }));
   }
 
-  /** Switch a volume between `drive` and `git`. */
+  /** Test a bucket's keys before connecting it: resolves when they may list it, throws `PlatinumError` (code `source_*`) otherwise. */
+  async testSource(source: VolumeSourceInput): Promise<{ ok: true; objects_found: number; more: boolean }> {
+    return this.client.request('POST', '/v1/volumes/sources/test', { source: sourceBody(source) });
+  }
+
+  /** Switch a volume between `drive` and `git`. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
   }
