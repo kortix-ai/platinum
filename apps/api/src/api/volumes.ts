@@ -563,9 +563,19 @@ export const volumesRoute = new Hono<Env>()
     await throwIfElsewhere(auth.orgId, name);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
+    // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
+    // that an open naming sync_mode "drive" (the default every open of a drive
+    // sends) is an untyped open, so it gets a shared volume; only "git" asks
+    // for a block volume.
+    const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}) }, () => sharedfsServed(db));
+    if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
+    if (typeof fsType !== 'string') {
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+        { retryable: true, retry_after: 30 });
+    }
     try {
-      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, author: authorOf(auth) });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', ...(syncMode ? { sync_mode: syncMode } : {}) } });
+      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth) });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}) } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.

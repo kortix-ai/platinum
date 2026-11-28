@@ -18,6 +18,7 @@ let host = '';
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_create_type', userId: null, scopes: null }); await next(); });
 app.route('/v1/volumes', volumesRoute);
+const put = (name: string, body: unknown) => app.request(`/v1/volumes/${name}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const post = (body: unknown) => app.request('/v1/volumes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 beforeAll(async () => {
@@ -56,4 +57,21 @@ dbTest('a host serving shared volumes: untyped create is sharedfs', async () => 
   const r = await post({ name: `default-${process.pid}` });
   expect(r.status, await r.clone().text()).toBe(201);
   expect((await r.json() as any).type).toBe('sharedfs');
+});
+
+dbTest('a host serving shared volumes: open-or-create (PUT) picks the type as POST does', async () => {
+  const r = await put(`open-${process.pid}`, {});
+  expect(r.status, await r.clone().text()).toBe(201);
+  expect((await r.json() as any).type).toBe('sharedfs');
+  const again = await put(`open-${process.pid}`, { sync_mode: 'drive' });
+  expect(again.status).toBe(200);
+  const drive = await put(`open-drive-${process.pid}`, { sync_mode: 'drive' });
+  expect(drive.status, await drive.clone().text()).toBe(201);
+  expect((await drive.json() as any).type).toBe('sharedfs');
+  const git = await put(`open-git-${process.pid}`, { sync_mode: 'git' });
+  expect(git.status).not.toBe(400);
+  if (git.status === 201) expect((await git.json() as any).type).toBe('block');
+  const b = await put(`open-block-${process.pid}`, { type: 'block' });
+  expect(b.status, await b.clone().text()).not.toBe(400);
+  if (b.status === 201) expect((await b.json() as any).type).toBe('block');
 });
