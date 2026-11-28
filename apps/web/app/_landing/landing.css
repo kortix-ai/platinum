@@ -152,6 +152,9 @@
   width: 13px; height: 13px; border-radius: 0;
   background: #fff; border: none; cursor: pointer;
 }
+/* no halo box around the whole slider (globals.css input:focus draws one on any focus, a mouse drag included);
+   keyboard focus shows on the thumb instead, below */
+.landing-root .pt-range:focus { outline: none; box-shadow: none; border-color: transparent; }
 .landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
 /* Firefox draws the thumb from ::-moz-range-thumb, so without this a keyboard user there saw no focus at all */
 .landing-root .pt-range:focus-visible::-moz-range-thumb { outline: 1px solid var(--pt-accent); }
