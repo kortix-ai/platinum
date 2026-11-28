@@ -150,13 +150,23 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
   });
 }
 
+/** A new shared volume's quota, as the metering pass would set it: its size, lowered to its org's stored-bytes room. */
+export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | null; sizeGb: number }): Promise<number> {
+  const gib = volLimits(orgId).volMaxStoredGiB;
+  const room = gib === null ? null : gib * GIB - await orgStoredBytes(orgId, db, { bounded: true });
+  return sharedfsQuota({ ...v, logicalBytes: 0 }, room);
+}
+
 /**
  * Tell the metadata service a new shared volume's org (its chunks go to that
  * org's store of the block volumes: hosts/sharedfs/internal/metad/orgstore.go)
- * before its first mount writes any. Best effort: the metering pass names
- * every live volume's org again within a minute.
+ * and, given one, its byte quota, before its first mount writes any: else
+ * its mounts enforce no quota (df shows 1 TiB) until the next metering pass.
+ * Best effort: the metering pass names every live volume's org and quota
+ * again within a minute.
  */
-export async function registerSharedfsOrg(id: string, orgId: string, batch: typeof sfsMeterBatch = sfsMeterBatch): Promise<void> {
+export async function registerSharedfsOrg(id: string, orgId: string, maxBytes?: number, batch: typeof sfsMeterBatch = sfsMeterBatch): Promise<void> {
   if (batch === sfsMeterBatch && !sharedfsFilesConfigured()) return;
-  await batch([{ id, org: orgId }]).catch((e: any) => console.warn(`[sharedfs] org of ${id} not registered yet: ${e?.message ?? e}`));
+  const item = { id, org: orgId, ...(maxBytes !== undefined && maxBytes > 0 ? { max_bytes: Math.trunc(maxBytes) } : {}) };
+  await batch([item]).catch((e: any) => console.warn(`[sharedfs] org of ${id} not registered yet: ${e?.message ?? e}`));
 }

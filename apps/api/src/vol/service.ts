@@ -467,7 +467,11 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
       return v as VolumeRecord;
     });
     void publishVolume(row);
-    void import('./sharedfsMeter').then((m) => m.registerSharedfsOrg(row.id, orgId)).catch(() => {});
+    // the org and the quota before the first mount, or its mounts write
+    // unbounded until the next metering pass
+    await import('./sharedfsMeter')
+      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, await m.newSharedfsQuota(orgId, { maxBytes: sizeGiB * GIB, sizeGb: sizeGiB })))
+      .catch((e: any) => console.warn(`[sharedfs] quota of ${row.id} not set at create: ${e?.message ?? e}`));
     return row;
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
