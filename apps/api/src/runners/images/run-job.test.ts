@@ -163,7 +163,9 @@ describe('run-job.sh: a warm template\'s images and pnpm store', () => {
     const v = warm(['01-node.tar', '02-bad.tar', '03-pg.tar']);
     const r = await runJob(v.root, '');
     expect(r.code).toBe(0);
-    await until(() => existsSync(join(v.root, 'run/ci/warm-images.done')));
+    // run-job.sh writes .done, then removes .loading: wait for both, or the check below races the rm
+    // (it failed that way three times on 2026-11-27, once in the Dev deploy of c26d60b8e).
+    await until(() => existsSync(join(v.root, 'run/ci/warm-images.done')) && !existsSync(join(v.root, 'run/ci/warm-images.loading')));
     expect(read(v.root, 'docker.loads').trim().split('\n').map((l) => l.split('/').pop())).toEqual(['01-node.tar', '02-bad.tar', '03-pg.tar']);
     expect(read(v.root, 'run/ci/warm-images.done')).toMatch(/^2 loaded in \d+ s\n$/);
     expect(read(v.root, 'var/log/ci-warm-images.log')).toContain('02-bad.tar did not load');
