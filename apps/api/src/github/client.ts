@@ -3,7 +3,7 @@
 // that a user can access an installation, and the webhook signature. Each feature owns its own App
 // credentials and passes them in; nothing here reads config.
 
-import { createHmac, createSign, timingSafeEqual } from 'crypto';
+import { createHmac, createPrivateKey, createSign, timingSafeEqual } from 'crypto';
 
 const GH_API = 'https://api.github.com';
 
@@ -39,10 +39,26 @@ export async function callGitHub(
   } finally { clearTimeout(timer); }
 }
 
-// App JWT (RS256), iss = App id / client id, ≤10-min expiry (we use 9). `pem`
-// may carry literal `\n` escapes, as it does when it arrives through env.
+// A PEM as an operator pastes it: literal `\n` escapes (env files), or line
+// breaks flattened to spaces (a single-line form field). Both become the
+// multi-line PEM the crypto library reads; anything else is returned as given.
+export function normalizePem(pem: string): string {
+  const s = pem.replace(/\\n/g, '\n').trim();
+  const m = /^(-----BEGIN [A-Z0-9 ]+-----)\s*([\s\S]*?)\s*(-----END [A-Z0-9 ]+-----)$/.exec(s);
+  if (!m) return s;
+  return `${m[1]}\n${m[2].replace(/\s+/g, '\n')}\n${m[3]}\n`;
+}
+
+/** Why a PEM private key cannot be used, or null when it can (an empty value is unset, not invalid). */
+export function privateKeyProblem(pem: unknown): string | null {
+  if (typeof pem !== 'string' || !pem.trim()) return null;
+  try { createPrivateKey(normalizePem(pem)); return null; }
+  catch (e) { return `not a readable PEM private key (${(e as Error).message}): paste the whole .pem file GitHub gave you`; }
+}
+
+// App JWT (RS256), iss = App id / client id, ≤10-min expiry (we use 9).
 export function appJwt(iss: string, pem: string): string {
-  const key = pem.replace(/\\n/g, '\n');
+  const key = normalizePem(pem);
   const now = Math.floor(Date.now() / 1000);
   const b64 = (o: any) => Buffer.from(JSON.stringify(o)).toString('base64url');
   const head = b64({ alg: 'RS256', typ: 'JWT' });

@@ -28,6 +28,7 @@ import { renameTestHistory } from './tests/history';
 import {
   administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
+  AppKeyError,
 } from './github';
 
 export class RunnerError extends Error {
@@ -191,6 +192,7 @@ async function appSide<T>(installationId: number, f: () => Promise<T>): Promise<
   try { return await f(); } catch (e) {
     if (e instanceof GitHubError && e.status === 404) throw new RunnerError(404, 'not_found', `GitHub does not know installation ${installationId} for this App`);
     if (e instanceof GitHubError) throw new RunnerError(502, 'github_error', `could not read installation ${installationId} from GitHub: ${e.message}`);
+    if (e instanceof AppKeyError) throw new RunnerError(503, 'runners_misconfigured', e.message);
     throw e;
   }
 }

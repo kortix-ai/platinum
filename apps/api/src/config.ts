@@ -26,6 +26,7 @@ import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './pee
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
 import { s3Cfg } from './s3';
+import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
@@ -1285,7 +1286,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.enabled': { type: 'boolean', default: true, category: 'runners', description: 'Platinum Runners on this deployment. OFF = /v1/runners answers 404 for everyone, the dashboard hides Runners, the runner webhook is acknowledged but admits no new job (jobs already recorded are still followed to their end so their history closes), and no runner VM is started for one. Read on every request, so flipping it takes effect without a restart.' },
   'runners.github_app_id':            { type: 'string', default: process.env.RUNNERS_GITHUB_APP_ID ?? '',          category: 'runners', description: 'Runners GitHub App id: iss claim for the App JWT that mints installation tokens.' },
   'runners.github_app_slug':          { type: 'string', default: process.env.RUNNERS_GITHUB_APP_SLUG ?? '',        category: 'runners', description: 'Runners GitHub App slug: the install URL github.com/apps/<slug>/installations/new.' },
-  'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
+  'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', validate: privateKeyProblem, category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
   'runners.github_app_client_id':     { type: 'string', default: process.env.RUNNERS_GITHUB_APP_CLIENT_ID ?? '',     category: 'runners', description: 'Runners GitHub App OAuth client id: exchanges the install redirect\'s code for the installer\'s user token.' },
   'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
   'runners.max_job_minutes':        { type: 'number', default: 360, min: 5, max: 360, category: 'runners', description: 'Runners: the longest one job may run, in minutes, past which its runner VM is stopped (runners/abuse.ts). One org (or its tier) is set lower with limits.org_overrides[org].runnerMaxJobMinutes or limits.tiers[tier].runnerMaxJobMinutes; never above this. 360 is GitHub\'s own job limit.' },
