@@ -91,7 +91,9 @@
   display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 16px; align-items: center;
   padding: 10px 14px 10px 8px; text-decoration: none; transition: background-color .12s ease;
 }
-.landing-root .pt-site-prod.pt-site-prod-plain { grid-template-columns: minmax(0, 1fr); padding: 12px 0; }
+.landing-root .pt-site-prod.pt-site-prod-compact { grid-template-columns: 48px minmax(0, 1fr); gap: 14px; padding: 6px 0; }
+.landing-root .pt-site-prod-compact .pt-site-prod-art { width: 48px; height: 34px; }
+.landing-root .pt-site-prod-compact .pt-site-prod-name { font-size: 15px; }
 .landing-root .pt-site-prod:hover { background: var(--pt-900); }
 .landing-root .pt-site-prod-art { display: block; width: 72px; height: 50px; }
 .landing-root .pt-site-prod-art svg { display: block; width: 100%; height: 100%; }

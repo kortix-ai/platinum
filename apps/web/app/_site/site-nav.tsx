@@ -10,18 +10,18 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import type { NavLink, ProductLink } from '@/lib/site-nav';
 
 /**
- * One product row: name and one-liner, with the product's voxel piece on wide screens. The piece is the live drawing
- * (server-rendered, passed in), in the bright tier the 404 rests in (`.pt-nf-art` tones), so it reads at 72 px in both
- * themes. The phone sheet leaves it out: the list stays short and light.
+ * One product row: the product's voxel piece (the live drawing, server-rendered, passed in, in the bright tier the
+ * 404 rests in, `.pt-nf-art` tones, so it reads small in both themes) and its name. The wide Products panel adds the
+ * one-liner; the phone sheet (`compact`) shows the piece and the name only, so the list stays short.
  */
-function ProductRow({ p, art, onPick }: { p: ProductLink; art?: ReactNode; onPick?: () => void }) {
+function ProductRow({ p, art, compact, onPick }: { p: ProductLink; art?: ReactNode; compact?: boolean; onPick?: () => void }) {
   return (
     <li>
-      <a className={art ? 'pt-site-prod' : 'pt-site-prod pt-site-prod-plain'} href={p.href} onClick={onPick}>
-        {art ? <span className="pt-site-prod-art pt-nf-art" aria-hidden>{art}</span> : null}
+      <a className={compact ? 'pt-site-prod pt-site-prod-compact' : 'pt-site-prod'} href={p.href} onClick={onPick}>
+        {art ? <span className="pt-site-prod-art pt-nf-art" aria-hidden>{art}</span> : <span aria-hidden />}
         <span className="pt-site-prod-t">
           <span className="pt-site-prod-name">{p.label}</span>
-          <span className="pt-site-prod-line">{p.line}</span>
+          {compact ? null : <span className="pt-site-prod-line">{p.line}</span>}
         </span>
       </a>
     </li>
@@ -91,8 +91,9 @@ export function ProductsMenu({ products, art, current }: {
 }
 
 /** Below 1024 px: one Menu button opens every link, then Sign in and Start building, as a sheet under the header. */
-export function MobileMenu({ products, links, current, signIn, start }: {
+export function MobileMenu({ products, art, links, current, signIn, start }: {
   products: readonly ProductLink[];
+  art: Record<string, ReactNode>;
   links: readonly NavLink[];
   current: string;
   signIn: NavLink;
@@ -140,7 +141,7 @@ export function MobileMenu({ products, links, current, signIn, start }: {
         <nav aria-label="Site">
           <p className="pt-label pt-site-sheet-h">Products</p>
           <ul className="pt-site-prods">
-            {products.map((p) => <ProductRow key={p.id} p={p} onPick={pick} />)}
+            {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} compact onPick={pick} />)}
           </ul>
           <ul className="pt-site-sheet-links">
             {links.map((l) => (

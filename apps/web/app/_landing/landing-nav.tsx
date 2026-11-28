@@ -27,7 +27,7 @@ export default function LandingNav({ blog }: { blog: boolean }) {
         <div className="pt-site-actions">
           <a id="nav-cta" href={SIGN_IN.href} className="pt-site-signin hit-area-y-3 hit-area-x-2">{SIGN_IN.label}</a>
           <a href={START.href} className="pt-btn-primary pt-site-start">{START.label}</a>
-          <MobileMenu products={PRODUCTS} links={links} current="none" signIn={SIGN_IN} start={START} />
+          <MobileMenu products={PRODUCTS} art={PRODUCT_ART} links={links} current="none" signIn={SIGN_IN} start={START} />
         </div>
       </div>
     </header>
