@@ -102,19 +102,21 @@
 .landing-root .pt-site-prod-line { font-size: 13px; line-height: 1.45; color: var(--pt-400); }
 
 /* phones and tablets: one Menu button and a sheet under the header */
+/* icon only: a 44 px square target, the 18 px glyph centred in it and flush with the bar's right edge; the word
+   ("Menu" / "Close") stays for screen readers (sr-only in site-nav.tsx) */
 .landing-root .pt-site-menu-btn {
-  display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; margin-right: -12px;
-  font-size: 12.5px; color: var(--pt-200); background: none; border: 0; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; margin-right: -13px;
+  color: var(--pt-100); background: none; border: 0; cursor: pointer;
 }
-.landing-root .pt-site-menu-icon { position: relative; display: block; width: 14px; height: 10px; }
+.landing-root .pt-site-menu-icon { position: relative; display: block; width: 18px; height: 12px; }
 .landing-root .pt-site-menu-icon span {
   position: absolute; left: 0; right: 0; height: 1.5px; background: currentColor;
   transition: transform .16s cubic-bezier(.2, .7, .2, 1), top .16s cubic-bezier(.2, .7, .2, 1);
 }
-.landing-root .pt-site-menu-icon span:first-child { top: 1px; }
-.landing-root .pt-site-menu-icon span:last-child { top: 7.5px; }
-.landing-root .pt-site-menu-icon[data-open] span:first-child { top: 4.25px; transform: rotate(45deg); }
-.landing-root .pt-site-menu-icon[data-open] span:last-child { top: 4.25px; transform: rotate(-45deg); }
+.landing-root .pt-site-menu-icon span:first-child { top: 2px; }
+.landing-root .pt-site-menu-icon span:last-child { top: 9px; }
+.landing-root .pt-site-menu-icon[data-open] span:first-child { top: 5.5px; transform: rotate(45deg); }
+.landing-root .pt-site-menu-icon[data-open] span:last-child { top: 5.5px; transform: rotate(-45deg); }
 
 .landing-root .pt-site-sheet {
   position: fixed; top: 60px; left: 0; right: 0; bottom: 0; z-index: 39; overflow-y: auto; overscroll-behavior: contain;

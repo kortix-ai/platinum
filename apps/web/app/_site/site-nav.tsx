@@ -129,13 +129,13 @@ export function MobileMenu({ products, art, links, current, signIn, start }: {
       <button
         ref={button}
         type="button"
-        className="pt-site-menu-btn hit-area-y-[2px]"
+        className="pt-site-menu-btn"
         aria-expanded={open}
         aria-controls={id}
         onClick={() => { setSeen(true); setOpen((o) => !o); }}
       >
         <span className="pt-site-menu-icon" data-open={open || undefined} aria-hidden><span /><span /></span>
-        {open ? 'Close' : 'Menu'}
+        <span className="sr-only">{open ? 'Close menu' : 'Menu'}</span>
       </button>
       <div id={id} className="pt-site-sheet" data-open={open || undefined} hidden={!seen}>
         <nav aria-label="Site">
