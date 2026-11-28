@@ -74,7 +74,10 @@ def counter_alive(ctx, sid, marker, pid, what):
     return first
 
 
-@check("snapshot.memory_clone_processes_survive", "snapshot", kind="correctness", cost="heavy")
+# serial: memory_clone_on() flips the GLOBAL flags.memory_clone and restores it after. In the parallel
+# pass the first of these two checks to finish switched it off while the other was mid-fork (the #3800
+# PR lane run, 2026-11-28: 403 memory_clone_not_enabled). Serial checks run one at a time, after it.
+@check("snapshot.memory_clone_processes_survive", "snapshot", kind="correctness", cost="heavy", serial=True)
 def memory_clone_processes_survive(ctx):
     """A counter process runs in a sandbox, which is then stopped with memory saved. A memory fork with
     count=2 answers 201 with two forks; each reaches running, answers its first command, and still runs
@@ -125,7 +128,7 @@ def memory_clone_processes_survive(ctx):
         counter_alive(ctx, sid, marker, pid, "the source after its start")
 
 
-@check("snapshot.memory_fork_running_source", "snapshot", kind="correctness", cost="heavy")
+@check("snapshot.memory_fork_running_source", "snapshot", kind="correctness", cost="heavy", serial=True)
 def memory_fork_running_source(ctx):
     """A counter process runs in a RUNNING sandbox. A memory fork of it (count=1), with no stop called
     first, answers 201. The fork reaches running with the counter under the SAME PID, the count
