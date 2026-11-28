@@ -472,6 +472,37 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
 
+### Compare two commits
+
+`diff` lists the files that changed between two commits: added, modified, deleted and renamed paths, sorted by path.
+
+```ts
+const changes = await vol.diff({ from: "before-migration", to: "head" });
+// [{ status: "modified", path: "/db/schema.sql", old_path: null, type: "file", before: {...}, after: {...} }, ...]
+```
+```python
+changes = vol.diff(from_="before-migration", to="head")
+```
+```bash
+pt vol diff data before-migration head
+```
+```curl
+curl "$PT_API_URL/v1/volumes/data/diff?from=before-migration&to=head" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`from` and `to` take a commit id, a tag or `head`. `to` defaults to `head` and `from` to the parent of `to`. Pass `path` to see only changes under one directory. `before` and `after` give each side's `type`, `size`, `mode` and `mtime`, and `old_path` is set for a rename. A page holds 1,000 changes, or up to 10,000 with `limit`. The SDKs follow `next_cursor` for you, and every page compares the same two commits even while new commits land.
+
+### Follow conflict copies
+
+When a merge keeps both versions of a file in a `drive` volume, the copy it writes is listed by `GET /v1/volumes/:v/conflicts`, oldest first. Each entry has the copy's `path`, the `commit_id` that wrote it, and the `sandbox_id` and `mount_id` of the mount whose commit wrote it.
+
+```curl
+curl "$PT_API_URL/v1/volumes/data/conflicts?limit=100" -H "Authorization: Bearer $PT_TOKEN"
+# {"conflicts":[{"path":"/notes (conflict 2026-11-16 1834).txt","commit_id":"…","sandbox_id":"sbx_…","mount_id":"…","created_at":"…"}],"next_cursor":"…","more":false}
+```
+
+Pass `after=<next_cursor>` to read only copies made since your last call.
+
 ## Connect your own bucket
 
 A connected bucket fills a volume from your objects and takes your changes back. Its objects under a prefix become the volume's files (import). Files you change in the volume are copied back to the bucket (export). Supported providers are Amazon S3, Cloudflare R2, Google Cloud Storage (HMAC keys), Tigris, and any https S3 endpoint. Access keys are the only credential.

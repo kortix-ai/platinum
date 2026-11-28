@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/clist"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -668,7 +669,7 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		results[o] = r
 	}
 	if len(live) > 0 && kind == 'a' {
-		in, content, err := cs[0].appendLoad(ops[0].req.Ino)
+		t, err := cs[0].appendLoad(ops[0].req.Ino)
 		if err != nil {
 			for _, o := range live {
 				failed(o, result(nil, err))
@@ -682,17 +683,21 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		}
 		var apps []app
 		for i, o := range live {
-			if len(content)+len(o.req.Data) > wire2.InlineMax {
-				failed(o, &wire2.Resp{Errno: wire2.EFBIG, Detail: fmt.Sprintf("append of %d bytes at %d: past the inline limit, publish it", len(o.req.Data), len(content))})
+			if e := t.fits(len(o.req.Data)); e != nil {
+				failed(o, e)
 				continue
 			}
-			apps = append(apps, app{o, cs[i], int64(len(content))})
-			content = append(content, o.req.Data...)
+			apps = append(apps, app{o, cs[i], t.end()})
+			t.content = append(t.content, o.req.Data...)
 		}
 		if len(apps) > 0 {
 			last := apps[len(apps)-1]
+			in, content := t.in, t.content
 			prev, oldSize := in.Ver, in.Size
-			fin := cs[0].appendCommit(in, content, len(apps), last.o.req.Mtime, last.c.cid)
+			fin, err := cs[0].appendCommit(t, len(apps), last.o.req.Mtime, last.c.cid)
+			if err != nil {
+				return nil, err
+			}
 			ev := *fin
 			ev.Inline = nil
 			if fin.NChunks == 0 {
@@ -702,7 +707,10 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 				evIn := ev
 				a.c.logEvent(&wire2.Event{Kind: wire2.EvPublish, Ino: fin.Ino, Inode: &evIn, Prev: prev + uint64(i)})
 				out := *fin
-				out.Inline = content // the bytes ride the answer, not the record
+				out.Inline = nil
+				if fin.NChunks == 0 {
+					out.Inline = content // the bytes ride the answer, not the record
+				}
 				commit(a.o, a.c, &wire2.Resp{Inode: &out, Off: a.off}, hotRec{Inode: &ev, Off: a.off})
 			}
 			lead.dBytes += fin.Size - oldSize
@@ -743,71 +751,162 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 	return &hotResult{results: results, final: final}, nil
 }
 
-// appendLoad reads a file's inode and current bytes for appends: inline
-// bytes, or a small one-chunk version's blob row. EFBIG if metad cannot
-// append to it (chunked, or its small chunk is not a blob row).
-func (c *txc) appendLoad(ino uint64) (*wire2.Inode, []byte, error) {
+// appendTail is what a group of appends to one file is laid down on:
+// content holds the file's bytes from offset base on (the whole file while
+// it is inline; once it has chunks, its last chunk unless that one is full,
+// so first is the chunk index content starts at).
+type appendTail struct {
+	in      *wire2.Inode
+	content []byte
+	base    int64
+	first   int
+	chunked bool
+}
+
+// end: the file offset the next append lands at.
+func (t *appendTail) end() int64 { return t.base + int64(len(t.content)) }
+
+// appendChunkMax bounds one append metad places in a file with chunks (the
+// client sends longer ones as a publish of its own): a group rewrites its
+// file's last chunk and the bytes appended after it, so this bounds what
+// one append costs every other in its group.
+const appendChunkMax = 64 << 10
+
+// fits: nil if n more bytes can be appended here, else the EFBIG answer
+// (nothing done; the client publishes the bytes itself).
+func (t *appendTail) fits(n int) *wire2.Resp {
+	if !t.chunked && len(t.content)+n > wire2.InlineMax {
+		// the client makes an inline file chunks (it uploads them and
+		// keeps them cached); metad appends to it once it has them
+		return &wire2.Resp{Errno: wire2.EFBIG, Detail: fmt.Sprintf("append of %d bytes at %d would pass %d inline bytes: publish it", n, len(t.content), wire2.InlineMax)}
+	}
+	if n > appendChunkMax {
+		return &wire2.Resp{Errno: wire2.EFBIG, Detail: fmt.Sprintf("append of %d bytes: past %d, publish it", n, appendChunkMax)}
+	}
+	if t.end()+int64(n) > maxListChunks*wire2.ChunkSize {
+		return &wire2.Resp{Errno: wire2.EFBIG, Detail: fmt.Sprintf("append of %d bytes at %d: past the largest file", n, t.end())}
+	}
+	return nil
+}
+
+// appendLoad reads a file's inode and the bytes appends are laid down on:
+// inline bytes, a small one-chunk version's blob row, or the last chunk of
+// a file with chunks (none when it is full: the appends start a new one).
+func (c *txc) appendLoad(ino uint64) (*appendTail, error) {
 	in := c.inode(ino)
 	if in == nil {
-		return nil, nil, fail(wire2.ENOENT, "ino %d", ino)
+		return nil, fail(wire2.ENOENT, "ino %d", ino)
 	}
 	if in.Type != "f" {
-		return nil, nil, fail(wire2.EISDIR, "append to non-file")
+		return nil, fail(wire2.EISDIR, "append to non-file")
 	}
 	switch {
 	case in.NChunks == 0:
-		return in, append([]byte(nil), in.Inline...), nil
+		return &appendTail{in: in, content: append([]byte(nil), in.Inline...)}, nil
 	case c1Only(in) && in.Size <= wire2.InlineMax:
 		raw, err := hex.DecodeString(in.C1)
 		if err == nil && len(raw) == 32 {
 			// blob rows are immutable (content-addressed): no conflict needed
 			if b := must(c.tx.SnapGet(c.v.srv.blobKey(raw))); b != nil {
 				if data, err := dedupe.Verify(in.C1, b); err == nil && int64(len(data)) == in.Size {
-					return in, data, nil
+					return &appendTail{in: in, content: data}, nil
 				}
 			}
 		}
 	}
-	return nil, nil, fail(wire2.EFBIG, "ino %d: %d bytes in %d chunks: not appendable at metad", ino, in.Size, in.NChunks)
+	n := in.NChunks
+	if n != nchunks(in.Size) {
+		return nil, fail(wire2.EFBIG, "ino %d: %d bytes but %d chunks: publish it", ino, in.Size, n)
+	}
+	t := &appendTail{in: in, chunked: true, base: in.Size, first: n}
+	if in.Size%wire2.ChunkSize == 0 {
+		return t, nil // the last chunk is full: the appends start the next
+	}
+	t.first, t.base = n-1, int64(n-1)*wire2.ChunkSize
+	want := int(in.Size - t.base)
+	l, err := c.listRange(in, n-1, n)
+	if err != nil || len(l) != 1 {
+		return nil, fail(wire2.EIO, "append: last chunk of ino %d: %v", ino, err)
+	}
+	t.content = make([]byte, want, want+4<<10) // a hole reads as zeros
+	if l[0] != "" {
+		b, err := c.chunkRaw(l[0])
+		if err != nil {
+			// not readable here (another metad wrote it and it is not in
+			// the shared tier yet, or the store failed): the client, which
+			// reads chunks from any metad, publishes the bytes itself
+			return nil, fail(wire2.EFBIG, "append: last chunk of ino %d not readable here (%v): publish it", ino, err)
+		}
+		copy(t.content, b) // bytes past a chunk's end read as zeros up to Size
+	}
+	return t, nil
 }
 
-// appendCommit makes content the file's new version after n appends: one
-// history row, Ver += n, one inode write, the bytes inline or as one blob
-// row. Returns the inode as committed.
-func (c *txc) appendCommit(in *wire2.Inode, content []byte, n int, mtime int64, writer string) *wire2.Inode {
+// appendCommit makes the file's new version after n appends laid down on
+// t: one history row, Ver += n, one inode write; the bytes inline (or as
+// one blob row), or for a file with chunks the rewritten last chunk and any
+// new ones, stored before the commit names them and patched into the chunk
+// list. Returns the inode as committed.
+func (c *txc) appendCommit(t *appendTail, n int, mtime int64, writer string) (*wire2.Inode, error) {
+	in, content := t.in, t.content
+	old := *in
 	c.newVersion(in)
 	in.Ver += uint64(n - 1)
-	in.Size = int64(len(content))
+	in.Size = t.end()
 	if mtime != 0 {
 		in.Mtime = mtime
 	} else {
 		in.Mtime = c.now
 	}
 	in.Ctime = c.now
-	in.Inline, in.NChunks, in.C1, in.LR = append([]byte(nil), content...), 0, "", ""
-	if sha := c.smallChunk(content); sha != "" {
-		c.setSmall(in, sha)
-	}
 	in.Writer = writer
+	if !t.chunked {
+		in.Inline, in.NChunks, in.C1, in.LR = append([]byte(nil), content...), 0, "", ""
+		if sha := c.smallChunk(content); sha != "" {
+			c.setSmall(in, sha)
+		}
+		c.putInode(in)
+		return in, nil
+	}
+	cs, err := c.v.chunks()
+	if err != nil {
+		return nil, fail(wire2.EIO, "append: chunk store: %v", err)
+	}
+	var ents []clist.Ent
+	for i := 0; i*wire2.ChunkSize < len(content); i++ {
+		b := content[i*wire2.ChunkSize : min((i+1)*wire2.ChunkSize, len(content))]
+		sha := shaHex(b)
+		if err := cs.putRaw(sha, b); err != nil {
+			return nil, fail(wire2.EIO, "append: store chunk: %v", err)
+		}
+		h, _ := clist.Parse(sha)
+		ents = append(ents, clist.Ent{I: t.first + i, H: h})
+	}
+	if err := c.setList(in, &old, nchunks(in.Size), ents, false); err != nil {
+		return nil, err
+	}
 	c.putInode(in)
-	return in
+	return in, nil
 }
 
 // appendOne: OAppend outside a hot group (SFS_HOTFILE=0, or a lease batch).
 func (c *txc) appendOne() (*wire2.Resp, error) {
 	r := c.req
-	in, content, err := c.appendLoad(r.Ino)
+	t, err := c.appendLoad(r.Ino)
 	if err != nil {
 		return nil, err
 	}
-	if len(content)+len(r.Data) > wire2.InlineMax {
-		return nil, fail(wire2.EFBIG, "append of %d bytes at %d: past the inline limit, publish it", len(r.Data), len(content))
+	if e := t.fits(len(r.Data)); e != nil {
+		return nil, &errnoErr{r: e}
 	}
-	off := int64(len(content))
-	content = append(content, r.Data...)
-	prev := in.Ver
+	off := t.end()
+	t.content = append(t.content, r.Data...)
+	prev := t.in.Ver
 	c.statAdd("bytes", int64(len(r.Data)))
-	fin := c.appendCommit(in, content, 1, r.Mtime, c.cid)
+	fin, err := c.appendCommit(t, 1, r.Mtime, c.cid)
+	if err != nil {
+		return nil, err
+	}
 	ev := *fin
 	if fin.NChunks != 0 {
 		ev.Inline = nil

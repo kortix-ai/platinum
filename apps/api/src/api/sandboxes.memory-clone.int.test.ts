@@ -41,6 +41,37 @@ async function box(state: 'running' | 'stopped', memorySaved: boolean | null) {
   return id;
 }
 
+/** Stands in for the host agent: completes this source's stop (saving memory or not), its clones and
+ *  its start, in the order the commands appear, and records each op in `seen`. */
+function fakeHost(sourceId: string, seen: string[], memorySaved: boolean) {
+  let on = true;
+  const done = (async () => {
+    // The last scan starts after `on` turned false: the answer can return right after its last enqueue.
+    while (true) {
+      const last = !on;
+      const cmds = await pg!`SELECT id, op, sandbox_id, payload FROM host_commands
+        WHERE host_id = ${hostId} AND finished_at IS NULL ORDER BY created_at, id` as any[];
+      for (const cmd of cmds) {
+        const p = cmd.payload ?? {};
+        if (cmd.op === 'sandbox.stop' && cmd.sandbox_id === sourceId) {
+          await pg!`UPDATE sandboxes SET state = 'stopped', stopped_at = now(),
+              metadata = metadata || ${pg!.json({ last_stop: { memory_saved: memorySaved, at: new Date().toISOString() } })}
+            WHERE id = ${sourceId}`;
+        } else if (cmd.op === 'sandbox.clone' && p.sourceSandboxId === sourceId) {
+          await pg!`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${cmd.sandbox_id}`;
+        } else if (cmd.op === 'sandbox.start' && cmd.sandbox_id === sourceId) {
+          // recorded only: the answer is read while the start is still in flight
+        } else continue;
+        seen.push(cmd.op);
+        await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd.id}`;
+      }
+      if (last) break;
+      await Bun.sleep(50);
+    }
+  })();
+  return { stop: async () => { on = false; await done; } };
+}
+
 const clones = async (sourceId: string) =>
   await pg!`SELECT hc.sandbox_id, hc.payload FROM host_commands hc
     WHERE hc.op = 'sandbox.clone' AND (hc.payload->>'memory')::boolean IS TRUE AND hc.payload->>'sourceSandboxId' = ${sourceId}` as any[];
@@ -92,14 +123,10 @@ describe('memory fork of a stopped sandbox', () => {
     expect(await clones(id)).toHaveLength(0);
   });
 
-  dbTest('refused for a running sandbox, a disk-only stop and a bad count', async () => {
+  dbTest('refused for a disk-only stop and a bad count', async () => {
     await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
-    const running = await box('running', null);
-    let res = await fork(running, { memory: true });
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ code: 'sandbox_not_stopped' });
     const diskOnly = await box('stopped', false);
-    res = await fork(diskOnly, { memory: true });
+    let res = await fork(diskOnly, { memory: true });
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code: 'memory_not_saved' });
     const ok = await box('stopped', true);
@@ -148,6 +175,37 @@ describe('memory fork of a stopped sandbox', () => {
     const archived = await call('POST', '/archive');
     expect(archived.status).toBe(200);
     expect(await archived.json()).toMatchObject({ state: 'archiving' });
+  });
+
+  dbTest('a RUNNING source is stopped, forked from that stop and started again once its forks run', async () => {
+    await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
+    const id = await box('running', null);
+    const seen: string[] = [];
+    const host = fakeHost(id, seen, true);
+    const res = await fork(id, { memory: true, count: 2 });
+    await host.stop();
+    expect(res.status).toBe(201);
+    const body: any = await res.json();
+    expect(body).toMatchObject({ forked_from: id, memory: true, requested: 2, source_state: 'starting' });
+    expect(body.forks).toHaveLength(2);
+    expect(typeof body.source_paused_ms).toBe('number');
+    // Ordered: the stop, both clones of THAT stop, and only then the source's start.
+    expect(seen).toEqual(['sandbox.stop', 'sandbox.clone', 'sandbox.clone', 'sandbox.start']);
+    const cmds = await clones(id);
+    expect(cmds.map((c: any) => c.sandbox_id).sort()).toEqual(body.forks.map((f: any) => f.id).sort());
+  });
+
+  dbTest('a RUNNING source whose stop saved only the disk is refused and started again', async () => {
+    await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
+    const id = await box('running', null);
+    const seen: string[] = [];
+    const host = fakeHost(id, seen, false);
+    const res = await fork(id, { memory: true });
+    await host.stop();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'memory_not_saved' });
+    expect(seen).toEqual(['sandbox.stop', 'sandbox.start']);
+    expect(await clones(id)).toHaveLength(0);
   });
 
   dbTest('a fork without memory still takes the disk path', async () => {

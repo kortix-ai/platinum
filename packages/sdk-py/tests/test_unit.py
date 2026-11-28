@@ -761,6 +761,40 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
+def test_template_stateful_sends_capture_fields():
+    plain = Template.from_alpine_image("3.20").to_spec("plain")
+    assert "capture" not in plain and "capture_condition" not in plain
+    spec = (Template.from_alpine_image("3.20")
+            .entrypoint("sh /app/serve.sh")
+            .stateful({"cmd": "test -f /tmp/ready", "timeoutSec": 300}, {"PROJECT": "p1"})
+            .to_spec("warm"))
+    assert spec["capture"] == "stateful"
+    assert spec["capture_condition"] == {"cmd": "test -f /tmp/ready", "timeoutSec": 300}
+    assert spec["capture_env"] == {"PROJECT": "p1"}
+    bare = Template.from_alpine_image("3.20").stateful().to_spec("warm-now")
+    assert bare["capture"] == "stateful" and "capture_condition" not in bare
+
+    seen = {}
+    def handler(req):
+        if req.method == "POST":
+            seen["path"] = req.url.path
+            seen["body"] = json.loads(req.content)
+            return httpx.Response(202, json={"id": "tpl_w"})
+        if req.url.path == "/v1/templates/tpl_w":
+            return httpx.Response(200, json={"id": "tpl_w", "state": "ready"})
+        return httpx.Response(200, json=[{"id": "tpl_w", "state": "ready"}])
+    (Template.from_alpine_image("3.20")
+     .stateful({"http": {"port": 8000, "path": "/health"}})
+     .build(make_client(handler), "warm-http", wait_ms=60_000))
+    assert seen["path"] == "/v1/templates/from-spec"
+    assert seen["body"]["capture_condition"] == {"http": {"port": 8000, "path": "/health"}}
+
+
+def test_template_stateful_refuses_inline_image():
+    with pytest.raises(ValueError, match="inline image cannot be captured"):
+        Template.from_alpine_image("3.20").stateful().to_image_spec()
+
+
 def test_template_container_runtime_emits_kernel_module_capability():
     spec = (Template.from_node_image("22-bookworm")
             .container_runtime()

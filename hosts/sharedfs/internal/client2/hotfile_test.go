@@ -127,3 +127,88 @@ func TestAppendManyWritersExactlyOnce(t *testing.T) {
 		t.Fatalf("no round sharing: %d rounds for %d closes", rounds, closes)
 	}
 }
+
+// Writers on several mounts append + fsync to one file past the inline
+// limit and across a chunk boundary: metad places every append (no client
+// falls back to a whole-file publish, which serialised on the version), and
+// every acknowledged record is in the file once, whole.
+func TestAppendFsyncChunkedFile(t *testing.T) {
+	_, _, mk := realPair(t, nil)
+	c0 := mk("init")
+	f, _, e := c0.Create(wire2.RootIno, "log", 0o644, false, false)
+	if e != 0 {
+		t.Fatal(e)
+	}
+	ino := f.Ino
+	const pre = wire2.ChunkSize - 20<<10 // the appends cross into the second chunk
+	if e := f.WriteAt([]byte(strings.Repeat("p", pre)), 0); e != 0 {
+		t.Fatal(e)
+	}
+	if e := f.Close(); e != 0 {
+		t.Fatal(e)
+	}
+	if rf, e := mk("pre").OpenIno(ino, false); e != 0 || rf.Size() != pre {
+		t.Fatalf("after the first write: %v size %d", e, rf.Size())
+	}
+	const mounts, per, pad = 8, 20, 500
+	var wg sync.WaitGroup
+	var cs []*Client
+	for m := 0; m < mounts; m++ {
+		c := mk(fmt.Sprintf("m%d", m))
+		cs = append(cs, c)
+		wg.Add(1)
+		go func(c *Client, m int) {
+			defer wg.Done()
+			f, e := c.OpenIno(ino, true)
+			if e != 0 {
+				t.Error(e)
+				return
+			}
+			defer f.Close()
+			for i := 0; i < per; i++ {
+				rec := fmt.Sprintf("m%02d.%03d%s\n", m, i, strings.Repeat("x", pad))
+				if e := f.Append([]byte(rec)); e != 0 {
+					t.Errorf("append: %v", e)
+					return
+				}
+				if e := f.Fsync(); e != 0 {
+					t.Errorf("fsync: %v", e)
+					return
+				}
+			}
+		}(c, m)
+	}
+	wg.Wait()
+	var fb int64
+	for _, c := range cs {
+		fb += c.stats.appendFallback.Load()
+	}
+	if fb != 0 {
+		t.Fatalf("%d append rounds fell back to a publish", fb)
+	}
+	rf, e := mk("reader").OpenIno(ino, false)
+	if e != 0 {
+		t.Fatal(e)
+	}
+	b, _, _ := rf.ReadAll()
+	rf.Close()
+	if len(b) != pre+mounts*per*(pad+8) || strings.Count(string(b[:pre]), "p") != pre {
+		t.Fatalf("file is %d bytes, want %d", len(b), pre+mounts*per*(pad+8))
+	}
+	seen := map[string]bool{}
+	last := map[string]int{}
+	for _, l := range strings.Split(strings.TrimSuffix(string(b[pre:]), "\n"), "\n") {
+		var m, i int
+		if len(l) != pad+7 || strings.Trim(l[7:], "x") != "" {
+			t.Fatalf("torn record %.20q (%d bytes)", l, len(l))
+		}
+		if n, _ := fmt.Sscanf(l[:7], "m%02d.%03d", &m, &i); n != 2 || seen[l[:7]] {
+			t.Fatalf("bad or doubled record %q", l[:7])
+		}
+		seen[l[:7]] = true
+		if p, ok := last[l[:3]]; ok && i <= p {
+			t.Fatalf("%s: record %d after %d", l[:3], i, p)
+		}
+		last[l[:3]] = i
+	}
+}

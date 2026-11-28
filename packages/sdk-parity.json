@@ -129,6 +129,7 @@
     { "op": "copy",          "ts": "copy",        "py": "copy" },
     { "op": "entrypoint",    "ts": "entrypoint",  "py": "entrypoint" },
     { "op": "ready_cmd",     "ts": "readyCmd",    "py": "ready_cmd" },
+    { "op": "stateful",      "ts": "stateful",    "py": "stateful" },
     { "op": "to_spec",       "ts": "toSpec",      "py": "to_spec" },
     { "op": "to_image_spec", "ts": "toImageSpec", "py": "to_image_spec" },
     { "op": "build",         "ts": "build",       "py": "build" }

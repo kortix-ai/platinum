@@ -727,6 +727,34 @@ describe('Template builder', () => {
     expect('ready_cmd' in withEp.toImageSpec()).toBe(false);
   });
 
+  test('stateful() sends capture, capture_condition and capture_env to from-spec', async () => {
+    const plain = Template.fromAlpineImage('3.20').toSpec({ name: 'plain' });
+    expect('capture' in plain).toBe(false);
+    expect('capture_condition' in plain).toBe(false);
+    const spec = Template.fromAlpineImage('3.20')
+      .entrypoint('sh /app/serve.sh')
+      .stateful({ cmd: 'test -f /tmp/ready', timeoutSec: 300 }, { PROJECT: 'p1' })
+      .toSpec({ name: 'warm' });
+    expect(spec.capture).toBe('stateful');
+    expect(spec.capture_condition).toEqual({ cmd: 'test -f /tmp/ready', timeoutSec: 300 });
+    expect(spec.capture_env).toEqual({ PROJECT: 'p1' });
+    const bare = Template.fromAlpineImage('3.20').stateful().toSpec({ name: 'warm-now' });
+    expect(bare.capture).toBe('stateful');
+    expect('capture_condition' in bare).toBe(false);
+
+    const { dn, calls } = client((c) =>
+      c.method === 'POST' ? json(202, { id: 'tpl_w' }) : json(200, { id: 'tpl_w', state: 'ready' }));
+    await Template.fromAlpineImage('3.20').stateful({ http: { port: 8000, path: '/health' } })
+      .build(dn, { name: 'warm-http', wait_ms: 60_000 });
+    const post = calls.find((c) => c.method === 'POST')!;
+    expect(post.url.pathname).toBe('/v1/templates/from-spec');
+    expect(JSON.parse(post.body as string).capture_condition).toEqual({ http: { port: 8000, path: '/health' } });
+  });
+
+  test('stateful() refuses an inline image instead of dropping the capture', () => {
+    expect(() => Template.fromAlpineImage('3.20').stateful().toImageSpec()).toThrow(/inline image cannot be captured/);
+  });
+
   test('containerRuntime emits the explicit guest kernel module capability', () => {
     const spec = Template.fromNodeImage('22-bookworm')
       .containerRuntime()
@@ -1226,4 +1254,20 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
   expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
+  const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  await sbx.exec('echo ok');
+  await sbx.exec(['echo', 'ok'], { resume: true });
+  await sbx.sh('echo ok', { resume: true });
+  await sbx.runCode('print(1)', { resume: true });
+  expect(calls.map((c) => c.url.pathname + c.url.search)).toEqual([
+    '/v1/sandboxes/sbx_1/exec',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/run-code?resume=true',
+  ]);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
 });

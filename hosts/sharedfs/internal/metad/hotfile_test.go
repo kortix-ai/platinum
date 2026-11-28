@@ -1,10 +1,12 @@
 package metad
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,33 +14,51 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
-// fileBytes: a small file's bytes (inline, carried by getattr, or its chunk).
+// fileBytes: a file's bytes (inline, carried by getattr, or its chunks).
 func fileBytes(t *testing.T, e *tenv, c *tc, ino uint64) (*wire2.Inode, []byte) {
 	t.Helper()
 	in := c.ok(wire2.Req{Op: wire2.OGetattr, Ino: ino}).Inode
 	if int64(len(in.Inline)) == in.Size {
 		return in, in.Inline
 	}
-	r, err := http.Get("http://" + e.http + "/chunk/" + in.C1)
-	if err != nil {
-		t.Fatal(err)
+	shas := []string{in.C1}
+	if in.C1 == "" {
+		shas = c.ok(wire2.Req{Op: wire2.OGetChunks, Ino: ino, Ver: in.Ver, Limit: 10000}).Chunks
 	}
-	b, _ := io.ReadAll(r.Body)
-	r.Body.Close()
-	raw, err := dedupe.Decode(b)
-	if err != nil {
-		t.Fatal(err)
+	var out []byte
+	for i, sha := range shas {
+		r, err := http.Get("http://" + e.http + "/chunk/" + sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		raw, err := dedupe.Decode(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < len(shas)-1 && len(raw) != wire2.ChunkSize {
+			t.Fatalf("chunk %d of %d is %d bytes", i, len(shas), len(raw))
+		}
+		out = append(out, raw...)
 	}
-	return in, raw
+	if int64(len(out)) != in.Size {
+		t.Fatalf("chunks hold %d bytes, size %d", len(out), in.Size)
+	}
+	return in, out
 }
 
 // Many writers append to one file at once: metad assigns every append its
 // own offset (no overlap, nothing lost or doubled), each writer's appends
 // land in its own order, and the (stamp, seq) order of the answers is the
 // file order. Hot groups and the single-op path give the same result.
+//
+// big: a file with chunks and records of 3 KiB, so the appends cross a
+// chunk boundary (metad rewrites the last chunk for every group).
 func TestHotAppendManyWriters(t *testing.T) {
-	for _, hot := range []bool{true, false} {
-		t.Run(fmt.Sprintf("hot=%v", hot), func(t *testing.T) {
+	for _, tc := range []struct{ hot, big bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		hot, big := tc.hot, tc.big
+		t.Run(fmt.Sprintf("hot=%v/big=%v", hot, big), func(t *testing.T) {
 			old := hotOn
 			hotOn = hot
 			t.Cleanup(func() { hotOn = old })
@@ -46,6 +66,12 @@ func TestHotAppendManyWriters(t *testing.T) {
 			setup := e.dial("hv", "setup", false, "")
 			cr := setup.ok(create(wire2.RootIno, "log")).Inode
 			ino, ver0 := cr.Ino, cr.Ver
+			var pre []byte
+			if big { // a file with chunks (a client published it): appends at metad from here
+				pre = bytes.Repeat([]byte("p"), 600<<10)
+				putChunk(t, e.http, pre)
+				ver0 = setup.ok(wire2.Req{Op: wire2.OPublish, Ino: ino, BaseVer: cr.Ver, Size: int64(len(pre)), Chunks: []string{shaHex(pre)}}).Inode.Ver
+			}
 			const writers, per = 16, 25
 			type ack struct {
 				w, i  int
@@ -64,6 +90,9 @@ func TestHotAppendManyWriters(t *testing.T) {
 					c := e.dial("hv", fmt.Sprintf("w%d", w), false, "")
 					for i := 0; i < per; i++ {
 						d := fmt.Sprintf("w%02d.%03d;", w, i)
+						if big {
+							d = fmt.Sprintf("w%02d.%03d%s;", w, i, strings.Repeat("x", 3<<10-8))
+						}
 						r := c.do(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: []byte(d)})
 						if r.Errno != 0 {
 							t.Errorf("append: errno %d %s", r.Errno, r.Detail)
@@ -77,7 +106,17 @@ func TestHotAppendManyWriters(t *testing.T) {
 			}
 			wg.Wait()
 			in, b := fileBytes(t, e, setup, ino)
-			if want := writers * per * 8; len(b) != want || in.Size != int64(want) {
+			rec := 8
+			if big {
+				rec = 3 << 10
+			}
+			if big && in.NChunks < 2 {
+				t.Fatalf("%d bytes in %d chunks: the test needs a chunk boundary", in.Size, in.NChunks)
+			}
+			if !bytes.Equal(b[:len(pre)], pre) {
+				t.Fatal("the bytes before the appends changed")
+			}
+			if want := len(pre) + writers*per*rec; len(b) != want || in.Size != int64(want) {
 				t.Fatalf("file has %d bytes (size %d), want %d", len(b), in.Size, want)
 			}
 			if in.Ver != ver0+uint64(writers*per) {
@@ -136,24 +175,49 @@ func TestHotAppendUnknownCommitOnce(t *testing.T) {
 	}
 }
 
-// Appends past the inline limit are refused (EFBIG, nothing done), so the
-// client publishes them itself; the file is unchanged.
+// An append past the inline limit is refused (EFBIG, nothing done): the
+// client makes the file chunks itself. Once it has chunks, metad places
+// appends: it rewrites the last chunk (or starts the next one when it is
+// full). One append larger than appendChunkMax is refused, so the client
+// publishes it itself.
 func TestHotAppendPastInline(t *testing.T) {
 	e := newEnv(t, nil)
 	c := e.dial("hv", "a", false, "")
 	cr := c.ok(create(wire2.RootIno, "log")).Inode
 	ino := cr.Ino
-	big := make([]byte, wire2.InlineMax-10)
-	for i := range big {
-		big[i] = 'x'
-	}
+	big := bytes.Repeat([]byte("x"), wire2.InlineMax-10)
 	c.ok(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: big})
 	c.errno(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: []byte("0123456789ab")}, wire2.EFBIG)
 	in, b := fileBytes(t, e, c, ino)
 	if len(b) != len(big) || in.Ver != cr.Ver+1 {
 		t.Fatalf("after EFBIG: %d bytes ver %d", len(b), in.Ver)
 	}
-	c.ok(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: []byte("0123456789")}) // exactly fills it
+	// the client publishes the file as one chunk
+	want := append(append([]byte(nil), big...), "0123456789ab"...)
+	sha := shaHex(want)
+	putChunk(t, e.http, want)
+	c.ok(wire2.Req{Op: wire2.OPublish, Ino: ino, BaseVer: in.Ver, Size: int64(len(want)), Chunks: []string{sha}})
+	// then appends at metad: up to exactly one full chunk, then into the next
+	fill := bytes.Repeat([]byte("y"), wire2.ChunkSize-len(want))
+	for len(fill) > 0 {
+		n := min(len(fill), appendChunkMax)
+		r := c.ok(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: fill[:n]})
+		if r.Off != int64(len(want)) || len(r.Inode.Inline) != 0 {
+			t.Fatalf("append at metad: off %d (want %d), %d inline bytes", r.Off, len(want), len(r.Inode.Inline))
+		}
+		want, fill = append(want, fill[:n]...), fill[n:]
+	}
+	r := c.ok(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: []byte("next")})
+	want = append(want, "next"...)
+	if r.Off != wire2.ChunkSize || r.Inode.NChunks != 2 {
+		t.Fatalf("append after a full chunk: off %d, %d chunks", r.Off, r.Inode.NChunks)
+	}
+	before, _ := fileBytes(t, e, c, ino)
+	c.errno(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: make([]byte, appendChunkMax+1)}, wire2.EFBIG)
+	in, b = fileBytes(t, e, c, ino)
+	if !bytes.Equal(b, want) || in.Ver != before.Ver {
+		t.Fatalf("file: %d bytes (want %d), ver %d after EFBIG (was %d)", len(b), len(want), in.Ver, before.Ver)
+	}
 }
 
 // Compare-and-swap of one small file by many writers: one winner per

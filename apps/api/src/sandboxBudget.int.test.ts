@@ -8,7 +8,7 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
-import { reapSandboxBudgets, spentMicros } from './sandboxBudget';
+import { noteOrgCap, reapSandboxBudgets, spentMicros, treeSpentMicros } from './sandboxBudget';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -118,5 +118,64 @@ describe('per-sandbox spend cap', () => {
     expect((await res.json() as any).code).not.toBe('sandbox_budget_exhausted');
     res = await call('PATCH', id, { max_cost_usd: null });
     expect(await res.json()).toMatchObject({ max_cost_usd: null });
+  });
+
+  // ── a cap covers the sandbox's tree ────────────────────────────────────────
+  const child = async (parentId: string, st: 'running' | 'stopped', cap: number | null, spent: number) => {
+    const id = await box(st, cap, spent);
+    await pg!`UPDATE sandboxes SET parent_id = ${parentId} WHERE id = ${id}`;
+    return id;
+  };
+
+  dbTest('a tree spends what its members spend: parent, child and grandchild', async () => {
+    const root = await box('running', null, 100_000);
+    const kid = await child(root, 'running', null, 200_000);
+    await child(kid, 'stopped', null, 300_000);
+    const other = await box('running', null, 5_000_000); // not in the tree
+    expect(await treeSpentMicros(orgId, root, new Date(Date.now() - 2 * 3_600_000))).toBe(600_000);
+    expect(await treeSpentMicros(orgId, kid, new Date(Date.now() - 2 * 3_600_000))).toBe(500_000);
+    expect(await treeSpentMicros(orgId, other, new Date(Date.now() - 2 * 3_600_000))).toBe(5_000_000);
+  });
+
+  dbTest('a parent under its own cap is stopped with its children when their spend fills it', async () => {
+    const root = await box('running', 1_000_000, 400_000);
+    const kid = await child(root, 'running', null, 700_000);
+    const idle = await child(root, 'stopped', null, 0);
+    noteOrgCap(orgId);
+    await reapSandboxBudgets();
+    expect(await stops(root)).toBe(1);
+    expect(await stops(kid)).toBe(1);
+    expect(await stops(idle)).toBe(0); // not running: nothing to stop
+  });
+
+  dbTest('a child of a capped tree cannot start, and the tree cannot grow, once the cap is reached', async () => {
+    const root = await box('stopped', 1_000_000, 600_000);
+    const kid = await child(root, 'stopped', null, 500_000);
+    noteOrgCap(orgId);
+    let res = await call('POST', `${kid}/start`);
+    expect(res.status).toBe(402);
+    expect(await res.json()).toMatchObject({ code: 'sandbox_budget_exhausted', budget_sandbox_id: root, max_cost_usd: 1, spent_usd: 1.1 });
+    res = await app.request('/v1/sandboxes', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ template: templateId, parent_id: root }),
+    });
+    expect(res.status).toBe(402);
+    expect(await res.json()).toMatchObject({ code: 'sandbox_budget_exhausted', budget_sandbox_id: root });
+    // Raising the cap on the parent lets the child start.
+    res = await call('PATCH', root, { max_cost_usd: 10 });
+    expect(res.status).toBe(200);
+    res = await call('POST', `${kid}/start`);
+    expect((await res.json() as any).code).not.toBe('sandbox_budget_exhausted');
+  });
+
+  dbTest('a child under an uncapped root is only held by its own cap', async () => {
+    const root = await box('stopped', null, 9_000_000);
+    const free = await child(root, 'stopped', null, 9_000_000);
+    const capped = await child(root, 'stopped', 1_000_000, 1_500_000);
+    noteOrgCap(orgId);
+    let res = await call('POST', `${free}/start`);
+    expect((await res.json() as any).code).not.toBe('sandbox_budget_exhausted');
+    res = await call('POST', `${capped}/start`);
+    expect(res.status).toBe(402);
+    expect(await res.json()).toMatchObject({ budget_sandbox_id: capped });
   });
 });

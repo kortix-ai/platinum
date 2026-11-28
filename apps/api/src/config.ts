@@ -1148,6 +1148,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // locking the entire fleet of watermark rows in an admin transaction.
   'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.', internal: true },
   'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.', internal: true },
+  'flags.sandbox_schedules': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/schedules: cron schedules that start a stopped sandbox, run a command as a managed process and stop it again (sandboxSchedules.ts). OFF = the routes answer 403 schedules_not_enabled and the runner claims nothing.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk per GiB-hour, running and stopped. Projected from billing.mode: always on.', internal: true },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1670,6 +1671,7 @@ export const K = {
   BILLING_MODE:     'billing.mode',
   BILLING_POLICY_VERSION: 'billing.policy_version',
   BILLING_ENFORCED: 'flags.billing_enforced',
+  SANDBOX_SCHEDULES: 'flags.sandbox_schedules',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',

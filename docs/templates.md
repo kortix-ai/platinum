@@ -98,6 +98,56 @@ reuses the same in-flight command.
 
 `Template` also defines an image as a chain of steps in code — `pipInstall`, `aptInstall`, `copy`, `workdir`, and more. The [declarative builder](declarative-builder.md) page owns the full step reference and examples, including inline builds at sandbox create.
 
+## Start sandboxes with processes running
+
+A stateful template is captured while it runs, memory included, once a condition you set passes. Every sandbox created from it starts from that capture: its processes are already running, with the files and memory they had at capture time. A server that needs 20 seconds to warm up is already serving when the sandbox runs its first command.
+
+Mark the template stateful and say when to capture:
+
+```ts
+const tpl = await Template.fromPythonImage("3.13-slim")
+  .pipInstall(["fastapi", "uvicorn"])
+  .copy("app.py", "/app/app.py")
+  .entrypoint("uvicorn app:app --app-dir /app --host 0.0.0.0 --port 8000")
+  .stateful({ http: { port: 8000, path: "/health" } })
+  .build(client, { name: "warm-api" });
+```
+
+```python
+tpl = (Template.from_python_image("3.13-slim")
+       .pip_install(["fastapi", "uvicorn"])
+       .copy("app.py", "/app/app.py")
+       .entrypoint("uvicorn app:app --app-dir /app --host 0.0.0.0 --port 8000")
+       .stateful({"http": {"port": 8000, "path": "/health"}})
+       .build(client, "warm-api"))
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/templates/from-image" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"warm-api","image":"ghcr.io/acme/api:1.4.2","capture":"stateful","capture_condition":{"http":{"port":8000,"path":"/health"}}}'
+```
+
+`from-image`, `from-spec` and `from-build` all take `capture`, `capture_condition` and `capture_env`.
+
+Once the template is `ready`, Platinum captures it in the background on each host that runs it. Each create answers `via`: `"restore"` when the sandbox started from the capture, `"cold-boot"` when it booted normally. Creates on a host that has no capture yet boot normally, so the first minute or two after a build can still answer `"cold-boot"`.
+
+| `capture_condition` field | Captures when |
+| --- | --- |
+| `cmd` | the command exits 0 inside the running template |
+| `http: { port, path, timeoutSec? }` | `GET http://localhost:<port><path>` returns 2xx |
+| `timeoutSec` | how long `cmd` may take to pass: default 180, at most 1800 |
+| neither | right after the template boots |
+
+`capture_env` sets variables in the template while it is captured, and every sandbox inherits them through the capture. Do not put a credential there that every sandbox should not hold. Env you pass at sandbox create is written to `/etc/pt-env` before the sandbox runs. Processes from the capture keep the env they started with, so read `/etc/pt-env` or restart them to pick it up.
+
+A sandbox starts from the capture only when it asks for the template's default CPU, RAM and disk and mounts no volumes. Any other create boots normally. A sandbox that started from the capture stops without its memory: its next `start` boots the kept disk.
+
+When the condition never passes, Platinum tries three captures, then stops trying. The template stays `ready`, every sandbox boots normally, and its build logs say `stateful capture unmet`. Captures of a template nobody used in 7 days are dropped to save space and are made again on its next use.
+
+To give each project its own warm copy of a template, `POST /v1/templates/:id/derive` with `{ "name": …, "capture_condition"?, "capture_env"? }` creates a stateful child of a `ready` template. Deriving a name that already exists returns that template, with `200` and `existing: true` once it is `ready`. An org keeps at most 200 derived templates.
+
 ## Build from git
 
 When the **apps** feature is enabled for your org, `POST /v1/templates/from-git` builds a template from a repo's Dockerfile. The CLI form is `pt template build <name> --repo <url>`. Request bodies: [API reference](/docs/api).

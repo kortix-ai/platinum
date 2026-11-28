@@ -1719,6 +1719,13 @@ export interface SandboxInit {
  */
 export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
+// `resume: true` on exec/runCode: the API starts a stopped sandbox before the
+// call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+// server, so the client's deadline grows by that much.
+const RESUME_SLACK_MS = 60_000;
+const resumeQuery = (resume?: boolean) => (resume ? '?resume=true' : '');
+const resumeSlackMs = (resume?: boolean) => (resume ? RESUME_SLACK_MS : 0);
+
 export class Sandbox {
   public readonly id: string;
   /** Display label set at create (or via .rename()), or null if none. */
@@ -2011,19 +2018,21 @@ export class Sandbox {
 
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
-   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
-  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). `resume: true`
+   *  starts a stopped or archived sandbox first (`?resume=true`), instead of
+   *  the API answering 409 sandbox_not_running. */
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
     // API, which says so on the response — refusing it here would break callers
     // whose commands finish well inside the budget anyway.
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/exec`,
+      'POST', `/v1/sandboxes/${this.id}/exec${resumeQuery(opts?.resume)}`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
       // + queued-path hold so the server always answers first. `signal` (if the
       // caller passed one) can cancel the wait independently of the timer.
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
@@ -2031,20 +2040,20 @@ export class Sandbox {
       undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
-  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked; see exec() above for why an over-budget value is not
     // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
     const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/run-code`,
+      'POST', `/v1/sandboxes/${this.id}/run-code${resumeQuery(opts?.resume)}`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
       r.timeout_ms, r.timeout_ms_clamped);

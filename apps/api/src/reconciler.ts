@@ -29,6 +29,7 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
@@ -153,6 +154,7 @@ async function settleTransition(args: {
   }
 }
 
+const SCHEDULES_TICK_MS = 15_000;
 const REAP_NEGATIVE_MS = 30_000;
 // Per-sandbox spend caps (sandboxBudget.ts): usage lands about once a minute, so twice a minute is enough.
 const REAP_BUDGET_MS = 30_000;
@@ -1289,6 +1291,16 @@ export function startReconciler(): void {
       try { await reapSandboxBudgets(); }
       catch (e: any) { console.warn(`[reconciler] budget reap err: ${e?.message ?? e}`); }
       await Bun.sleep(REAP_BUDGET_MS);
+    }
+  })();
+  // Sandbox schedules (flags.sandbox_schedules): every 15 s, settle the runs whose
+  // process exited and start the due ones. Minute-resolution crons fire within
+  // one pass of their minute.
+  (async () => {
+    while (true) {
+      try { await runSandboxSchedules(); }
+      catch (e: any) { console.warn(`[reconciler] schedules err: ${e?.message ?? e}`); }
+      await Bun.sleep(SCHEDULES_TICK_MS);
     }
   })();
   // The build queue drains on its own clock, not after the whole cycle: in prod

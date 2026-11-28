@@ -804,7 +804,13 @@ func (fd *fileData) appendWrite(data []byte) (int, error) {
 		}
 		fd.appendOnly, fd.appendBuf = true, nil
 	}
-	n, err := fd.writeLocked(data, fd.size)
+	// bytes metad will place are not laid over a fetched copy of the last
+	// chunk (another mount's append changed it since our last round, so
+	// every append would fetch up to a chunk): the chunk stays unfilled
+	// (merge.go) until a read here needs it
+	lazy := fd.appendOnly && fd.lazyOK() && fd.c.serverAppend(fd.ino) && !fd.c.noChunkAppend.Load() &&
+		len(fd.appendBuf)+len(data) <= appendChunkMax
+	n, err := fd.writeLockedL(data, fd.size, true, lazy)
 	if fd.appendOnly && n > 0 {
 		fd.appendBuf = append(fd.appendBuf, data[:n]...)
 	}
@@ -1172,6 +1178,11 @@ func (fd *fileData) settleRound(errno syscall.Errno) syscall.Errno {
 	return 0
 }
 
+// appendChunkMax: the most O_APPEND bytes one round hands metad to place
+// (metad's own limit for a file with chunks); more are published by this
+// client, rebased on the current version.
+const appendChunkMax = 64 << 10
+
 // appendRound sends everything appended so far as one OAppend. fd.mu held
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
@@ -1184,8 +1195,10 @@ func (fd *fileData) appendRound() syscall.Errno {
 	if !fd.isDirty() || fd.lost || fd.gone {
 		return fd.publishOnce() // nothing to send, or the old bookkeeping (lost/gone)
 	}
-	if !fd.appendOnly || len(fd.appendBuf) == 0 || (fd.have && fd.size > wire2.InlineMax) {
-		// not appendable at metad (past the inline limit): publish it
+	if !fd.appendOnly || len(fd.appendBuf) == 0 || len(fd.appendBuf) > appendChunkMax ||
+		(fd.have && fd.size > wire2.InlineMax && c.noChunkAppend.Load()) {
+		// not appendable at metad (too much at once, or a metad that
+		// appends only to inline files): publish it
 		return fd.publishLocked()
 	}
 	t0 := time.Now()
@@ -1224,6 +1237,9 @@ func (fd *fileData) appendRound() syscall.Errno {
 		// metad cannot append to it (it would pass the inline limit, or
 		// it has chunks): nothing was done; publish the bytes ourselves
 		c.stats.appendFallback.Add(1)
+		if r != nil && (strings.Contains(r.Detail, "past the inline limit") || strings.Contains(r.Detail, "not appendable at metad")) {
+			c.noChunkAppend.Store(true) // a metad from before chunked appends
+		}
 		if err := fd.rebaseAppend(r); err != nil {
 			c.logf("append ino=%d: rebase: %v", fd.ino, err)
 			return syscall.EIO
@@ -1252,7 +1268,8 @@ func (fd *fileData) appendRound() syscall.Errno {
 func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 	c := fd.c
 	rest := append([]byte(nil), fd.appendBuf[min(alen, len(fd.appendBuf)):]...)
-	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+	// our ranges were placed by metad, maybe elsewhere: none is ours now
+	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if err := fd.adopt(r.Inode); err != nil {
@@ -1269,7 +1286,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 		fd.have = false
 	}
 	if len(rest) > 0 {
-		if _, err := fd.writeLockedQ(rest, fd.size, false); err != nil {
+		if _, err := fd.writeLockedL(rest, fd.size, false, fd.lazyOK() && len(rest) <= appendChunkMax); err != nil {
 			return syscall.EIO
 		}
 		fd.appendOnly, fd.appendBuf = true, rest
@@ -1289,7 +1306,7 @@ func (fd *fileData) appended(r *wire2.Resp, alen int) syscall.Errno {
 // OAppend, or rebases it on the current version (fallback publish).
 // fd.mu held.
 func (fd *fileData) keepPending(rest []byte) {
-	fd.dirty, fd.sizeDirty, fd.grown = map[int]bool{}, false, 0
+	fd.dirty, fd.spans, fd.unfilled, fd.sizeDirty, fd.grown = map[int]bool{}, nil, nil, false, 0
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
 	if len(rest) > 0 {

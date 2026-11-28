@@ -9,6 +9,40 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 
+class SandboxScheduleRunStatus(Enum):
+    """
+    ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
+    """
+    ok = 'ok'
+    failed = 'failed'
+    timed_out = 'timed_out'
+    error = 'error'
+
+
+class SandboxScheduleLastRun(BaseModel):
+    at: AwareDatetime
+    status: SandboxScheduleRunStatus
+    exit_code: int | None
+    duration_ms: int | None
+    error: str | None
+
+
+class SandboxSchedule(BaseModel):
+    """
+    A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.
+    """
+    id: str
+    sandbox_id: str
+    cron: str = Field(..., description='Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.')
+    cmd: list[str]
+    timeout_s: int
+    stop_after: bool
+    next_run_at: AwareDatetime
+    running: bool = Field(..., description='A run of this schedule is in progress.')
+    last_run: SandboxScheduleLastRun | None = Field(..., description='The latest finished run (at = when it started); null before the first one finishes.')
+    created_at: AwareDatetime
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.

@@ -65,6 +65,8 @@ from . import (
     _check_allow,
     _port_segment,
     _resource_id_segment,
+    _resume_query,
+    _resume_slack_s,
     _SNAPSHOT_NAME_DEPRECATED,
     _TYPE_DEPRECATED,
     _warn_deprecated,
@@ -870,12 +872,12 @@ class AsyncSandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
 
     # ── exec / run-code ──
-    async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+    async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         # Sent as asked; the API clamps an over-budget deadline and reports it
         # on the response (see MAX_EXEC_TIMEOUT_MS).
-        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
+        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec{_resume_query(resume)}",
                                   json={"cmd": cmd, "timeout_ms": timeout_ms},
-                                  timeout=timeout_ms / 1000.0 + 10.0)
+                                  timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         if r.get("error"):
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
@@ -883,16 +885,16 @@ class AsyncSandbox:
                           exit_code=rr.get("exit_code", 0), error=rr.get("error"),
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
-    async def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
-        return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
+    async def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+        return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
     async def run_code(self, code: str, lang: Optional[str] = None,
-                       timeout_ms: int = 30_000) -> ExecResult:
+                       timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
         if lang is not None:
             body["lang"] = lang
-        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
-                                  json=body, timeout=timeout_ms / 1000.0 + 10.0)
+        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
+                                  json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
                           duration_ms=r.get("duration_ms"), lang=r.get("lang"),

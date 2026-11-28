@@ -123,3 +123,38 @@ def memory_clone_processes_survive(ctx):
             raise Fail(f"start of the source -> {code}: {str(r)[:160]}")
         ctx.wait_state(sid, {"running"}, timeout=300)
         counter_alive(ctx, sid, marker, pid, "the source after its start")
+
+
+@check("snapshot.memory_fork_running_source", "snapshot", kind="correctness", cost="heavy")
+def memory_fork_running_source(ctx):
+    """A counter process runs in a RUNNING sandbox. A memory fork of it (count=1), with no stop called
+    first, answers 201. The fork reaches running with the counter under the SAME PID, the count
+    continuing. The source answers source_state starting, comes back running with its own counter
+    alive under that PID, and keeps counting. Times memory_fork_source_paused_ms (the source's pause,
+    from the API's answer)."""
+    with memory_clone_on(ctx):
+        sid, _ = ctx.create()
+        marker = f"mr-{int(clock() * 1000) % 10_000_000}"
+        pid = start_counter(ctx, sid, marker)
+        before = count_now(ctx, sid, marker)  # the fork's own stop freezes the count at this or later
+
+        ctx.reserve(1)
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {"memory": True, "count": 1}, timeout=180)
+        if code != 201 or len((b or {}).get("forks") or []) != 1:
+            raise Fail(f"memory fork of a running sandbox -> {code}: {str(b)[:240]}")
+        fork = b["forks"][0]["id"]
+        ctx.adopt(fork)
+        if b.get("source_state") not in ("starting", "running"):
+            raise Fail(f"the source was not started again: source_state={b.get('source_state')!r} {str(b.get('source_note'))[:120]}")
+        if isinstance(b.get("source_paused_ms"), (int, float)):
+            ctx.time("memory_fork_source_paused_ms", b["source_paused_ms"])
+
+        ctx.wait_state(fork, {"running"}, timeout=300)
+        g.until(lambda: ctx.exec(fork, "echo up", check_rc=False)[1] == 0, 60, 0.5, "the fork answering")
+        count = counter_alive(ctx, fork, marker, pid, "the fork")
+        if count < before:
+            raise Fail(f"the fork's count is {count}, below the {before} it had reached before the fork: it reset")
+
+        ctx.wait_state(sid, {"running"}, timeout=300)
+        if counter_alive(ctx, sid, marker, pid, "the source after the fork") < before:
+            raise Fail("the source's count went back after the fork")

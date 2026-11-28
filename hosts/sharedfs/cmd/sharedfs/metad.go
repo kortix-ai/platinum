@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -208,6 +209,7 @@ func runMetad(args []string) error {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("metad %s", version)
+	setMemLimit()
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
 			return err
@@ -317,4 +319,43 @@ func parseSize(s string) (int64, error) {
 	}
 	v, err := strconv.ParseInt(s, 10, 64)
 	return v * mult, err
+}
+
+// setMemLimit gives the Go runtime a soft memory limit of 85% of the
+// cgroup's memory.max (unless GOMEMLIMIT is set): the heap's garbage then
+// goes before the cgroup's OOM kill does. Without it the runtime collects
+// only when the heap doubles, so a live heap of 1.5 GiB under a 3 GiB cap
+// was enough to be killed.
+func setMemLimit() {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	lim := cgroupMemMax()
+	if lim <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(lim / 100 * 85)
+	log.Printf("metad memory: soft limit %d MiB (85%% of the cgroup's %d MiB)", lim/100*85>>20, lim>>20)
+}
+
+// cgroupMemMax is this process's cgroup v2 memory.max (0: none or unknown).
+func cgroupMemMax() int64 {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return 0
+	}
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if p, ok := strings.CutPrefix(ln, "0::"); ok {
+			v, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", p, "memory.max"))
+			if err != nil {
+				return 0
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+			if err != nil { // "max"
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
 }

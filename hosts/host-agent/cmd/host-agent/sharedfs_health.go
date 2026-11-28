@@ -52,6 +52,16 @@ func sharedfsNoteStart(volumeID string) {
 	sharedfsSeen[volumeID] = true
 }
 
+// sharedfsNoteStopped forgets a volume whose clients this agent stopped on
+// purpose (its last attachment left): the next start is a fresh one, not a
+// restart. A sandbox resume detaches and reattaches its share, which stops and
+// starts the client within a second.
+func sharedfsNoteStopped(volumeID string) {
+	sharedfsHealthMu.Lock()
+	delete(sharedfsSeen, volumeID)
+	sharedfsHealthMu.Unlock()
+}
+
 // sharedfsNoteServing records a client found mounted or still mounting.
 func sharedfsNoteServing(volumeID string) {
 	sharedfsHealthMu.Lock()

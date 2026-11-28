@@ -12,6 +12,8 @@ import { publicSnapshot } from './publicShape';
 import { Hono, type Context } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince, sandboxNotificationVersion } from '../sandboxEvents';
 import { z } from 'zod';
+import { CronError, nextCronRun, parseCron } from '../cronExpr';
+import { createSchedule, deleteSchedule, listSchedules, publicSchedule, SCHEDULES_PER_SANDBOX } from '../sandboxSchedules';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
@@ -188,7 +190,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
-import { budgetRefusal, MAX_COST_USD_MAX, microsToUsd, usdToMicros } from '../sandboxBudget';
+import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
@@ -933,6 +935,20 @@ const CreateBody = z.object({
 // `cmd` accepts either a string ("echo hi && ls") — which we wrap in
 // sh -c — or an array (["echo","hi"]) for direct execve. Common SDKs both
 // accept either; rejecting one form was a DX paper cut.
+// POST /:id/schedules (flags.sandbox_schedules, sandboxSchedules.ts). The
+// command is a managed process, so its deadline is the process ceiling (24 h),
+// not /exec's.
+const ScheduleBody = z.object({
+  cron: z.string().min(1).max(200),
+  cmd: z.union([z.string().min(1).max(16_384), z.array(z.string().max(16_384)).min(1).max(256)]).transform(
+    (v) => Array.isArray(v) ? v : ['sh', '-c', v],
+  ),
+  timeout_s: z.number().int().min(1).max(86_400).default(3600),
+  stop_after: z.boolean().default(true),
+}).strict();
+
+const schedulesOff = (c: any) => err(c, 403, 'schedules_not_enabled', 'schedules are not enabled in this environment');
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
@@ -3871,6 +3887,87 @@ const memoryForkBusy = (c: any) => {
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
+// ── memory fork of a RUNNING sandbox ────────────────────────────────────────
+//
+// The source is stopped (the stop saves its memory), forked from that image as
+// above, and started again once every fork has pinned the image (each is past
+// `resuming`; the source's start is held until then, see memoryForkPending).
+// The source's processes pause for that span and continue after it: its own
+// start restores the same memory. The refusals that need no stop come first,
+// so a refused fork never pauses the source; one refused after the stop starts
+// the source again.
+const LIVE_FORK_STOP_WAIT_MS = 45_000;
+const LIVE_FORK_PIN_WAIT_MS = 30_000;
+
+function lifecycleLoopback(auth: AuthCtx) {
+  const loop = new Hono<any>();
+  loop.use('*', async (cc, next) => { cc.set('auth', auth); await next(); });
+  loop.route('/', sandboxesRoute);
+  return (path: string) => loop.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+}
+
+async function forksPastResuming(ids: string[], maxMs: number): Promise<boolean> {
+  const until = Date.now() + maxMs;
+  while (true) {
+    const [r] = await db.select({ n: sqlExpr<number>`count(*)::int` }).from(sandboxes)
+      .where(and(inArray(sandboxes.id, ids), eq(sandboxes.state, 'resuming')));
+    if (!r?.n) return true;
+    if (Date.now() >= until) return false;
+    await Bun.sleep(200);
+  }
+}
+
+async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
+  const id = sbx.id as string;
+  if (!cfgBool(K.MEMORY_CLONE)) {
+    return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
+  }
+  const count = body.count === undefined ? 1 : body.count;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
+    return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
+  }
+  if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox that boots from a volume never saves memory, so there is nothing to clone');
+  }
+  if ('network' in inheritedNetworkMetadata(sbx)) {
+    return err(c, 409, 'memory_clone_unavailable', 'a sandbox with a network policy cannot be memory-forked yet; fork it without "memory"');
+  }
+  const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+  if (gateReason === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
+  const blocking = await mountsBlockingMemoryClone(id);
+  if (blocking.length) return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be memory-forked; detach its volumes first', { mounts: blocking });
+
+  const post = lifecycleLoopback(auth);
+  const t0 = Date.now();
+  const stop = await post(`/${encodeURIComponent(id)}/stop?wait_for_state=stopped&wait_timeout_ms=${LIVE_FORK_STOP_WAIT_MS}`);
+  invalidateSbx(id);
+  if (stop.status >= 300) return stop; // the stop's own refusal, unchanged; nothing was paused
+  const restart = async () => { const r = await post(`/${encodeURIComponent(id)}/start`); invalidateSbx(id); return r; };
+  const stopped = await sandboxRowById(auth, id);
+  if (!stopped || stopped.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  if (stopped.state !== 'stopped') {
+    return err(c, 409, 'sandbox_not_stopped', 'the stop for the memory fork did not finish in time; the sandbox is still stopping', { state: stopped.state });
+  }
+  if (memorySavedFromRow(stopped) !== true) {
+    await restart();
+    return err(c, 409, 'memory_not_saved', 'the stop saved only the disk, so there is no memory to fork; the sandbox is starting again');
+  }
+  const forked = await forkFromStoppedMemory(c, auth, stopped, body);
+  if (forked.status !== 201) { await restart(); return forked; }
+  const out: any = await forked.json();
+  const pinned = await forksPastResuming(out.forks.map((f: { id: string }) => f.id), LIVE_FORK_PIN_WAIT_MS);
+  let sourceState = 'stopped';
+  if (pinned) {
+    const st = await restart();
+    const sb: any = await st.json().catch(() => ({}));
+    sourceState = st.status < 300 ? (sb?.state ?? 'starting') : 'stopped';
+  }
+  return c.json({
+    ...out, source_state: sourceState, source_paused_ms: Date.now() - t0,
+    ...(sourceState === 'stopped' ? { source_note: 'the source stays stopped: start it once its forks run' } : {}),
+  }, 201);
+}
+
 async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Record<string, unknown>): Promise<Response> {
   const id = sbx.id as string;
   if (!cfgBool(K.MEMORY_CLONE)) {
@@ -3884,7 +3981,7 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
     return err(c, 409, 'memory_clone_unavailable', 'a sandbox that boots from a volume never saves memory, so there is nothing to clone');
   }
   if (sbx.state !== 'stopped') {
-    return err(c, 409, 'sandbox_not_stopped', 'a memory fork starts from the memory a stop saved; stop the sandbox, then fork it', { state: sbx.state });
+    return err(c, 409, 'sandbox_not_stopped', 'a memory fork starts from the memory a stop saved; fork a running or a stopped sandbox', { state: sbx.state });
   }
   if (memorySavedFromRow(sbx) !== true) {
     return err(c, 409, 'memory_not_saved', "the sandbox's last stop saved only its disk; start it and stop it again to save memory");
@@ -4674,7 +4771,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (raw.parent_id) {
-      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId })
+      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId, orgId: sandboxes.orgId })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.id, raw.parent_id),
@@ -4693,6 +4790,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'template_out_of_scope',
         }, 403);
       }
+      // A cap over the parent (its own or an ancestor's max_cost_usd) covers this child too:
+      // a tree that reached its cap gets no new member.
+      const capped = await childBudgetRefusal(c, auth.role === 'admin' ? parent.orgId : auth.orgId, raw.parent_id);
+      if (capped) return capped;
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
@@ -5079,14 +5180,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           preparedMounts = set.prepared;
           heldMounts = set.held;
           // An optional mount on another object store than the required ones
-          // cannot share their host: held failed, the create goes on.
-          const fp = (p: PreparedMount) => p.vol.storageConfigFingerprint ?? '';
-          const anchor = preparedMounts.find((p) => !p.optional) ?? preparedMounts[0];
-          for (const p of preparedMounts.filter((q) => q.optional && anchor && fp(q) !== fp(anchor))) {
+          // cannot share their host: held failed, the create goes on. A volume
+          // with no store (a shared volume is served by metad, not the host's
+          // store) mounts on any host, as hostMountsWith reads it.
+          const fp = (p: PreparedMount | undefined) => !p ? null : (p.vol.fsType === 'sharedfs' ? null : p.vol.storageConfigFingerprint) || null;
+          const anchorFp = fp(preparedMounts.find((p) => !p.optional && fp(p)) ?? preparedMounts.find((p) => fp(p)));
+          const mismatch = (p: PreparedMount) => !!anchorFp && !!fp(p) && fp(p) !== anchorFp;
+          for (const p of preparedMounts.filter((q) => q.optional && mismatch(q))) {
             const why = withCode(new VolConflict(409, 'conflict', `volume ${p.vol.name} lives on a different object store than the sandbox's other volumes`), 'volume_store_mismatch');
             heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
           }
-          preparedMounts = preparedMounts.filter((p) => !p.optional || !anchor || fp(p) === fp(anchor));
+          preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
         }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.
@@ -5803,6 +5907,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           },
         } : {}),
       };
+      if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -7412,6 +7517,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) patch.name = newName;
     if (autoResumeChanges) patch.autoResume = autoResume;
     if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
+    if (maxCostChanges && maxCostMicros != null) noteOrgCap(sbx.orgId);
     try {
       await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
     } catch (e: any) {
@@ -8574,6 +8680,48 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // (the 60s uptime sampler) so it costs one indexed aggregate, no guest RPC.
   // Also folds in the latest in-VM disk %, already persisted on metadata.vmDisk
   // by the heartbeat, so the caller gets storage pressure for free.
+  // ── schedules ────────────────────────────────────────────────────────────
+  // A cron schedule starts the sandbox if it is stopped, runs `cmd` as a managed
+  // process and stops the sandbox again once it exits (stop_after, when the run
+  // was what started it). UTC; minute resolution. docs/sandboxes.md#schedules.
+  .post('/:id/schedules', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    let body: z.infer<typeof ScheduleBody>;
+    try { body = ScheduleBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
+    let next: Date | null;
+    try { next = nextCronRun(parseCron(body.cron), new Date()); }
+    catch (e: any) {
+      if (e instanceof CronError) return err(c, 400, 'invalid_cron', e.message);
+      throw e;
+    }
+    if (!next) return err(c, 400, 'invalid_cron', `'${body.cron}' never matches a date`);
+    const row = await createSchedule({
+      orgId: sbx.orgId, sandboxId: id, cron: body.cron.trim(), cmd: body.cmd, timeoutS: body.timeout_s,
+      stopAfter: body.stop_after, nextRunAt: next, createdBy: auth.apiKeyId ?? auth.userId ?? null,
+    });
+    if (!row) return err(c, 409, 'too_many_schedules', `a sandbox has at most ${SCHEDULES_PER_SANDBOX} schedules`);
+    await audit(auth, 'sandbox.schedule.create', id, c, { schedule_id: row.id, cron: row.cron });
+    return c.json(publicSchedule(row), 201);
+  })
+  .get('/:id/schedules', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    return c.json({ schedules: (await listSchedules(id)).map(publicSchedule) });
+  })
+  .delete('/:id/schedules/:scheduleId', async (c) => {
+    if (!cfgBool(K.SANDBOX_SCHEDULES)) return schedulesOff(c);
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const scheduleId = c.req.param('scheduleId');
+    if (!(await deleteSchedule(id, scheduleId))) return err(c, 404, 'schedule_not_found', 'schedule not found');
+    await audit(auth, 'sandbox.schedule.delete', id, c, { schedule_id: scheduleId });
+    return c.json({ id: scheduleId, deleted: true });
+  })
+
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
     const { sbx, auth } = await loadSbxLite(c);
@@ -9239,8 +9387,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
-    // Its own spend cap (max_cost_usd): no round trip unless the sandbox has one.
-    if (sbx.maxCostMicros != null) {
+    // Its spend cap, or an ancestor's (max_cost_usd covers a tree): no round trip for a root
+    // sandbox without one.
+    if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
     }
@@ -11000,7 +11149,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
     const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) return forkFromStoppedMemory(c, auth, sbx, forkBody);
+    if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
+      return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
+    }
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
@@ -11416,10 +11567,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
       }
     }
-    // Its own spend cap (max_cost_usd), for every caller: the edge's auto-resume included,
-    // so a preview request cannot restart what the budget reaper stopped. 402 is one of the
-    // edge's REFUSED statuses.
-    if (sbx.maxCostMicros != null) {
+    // Its spend cap, or an ancestor's (max_cost_usd covers a tree), for every caller: the
+    // edge's auto-resume included, so a preview request cannot restart what the budget reaper
+    // stopped. 402 is one of the edge's REFUSED statuses.
+    if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
     }

@@ -33,6 +33,8 @@ func TestSharedfsRestartsCountOnlyStartsAfterTheFirst(t *testing.T) {
 	sharedfsNoteServing("v2")
 	sharedfsNoteStart("v2") // v2 was serving: its client died
 	sharedfsNoteStart("v1")
+	sharedfsNoteStopped("v1") // detached on purpose (a resume reattaches)
+	sharedfsNoteStart("v1")   // a fresh start, not a restart
 	sharedfsHealthMu.Lock()
 	n := len(sharedfsRestarts)
 	sharedfsHealthMu.Unlock()

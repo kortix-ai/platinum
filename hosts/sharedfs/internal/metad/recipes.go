@@ -57,7 +57,9 @@ var (
 const (
 	knownMax       = 2 << 20
 	recipeCacheMax = 256 << 20 // encoded recipes held in memory
-	catalogMax     = 4 << 20   // pieces the catalog remembers (dropped whole when full)
+	// pieces the catalog remembers (dropped whole when full): ~280 bytes
+	// of heap each (measured), per org store; 4M of them held 1.1 GiB
+	catalogMax = 1 << 20
 )
 
 var errGone = errors.New("object gone")
