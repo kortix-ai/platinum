@@ -250,6 +250,7 @@ type Client struct {
 	testHold        atomic.Bool                       // tests: the applier stalls (a lagging stream)
 	testRecv        recvGate                          // tests: frames held before this client receives them (lag upstream)
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
+	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
