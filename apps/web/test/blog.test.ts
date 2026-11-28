@@ -21,7 +21,6 @@ import { BLOG_MD_REWRITE } from '../lib/blog-routes';
 import { SITE_ORIGIN } from '../lib/site';
 import { contrast, parseLandingTokens } from '../lib/brand-kit';
 import remarkBlog from '../lib/remark-blog';
-import { siteTabs } from '../app/_landing/right-pane';
 import { footerColumns, headerLinks } from '../lib/site-nav';
 
 const WEB = resolve(import.meta.dirname, '..');
@@ -253,12 +252,9 @@ test('the blog code card reads 4.5:1 for every Shiki token in both themes (the d
 });
 
 test('the site navigation links the blog only once a post is published', () => {
-  assert.ok(!siteTabs(false).some((t) => t.href === '/blog'));
-  const withBlog = siteTabs(true);
-  assert.deepEqual(withBlog.at(-1), { id: 'blog', label: 'Blog', href: '/blog', wide: true });
-  assert.equal(withBlog.at(-2)?.href, '/docs', 'after Docs');
-  assert.equal(siteTabs(true), siteTabs(true), 'one array, so the tab bar effect does not re-run per render');
-  assert.match(src('app/page.tsx'), /<RightPane blog=\{hasPosts\}>/);
+  // The landing's top bar is the site navigation too (app/_landing/landing-nav.tsx), gated on the same flag.
+  assert.match(src('app/page.tsx'), /<LandingNav blog=\{hasPosts\} \/>/);
+  assert.match(src('app/_landing/landing-nav.tsx'), /headerLinks\(blog\)/);
   // Every other Site page wears the shared header and footer (app/_site/site-chrome.tsx), whose links come from
   // lib/site-nav.ts: Blog is in the header and the footer only with a published post.
   const ids = (links: { id: string }[]) => links.map((l) => l.id);

@@ -11,8 +11,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { Tab } from './snippets';
 import { COPY } from './snippets';
 
-// Monochrome language marks — currentColor so they follow the tab's
-// active/idle color and the light/dark theme. 13px, sharp, no brand colors.
+// Language marks, drawn in currentColor; landing.css sets that to the violet accent on every tab, active or idle,
+// so the marks read as one set in both themes. 13px, sharp, no brand colors.
 const ICONS: Partial<Record<Tab, React.ReactNode>> = {
   cli: (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden>

@@ -15,7 +15,7 @@ export default function LandingCtaProbe() {
       .then(s => {
         if (!s?.user) return;
         const navCta = document.getElementById('nav-cta') as HTMLAnchorElement | null;
-        if (navCta) { navCta.textContent = 'Dashboard →'; navCta.href = '/dashboard'; }
+        if (navCta) { navCta.textContent = 'Dashboard'; navCta.href = '/dashboard'; }
         const heroCta = document.getElementById('hero-cta-primary') as HTMLAnchorElement | null;
         if (heroCta) { heroCta.textContent = 'Open dashboard'; heroCta.href = '/dashboard'; }
       })

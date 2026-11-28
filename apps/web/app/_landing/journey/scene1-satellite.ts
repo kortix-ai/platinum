@@ -413,6 +413,10 @@ export class SatelliteScene implements JourneyScene {
     });
     this.plumeMat = mat;
     const pts = new THREE.Points(geo, mat);
+    // The vertex shader places every particle; the position buffer is all zeros, so three.js's bounding sphere is
+    // a point at the engine's origin. Once the camera dives into the throat that origin leaves the frustum and the
+    // whole plume was culled: the jet "switched off" exactly as the nozzle filled the frame. Never cull it.
+    pts.frustumCulled = false;
     this.disposables.push(geo, mat);
     return pts;
   }
@@ -473,12 +477,11 @@ export class SatelliteScene implements JourneyScene {
     this.camera.position.set(this._look.x + 5.0, this._look.y + 3.6, this._look.z + 5.0);
     this.camera.lookAt(this._look);
 
-    // IGNITION: fires the instant the camera LOCKS onto the exhaust (~0.55),
-    // HOLDS at full through the whole engine view, then fast-fades only in the
-    // final sliver (0.9→1.0) — so the jet stays lit until we actually transition
-    // and is gone exactly as the next scene's ions cross-fade in (no overlap of
-    // satellite exhaust with the molecular "ion circles").
-    const ign = smooth(phase, 0.52, 0.66) * (1.0 - smooth(phase, 0.9, 1.0));
+    // IGNITION: fires the instant the camera LOCKS onto the exhaust (~0.55) and HOLDS at full through the whole
+    // engine view. It goes out only in the last 3 % (0.97 → 1.0), when the scene manager's crossfade has already
+    // brought the molecules ~86 % in, so the exhaust and the "ion circles" barely overlap. It used to fade from 0.9,
+    // where the crossfade had hardly begun: the fully zoomed nozzle sat empty and the jet read as switched off.
+    const ign = smooth(phase, 0.52, 0.66) * (1.0 - smooth(phase, 0.97, 1.0));
     this.ignition += (ign - this.ignition) * 0.18;
     // grid circle is HIDDEN when cold (no stray circle at the exhaust) and
     // fades in violet only as the engine ignites.
@@ -490,9 +493,7 @@ export class SatelliteScene implements JourneyScene {
       m.color.setRGB(0.655, 0.545, 0.98); // violet
     }
     if (this.chamberGlow) (this.chamberGlow.material as THREE.MeshBasicMaterial).opacity = this.ignition * 0.05;
-    // plume holds at FULL ignition once lit and never dims at the band end —
-    // the scene's own crossfade carries us into the molecules with the jet
-    // still firing (no abrupt shut-off).
+    // the plume follows ignition: full from lock-on until the last 3 % of the band, under the crossfade
     if (this.plumeMat) { this.plumeMat.uniforms.uTime.value = t; this.plumeMat.uniforms.uIgnite.value = this.ignition; }
   }
 

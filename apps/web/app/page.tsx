@@ -7,7 +7,9 @@ import JourneyMount from './_landing/journey-mount';
 import JourneyNoiseBg from './_landing/journey-noise-bg';
 import JourneyQuote from './_landing/journey-quote';
 import ScaleHud from './_landing/scale-hud';
+import PlanckTile from './_landing/planck-tile';
 import RightPane from './_landing/right-pane';
+import LandingNav from './_landing/landing-nav';
 import InstallCode from './_landing/install-code';
 import FeatureWords from './_landing/feature-words';
 import UseCases from './_landing/use-cases';
@@ -113,6 +115,8 @@ export default async function Home() {
         <JourneyMount />
         {/* subtle depth vignette over the scene */}
         <div className="pt-vignette" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }} />
+        {/* the last frame: the Planck square becomes the platinum element tile */}
+        <PlanckTile />
 
         {/* scale readout rail — the only on-canvas text */}
         <ScaleHud />
@@ -135,7 +139,7 @@ export default async function Home() {
           style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
-            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
+            <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-ghost">
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
           </div>
@@ -150,7 +154,7 @@ export default async function Home() {
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
-      <RightPane blog={hasPosts}>
+      <RightPane nav={<LandingNav blog={hasPosts} />}>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band">

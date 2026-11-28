@@ -38,7 +38,8 @@ test('the bar sets only its column gap inline, so the stylesheet row gap applies
   assert.doesNotMatch(bar(), /[{,]\s*gap:/, 'an inline gap would override the row-gap of the two-row bar');
 });
 
-test('the quote still never wraps, and the longest line is the one the bar was measured with', () => {
+test('the quote still never wraps, and no line is longer than the one the bar was measured with', () => {
   assert.match(CSS, /\.landing-root \.pt-quote \{[^}]*white-space:\s*nowrap/);
-  assert.equal(LINES.reduce((a, b) => (b.length > a.length ? b : a)), 'Reduced to first principles.');
+  const measured = 'Reduced to first principles.'.length;   // the 414 px measurement used this line
+  for (const l of LINES) assert.ok(l.length <= measured, `"${l}" is longer than the measured line`);
 });
