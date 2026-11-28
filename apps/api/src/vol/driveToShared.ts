@@ -243,11 +243,24 @@ export type PassStats = { files: number; bytes: number; links: number; dirs: num
 
 const notFound = (e: unknown) => e instanceof VolConflict && e.code === 'path_not_found';
 
-async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
+export async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
   const q = [...items];
-  await Promise.all(Array.from({ length: Math.min(n, q.length) }, async () => {
-    for (let x = q.shift(); x !== undefined; x = q.shift()) await fn(x);
+  let failed = false;
+  // The first failure stops every worker taking another item, and pool
+  // returns only once each has finished the one it holds: a failed copy must
+  // not keep writing behind its caller (it filled the store's disk).
+  const runs = await Promise.allSettled(Array.from({ length: Math.min(n, q.length) }, async () => {
+    for (let x = q.shift(); x !== undefined && !failed; x = failed ? undefined : q.shift()) {
+      try {
+        await fn(x);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
   }));
+  const bad = runs.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (bad) throw bad.reason;
 }
 
 /** Folders of one depth together, shallow first (or deepest first). */

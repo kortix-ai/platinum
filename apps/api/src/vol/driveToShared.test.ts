@@ -1,6 +1,6 @@
 // planTree: what a pass does to the shared side, from the two listings alone.
 import { describe, expect, test } from 'bun:test';
-import { deviceless, planTree, type TreeEntry } from './driveToShared';
+import { deviceless, planTree, pool, type TreeEntry } from './driveToShared';
 
 const f = (path: string, size = 1, mtime = 1000, mode = 0o100644): TreeEntry => ({ path, type: 'file', size, mtime, mode });
 const d = (path: string, mtime = 1000, mode = 0o40755): TreeEntry => ({ path, type: 'dir', size: 0, mtime, mode });
@@ -69,5 +69,22 @@ describe('deviceless', () => {
   });
   test('a mounted row holds its device', () => {
     expect(deviceless(row('mounted', 'running'))).toBe(false);
+  });
+});
+
+describe('pool', () => {
+  test('a failure stops the other workers and waits for what they hold', async () => {
+    const started: number[] = [];
+    let running = 0;
+    const err = await pool(Array.from({ length: 100 }, (_, i) => i), 4, async (i) => {
+      started.push(i);
+      running++;
+      await Bun.sleep(i === 1 ? 5 : 20);
+      running--;
+      if (i === 1) throw new Error('full');
+    }).catch((e) => e);
+    expect((err as Error).message).toBe('full');
+    expect(running).toBe(0); // nothing still writing once pool answered
+    expect(started.length).toBeLessThanOrEqual(5); // the 4 first items, at most one more taken before the failure
   });
 });
