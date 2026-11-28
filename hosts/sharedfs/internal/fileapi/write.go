@@ -378,6 +378,7 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
+	c.LibForget(ino) // published: the writer's cache need not keep it
 	in, e := c.LibServerLookup(dir, name)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)

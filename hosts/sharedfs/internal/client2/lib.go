@@ -290,3 +290,6 @@ func (c *Client) LibGetattr(ino uint64) (*wire2.Inode, syscall.Errno) {
 	}
 	return r.Inode, 0
 }
+
+// LibForget drops a closed, fully published file's data cache (forget).
+func (c *Client) LibForget(ino uint64) { c.forget(ino) }

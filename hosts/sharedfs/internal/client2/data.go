@@ -194,6 +194,34 @@ func (c *Client) dropFile(ino uint64) {
 	fd.mu.Unlock()
 }
 
+// forget drops the data cache of an inode nobody has open and that holds
+// nothing unpublished or in flight (the next use fetches it again). The
+// file API calls it after a write is published: its writer stays open
+// while requests keep coming, so without it the cache kept every byte
+// written meanwhile (an 8 GB copy filled the store's disk).
+func (c *Client) forget(ino uint64) {
+	c.mu.Lock()
+	fd := c.files[ino]
+	c.mu.Unlock()
+	if fd == nil {
+		return
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.dropped || fd.opens > 0 || fd.writers > 0 || fd.isDirty() || len(fd.appendBuf) > 0 || fd.unk != nil ||
+		fd.pubRunning || fd.appending || fd.lost || len(fd.pre) > 0 || len(fd.inflight) > 0 ||
+		len(fd.flights) > 0 || fd.bgRun > 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.files[ino] == fd {
+		delete(c.files, ino)
+	}
+	c.mu.Unlock()
+	fd.dropped = true // a caller that got fd before this must take a fresh one
+	fd.dropCache()
+}
+
 // openPause (tests and the checker's demo builds only, 0 otherwise): a sleep
 // between an open's prep and its fd lock, where a racing dropFile lands.
 var openPause atomic.Int64
