@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "memory-fork-live",
+  "pr": 3805,
+  "commit": "84dd663d87239d7b13e16616b82d9f461f7babc5",
+  "claim": "A memory fork of a RUNNING sandbox stops it, forks from that stop's memory and starts the source again once its forks have pinned the image.",
+  "metrics": [
+    {
+      "name": "memory forks admitted for a running sandbox, count=2",
+      "unit": "forks",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "dev",
+      "source": "bun test src/api/sandboxes.memory-clone.int.test.ts in a Dev sandbox against postgres:16 with a fake host completing commands in order. before = main c26d60b8e (#3797): a running source answers 409 sandbox_not_stopped, 0 forks. after = this commit: 201 with 2 forks, commands sandbox.stop, sandbox.clone x2, then the source's sandbox.start; source_state starting"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.memory-clone.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum bun run db:migrate && bun test src/api/sandboxes.memory-clone.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main (#3797) a running source is refused with 409 sandbox_not_stopped before any stop: the two running-source cases fail at their first assertion (201, and 409 memory_not_saved with a restart)"
+    },
+    {
+      "id": "verify/giga/checks_memory_clone.py::snapshot.memory_fork_running_source",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check snapshot.memory_fork_running_source on this head's PR lane (Benchmaxxer / dynamic), flag switched on with the lane's operator key; the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "84dd663d87239d7b13e16616b82d9f461f7babc5",
+      "result": "pass",
+      "detail": "the api-int job on this commit: the 7 memory-fork integration tests against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46085550751/job/140794308693"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "how long the source pauses on a live host",
+      "why": "snapshot.memory_fork_running_source records memory_fork_source_paused_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; a running source is refused again with 409 sandbox_not_stopped. The flag is off by default"
+}
