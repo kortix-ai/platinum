@@ -31,6 +31,21 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+test('runCode with a context sends context and reset, and returns results and exception', async () => {
+  const { dn, calls } = client(() => json(200, {
+    stdout: '', stderr: '', exit_code: 1, lang: 'python', context: 'main', context_started: false,
+    results: [{ type: 'text/plain', data: '42' }], exception: { name: 'NameError', value: 'y', traceback: 'tb' },
+  }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const r = await sbx.runCode('x + 1', { context: 'main', reset: true });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ code: 'x + 1', timeout_ms: 30000, context: 'main', reset: true });
+  expect(r.results).toEqual([{ type: 'text/plain', data: '42' }]);
+  expect(r.exception?.name).toBe('NameError');
+  expect(r.context_started).toBe(false);
+  await sbx.runCode('print(1)');
+  expect(JSON.parse(calls[1].body as string)).toEqual({ code: 'print(1)', timeout_ms: 30000 });
+});
+
 test('setEnv preserves null removals and the server application timing', async () => {
   const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_exec', detail: 'new commands see it now' };
   const { dn, calls } = client(() => json(200, receipt));

@@ -477,6 +477,37 @@ class ExecResult(BaseModel):
     error: str | None = None
 
 
+class CellResult(BaseModel):
+    """
+    One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).
+    """
+    type: str
+    data: str
+
+
+class CellException(BaseModel):
+    """
+    The exception a context cell raised. ContextLost: the interpreter exited during the cell.
+    """
+    name: str
+    value: str
+    traceback: str
+
+
+class RunCodeResult(BaseModel):
+    stdout: str
+    stderr: str
+    exit_code: int
+    error: str | None = None
+    duration_ms: int | None = None
+    lang: str | None = None
+    context: str | None = Field(None, description='With a context: its name.')
+    results: list[CellResult] | None = Field(None, description="With a context: the cell's outputs.")
+    exception: CellException | None = Field(None, description='With a context: what the cell raised, or null.')
+    context_started: bool | None = Field(None, description='With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).')
+    timed_out: bool | None = Field(None, description='With a context: the cell was interrupted at timeout_ms; the context keeps its state.')
+
+
 class FsEntry(BaseModel):
     name: str
     size: int

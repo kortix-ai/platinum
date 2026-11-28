@@ -11,7 +11,7 @@ Run a code interpreter for your agent in a Platinum sandbox. Model-written code 
 | You need | Use | What persists between calls |
 |---|---|---|
 | One snippet, one answer | [`runCode`](exec.md) | Nothing: each call starts a fresh interpreter |
-| A session the model builds on: load data once, then analyse it | An interpreter process, below | Variables, imports and open files |
+| A session the model builds on: load data once, then analyse it | `runCode` with a `context`, below | Variables, imports, loaded data and open files |
 
 ## Run one snippet
 
@@ -31,87 +31,57 @@ print(r.stdout)
 pt sandbox run-code $SBX 'import math; print(math.pi)' --lang python
 ```
 
-## Start a stateful interpreter
+## Keep state between calls
 
-The interpreter is a small HTTP server that runs every request in one shared namespace. Save it as `interp.py`:
+Name a `context` and every call with that name runs in the same Python interpreter:
 
-```python
-import contextlib, http.server, io, json
-
-NAMESPACE = {"__name__": "__main__"}  # shared by every request: this is the session
-
-class Interpreter(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        code = self.rfile.read(int(self.headers["content-length"])).decode()
-        out = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                exec(compile(code, "<cell>", "exec"), NAMESPACE)
-            result = {"ok": True, "output": out.getvalue()}
-        except Exception as e:
-            result = {"ok": False, "output": out.getvalue(), "error": f"{type(e).__name__}: {e}"}
-        body = json.dumps(result).encode()
-        self.send_response(200)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-http.server.HTTPServer(("", 8888), Interpreter).serve_forever()
+```ts
+await sbx.runCode("import statistics; data = [3, 1, 4, 1, 5]", { context: "main" });
+const r = await sbx.runCode("statistics.mean(data)", { context: "main" });
+console.log(r.results);   // [{ type: "text/plain", data: "2.8" }]
 ```
 
-Create a sandbox, copy the server in, start it as a [managed process](processes.md) and expose its port:
-
 ```python
-import os
-from platinum import Platinum
-
-client = Platinum(api_url=os.environ["PT_API_URL"], token=os.environ["PT_TOKEN"])
-sbx = client.sandboxes.create(template="pt-base", auto_stop_minutes=10, wait_for_running=True)
-sbx.files.write("/root/interp.py", open("interp.py", "rb").read())
-sbx.process.start(["python3", "/root/interp.py"])
-preview = sbx.expose(8888)
+sbx.run_code("import statistics; data = [3, 1, 4, 1, 5]", context="main")
+r = sbx.run_code("statistics.mean(data)", context="main")
+print(r.results)           # [{'type': 'text/plain', 'data': '2.8'}]
 ```
 
-The preview URL carries its own [token](networking.md#use-preview-urls). Keep it on your server, not in the model's context.
-
-## Send code to it
-
-POST the code and read the JSON back. Give `run` to your model as a tool:
-
-```python
-import json, urllib.request
-
-def run(code: str) -> dict:
-    req = urllib.request.Request(preview["url"], data=code.encode())
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp)
-
-run("import statistics; data = [3, 1, 4, 1, 5]")
-run("print(statistics.mean(data))")  # {'ok': True, 'output': '2.8\n'}
-run("undefined_name")                # {'ok': False, 'output': '', 'error': "NameError: name 'undefined_name' is not defined"}
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/run-code" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"code": "statistics.mean(data)", "context": "main"}'
 ```
 
-An error comes back as data, so the model can read it and try again.
+The first call with a new name starts its interpreter. Give `runCode` to your model as a tool, with the context fixed per conversation.
+
+A context call answers these on top of `stdout`, `stderr` and `exit_code`:
+
+| Field | Meaning |
+|---|---|
+| `results` | The cell's outputs. The last expression's value comes back as `text/plain`, and also as `text/html`, `text/markdown` or `image/png` (base64) when the object offers them, as a DataFrame does. A matplotlib figure comes back as `image/png` |
+| `exception` | `{ name, value, traceback }` of what the cell raised, or `null`. `exit_code` is `1` when it is set. The variables from earlier cells stay defined |
+| `context_started` | `true` when this call started the interpreter: the first call, a `reset`, or a sandbox that came back without its memory. Earlier state is gone, so replay your setup cells |
+| `timed_out` | The cell ran past `timeout_ms` and was interrupted. The context keeps its state |
+
+An error comes back as data, so the model can read it and try again. Pass `reset: true` to start a context fresh.
+
+| Limit | Value |
+|---|---|
+| Language | Python only: other languages answer `400 context_requires_python` |
+| Cell size | 64 KiB (`413 code_too_large`). Write larger code to a file and import it |
+| Contexts per sandbox | 8 (`409 too_many_contexts`) |
+| Calls per context | One cell at a time. A second call waits for the first until its own `timeout_ms`, then answers the `ContextBusy` exception without interrupting it |
+| Environment | The interpreter gets the sandbox's env when it starts. Reset it to pick up env you set later |
 
 ## Let it sleep between turns
 
-`auto_stop_minutes` stops the sandbox once it has been idle that long. Requests to the preview URL count as activity, so an interpreter in use stays up. A stopped sandbox bills disk only.
+`auto_stop_minutes` stops the sandbox once it has been idle that long, and a context call counts as activity. A stopped sandbox bills disk only.
 
-The next request to a stopped interpreter starts the sandbox, then reaches the server. When the stop saved memory, every variable is still there:
-
-![A running interpreter stops after it is idle and keeps its memory. The next request to its preview URL restores it in about a second with every variable still defined.](/docs-media/code-interpreter/sleep-wake.svg)
-
-| Request | Measured on `pt-base`, 1 vCPU, 1 GiB |
-|---|---|
-| To a running interpreter | 30–70 ms |
-| First one after a stop | About 1 second, variables intact |
-
-A start that reports `restore: "disk_only"` kept the files but not the process. Start `interp.py` again and replay the setup cells. [Stop and start](sandboxes.md#stop-and-start) lists when a stop saves disk only.
+A context's interpreter is a process in the sandbox. When a stop saves memory, `start` brings it back with every variable defined, and the next call answers `context_started: false`. Add `?resume=true` to the call to start a stopped sandbox and run the cell in one request. A stop that saved only the disk ([Stop and start](sandboxes.md#stop-and-start) lists when) loses the context: the next call answers `context_started: true`.
 
 ## Limit what model code can reach
 
-Install the packages the model needs, then cut outbound traffic. Requests through the preview URL still reach the interpreter:
+Install the packages the model needs, then cut outbound traffic. Context calls still reach the interpreter:
 
 ```bash
 pt sandbox exec $SBX --timeout 80 'pip install -q pandas'
@@ -123,7 +93,7 @@ Code that tries to reach the internet now fails, and the error comes back to the
 ## See also
 
 - [Exec](exec.md): `runCode` languages and timeouts
-- [Managed processes](processes.md): read the interpreter's logs, restart it
+- [Managed processes](processes.md): each context's interpreter is one, listed with the others
 - [Stop and start](sandboxes.md#stop-and-start): when a stop keeps memory
-- [Networking](networking.md): previews and egress rules
+- [Networking](networking.md): egress rules
 - [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents): choose by isolation boundary, saved state and network reach

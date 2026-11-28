@@ -41,6 +41,8 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
+    _run_code_body,
+    _run_code_result,
     _browser_wait,
     serialize_network,
     _error_from_response,
@@ -887,17 +889,13 @@ class AsyncSandbox:
         return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
 
     async def run_code(self, code: str, lang: Optional[str] = None,
-                       timeout_ms: int = 30_000) -> ExecResult:
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
+                       timeout_ms: int = 30_000, context: Optional[str] = None,
+                       reset: bool = False) -> ExecResult:
+        """Async twin of Sandbox.run_code — see its docstring for semantics."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
         r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
                                   json=body, timeout=timeout_ms / 1000.0 + 10.0)
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+        return _run_code_result(r)
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
                      ttl_seconds: Optional[int] = None,

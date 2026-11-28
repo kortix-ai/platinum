@@ -1959,6 +1959,35 @@ export interface components {
             exit_code: number;
             error?: string;
         };
+        /** @description One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64). */
+        CellResult: {
+            type: string;
+            data: string;
+        };
+        /** @description The exception a context cell raised. ContextLost: the interpreter exited during the cell. */
+        CellException: {
+            name: string;
+            value: string;
+            traceback: string;
+        };
+        RunCodeResult: {
+            stdout: string;
+            stderr: string;
+            exit_code: number;
+            error?: string;
+            duration_ms?: number;
+            lang?: string;
+            /** @description With a context: its name. */
+            context?: string;
+            /** @description With a context: the cell's outputs. */
+            results?: components["schemas"]["CellResult"][];
+            /** @description With a context: what the cell raised, or null. */
+            exception?: components["schemas"]["CellException"] | null;
+            /** @description With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot). */
+            context_started?: boolean;
+            /** @description With a context: the cell was interrupted at timeout_ms; the context keeps its state. */
+            timed_out?: boolean;
+        };
         FsEntry: {
             name: string;
             size: number;
@@ -6962,10 +6991,15 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description At most 1 MiB; at most 64 KiB with a context. */
                     code: string;
                     /** @enum {string} */
                     lang?: "python" | "bash" | "node" | "sh";
                     timeout_ms?: number;
+                    /** @description Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python). */
+                    context?: string;
+                    /** @description Start the context's interpreter fresh before this cell. */
+                    reset?: boolean;
                 };
             };
         };
@@ -6976,7 +7010,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExecResult"];
+                    "application/json": components["schemas"]["RunCodeResult"];
                 };
             };
             /** @description Unauthorized */

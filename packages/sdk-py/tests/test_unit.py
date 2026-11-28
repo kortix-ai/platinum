@@ -761,6 +761,24 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
+def test_run_code_context_sends_context_and_reads_results():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "stderr": "", "exit_code": 1, "lang": "python", "context": "main",
+            "context_started": True, "results": [{"type": "text/plain", "data": "42"}],
+            "exception": {"name": "NameError", "value": "y", "traceback": "tb"}})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    r = sbx.run_code("x + 1", context="main", reset=True)
+    assert seen[0] == {"code": "x + 1", "timeout_ms": 30000, "context": "main", "reset": True}
+    assert r.results == [{"type": "text/plain", "data": "42"}]
+    assert r.exception["name"] == "NameError"
+    assert r.context_started is True
+    sbx.run_code("print(1)")
+    assert seen[1] == {"code": "print(1)", "timeout_ms": 30000}
+
+
 def test_template_container_runtime_emits_kernel_module_capability():
     spec = (Template.from_node_image("22-bookworm")
             .container_runtime()

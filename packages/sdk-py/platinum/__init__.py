@@ -331,6 +331,18 @@ class ExecResult:
     #: True when ``timeout_ms`` above is a clamped-down version of what this
     #: call asked for. ``None`` whenever the request was honoured as sent.
     timeout_ms_clamped: Optional[bool] = None
+    #: run_code with ``context`` only: the cell's outputs, each ``{"type", "data"}``
+    #: (the last expression as text/plain, plus text/html, text/markdown or
+    #: image/png when it offers them; matplotlib figures as image/png, base64).
+    results: Optional[List[Dict[str, str]]] = None
+    #: run_code with ``context`` only: ``{"name", "value", "traceback"}`` of the
+    #: exception the cell raised, or None. ``ContextLost``: the interpreter exited.
+    exception: Optional[Dict[str, str]] = None
+    #: run_code with ``context`` only: this call started the context's
+    #: interpreter, so earlier state is gone (first use, reset, or a cold boot).
+    context_started: Optional[bool] = None
+    #: run_code with ``context`` only: the cell was interrupted at the deadline.
+    timed_out: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -1689,19 +1701,17 @@ class Sandbox:
     def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
 
-    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000) -> ExecResult:
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000,
+                 context: Optional[str] = None, reset: bool = False) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
-        ``language`` applies (server default: python)."""
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
+        ``language`` applies (server default: python). With ``context``, it runs
+        in that named Python interpreter, which keeps variables, imports and
+        loaded data between calls, and the result carries ``results`` and
+        ``exception``. ``reset=True`` starts the context fresh first."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+        return _run_code_result(r)
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -2872,6 +2882,28 @@ class _SandboxSecrets:
 
 
 # ───────────────────────── template builder ─────────────────────────
+
+
+def _run_code_body(code: str, lang: Optional[str], timeout_ms: int,
+                   context: Optional[str], reset: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
+    if lang is not None:
+        body["lang"] = lang
+    if context is not None:
+        body["context"] = context
+    if reset:
+        body["reset"] = True
+    return body
+
+
+def _run_code_result(r: Dict[str, Any]) -> "ExecResult":
+    return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
+                      exit_code=r.get("exit_code", 0), error=r.get("error"),
+                      duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                      timeout_ms=r.get("timeout_ms"),
+                      timeout_ms_clamped=r.get("timeout_ms_clamped"),
+                      results=r.get("results"), exception=r.get("exception"),
+                      context_started=r.get("context_started"), timed_out=r.get("timed_out"))
 
 
 def _compact(d: dict[str, Any]) -> dict[str, Any]:

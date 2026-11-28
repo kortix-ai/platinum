@@ -440,6 +440,32 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['stdout', 'stderr', 'exit_code'],
   },
+  CellResult: {
+    type: 'object',
+    description: 'One output of a context cell: the last expression\'s value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).',
+    properties: { type: { type: 'string' }, data: { type: 'string' } },
+    required: ['type', 'data'],
+  },
+  CellException: {
+    type: 'object',
+    description: 'The exception a context cell raised. ContextLost: the interpreter exited during the cell.',
+    properties: { name: { type: 'string' }, value: { type: 'string' }, traceback: { type: 'string' } },
+    required: ['name', 'value', 'traceback'],
+  },
+  RunCodeResult: {
+    type: 'object',
+    properties: {
+      stdout: { type: 'string' }, stderr: { type: 'string' },
+      exit_code: { type: 'integer' }, error: { type: 'string' },
+      duration_ms: { type: 'integer' }, lang: { type: 'string' },
+      context: { type: 'string', description: 'With a context: its name.' },
+      results: { type: 'array', items: ref('CellResult'), description: 'With a context: the cell\'s outputs.' },
+      exception: { oneOf: [ref('CellException'), { type: 'null' }], description: 'With a context: what the cell raised, or null.' },
+      context_started: { type: 'boolean', description: 'With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).' },
+      timed_out: { type: 'boolean', description: 'With a context: the cell was interrupted at timeout_ms; the context keeps its state.' },
+    },
+    required: ['stdout', 'stderr', 'exit_code'],
+  },
   FsEntry: {
     type: 'object',
     properties: {
@@ -1517,9 +1543,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',
     properties: {
-      code: { type: 'string' },
+      code: { type: 'string', description: 'At most 1 MiB; at most 64 KiB with a context.' },
       lang: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
       timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 },
+      context: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,63}$', description: 'Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python).' },
+      reset: { type: 'boolean', description: 'Start the context\'s interpreter fresh before this cell.' },
     },
     required: ['code'],
   },
@@ -1722,7 +1750,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
-  'POST /v1/sandboxes/{id}/run-code': { '200': ref('ExecResult') },
+  'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {
       type: 'object',
