@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"runtime/debug"
@@ -208,6 +209,12 @@ func (s *Server) serveConn(nc net.Conn) {
 	c := &conn{srv: s, nc: nc, wakeC: make(chan struct{}, 1), closed: make(chan struct{}),
 		sem: make(chan struct{}, maxInflight)}
 	ok, err := c.handshake()
+	if errors.Is(err, io.EOF) {
+		// Closed before a single byte: a reachability probe (the host agent's
+		// sharedfsMetadUp dials and hangs up), not a client that failed.
+		c.close()
+		return
+	}
 	if err != nil {
 		log.Printf("metad conn %s hello_failed: %v", nc.RemoteAddr(), err)
 		nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
