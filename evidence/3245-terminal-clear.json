@@ -30,6 +30,14 @@
       "command": "cd apps/web && bun test test/terminal-clear.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_terminal.py::terminal.clear_drops_scrollback",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check terminal.clear_drops_scrollback",
+      "result": "pass",
+      "fails_without_change": false,
+      "detail": "dev run 20261128T231928-e50b49: 1 pass (60 output lines and a half-typed command in a tmux pane on a live sandbox; after the exact Clear command no output line is left in the pane history and the half-typed command survives; clear exec 1139 ms). Also run on this head's PR lane (Benchmaxxer / dynamic)."
     }
   ],
   "eval": [
@@ -44,13 +52,13 @@
   "not_measured": [
     {
       "what": "clicking Clear on a live sandbox terminal at this commit",
-      "why": "no control plane or host agent was running locally for this merge, so no sandbox could be opened; the unit test drives the exact exec command the button sends"
-    },
-    {
-      "what": "dynamic giga test",
-      "why": "the control is browser-only and giga checks drive the API, which this PR does not change"
+      "why": "the browser click itself was not driven; the giga check runs the exact command the button sends on a live sandbox"
     }
   ],
   "rollback": "Revert the squash commit. The change is web-only, with no API, schema or host change.",
-  "links": ["apps/web/components/tabs/terminal-tab.tsx", "apps/web/components/tabs/lib.ts", "apps/web/app/dashboard/page.tsx"]
+  "links": [
+    "apps/web/components/tabs/terminal-tab.tsx",
+    "apps/web/components/tabs/lib.ts",
+    "apps/web/app/dashboard/page.tsx"
+  ]
 }

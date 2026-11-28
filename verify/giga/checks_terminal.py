@@ -33,7 +33,8 @@ def terminal_clear_drops_scrollback(ctx):
     """60 lines of output plus a half-typed command, then the Clear command: the pane history holds no
     output line and the half-typed command is still on the prompt line."""
     sid, _ = ctx.create()
-    out, rc, _ = ctx.exec(sid, "command -v tmux", timeout_ms=10000, check_rc=False)
+    out, rc, _ = ctx.exec(sid, "command -v tmux || { (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux"
+                               " || apk add -q tmux) >/dev/null 2>&1; command -v tmux; }", timeout_ms=180000, check_rc=False)
     if rc != 0 or not out.strip():
         raise Skip("no tmux in this template: the terminal falls back to a plain shell, cleared in the browser")
     ctx.exec(sid, f"tmux new-session -d -s {SESSION} -x 120 -y 30 'bash --norc --noprofile -i'", timeout_ms=15000)
