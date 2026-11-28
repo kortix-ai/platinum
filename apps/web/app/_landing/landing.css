@@ -1044,7 +1044,6 @@
   box-sizing: border-box; height: 25%; aspect-ratio: 1;
   container-type: size;
   color: #2a2a30;
-  border: 1px solid rgba(255, 255, 255, 0.35);
   background:
     repeating-linear-gradient(0deg, rgba(255,255,255,0.14) 0 1px, rgba(0,0,0,0.035) 1px 2px),
     linear-gradient(120deg, #bcbcc3 0%, #ececf0 22%, #b2b2b9 40%, #f6f6f8 54%, #c2c2c8 72%, #e2e2e7 100%);
@@ -1052,13 +1051,6 @@
   background-position: 0 0, var(--sheen, 0%) var(--sheen, 0%);
   pointer-events: none;
   will-change: opacity, transform;
-}
-/* the pixel border (planck-tile.tsx PixelFrame): one ring of square cells, 1/24 of the tile each, laid edge to edge
- * against the plate. A few cells on each side are missing and the four corners are open, so it reads as built from
- * pixels, not drawn as a line. Each cell is a flat platinum square with a hairline seam, like the reference. */
-.landing-root .pt-element-px {
-  position: absolute; width: calc(100% / 24); height: calc(100% / 24);
-  background: #e2e2e6; box-shadow: inset 0 0 0 0.5px rgba(10, 10, 12, 0.22);
 }
 .landing-root .pt-element-in {
   position: absolute; inset: 0;

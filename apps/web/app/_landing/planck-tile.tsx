@@ -8,25 +8,6 @@
 import { useEffect, useRef } from 'react';
 import { subscribeProgress } from './journey-store';
 
-// The pixel border: 24 cells per side, laid against the plate's edge, corners open. These cells stay empty, so the
-// ring reads as built from pixels; fixed, so every load draws the same frame.
-const CELLS = 24;
-const GAPS: Record<'top' | 'right' | 'bottom' | 'left', number[]> = {
-  top: [4, 9], right: [11, 18], bottom: [7, 17], left: [12],
-};
-const STEP = 100 / CELLS;
-
-function PixelFrame() {
-  const cells: { k: string; left: number; top: number }[] = [];
-  for (let i = 0; i < CELLS; i++) {
-    if (!GAPS.top.includes(i)) cells.push({ k: `t${i}`, left: i * STEP, top: -STEP });
-    if (!GAPS.bottom.includes(i)) cells.push({ k: `b${i}`, left: i * STEP, top: 100 });
-    if (!GAPS.left.includes(i)) cells.push({ k: `l${i}`, left: -STEP, top: i * STEP });
-    if (!GAPS.right.includes(i)) cells.push({ k: `r${i}`, left: 100, top: i * STEP });
-  }
-  return <>{cells.map((c) => <span key={c.k} className="pt-element-px" style={{ left: `${c.left}%`, top: `${c.top}%` }} />)}</>;
-}
-
 const smoothstep = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
@@ -47,7 +28,6 @@ export default function PlanckTile() {
 
   return (
     <div ref={ref} className="pt-element" aria-hidden style={{ opacity: 0, visibility: 'hidden' }}>
-      <PixelFrame />
       <div className="pt-element-in">
         <span className="pt-element-n">78</span>
         <span className="pt-element-sym">Pt</span>
