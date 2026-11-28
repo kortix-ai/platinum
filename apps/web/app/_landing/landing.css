@@ -1082,6 +1082,12 @@
  * one logo. Hover lights a 1 px rule under a link
  * (colour only: nothing on the site moves on hover). */
 .landing-root .pt-landing-top .pt-landing-bar { max-width: none; padding-left: 14px; padding-right: 24px; gap: 20px; }
+/* the logo, only where the journey pane is not beside the bar (below 1280 px); 10 px in, so it sits 24 px from the edge */
+.landing-root .pt-landing-brand { display: inline-flex; flex-shrink: 0; padding-left: 10px; }
+@media (min-width: 1280px) { .landing-root .pt-landing-brand { display: none; } }
+/* and the reverse: below 1280 px the journey pane closes the page under the sticky bar, so its own lockup would be
+   the second logo on screen; the bar has it */
+@media (max-width: 1279.98px) { .landing-root .pt-left > header { visibility: hidden; } }
 .landing-root .pt-landing-top .pt-site-link::before {
   content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 1px;
   background: transparent;
