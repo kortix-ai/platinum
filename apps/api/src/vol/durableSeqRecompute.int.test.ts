@@ -39,6 +39,7 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -133,10 +134,12 @@ dbTest('durable_seq: one below the lowest held head seq; merged side commits hol
   expect(await durable(v.id)).toBe(3);                     // held at 4 (the merge) -> 3
 
   await pg`DELETE FROM volume_pending_blocks WHERE commit_id = ${merged}`;
+  await pg`DELETE FROM volume_pending_commits WHERE commit_id = ${merged}`;
   await recomputeDurableSeq(v.id);
   expect(await durable(v.id)).toBe(4);                     // held at 5 -> 4
 
   await pg`DELETE FROM volume_pending_blocks WHERE commit_id = ${v.bySeq[5]!}`;
+  await pg`DELETE FROM volume_pending_commits WHERE commit_id = ${v.bySeq[5]!}`;
   await recomputeDurableSeq(v.id);
   expect(await durable(v.id)).toBe(6);                     // nothing on the head held: the head seq
 

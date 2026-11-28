@@ -20,10 +20,10 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, resetConfig, setConfig } from '../config';
+import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
-import * as pinReads from '../vol/nodeShareMove';
+import * as pinReads from '../vol/startPins';
 import * as resident from '../startAdmission';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -128,6 +128,9 @@ beforeAll(async () => {
   pg = intPg(8);
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  // Cells are started here: since 2026-11-18 that answers to the org's Workers
+  // switch, as create does.
+  await patchOrgOverride(ORG, { set: { cell: true } }, BY);
 });
 
 afterAll(async () => {
@@ -153,6 +156,7 @@ afterAll(async () => {
     await pg`DELETE FROM hosts WHERE id = ${id}`;
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  if (ORG) await patchOrgOverride(ORG, { unset: ['cell'] }, BY).catch(() => {});
   if (ORG) await cleanupOrg(pg, ORG);
   await pg.end();
 });
@@ -332,7 +336,7 @@ describe('/start when the source host is full', () => {
   });
 
   // A private mount pins the box only while its data may live on the source
-  // alone (vol/nodeShareMove.ts privateMountsPinningSource). Prod 2026-11-02:
+  // alone (vol/startPins.ts privateMountsPinningSource). Prod 2026-11-02:
   // 258 starts refused on full hosts in one day, 0 relocated, while every live
   // private mount of every stopped box (1,176 on 816 boxes) was parked clean.
   const volFp = (fam: string) => Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);   // 64 hex

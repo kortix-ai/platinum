@@ -129,13 +129,13 @@ test('the clone row records its region: the source host\'s, the source row as fa
 });
 
 test('every sandbox row insert names its region', () => {
-  // Create, clone and fork are the only inserts; the fork path is not driven
-  // here (it waits on a host snapshot), so pin all three at the source.
+  // Create, clone, fork and the memory fork are the only inserts; the fork paths
+  // are not driven here (they wait on the host), so pin all four at the source.
   const { readFileSync } = require('fs') as typeof import('fs');
   const { join } = require('path') as typeof import('path');
   const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
   const inserts = [...src.matchAll(/insert\(sandboxes\)\.values\(\{([\s\S]*?)\n\s*\}\)/g)].map((m) => m[1]);
-  expect(inserts.length).toBe(3);
+  expect(inserts.length).toBe(4);
   for (const body of inserts) expect(body).toMatch(/\bregion: /);
 });
 

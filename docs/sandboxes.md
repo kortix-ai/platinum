@@ -1,10 +1,10 @@
 ---
 icon: Box
 title: Sandboxes
-description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes."
+description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes. Stop keeps memory and running processes; a stopped sandbox bills only its disk."
 ---
 
-A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
+A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
 
 Sandboxes are persistent by default. `stop` keeps the disk and the spec, and `start` brings the sandbox back. A sandbox is removed only when you delete it, or automatically for `ephemeral` sandboxes. See [Lifecycle](#lifecycle).
 
@@ -74,7 +74,7 @@ The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Fu
 | `restoring` | The sandbox cold-boots from a filesystem backup. This also runs automatically after a host is lost. |
 | `running` | The sandbox is live. It accepts commands, code execution, and file operations. Snapshots start from this state. |
 | `stopping` | The sandbox shuts down and writes its state to disk. It becomes `stopped`. |
-| `stopped` | The sandbox is frozen to disk. The filesystem is preserved, and `start` brings it back. |
+| `stopped` | The sandbox's memory, processes and disk are saved, and only the disk is billed. `start` resumes it. |
 | `archiving` | The stopped sandbox's disk moves to cold storage. It becomes `archived`. |
 | `archived` | The disk is in cold storage and the local disk is freed. `start` restores the sandbox. |
 | `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
@@ -130,6 +130,47 @@ await client.sandboxes.update(sbx.id, { auto_resume: false });  // or by id
 
 `PATCH /v1/sandboxes/:id` with `{"auto_resume": false}` changes an existing sandbox. The setting does not affect a running sandbox.
 
+### Resume on call
+
+An API call that needs a running sandbox answers `409 sandbox_not_running` while it is stopped or archived. Add `?resume=true` and the call starts the sandbox first, then runs. This works on `exec`, `run-code`, the file routes and the `processes` routes.
+
+```ts
+const r = await sbx.exec(["python3", "-c", "print(42)"], { resume: true });
+```
+
+```python
+r = sbx.exec(["python3", "-c", "print(42)"], resume=True)
+```
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"cmd": ["python3", "-c", "print(42)"]}'
+```
+
+The start is the same as `POST /start?wait_for_state=running`: the same credit and capacity checks, the same memory restore, and the same refusals, returned unchanged. Its time counts against the call's own request deadline. If the sandbox is still starting when the start's wait ends, the call answers `409 sandbox_not_running` with `"resumed": true`; retry it. Starting is a write, so the key needs `sandboxes:write`, even on a read call such as `GET /files`. `auto_resume` does not apply: it governs preview requests only.
+
+### Schedules
+
+A schedule runs a command on a cron. At each due minute it starts the sandbox if it is stopped, runs the command as a [managed process](processes.md), and stops the sandbox again once the command exits. Nothing has to call the API in between. Schedules are off until enabled for your environment; until then the routes answer `403 schedules_not_enabled`.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/schedules" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"cron": "0 6 * * *", "cmd": "cd /root/app && ./nightly.sh", "timeout_s": 1800}'
+```
+
+- `cron`: five fields (minute, hour, day of month, month, day of week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Times are UTC. A run starts within about 15 seconds of its minute.
+- `cmd`: an argv array, or a string run with `sh -c`.
+- `timeout_s`: the run's deadline, from 1 to 86400 (default 3600). The guest kills the process at it, and the run reads `timed_out`.
+- `stop_after`: default `true`. The sandbox stops when the run exits, but only if the run was what started it. A sandbox that was already running stays running.
+
+`GET /v1/sandboxes/:id/schedules` lists them with `next_run_at`, `running` and `last_run`:
+
+- `last_run.status` is `ok` for exit 0, `failed` for any other exit code, `timed_out` at the deadline, or `error` when the run could not start. `last_run.error` gives the reason, for example `402 sandbox_budget_exhausted` from a [spend cap](billing.md#cap-one-sandbox).
+- A run gets the same checks as `POST /start` and `POST /processes`: credits, the org pool, capacity and `max_cost_usd`.
+- If a due minute comes while the last run is still going, that minute is skipped. Runs are never queued.
+
+`DELETE /v1/sandboxes/:id/schedules/:schedule_id` ends a schedule. A run already in progress finishes, and still stops the sandbox it started. A sandbox has at most 10 schedules. Deleting the sandbox ends its schedules.
+
 ## List
 
 ```ts
@@ -179,8 +220,8 @@ const kids = await client.sandboxes.children(parent.id);
 ```
 
 ```python
-child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
-kids = client.sandboxes.children(parent["id"])
+child = client.sandboxes.create(template="pt-base", parent_id=parent.id)
+kids = client.sandboxes.children(parent.id)
 ```
 
 ```bash
@@ -206,7 +247,7 @@ const roots = await client.sandboxes.list({ rootsOnly: true });
 ```
 
 ```python
-children = client.sandboxes.list(parent_id=parent["id"])["rows"]
+children = client.sandboxes.list(parent_id=parent.id)["rows"]
 roots = client.sandboxes.list(roots_only=True)["rows"]
 ```
 
@@ -276,7 +317,7 @@ Each event is `{ id, time, type, severity, message, detail }`. `type` is a stabl
 
 ## Rename
 
-Pass `null` (Python: `None`) to clear the name.
+Pass `null` (Python: `None`) to clear the name. A `PATCH /v1/sandboxes/:id` body without `name` leaves the name unchanged.
 
 ```ts
 await sbx.rename("ci-runner-2");
@@ -343,7 +384,7 @@ For a value the sandbox should never be able to read, use a
 
 ## Stop and start
 
-`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
+`stop` saves the sandbox's memory, CPU state and every running process, and `start` resumes them where they were. A stopped sandbox bills only its disk. Each stop answers `memory_saved` and each start answers `restore`, so you know what came back. `start` also unarchives an `archived` sandbox first. [Stop keeps memory](/blog/stop-keeps-memory) pauses an agent mid-task this way.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -397,7 +438,18 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 
 ### What a stop saved
 
-`stop` saves memory where it can. Sometimes the host can save only the disk: for example a guest that stopped responding, a guest filesystem that would not freeze, a host low on disk, or a sandbox that was itself resumed moments ago and whose memory had not finished loading. The stop still succeeds, and says so:
+`stop` saves memory. The host saves only the disk in these cases:
+
+- The guest stopped responding.
+- The guest filesystem would not freeze.
+- Guest processes are stuck on I/O. A memory image would bring the stuck state back, so the next start boots clean.
+- The host is low on disk.
+- The sandbox was itself resumed moments ago, and its memory had not finished loading.
+- The sandbox boots from a volume (`root_volume`).
+- The sandbox started from a [stateful template's capture](templates.md#start-sandboxes-with-processes-running) (its create answered `via: "restore"`).
+- A backup check found the root filesystem damaged. The next start repairs it with the sandbox down.
+
+The stop still succeeds, and says so:
 
 | Field | Value | Meaning |
 | --- | --- | --- |
@@ -468,7 +520,7 @@ When a sandbox cannot be resized live, `/resize` answers `409 sandbox_not_resiza
  "hint":{"action":"stop_then_resize","applies_at":"restart","steps":["POST /v1/sandboxes/sbx_01K…/stop","POST /v1/sandboxes/sbx_01K…/resize"]}}
 ```
 
-This happens when the sandbox's host does not support live resize yet, when the sandbox booted before it did, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
+This happens when the sandbox booted before its host supported live resize, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A host without live resize answers the same code with only `error` and `state`: `a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb`. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
 
 A `202` with `applies_at: "pending"` means the host has not finished yet. Read the sandbox for its size.
 

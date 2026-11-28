@@ -93,9 +93,14 @@ async function registerSlug(p: Party, name: string): Promise<string | null> {
 
 let ATTACKER: Party, VICTIM: Party;
 
+const { setConfig, resetConfig, K } = await import('./config');
+const CFG_ACTOR = 'test:approute-orgscope';
+
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  // App hosts route only while the apps feature is on (sandboxProxy.ts lookupAppRoute).
+  await setConfig(K.APPS_ENABLED, true, CFG_ACTOR);
   // Isolation: an ambient row with this slug would make the test lie.
   await pg`DELETE FROM apps WHERE slug = ${SLUG}`;
   ATTACKER = await seedParty(OLDER_ORG, 'attacker', '203.0.113.66', 1);
@@ -104,6 +109,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  await resetConfig(K.APPS_ENABLED, CFG_ACTOR).catch(() => {});
   await pg`DELETE FROM apps WHERE slug = ${SLUG}`.catch(() => {});
   for (const s of made.sbxs) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`.catch(() => {});
@@ -246,4 +252,20 @@ dbTest('the CP REFUSES to route a slug two orgs claim — no silent hijack', asy
   expect(ok.hint.orgId).toBe(VICTIM.org);
   console.log(`  collision removed -> resolves to ${who(ok.hint.orgId)} (the real owner)`);
   await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+});
+
+// ── 5. the feature flag gates routing, not only the /v1/apps API ──────────
+dbTest('with flags.apps_enabled off an app host routes nowhere, even with one live claimant', async () => {
+  await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
+  try {
+    await Bun.sleep(1100); // past the route cache
+    expect((await resolveViaCP()).refused).toBeNull();
+    await resetConfig(K.APPS_ENABLED, CFG_ACTOR);
+    const off = await resolveViaCP();
+    expect(off.refused).not.toBeNull();
+    expect(off.refused!.status).toBe(404);
+  } finally {
+    await setConfig(K.APPS_ENABLED, true, CFG_ACTOR);
+    await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+  }
 });

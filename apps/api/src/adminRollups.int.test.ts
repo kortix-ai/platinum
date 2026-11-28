@@ -176,12 +176,24 @@ dbTest('usage: Σ of the hour buckets equals the apportioned window read, segmen
   }
 });
 
+/** A day the test's rows all sit inside of and in the past of: today, unless it is under 15
+ *  minutes old, then yesterday. In the first minutes after UTC midnight "now - 60 s" is
+ *  yesterday and "today 00:01" is the future, so the rows missed the day the test read (the
+ *  Dev deploy of c26d60b8e failed on this at 00:0x UTC, 2026-11-28). Read back with
+ *  opLatencySeries(2), which also holds when midnight passes during the test. */
+function rollDay(): { day: string; start: number; end: number } {
+  const now = Date.now();
+  const todayStart = Date.parse(`${utcDay(now)}T00:00:00Z`);
+  const start = now - todayStart < 15 * 60_000 ? todayStart - 86_400_000 : todayStart;
+  return { day: utcDay(start), start, end: Math.min(start + 86_400_000, now) };
+}
+
 dbTest('op days: the stored day equals the live percentile_cont read of that day', async () => {
   const host = await makeHost(pg!, { state: 'ready', region: 'eu-west' }); HOSTS.push(host);
-  const today = utcDay(Date.now());
-  const t0 = Date.parse(`${today}T00:00:00Z`) + 60_000;
+  const { day: today, start, end } = rollDay();
+  const t0 = start + 60_000;
   for (let i = 0; i < 40; i++) {
-    const created = new Date(Math.min(t0 + i * 61_000, Date.now() - 60_000));
+    const created = new Date(Math.min(t0 + i * 61_000, end - 60_000));
     const picked = new Date(created.getTime() + 20 + i);
     const finished = new Date(picked.getTime() + 100 + i * i);
     await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at, picked_at, finished_at)
@@ -189,7 +201,7 @@ dbTest('op days: the stored day equals the live percentile_cont read of that day
                       ${created}, ${picked}, ${finished})`;
   }
   await rebuildOpDay(db, today, 'general');
-  const live = (await opLatencySeries(1)).find((s) => s.op === 'test.roll_' + RUN)!;
+  const live = (await opLatencySeries(2)).find((s) => s.op === 'test.roll_' + RUN)!;
   const [stored] = await pg!`SELECT * FROM admin_op_latency_daily WHERE day = ${today} AND op = ${'test.roll_' + RUN}`;
   const p = live.points.find((x) => x.day === today)!;
   expect(Number(stored.n)).toBe(p.n);
@@ -213,8 +225,8 @@ dbTest('op days: dedicated-pool sandboxes and hosts are left out exactly as the 
   await pg!`UPDATE sandboxes SET pool = 'fast' WHERE id = ${dedSbx}`;
 
   const op = 'test.ded_' + RUN;
-  const today = utcDay(Date.now());
-  const base = Math.max(Date.parse(`${today}T00:00:00Z`) + 60_000, Date.now() - 30 * 60_000);
+  const { day: today, start, end } = rollDay();
+  const base = Math.max(start + 60_000, end - 30 * 60_000);
   // 6 on a general sandbox, 3 on the dedicated sandbox, 2 on the dedicated host, 1 with no sandbox.
   const rows: [string | null, string][] = [
     ...Array.from({ length: 6 }, (): [string, string] => [genSbx, general]),
@@ -223,13 +235,13 @@ dbTest('op days: dedicated-pool sandboxes and hosts are left out exactly as the 
     [null, general],
   ];
   for (const [i, [sbx, host]] of rows.entries()) {
-    const created = new Date(Math.min(base + i * 1000, Date.now() - 5_000));
+    const created = new Date(Math.min(base + i * 1000, end - 5_000));
     await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at, finished_at)
               VALUES (${`cmd_roll_${RUN}_ded_${i}`}, ${host}, ${sbx}, ${op}, '{}'::jsonb, 'done',
                       ${created}, ${new Date(created.getTime() + 10)}, ${new Date(created.getTime() + 50 + i)})`;
   }
   await rebuildOpDay(db, today, 'general');
-  const live = (await opLatencySeries(1)).find((s) => s.op === op)!.points.find((x) => x.day === today)!;
+  const live = (await opLatencySeries(2)).find((s) => s.op === op)!.points.find((x) => x.day === today)!;
   const [stored] = await pg!`SELECT * FROM admin_op_latency_daily WHERE day = ${today} AND op = ${op}`;
   expect(Number(stored.excluded)).toBe(5);
   expect(Number(stored.n)).toBe(7);

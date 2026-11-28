@@ -128,7 +128,7 @@ export type RebalanceHost = {
   sourceOnly?: boolean;
 };
 
-export type RebalancePlan =
+type RebalancePlan =
   | { move: false; reason: string; spreadPct: number | null }
   | { move: true; source: RebalanceHost; target: RebalanceHost; receivers: RebalanceHost[]; spreadPct: number; describe: string };
 

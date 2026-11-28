@@ -54,6 +54,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
+  // The flow sampler: which sandboxes are runner VMs, and their new destinations (runners/egressFlows.ts).
+  'POST /internal/hosts/:hostId/egress-flows',
   // The residential proxy URL for sandboxes on this host (residentialProxy.ts).
   'POST /internal/hosts/:hostId/residential-proxy',
   // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
@@ -103,6 +105,12 @@ const ALLOWED: Route[] = [
   // direct tcp exposures of the sandboxes placed on it and reports their
   // activity. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/tcp-bindings',
+  // The host's runner cache (apps/runner-cache): which runner VM is at a guest
+  // address on this host. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/runner-cache/binding',
+  // Its git warm cache: a repository's name and a contents:read token, for a
+  // repository whose runner VMs ran on this host. Pinned the same way.
+  'POST /internal/hosts/:hostId/runner-cache/git-source',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins
@@ -115,6 +123,7 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/ext4-features',
   // The drive change log: a writer appends its closed-file changes, a reader
   // drains the entries after its cursor (vol/driveLog.ts).
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',
@@ -130,11 +139,16 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits/:commitId/index',
   'POST /internal/hosts/:hostId/vol/commits/:commitId/lookup',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
+  // vol_v 17: the flushed, meta-flushed and stored reports above, batched.
+  'POST /internal/hosts/:hostId/vol/reports',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
   // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
   // chunks in, and where it stored them.
   'POST /internal/hosts/:hostId/vol/chunks/claim',
   'POST /internal/hosts/:hostId/vol/chunks/stored',
+  // Shared volumes (vol/sharedfsAccess.ts): the per-volume credentials this
+  // host's clients present to metad. Pinned to the caller by hostSelfGuard.
+  'POST /internal/hosts/:hostId/vol/sharedfs/credentials',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot, unreachableLogLine } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, isRpcReplyTooLarge, listTooLargeResponse, unreachableLogLine } from './guestFileErrors';
 
 describe('guestDeleteErrorResponse', () => {
   test('a non-empty directory without recurse is a 409, not a 500', () => {
@@ -84,5 +84,39 @@ describe('unreachableLogLine', () => {
   });
   test('a bare string still yields a line', () => {
     expect(unreachableLogLine('stat', 'sbx_1', 'socket closed')).toBe('[file-op] stat sbx=sbx_1 -> 503 unavailable: unknown socket closed');
+  });
+});
+
+describe('a reply over the RPC frame cap', () => {
+  // Every text a throw site in invmAgent.ts uses for it.
+  const texts = [
+    'vsock-rpc proxy 502: oversized framed reply 17000123\n',
+    'oversized proxy reply 17000127 > 4+16777216',
+    'oversized proxy reply frame 17000123 > 16777216',
+    'oversized JSON 17000123 > 16777216',
+  ];
+
+  test('is recognised by name or by text', () => {
+    for (const t of texts) expect([t, isRpcReplyTooLarge(new Error(t))]).toEqual([t, true]);
+    expect(isRpcReplyTooLarge(Object.assign(new Error('x'), { name: 'RpcReplyTooLarge' }))).toBe(true);
+    expect(isRpcReplyTooLarge(new Error('vsock-rpc proxy 502: vsock dial: connection refused'))).toBe(false);
+    expect(isRpcReplyTooLarge(new Error('vsock-rpc proxy 502: vsock read body: EOF'))).toBe(false);
+  });
+
+  test('is not "the host did not answer": no 503', () => {
+    for (const t of texts) expect([t, guestUnreachableResponse(new Error(t))]).toEqual([t, null]);
+    // The proxy's real outages keep their 503.
+    expect(guestUnreachableResponse(new Error('vsock-rpc proxy 502: vsock dial: connection refused'))?.status).toBe(503);
+  });
+
+  test('a list over it is 413 list_too_large, not retryable, and names what works instead', () => {
+    const m = listTooLargeResponse('/data/many', 16 * 1024 * 1024);
+    expect(m.status).toBe(413);
+    expect(m.body).toMatchObject({ code: 'list_too_large', retryable: false, max_bytes: 16 * 1024 * 1024 });
+    expect(m.body.error).toContain('/data/many');
+    expect(m.body.error).toContain('16 MiB');
+    expect(m.body.error).toContain('files/find');
+    expect(m.body.error).toContain('max=');
+    expect(m.body.error).not.toMatch(/retry/i);
   });
 });

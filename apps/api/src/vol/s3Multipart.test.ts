@@ -1,0 +1,79 @@
+// The multipart staging store against an in-memory object store that pages as
+// S3 may: fewer keys a page than asked (here one), so the 1000-page bound of a
+// listing is reached at 1000 keys instead of a million.
+import { beforeEach, expect, mock, test } from 'bun:test';
+
+class FakeStore {
+  objects = new Map<string, Uint8Array>();
+  constructor(readonly perPage: number) {}
+  async list(o: { prefix: string; delimiter?: string; continuationToken?: string; maxKeys: number }) {
+    const keys = [...this.objects.keys()].filter((k) => k.startsWith(o.prefix)).sort();
+    const max = Math.min(o.maxKeys, this.perPage);
+    const contents: Array<{ key: string }> = [], commonPrefixes: Array<{ prefix: string }> = [];
+    let i = o.continuationToken ? Number(o.continuationToken) : 0;
+    while (i < keys.length && contents.length + commonPrefixes.length < max) {
+      const rest = keys[i]!.slice(o.prefix.length);
+      const j = o.delimiter ? rest.indexOf(o.delimiter) : -1;
+      if (j < 0) { contents.push({ key: keys[i++]! }); continue; }
+      const p = o.prefix + rest.slice(0, j + 1);
+      commonPrefixes.push({ prefix: p });
+      while (i < keys.length && keys[i]!.startsWith(p)) i++;
+    }
+    return { contents, commonPrefixes, isTruncated: i < keys.length, nextContinuationToken: i < keys.length ? String(i) : undefined };
+  }
+  async delete(k: string) { this.objects.delete(k); }
+  async write(k: string, data: string | Response) {
+    this.objects.set(k, typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(await data.arrayBuffer()));
+  }
+  file(k: string) {
+    const o = this.objects;
+    return {
+      async json() { const v = o.get(k); if (!v) throw Object.assign(new Error('NoSuchKey'), { code: 'NoSuchKey' }); return JSON.parse(new TextDecoder().decode(v)); },
+      stream() { return new Response(o.get(k) ?? new Uint8Array()).body!; },
+    };
+  }
+}
+
+let store = new FakeStore(1);
+mock.module('../s3', () => ({
+  s3Cfg: () => ({ bucket: 'test', prefix: '', endpoint: 'http://127.0.0.1:9', access: 'a', secret: 's', region: 'r' }),
+  makeClient: () => store,
+}));
+const mp = await import('./s3Multipart');
+
+const idAt = (ms: number, n: number) => ms.toString(36).padStart(9, '0') + n.toString(16).padStart(32, '0');
+
+beforeEach(() => { store = new FakeStore(1); });
+
+test('the expiry sweep reaches an expired upload past the first 1000 pages of staged keys', async () => {
+  const now = Date.now();
+  // 1,200 keys of uploads still live, all sorting before the expired one.
+  for (let v = 0; v < 3; v++) {
+    const dir = `s3-multipart/org_a/vol_${v}/${idAt(now - 60_000, v)}/`;
+    await store.write(`${dir}meta.json`, '{}');
+    for (let p = 1; p < 400; p++) await store.write(`${dir}parts/${String(p).padStart(5, '0')}.bin`, 'x');
+  }
+  const stale = `s3-multipart/org_b/vol_0/${idAt(now - mp.UPLOAD_TTL_MS - 60_000, 1)}/`;
+  for (const k of ['meta.json', 'parts/00001.bin', 'parts/00001.json']) await store.write(`${stale}${k}`, '{}');
+  const live = store.objects.size - 3;
+  expect(live).toBe(1200);
+
+  expect(await mp.sweepExpiredUploads(now)).toBe(1);
+  expect([...store.objects.keys()].filter((k) => k.startsWith(stale))).toEqual([]);
+  expect(store.objects.size).toBe(live);   // nothing live touched
+});
+
+test('a staged part is counted as it streams: past its cap the write fails and no part is recorded', async () => {
+  const body = (n: number) => new ReadableStream<Uint8Array>({
+    start(c) { for (let i = 0; i < n; i += 1000) c.enqueue(new Uint8Array(Math.min(1000, n - i))); c.close(); },
+  });
+  const id = idAt(Date.now(), 7);
+  // Before: no cap, however many bytes the stream held.
+  const err = await mp.putPart('org_a', 'vol_a', id, 1, body(5001), 5000).then(() => null, (e) => e);
+  expect(err).toBeInstanceOf(Error);
+  expect(err.name).toBe('PartTooLarge');
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/'))).toEqual([]);
+  const ok = await mp.putPart('org_a', 'vol_a', id, 2, body(5000), 5000);
+  expect(ok.size).toBe(5000);
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
+});

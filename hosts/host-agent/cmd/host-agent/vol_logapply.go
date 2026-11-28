@@ -89,21 +89,11 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.replica() {
-		// A node replica (vol_replica_sync.go): applied into its host
-		// filesystem, at the epoch the control plane sent it for.
-		rctx, release, skip := volReplicaApplyBegin(ctx, p)
-		defer release()
-		if skip != "" {
-			return map[string]any{"skipped": skip}, nil
-		}
-		ctx = rctx
-	}
 	volLogCursorLoad(p.MountID)
 	volLogMu.Lock()
 	if _, ok := volLogCursors[p.MountID]; !ok {
 		// No cursor of this host's: where the control plane last saw this
-		// replica, else just before the append that sent this.
+		// mount, else just before the append that sent this.
 		switch {
 		case p.Cursor > 0:
 			volLogCursors[p.MountID] = p.Cursor
@@ -144,12 +134,10 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
 		}
 		// A run that changed the guest, or left entries to the merge, owes
-		// the mount a sync once its log goes quiet (vol_logsettle.go). A
-		// node replica's catch-ups are the control plane's.
+		// the mount a sync once its log goes quiet (vol_logsettle.go).
 		switch {
 		case gone:
 			volLogSettle(p.SandboxID, p.MountID, false)
-		case p.replica():
 		case volLogRunOwesSettle(total):
 			volLogSettle(p.SandboxID, p.MountID, true)
 		}
@@ -1256,6 +1244,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	// relabels: copies the guest holds as the stream version an entry is
 	// again (StreamVid): the same bytes, recorded under the entry's vid.
 	var relabels []vold.AdoptEntry
+	relabelOf := map[string]string{} // path -> the stream version relabelled
 	over := func(e *volLogEff, local volLocal) bool {
 		cur, known := volLogCurOf(ctx, a.mountID, mIdx, done, e.Path, local)
 		switch {
@@ -1263,6 +1252,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			return false // already there
 		case known && e.Op == "put" && e.StreamVid != "" && cur == e.StreamVid && local.exists && !local.isDir && local.raw != "":
 			relabels = append(relabels, vold.AdoptEntry{Path: e.Path, Vid: e.Vid, Size: local.size, MtimeMs: local.mtimeMs, Ino: local.ino, LogAt: time.Now().UnixMilli()})
+			relabelOf[e.Path] = e.StreamVid
 			return false
 		case !known || !e.bases[cur]:
 			n["kept"]++ // the guest's own version, or another base: the merge decides
@@ -1367,7 +1357,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			recs[r.Path] = volLogRec{op: "put", vid: vid, at: time.Now()}
 			n["applied"]++
 		}
-		volLogNote(a.mountID, recs)
+		volLogNoteRelabels(a.mountID, recs, relabelOf)
 	}
 	if len(items) == 0 {
 		return nil

@@ -10,6 +10,8 @@ A runtime is the execution backend that runs a sandbox. The default runtime is `
 
 The response lists every registered runtime. A runtime with `status: planned` is registered but cannot boot yet. Create refuses it with `501`.
 
+A scoped [API key](api-keys.md) needs read on `sandboxes` to list runtimes. `sandboxes:read` is enough.
+
 ```ts
 const { runtimes } = await client.request("GET", "/v1/runtimes");
 ```
@@ -77,7 +79,11 @@ An unknown runtime in the filter is a `400` that names the known runtimes. It is
 
 A `cell` is a V8 isolate with a private SQLite database. The database replicates to object storage as it runs. A stopped cell holds no memory. A request rebuilds it from object storage.
 
-A cell does not run commands, open a terminal, or expose a filesystem. Read `capabilities` on `GET /v1/runtimes` for the current list.
+A cell does not run commands, open a terminal, or expose a filesystem. That covers `/exec`, `/run-code`, `/processes`, `/terminal`, `/files` and `/ssh-keys`: each answers `501 runtime_capability_unsupported` for a cell. A create that passes `ssh_keys` for a cell is a `400`.
+
+A cell's log (`GET /v1/sandboxes/:id/logs`) is its Worker's console output. Reading it needs a full-access key, as `/v1/workers` does: a scoped key gets `403 insufficient_scope`. Read `capabilities` on `GET /v1/runtimes` for the current list.
+
+A cell runs Platinum's own `pt-celld` runner. An organization's template of the same name is not used where the platform has one, and naming it by id is a `400 cell_runner_managed`.
 
 The `cell` runtime is switched off by default and granted org by org: `limits.org_overrides[org].cell` (the **workers** toggle under Admin → orgs · flags) wins over `flags.cell_runtime_enabled`. Off for an org means no new cells, `/v1/workers` answers 404, `GET /v1/runtimes` and the template list leave it out, and its storage credentials stop working. Cells already running keep running, and nothing is deleted. This page is not published on the docs site.
 
@@ -111,17 +117,30 @@ eval "$(pt worker credentials my-worker --env)"
 celld deploy ./my-worker --bucket s3://my-worker --endpoint "$ENDPOINT" --region platinum
 ```
 
+A credential lives up to 12 hours and stops working before that when the API key or membership that minted it is revoked, when the org loses Workers, or when the Worker is deleted: `DELETE /v1/workers/<name>` revokes every credential minted for that Worker before the delete, on every control plane within 20 seconds, so none of them can write the folder back. A credential minted after the delete works on the new Worker of that name.
+
 The endpoint (`/v1/worker-storage`) speaks S3 for `orgs/<org>/workers/<name>/` only: the folder a cell created with `worker: <name>` boots from. A deploy moves the Worker's pointer, and running cells adopt the new version **in place within 30 s** — requests in flight finish on the old one.
 
 Object keys are relative to that Worker's folder, including keys with an
-`orgs/` segment of their own. S3 listings and `DeleteObjects` responses preserve
-those caller-owned names; they do not expose another organization's or Worker's
-storage prefix. Provider keys outside the authenticated Worker's folder are
-rejected rather than returned.
+`orgs/` segment of their own. S3 listings, `DeleteObjects` and multipart results
+and error responses preserve those caller-owned names, through this endpoint and
+through the host's gateway a cell uses; they do not expose another organization's
+or Worker's storage prefix. Provider keys outside the authenticated Worker's folder are
+rejected rather than returned. An object's own metadata (`x-amz-meta-*`,
+`Content-Disposition`, `Content-Type` and the other headers set on upload) comes
+back as stored, `orgs/` included. Object lock, retention and legal-hold headers,
+ACL and grant headers, and `x-amz-copy-source` are refused on both paths.
 
 The bytes in a Worker's folder bill as Worker storage, at the volume rate:
-deployed bundles and everything its cells keep there. See
-[Billing](billing.md#worker-storage).
+deployed bundles and everything its cells keep there, and the parts of every
+unfinished multipart upload in it. See [Billing](billing.md#worker-storage).
+An unfinished upload is aborted seven days after it starts (R2's default
+rule), and `DELETE /v1/workers/<name>` aborts every unfinished upload in the
+folder with its objects (`aborted_uploads` in the reply).
+
+**CPU per request.** A request to a Worker or a Durable Object gets 30 s of CPU, Cloudflare's default; time spent waiting on `fetch` or storage does not count. A request that uses it all ends with a `500` (`Worker exceeded CPU limit of 30000 ms`), and the cell's log records `cpu_limit_exceeded`. Set `"limits": { "cpu_ms": <1-300000> }` in `wrangler.jsonc` to change it; a `limits` key other than `cpu_ms` and `subrequests` is refused at deploy. Stock celld 0.6.3 refuses the `limits` key: deploy it through `pt worker deploy` without celld (the API upload carries it) or with Platinum's celld ([`kortix-ai/celld`](https://github.com/kortix-ai/celld) v0.6.3-pt.9 or later; v0.6.3-pt.10 for `subrequests`, pt.11 for the hop count on WebSockets). While a request computes, the requests queued behind it on the node's threads wait, and so do the Durable Objects that share its isolate, so a Worker that never needs 30 s does better with a lower `cpu_ms`. A cell keeps the most recent 64 MiB of its log.
+
+**Subrequests and loops.** One request may make 10,000 subrequests (`fetch`, WebSocket and service binding calls), Cloudflare's default; the next one throws `Worker exceeded subrequest limit of 10000`. `"limits": { "subrequests": <1-10000000> }` changes it. A request that has passed through 32 Workers cannot make another: its `fetch`, WebSocket, service binding, Durable Object or Worker Loader call throws `Worker request loop`, and the cell's log records `request_loop`. The count travels in the standard `CDN-Loop` header (`celld` entries), so a Worker that fetches its own URL, or two that fetch each other, stops at 32 hops instead of running until something times out.
 
 A Worker's values are `vars` in its wrangler config. A cell on a celld 0.5+ template refuses `CELLD_VAR_*` in `envVars` (`400 runtime_env_removed`): celld will not start with one, and a fleet runs one deployment, so there is no per-cell value. A value that differs per cell belongs in its own Worker (a folder per session, deployed with its `vars`), or in the request. A cell on a v0.3.0 template still takes `CELLD_VAR_*` until it is moved.
 

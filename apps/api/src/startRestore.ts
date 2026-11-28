@@ -16,7 +16,7 @@
 // /resume and the compat start/connect routes. Older host agents report
 // nothing; the fields are then absent, never guessed.
 
-export type StartRestore = 'memory' | 'disk_only' | 'running';
+type StartRestore = 'memory' | 'disk_only' | 'running';
 
 export interface StartRestoreInfo {
   restore: StartRestore;

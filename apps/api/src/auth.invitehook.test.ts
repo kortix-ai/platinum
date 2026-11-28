@@ -7,14 +7,17 @@
 // organization plugin's beforeCreateInvitation hook, which only a NEW invitation
 // reaches. The end-to-end route is auth.invitemember.int.test.ts (real
 // Postgres); this file pins the hook as configured and the library contract it
-// relies on.
+// relies on. An inviter whose own address is unverified is refused before any
+// budget is taken, as on /v1.
 
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 
+// The inviter's bauth_user row, as invites.ts inviterEmailVerified reads it.
+let inviterRows: Array<{ emailVerified: boolean }> = [{ emailVerified: true }];
 mock.module('./db/client', () => ({
   db: {
-    select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => inviterRows }) }) }),
     execute: async () => [],
   },
   sql: {},
@@ -40,7 +43,7 @@ async function invite(orgId: string, userId: string, email: string) {
   catch (e: any) { return { ok: false as const, e }; }
 }
 
-beforeEach(() => __resetBucketsForTest());
+beforeEach(() => { __resetBucketsForTest(); inviterRows = [{ emailVerified: true }]; });
 
 describe('beforeCreateInvitation takes the invite send budgets', () => {
   test('an ordinary invitation gets the dashboard-shaped inv_<ulid> id, as before', async () => {
@@ -85,6 +88,27 @@ describe('beforeCreateInvitation takes the invite send budgets', () => {
   });
 });
 
+describe('beforeCreateInvitation refuses an unverified inviter', () => {
+  test('403 email_unverified, the /v1 code, for an unverified or missing inviter', async () => {
+    for (const rows of [[{ emailVerified: false }], []]) {
+      inviterRows = rows;
+      const r = await invite('org_u', 'usr_u', 'new@example.com');
+      expect(r.ok).toBe(false);
+      expect((r as any).e.statusCode).toBe(403);
+      expect((r as any).e.body).toEqual({ message: 'verify your email address before inviting members', code: 'email_unverified' });
+    }
+  });
+
+  test('a refused send spends no budget', async () => {
+    inviterRows = [{ emailVerified: false }];
+    for (let i = 0; i < INVITE_SEND_LIMITS.orgMailbox.burst + 2; i++) await invite('org_v', 'usr_v', 'once@example.com');
+    inviterRows = [{ emailVerified: true }];
+    for (let i = 0; i < INVITE_SEND_LIMITS.orgMailbox.burst; i++) {
+      expect((await invite('org_v', 'usr_v', 'once@example.com')).ok).toBe(true);
+    }
+  });
+});
+
 describe('the library contract the hook relies on', () => {
   const src = readFileSync(
     new URL('../node_modules/better-auth/dist/plugins/organization/routes/crud-invites.mjs', import.meta.url), 'utf8');
@@ -94,6 +118,8 @@ describe('the library contract the hook relies on', () => {
     expect(at).toBeGreaterThan(-1);
     const call = src.slice(at, at + 400);
     for (const k of ['invitation:', 'inviter:', 'organization']) expect(call).toContain(k);
+    // The inviter is the session user, whose id the verified check reads.
+    expect(call).toContain('inviter: session.user');
     expect(call).toContain('response.data');
   });
 

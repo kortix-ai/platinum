@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "dashboard-redesign",
+  "pr": 3736,
+  "commit": "6eb426a19edac0ba6ce562d502f9841ba0a811d5",
+  "claim": "The dashboard moves to shared components: 48 native number inputs become steppers, 31 ad-hoc banners become one Alert, and 24 tab labels no longer change weight on select.",
+  "metrics": [
+    {
+      "name": "native <input type=number> elements in apps/web/app and apps/web/components",
+      "unit": "inputs",
+      "before": 48,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git grep -E \"type: 'number'|type=\\\"number\\\"\" $REV -- apps/web/app apps/web/components | wc -l, at origin/main 97d82713c (48) and 6eb426a19eda (4, all four in comments of components/ui/number-input.tsx)"
+    },
+    {
+      "name": "hand-built frame banners (bg-red/amber/emerald/brand-500/10) in app/dashboard/page.tsx",
+      "unit": "banners",
+      "before": 31,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git grep -E \"className: 'frame [^']*(bg-red-500/10|bg-amber-500/10|bg-emerald-500/10|bg-brand-500/10|border-red|border-amber)\" $REV -- apps/web/app/dashboard/page.tsx | wc -l, at 97d82713c and 6eb426a19eda"
+    },
+    {
+      "name": "selected-state class ternaries that add a font weight in one branch only (labels shift on switch)",
+      "unit": "ternaries",
+      "before": 24,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/web && bun test test/stable-tab-weight.test.ts, run on a 97d82713c worktree (24 hits listed) and on 6eb426a19eda (0)"
+    },
+    {
+      "name": "lucide-react imports in apps/web (icons are Phosphor only)",
+      "unit": "imports",
+      "before": 23,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git grep -E \"from 'lucide-react'\" $REV -- apps/web | wc -l, at 97d82713c and 6eb426a19eda"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_dashboard.py::web.dashboard_components",
+      "kind": "giga",
+      "command": "giga check web.dashboard_components: GET the web origin /dashboard, fetch every linked stylesheet, require the Alert, NumberField and CodeTabs rules",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against https://platinum.dev (prod, still the pre-redesign dashboard): Fail /dashboard ships no styles for Alert, NumberField, CodeTabs; against this branch on localhost:3000: pass, 2 stylesheets"
+    },
+    {
+      "id": "verify/giga/test_web_dashboard.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_dashboard (6 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/number-input-typed.test.mjs: a typed number reaches the caller as typed; text that is not a usable number is refused",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/number-input-typed.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 97d82713c: Cannot find module '../components/ui/number-input.tsx' (0 pass, 1 fail); with the component as of 7de0e08fd: 2 of 3 fail, a typed 65536 port was sent as 65535"
+    },
+    {
+      "id": "apps/web/test/stable-tab-weight.test.ts: no selected state changes the font weight",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/stable-tab-weight.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 97d82713c: 24 hits, e.g. app/dashboard/page.tsx:7033 cond ? 'text-zinc-100 font-medium' : 'text-zinc-500 ...'"
+    },
+    {
+      "id": "apps/web/test/dotenv.test.ts: pasted KEY=value lines become env rows",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/dotenv.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 97d82713c: Cannot find module '../lib/dotenv' (0 pass, 1 fail)"
+    },
+    {
+      "id": "apps/web web-unit suite",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test (564 pass, 0 fail at 6eb426a19eda)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6eb426a19edac0ba6ce562d502f9841ba0a811d5",
+      "result": "pass",
+      "detail": "tsc --noEmit clean, eslint 0 errors, bun test test 564/564, next build exit 0; signed in against a local API and Postgres, all 12 dashboard tabs render with no error boundary",
+      "source": "cd apps/web && bunx tsc --noEmit -p . && bunx eslint app components lib && bun test test && bunx next build; tabs driven in a browser at localhost:3000/dashboard"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time to complete a dashboard task before and after the redesign",
+      "why": "no task-timing instrumentation exists in the dashboard; adding it is outside this PR"
+    }
+  ],
+  "rollback": "git revert the PR's commits on main (web only: no migration, no config, no API change); the previous dashboard UI returns on the next web deploy",
+  "links": [
+    "docs/internal/dashboard-redesign.md",
+    "apps/web/components/ui/number-input.tsx",
+    "apps/web/components/ui/code-tabs.tsx"
+  ]
+}

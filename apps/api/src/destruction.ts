@@ -126,7 +126,7 @@ export const RESTORABLE = restorable();
  * 'UNSAFE' is a first-class value, not an omission. Naming a path here is what
  * makes it trackable, and what stops the SEVENTH from being written silently.
  */
-export type Safety =
+type Safety =
   /** The statement filters on RESTORABLE — the 08-01 fix, applied. */
   | 'restorable-checked'
   /**
@@ -176,6 +176,11 @@ export const DESTROY_SITES = {
   'user-delete-sandbox': {
     file: 'api/sandboxes.ts', sites: 2, safety: 'user-requested',
     why: 'DELETE /v1/sandboxes/:id — the owner asking to destroy their own box is the one case that needs no proof.',
+  },
+  'user-delete-schedule': {
+    file: 'sandboxSchedules.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/sandboxes/:id/schedules/:scheduleId soft-deletes ONE schedule row of a sandbox the caller owns; '
+       + 'no sandbox, disk or backup is touched, and a run in progress finishes.',
   },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',

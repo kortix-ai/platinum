@@ -18,7 +18,7 @@ Object.assign(globalThis, { window: boot, document: boot.document, navigator: bo
 const { createRoot } = await import('react-dom/client');
 Object.assign(globalThis, outside);
 
-// Radix Select needs pointer events happy-dom lacks; a native select keeps the
+// The custom select needs pointer events happy-dom lacks; a native select keeps the
 // same contract (value + onChange({ target: { value } })).
 mock.module('@/components/platinum-select', () => ({
   PlatinumSelect: ({ value, onChange, children, className, title, disabled, ...rest }) =>

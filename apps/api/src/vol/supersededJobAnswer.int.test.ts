@@ -68,6 +68,20 @@ async function mountCommit(v: { id: string; b: string; mount: string }, imageSha
   return { id, job: job!.id as string };
 }
 
+/**
+ * Fail a job as the server's own paths do: under the volume's row lock, which
+ * dispatchMerge takes too. A bare UPDATE raced the dispatch submitCommit starts
+ * without awaiting it: dispatch read the job pending, the UPDATE failed it, and
+ * dispatch then wrote running over it (CI 2026-11-16: jobState 'pending').
+ */
+async function failJob(volumeId: string, jobId: string, superseded = false) {
+  await pg.begin(async (tx) => {
+    await tx`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR UPDATE`;
+    await tx`UPDATE volume_merge_jobs SET state = 'failed', error = 'merge failed', finished_at = now(),
+               superseded_at = ${superseded ? new Date() : null} WHERE id = ${jobId}`;
+  });
+}
+
 async function head(mount: string, job: string) {
   const { hostMountHead } = await import('./hostApi');
   const r = await hostMountHead(hostId, mount, { afterJob: job, waitMs: '0' });
@@ -78,7 +92,7 @@ async function head(mount: string, job: string) {
 dbTest('a job a resubmission superseded names that resubmission, so a host that lost its answer follows it', async () => {
   const v = await volume();
   const s1 = await mountCommit(v, sha('m'));
-  await pg`UPDATE volume_merge_jobs SET state = 'failed', error = 'merge failed', finished_at = now() WHERE id = ${s1.job}`;
+  await failJob(v.id, s1.job);
   // The host resubmits; the answer never reaches it.
   const s2 = await mountCommit(v, sha('m'));
   const [j1] = await pg`SELECT superseded_at FROM volume_merge_jobs WHERE id = ${s1.job}`;
@@ -93,7 +107,7 @@ dbTest('an abandoned job is given up; a superseded one with neither a resubmissi
   const { abandonFailedMergeJob } = await import('./commits');
   const v = await volume();
   const s1 = await mountCommit(v, sha('m'));
-  await pg`UPDATE volume_merge_jobs SET state = 'failed', error = 'merge failed', finished_at = now() WHERE id = ${s1.job}`;
+  await failJob(v.id, s1.job);
   expect(await abandonFailedMergeJob(s1.job, 'operator')).not.toBe('not_found');
   const given = await head(v.mount, s1.job);
   expect(given.jobGivenUp).toBe(true);
@@ -101,7 +115,7 @@ dbTest('an abandoned job is given up; a superseded one with neither a resubmissi
 
   const w = await volume();
   const s3 = await mountCommit(w, sha('p'));
-  await pg`UPDATE volume_merge_jobs SET state = 'failed', error = 'merge failed', finished_at = now(), superseded_at = now() WHERE id = ${s3.job}`;
+  await failJob(w.id, s3.job, true);
   const plain = await head(w.mount, s3.job);
   expect(plain.jobState).toBe('failed');
   expect(plain.jobGivenUp).toBeUndefined();

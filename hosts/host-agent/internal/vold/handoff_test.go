@@ -70,7 +70,7 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 	r.startBootTrace()
 	waitTrace(t, "the written blocks in L1", func() bool {
 		for blk := range data {
-			if !r.d.l1.Has("org", base.Blocks[blk].String()) {
+			if !r.d.l1.Has("org", base.At(blk).String()) {
 				return false
 			}
 		}
@@ -287,7 +287,8 @@ func failingCommit(t *testing.T, st *failStore, n int, composeFails bool) (*Moun
 		h, _, _ := st.memStore.Put(ctx, "org", old)
 		st.badGet = h
 		base := m.ls.Load().base.Clone()
-		base.Blocks[n-1], _ = ParseSha(h)
+		s, _ := ParseSha(h)
+		base.Set(int64(n-1), s)
 		m.ls.Store(&layerSet{active: m.ls.Load().active, base: base})
 	}
 	for i := range n - 1 {

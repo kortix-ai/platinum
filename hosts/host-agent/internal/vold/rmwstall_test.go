@@ -56,7 +56,7 @@ func slowBaseMount(t *testing.T, size int64) (*Mount, *stallStore, []byte) {
 		t.Fatal(err)
 	}
 	base := EmptyImage(size)
-	base.Blocks[0] = sha
+	base.Set(0, sha)
 	cur := m.ls.Load()
 	m.ls.Store(&layerSet{active: cur.active, base: base})
 	gs := &stallStore{memStore: ms, gate: make(chan struct{}), waiting: make(chan struct{}, 1)}

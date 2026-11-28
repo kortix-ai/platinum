@@ -56,6 +56,7 @@ import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { afterCashMoved } from './referralHook';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 import { requestPoolMax } from './db/poolSize';
 import { captureMessage } from './observability';
@@ -83,7 +84,7 @@ const GRANT_PENDING_MAX_MS = 96 * 3600_000;
  * that had already gone back to the card. The audit row said status=error and
  * nothing acted on it.
  */
-export class GrantNotYetAppliedError extends Error {
+class GrantNotYetAppliedError extends Error {
   readonly refundId: string;
   constructor(refundId: string, paymentIntentId: string | null, orderState: string) {
     super(`refund ${refundId} arrived before its grant (pi=${paymentIntentId ?? '-'}, order state=${orderState}) `
@@ -95,7 +96,7 @@ export class GrantNotYetAppliedError extends Error {
 
 /** A reinstatement arrived before the withdrawal it reverses. Retryable: Stripe
  *  redelivers, and by then the withdrawal has landed and can be replayed. */
-export class WithdrawalNotYetAppliedError extends Error {
+class WithdrawalNotYetAppliedError extends Error {
   constructor(disputeId: string) {
     super(`dispute ${disputeId} reinstated before its withdrawal was applied — returning 5xx so Stripe redelivers`);
     this.name = 'GrantNotYetAppliedError';   // same retry class as a refund that overtook its grant
@@ -113,7 +114,7 @@ export class UnresolvedChargeError extends Error {
   }
 }
 
-export interface Resolution {
+interface Resolution {
   orgId: string;
   orderId: string | null;
   /** The frozen quote, when one was found. Carries the charge↔credit exchange rate. */
@@ -592,6 +593,7 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // net cash dropped — reclaim the tier if it no longer qualifies
+  afterCashMoved(res.orgId);         // reverse the referrer's commission on it, in proportion (referrals.ts)
 }
 
 /**
@@ -849,6 +851,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // chargeback pulled cash — reclaim the tier if warranted
+  afterCashMoved(res.orgId);
 }
 
 /**
@@ -977,6 +980,7 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
   void maybeEvaluateOrg(orgId);   // cash restored — re-qualify the tier if warranted
+  afterCashMoved(orgId);
 }
 
 /** `charge.dispute.closed` — audit only. The money already moved via the
@@ -1101,6 +1105,7 @@ async function reverseFailedRefundClawback(refundId: string, refund: any, event:
   });
   console.log(`[refunds] ${refundId} ${refund.status}: returned ${-num(claw.amount_micros)}µ$ to ${claw.org_id} applied=${adj.applied}`);
   void maybeEvaluateOrg(claw.org_id);
+  afterCashMoved(claw.org_id);
 }
 
 /**

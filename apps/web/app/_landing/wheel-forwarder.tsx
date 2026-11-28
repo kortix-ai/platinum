@@ -21,6 +21,9 @@ export default function WheelForwarder({
     const onWheel = (e: WheelEvent) => {
       // Already over the right pane → let the browser do its native thing.
       if (target.contains(e.target as Node)) return;
+      // Below 1280 px the layout stacks and the window owns the scroll; the pane does not scroll, so forwarding
+      // would swallow the wheel and pin the reader on the journey pane at the bottom of the page.
+      if (target.scrollHeight - target.clientHeight <= 4) return;
 
       // Normalise the various wheel-event deltaModes so trackpads,
       // wheel mice, and "page-mode" wheels all feel right.

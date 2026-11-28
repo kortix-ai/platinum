@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // stallGuest freezes like fakeGuest; while stall is set a freeze hangs
@@ -156,7 +158,7 @@ func TestNoCutAheadUnderAHold(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	r := newUploadingRig(t, ctx, func(m *Mount, g *stallGuest) {
-		m.holdUntil.Store(time.Now().Add(time.Minute).UnixNano())
+		m.holdUntil.Store(monoclock.Now() + int64(time.Minute))
 		g.stall.Store(true)
 	})
 	select {
@@ -203,8 +205,13 @@ func TestShutdownCallsOffACutAhead(t *testing.T) {
 func TestFailedCutAheadIsNotRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	r := newUploadingRig(t, ctx, func(_ *Mount, g *stallGuest) { g.fail.Store(true) })
-	before := r.g.n.Load()
+	var before int32
+	r := newUploadingRig(t, ctx, func(_ *Mount, g *stallGuest) {
+		// The helper launches the API commit before it returns. Capture the
+		// baseline here, before that goroutine can count its failed freeze.
+		before = g.n.Load()
+		g.fail.Store(true)
+	})
 	var a cutAnswer
 	select {
 	case a = <-r.second:

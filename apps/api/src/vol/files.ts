@@ -12,7 +12,7 @@ import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
-import { limitRefusal, volumeSizeCap } from './limits';
+import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
@@ -195,7 +195,9 @@ export function readFile(vol: VolumeRecord, at: CommitRecord, path: string, rang
 /**
  * The client's answer to a content read: the gateway's own body stream, with
  * its exact length in X-Pt-Content-Length. Bun frames a streamed response
- * chunked and drops any Content-Length, so the 200 is on the wire before the
+ * chunked and drops any Content-Length (Bun 1.4.2: a fetch body passed
+ * through, a JS stream, a direct stream and an async generator all go out
+ * chunked with the header set), so the 200 is on the wire before the
  * first byte and the only failure signal left is a connection closed before
  * the last chunk. Bun gives exactly that when the fetch body it is passing
  * through fails, and Bun's fetch fails a body that ends short of the
@@ -287,14 +289,16 @@ const stillChanging = (body: ReadableStream<Uint8Array> | Uint8Array) => body in
 
 /**
  * What a write reserves against the stored-bytes budget: its length, or for
- * a streamed body of unknown length the most one file write can add (the
- * volume's size cap). Reserving 0 for an unknown length let any stream
- * through a full budget.
+ * a streamed body of unknown length the most one file write can add: the
+ * single-PUT cap, which the gateway enforces too (volgw MaxWriteBytes), or the
+ * volume's size when smaller. Reserving 0 for an unknown length let any stream
+ * through a full budget; reserving the volume's size held a whole 1 TiB of an
+ * org's budget for one small file.
  */
 export function writeReservation(vol: Pick<VolumeRecord, 'maxBytes' | 'sizeGb'>, body: ReadableStream<Uint8Array> | Uint8Array, contentLength?: number): number {
   if (contentLength !== undefined && Number.isFinite(contentLength) && contentLength >= 0) return contentLength;
   if (body instanceof Uint8Array) return body.byteLength;
-  return Number(vol.maxBytes ?? Number(vol.sizeGb) * 1024 ** 3);
+  return Math.min(SINGLE_PUT_MAX_BYTES, volumeSizeCap(vol));
 }
 
 export type MutateOp =
@@ -489,7 +493,13 @@ function orgUploadsFull(e: GatewayError): GatewayError {
   });
 }
 
-export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
+/**
+ * `opts.baseId`: plan only on that commit (head_moved when the head is
+ * another). A caller that decided what to write from a listing at one
+ * commit uses it with commitUpload's, so the files land on exactly that
+ * commit or not at all (vol/source/volumeSide.ts).
+ */
+export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string } = {}) {
   // A plan stages its blocks in the org namespace before any commit exists,
   // so it is bounded by what the volume could ever hold, and the blocks it
   // can write are reserved against the stored-bytes budget until it commits
@@ -516,6 +526,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
     }
   }
   const base = await headOf(vol);
+  if (opts.baseId && base.id !== opts.baseId) throw headMoved(vol);
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);
   // The blocks start arriving before the commit exists; the intent is what
@@ -587,7 +598,16 @@ export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: s
   return r;
 }
 
-export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string) {
+/** The commit id an upload plan will commit as (minted when it was planned). */
+export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promise<string | null> {
+  return (await uploadIntent(vol, uploadId))?.commitId ?? null;
+}
+
+/**
+ * `opts.baseId`: the commit must land with that commit as its parent, on
+ * the head (head_moved otherwise, and nothing changes), never merged.
+ */
+export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
   const it = await uploadIntent(vol, uploadId);
@@ -627,7 +647,11 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
   }
   const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
   if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
-  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true });
+  if (opts.baseId && base.id !== opts.baseId) {
+    if (it) await finishIntent(it.id, 'released').catch(() => {});
+    throw headMoved(vol);
+  }
+  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
   return { ...res, files: Number(built.files ?? 0) };
 }
 

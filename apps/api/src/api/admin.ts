@@ -60,6 +60,8 @@ import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type Leak
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminGrowthRoute } from './adminGrowth';
+import { adminRunnersRoute } from './adminRunners';
 import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
@@ -70,6 +72,7 @@ import { sandboxEventRows } from '../sandboxTimeline';
 // than failing as "unknown key" so the caller learns where it went.
 function notOperatorKey(key: string): string {
   if (isBillingPolicyKey(key)) return `${key} is a billing constant set in code (apps/api/src/config.ts BILLING_POLICY), not a runtime setting`;
+  if (REGISTRY[key]?.description.startsWith('Retired')) return `${key} is retired: ${REGISTRY[key].description}`;
   if (REGISTRY[key]) return `${key} is owned by code and cannot be set directly${key === K.BILLING_ENFORCED || key === K.BILLING_WRITE_MODE ? `; use ${K.BILLING_MODE}` : ''}`;
   return `unknown config key: ${key}`;
 }
@@ -306,7 +309,7 @@ const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', 
 //
 // Kept a plain string and wrapped in sql.raw() at the call sites for the same
 // reason as SANDBOX_LIST_COLS.
-export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
+const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -458,6 +461,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .route('/', adminUserAgentsRoute)
+  .route('/', adminGrowthRoute)
+  .route('/', adminRunnersRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
@@ -565,7 +570,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
-    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
@@ -1754,7 +1759,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // below can't fire on real-CPU saturation, only on declared-vCPU.
     //
     // General-pool hosts only. A dedicated pool's host runs one tenant at its
-    // own limits (the `fast` host sits at ~95% CPU from VULCAN's CI runners all
+    // own limits (the `fast` host sits at ~95% CPU from the CI runners all
     // day) and says nothing about room for anyone else; its own bars still
     // show it under the pool's tab.
     const fleetHosts = hosts.filter(h => !h.pool || h.pool === GENERAL_POOL);
@@ -2641,54 +2646,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET /internal/admin/vol/legacy: rows of the retired volume engines still
   // live (by type, driver and state). Gate the prod roll on it: every one is
   // either imported into a v1 volume and retired, or deliberately given up.
-  // POST /internal/admin/vol/node-share/drain {volume_id?, force?}: one pass
-  // of the node-share drain now (vol/nodeReplicas.ts reconcileNodeShareDrain).
-  // Without force it acts only while flags.vol_node_share_drain is on (the
-  // region leader runs the same pass every 15 s); force converts every live
-  // node attachment (of one volume) to private whatever the flag says.
-  .post('/vol/node-share/drain', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { reconcileNodeShareDrain } = await import('../vol/nodeReplicas');
-    const out = await reconcileNodeShareDrain({ force: body.data.force, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.drain', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, ...out, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // POST /internal/admin/vol/node-share/rebalance {volume_id?, dry_run?, force?}:
-  // one pass of the node-share rebalancer now (vol/nodeShareMove.ts
-  // rebalanceNodeShares, P7). Without force it acts only while
-  // flags.vol_node_share_rebalance is on; dry_run plans and moves nothing.
-  .post('/vol/node-share/rebalance', async (c) => {
-    const body = z.object({ volume_id: z.string().min(1).max(64).optional(), dry_run: z.boolean().default(false), force: z.boolean().default(false) })
-      .safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { rebalanceNodeShares } = await import('../vol/nodeShareMove');
-    const out = await rebalanceNodeShares({ force: body.data.force, dryRun: body.data.dry_run, volumeId: body.data.volume_id });
-    const auth = c.get('auth');
-    await auditRaw({
-      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.node_share.rebalance', resourceType: 'volume', resourceId: body.data.volume_id ?? '*',
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { force: body.data.force, dry_run: body.data.dry_run, planned: out.planned.length, moved: out.moved.length, failed: out.failed.length, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    return c.json(out);
-  })
-
-  // GET /internal/admin/vol/seq-stream: the sequencer stream's pump in this
-  // process (vol/seqPump.ts): hosts polled, hand-overs and ops sequenced,
-  // pushes and their failures, gaps receivers read from the log. null off
-  // the process that runs it (a follower answers what it would hold: none).
-  .get('/vol/seq-stream', async (c) => {
-    const { seqPumpStats, seqPumpTimings } = await import('../vol/seqPump');
-    return c.json({ pump: seqPumpStats(), timings: seqPumpTimings() });
-  })
-
   // POST /internal/admin/vol/prewarm {volume, org_id?, host_id, ref?, wait?, drop?, max_bytes?}
   // (vol/prewarm.ts): send volume.prewarm for one volume commit (head unless
   // ref) to one host now, whatever flags.vol_prewarm_enabled says. wait
@@ -2752,6 +2709,44 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
   })
 
+  // POST /internal/admin/vol/mounts/:id/discard {confirm_data_loss: true, reason, wait?}
+  // (vol/discardMount.ts): drop an unflushed or lost mount generation's local
+  // state on its host, with every write it holds that no commit saved. For a
+  // mount whose commit can never land (it retries for as long as its host
+  // keeps it) or whose state its host could not load. The row then ends as a
+  // lost mount does: a live sandbox's next start remounts the volume at head.
+  // Irreversible: refused without confirm_data_loss=true and a reason, and
+  // audited with what it drops. wait (default) answers once the host ran it.
+  .post('/vol/mounts/:id/discard', async (c) => {
+    const body = z.object({
+      confirm_data_loss: z.literal(true, { message: 'confirm_data_loss must be true: the mount\'s unsaved writes are deleted and can not be recovered' }),
+      reason: z.string().trim().min(3).max(500),
+      wait: z.boolean().default(true),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { discardMount } = await import('../vol/discardMount');
+    const res = await discardMount(c.req.param('id'), body.data.reason);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
+    const m = res.mount;
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: m.orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.mount.discard', resourceType: 'volume_mount', resourceId: m.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { volume_id: m.volumeId, sandbox_id: m.sandboxId, host_id: m.hostId, generation: Number(m.generation), state: m.state,
+        dirty_bytes: Number(m.dirtyBytes ?? 0), last_commit_id: m.lastCommitId ?? null, error: m.error ?? null,
+        reason: body.data.reason, command_id: res.commandId, data_lost: res.dataLost, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    const base = { mount_id: m.id, volume_id: m.volumeId, host_id: m.hostId, generation: Number(m.generation), command_id: res.commandId, data_lost: res.dataLost };
+    if (!body.data.wait) return c.json({ ...base, state: 'queued' }, 202);
+    const { waitForCommand } = await import('./_helpers');
+    const done = await waitForCommand(res.commandId, 600_000);
+    if (!done) return c.json({ ...base, state: 'running' }, 202);
+    const { volumeMounts } = await import('../db/schema');
+    const [after] = await db.select({ state: volumeMounts.state, unmountedAt: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+    return c.json({ ...base, state: done.status, ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null,
+      mount_state: after?.state ?? null, mount_ended: !!after?.unmountedAt }, done.status === 'done' ? 200 : 502);
+  })
+
   // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
   // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
   // volume to format 2. A host writes recipes and packs for the head image and
@@ -2802,6 +2797,49 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [after] = await db.select({ f: volumes.volFormat, head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
     return c.json({ ...base, state: done.status, vol_format: Number(after?.f ?? 1), head_commit_id: after?.head ?? null,
       ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null }, done.status === 'done' ? 200 : 502);
+  })
+
+  // POST /internal/admin/vol/drive-to-shared: move block drives (sync_mode
+  // 'drive') onto shared volumes in place, live (vol/driveToShared.ts,
+  // docs/internal/drive-to-shared.md). A run in this process: `volumes` (ids)
+  // or `org_ids` (in that order, smallest drive first), at most `max`,
+  // `parallel` volumes at once. `rollback` moves converted ones back.
+  // `dry_run` lists what a run would take. GET …/:id reads a run; POST
+  // …/:id/stop stops it after the volumes in flight.
+  .post('/vol/drive-to-shared', async (c) => {
+    const body = z.object({
+      volumes: z.array(z.string().min(1).max(128)).max(5000).optional(), org_ids: z.array(z.string().min(1).max(64)).max(50).optional(),
+      max: z.number().int().min(1).max(100_000).optional(), parallel: z.number().int().min(1).max(8).optional(),
+      copy_parallel: z.number().int().min(1).max(16).optional(), rollback: z.boolean().default(false), dry_run: z.boolean().default(false),
+      fail_at: z.enum(['copy', 'attach']).optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const b = body.data;
+    if (!b.volumes?.length && !b.org_ids?.length) return c.json({ error: 'name volumes or org_ids', code: 'bad_request' }, 400);
+    const d2s = await import('../vol/driveToShared');
+    if (b.dry_run) return c.json({ candidates: await d2s.listDriveCandidates({ orgs: b.org_ids, only: b.volumes, limit: b.max, rollback: b.rollback }) });
+    const run = d2s.startDriveBatch({ orgs: b.org_ids, only: b.volumes, max: b.max, parallel: b.parallel, copyParallel: b.copy_parallel, rollback: b.rollback, failAt: b.fail_at });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: b.org_ids?.length === 1 ? b.org_ids[0]! : null, apiKeyId: auth?.apiKeyId ?? null, action: b.rollback ? 'volume.drive_to_shared.rollback' : 'volume.drive_to_shared',
+      resourceType: 'volume', resourceId: b.volumes?.length === 1 ? b.volumes[0]! : '*', actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { run_id: run.id, volumes: b.volumes?.slice(0, 50) ?? null, org_ids: b.org_ids ?? null, max: b.max ?? null, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ run_id: run.id, state: run.state, status_url: `/internal/admin/vol/drive-to-shared/${run.id}` }, 202);
+  })
+  .get('/vol/drive-to-shared/:id', async (c) => {
+    const run = (await import('../vol/driveToShared')).driveBatch(c.req.param('id'));
+    return run ? c.json(run) : c.json({ error: 'no such run in this process', code: 'not_found' }, 404);
+  })
+  .post('/vol/drive-to-shared/:id/stop', async (c) => {
+    const ok = (await import('../vol/driveToShared')).stopDriveBatch(c.req.param('id'));
+    if (!ok) return c.json({ error: 'no such running run', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.drive_to_shared.stop', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok', metadata: { run_id: c.req.param('id'), actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ stopping: true });
   })
 
   .get('/vol/legacy', async (c) => {

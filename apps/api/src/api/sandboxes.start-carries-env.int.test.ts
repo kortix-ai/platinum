@@ -55,6 +55,10 @@ beforeAll(async () => {
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${TPL}`;
+  // The cells here are started and woken: since 2026-11-18 that answers to the
+  // org's Workers switch, as create does.
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(ORG, { set: { cell: true } }, 'start-carries-env.int');
 });
 
 afterAll(async () => {
@@ -64,6 +68,8 @@ afterAll(async () => {
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(ORG, { unset: ['cell'] }, 'start-carries-env.int').catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
 });

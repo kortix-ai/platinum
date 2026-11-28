@@ -22,10 +22,10 @@ import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
 import { CM_EMAIL, cmBookingUrl, cmMailto } from '@/lib/cm-links';
 import { API_ORIGIN, resolveCmLink } from '@/lib/cm-api';
-import { isRealOpen, recordScan, scanMessage, scanRecord, sendScanPing } from '@/lib/cm-scan';
+import { isRealOpen, recordAndPing, scanMessage, scanRecord } from '@/lib/cm-scan';
 import CmClient from './cm-client';
 
-// The page line's key facts in white, like the site's README ("They boot in 400 ms"): numbers, prices, times and
+// The page line's key facts in white, like the site's README ("They're running in 0.6 s"): numbers, prices, times and
 // the one-phrase claims the cards print.
 const FACT = /(\d+(?:\.\d+)?%|\$\d[\d.]*|\d+(?:\.\d+)? s\b|no runtime cap|its own kernel|an EU region|memory_saved)/;
 function facts(line: string) {
@@ -62,10 +62,7 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
     const text = scanMessage(link.label, ua, city, country);
     after(async () => {
       console.log(`[cm-scan] ${id} ${text}`);
-      await Promise.all([
-        sendScanPing(text),
-        recorded ? recordScan(id, scanRecord(ua, city, country), API_ORIGIN) : null,
-      ]);
+      await recordAndPing(id, scanRecord(ua, city, country), text, recorded ? 'api' : 'printed', API_ORIGIN);
     });
   }
 
@@ -121,8 +118,8 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
         </div>
       </main>
       <footer className="pt-cm-foot">
-        <a href="/privacy">Privacy</a>
-        <span>by Kortix</span>
+        <a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a>
+        <span>by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hit-area-y-3 hit-area-x-2">Kortix</a></span>
       </footer>
       <CmClient id={id} />
     </div>

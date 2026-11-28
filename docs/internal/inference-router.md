@@ -43,10 +43,12 @@ never take a model down.
 
 | Model | Chain |
 |---|---|
+| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Zen → Morph (`morph-kimik31`). Sold at $3 / $0.35 / $16, above both vendors (owner's call, 2026-11-26), not Moonshot's $2 / $0.20 / $10 list: Zen-served earns 33% / 43% / 38%, a Morph failover 17% / 17% / 13%. |
 | `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
 | `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
+| `kimi-k3.1-pro-abliterated`, `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-kimik3-abliterated`, `morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
 | transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
 | speech ids | Inworld TTS → Google `gemini-3.8-flash-lite-tts` (pcm 24000 Hz only) |
 
@@ -189,12 +191,75 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   models), `PT_INFERENCE_INWORLD_API_KEY` (Inworld's Basic credential, as the
   Inworld portal shows it), `PT_INFERENCE_GOOGLE_API_KEY` (the screen reader and
   the audio fallback).
+- The abliterated models, for one org only and never by default: add
+  `kimi-k3.1-pro-abliterated` and `deepseek-v4.1-flash-abliterated` to that
+  org's `inferenceModels`. `set` replaces the whole list, so send the org's
+  current grants with them.
 
 ## Add or change a model
 
 Edit `INFERENCE_MODELS`: id, limits, `price`, chain. A price change is a
 deploy. Keep `price` equal to what the Kortix catalog bills
 (`packages/llm-catalog` `MANAGED_MODELS[].pricing` in kortix-ai/suna).
+
+## Prototype models: a config entry, no deploy
+
+To try a model on one of our GPU boxes (a fine-tune, a new build), register it
+live instead of adding it to `INFERENCE_MODELS`. Every control-plane node picks
+it up on its next config refresh (20 s); nothing is built or deployed.
+
+1. Serve the model behind an OpenAI-compatible endpoint (vLLM, SGLang) that
+   requires a bearer (vLLM `--api-key`) and is reachable over **https**: the
+   prompts and the bearer cross the internet. A box without its own TLS gets it
+   from a tunnel, e.g. `cloudflared tunnel --url http://localhost:8000`.
+   The box must not log prompts: `/models` lists a prototype as
+   zero-data-retention (vLLM: leave `--enable-log-requests` off).
+2. Once per lane, set the bearer every prototype box requires (a secret config
+   key: redacted in every listing, never audited, sent to no other upstream).
+   The value comes from stdin, never from an argument:
+
+   ```bash
+   jq -Rn '{value: input}' < box.key | curl -sS -X PUT "$API/internal/admin/config/inference.prototype_key" \
+     -H @admin-auth.header -H 'content-type: application/json' --data-binary @-
+   ```
+
+   (`admin-auth.header` holds `authorization: Bearer <admin token>`.)
+3. Register the model (admin, audited). The value is the whole list: send every
+   prototype you keep.
+
+   ```bash
+   curl -sS -X PUT "$API/internal/admin/config/inference.prototype_models" \
+     -H @admin-auth.header -H 'content-type: application/json' --data-binary @- <<'JSON'
+   {"value": [{"id": "hula", "name": "Hula (prototype)",
+     "url": "https://hula-1.example.trycloudflare.com/v1", "model": "hula", "capacity": 16,
+     "contextLength": 131072, "maxOutputTokens": 16384,
+     "price": {"input": 0.1, "cachedInput": 0.01, "output": 0.4},
+     "fallback": "deepseek-v4.1-flash"}]}
+   JSON
+   ```
+
+   `url` is the base before `/chat/completions` (https, or http to
+   127.0.0.1/localhost only); `model` the id the box serves; `capacity`
+   concurrent requests per control-plane node; `price` what the org is billed
+   (USD per 1M tokens); `cost` (optional) what it costs us; `fallback`
+   (optional) a model in code whose vendor chain takes overflow and box
+   failures. Without a fallback the box is the only upstream: a full box
+   answers 503 `model_unavailable`, an unreachable one a 5xx, and one that
+   refuses the bearer a 503 (the box's 401 is our credential problem, never
+   shown to the caller as theirs).
+4. Grant it to the orgs that test it:
+   `PATCH /internal/admin/org-overrides/:orgId` with
+   `{"set": {"inferenceModels": [..., "hula"]}}` (the whole list).
+5. Remove it: PUT the list without it (`DELETE /internal/admin/config/inference.prototype_models`
+   drops every prototype). Its id is then an unknown model again.
+
+Rules: a prototype is always private (listed and served only to granted orgs;
+others get 404), an id a code model already has is ignored and logged, at most
+20 prototypes, and the vendor-count rule (`MIN_VENDORS_PER_MODEL`) covers code
+models only. A prototype that proves itself moves into `INFERENCE_MODELS` with
+two vendors. The giga check `inference.prototype_model_live`
+(`verify/giga/checks_inference.py`) proves the whole path on a lane with a
+sandbox as the box.
 
 ## Own GPUs: fill first, overflow to the vendors
 

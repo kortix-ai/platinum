@@ -31,7 +31,7 @@ mock.module('../apps/rollout', () => ({
 }));
 
 const { Hono } = await import('hono');
-const { handleGitPush } = await import('./apps');
+const { handleGitPush, appsRoute } = await import('./apps');
 const { setConfig, resetConfig, K } = await import('../config');
 const { setUsageLimits } = await import('../spendLimits');
 const { setUserLimit } = await import('../userSpendLimits');
@@ -170,5 +170,28 @@ dbTest('billing enforced and the wallet is empty: 402 insufficient_credits, no r
     expect(deployCalls).toEqual([{ orgId: funded.org, appId: funded.appId }]);
   } finally {
     await resetConfig(K.BILLING_ENFORCED, ACTOR);
+  }
+});
+
+// The webhook secret signs a redeploy. GET /v1/apps/:id shows it to whoever can
+// write the app (a session, an apps:write key), never to a read-only credential.
+async function getAs(org: string, appId: string, scopes: string[] | undefined) {
+  const view = new Hono<any>();
+  view.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: 'k_test', scopes }); await next(); });
+  view.route('/v1/apps', appsRoute);
+  const res = await view.request(`/v1/apps/${appId}`);
+  return { status: res.status, body: await res.json() as any };
+}
+
+dbTest('GET app: an apps:read credential sees the webhook path, not its secret', async () => {
+  const { org, appId } = await orgWithApp();
+  const ro = await getAs(org, appId, ['apps:read']);
+  expect(ro.status).toBe(200);
+  expect(ro.body.git_webhook.path).toBe(`/v1/apps/${appId}/git-push`);
+  expect(ro.body.git_webhook.secret).toBeNull();
+  for (const scopes of [undefined, ['apps:write'], ['*']]) {
+    const rw = await getAs(org, appId, scopes);
+    expect(rw.status).toBe(200);
+    expect(rw.body.git_webhook.secret).toMatch(/^[0-9a-f]{32}$/);
   }
 });

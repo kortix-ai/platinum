@@ -118,6 +118,12 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if !strings.HasPrefix(op, "template.build") {
 		return false
 	}
+	// The host refused the tenant's Containerfile before podman ran
+	// (containerfile_guard.go, specLineField). The message is the host's own,
+	// never build output, so it is matched on errMsg alone.
+	if strings.HasPrefix(errMsg, containerfileRefusedPrefix+": ") || strings.HasPrefix(errMsg, containerfileRefusedPrefix+" at line ") {
+		return true
+	}
 	// The exit code alone is never the signal: 125 means podman itself failed,
 	// which is OUR fault for a broken host and THEIRS for an unpullable base
 	// image. Only the build output can distinguish them, so an absent log means

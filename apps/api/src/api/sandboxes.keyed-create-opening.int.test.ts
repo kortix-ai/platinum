@@ -171,6 +171,11 @@ dbTest('auth supplies the validated API-key id for keyed speculation, not any re
   try {
     const r = request({ ...body(), apiKeyId: 'attacker' }); const auth = await authenticate(token, 'user', true, r);
     expect(auth?.orgId).toBe(org); expect(auth?.apiKeyId).toBeDefined();
-    expect(pref).toHaveBeenCalledWith(r, org, ['*'], auth!.apiKeyId);
+    expect(pref).toHaveBeenCalledWith(r, org, ['*'], auth!.apiKeyId, {
+      orgId: org, apiKeyId: auth!.apiKeyId, userId: auth!.userId,
+      role: 'org', orgRole: auth!.orgRole, scopes: ['*'],
+    });
+    // Secret speculation uses this authenticated principal, never a body actor.
+    expect(pref.mock.calls[0]![4]?.apiKeyId).not.toBe('attacker');
   } finally { pref.mockRestore(); }
 });

@@ -14,7 +14,7 @@ mock.module('../db/client', () => {
     const st: { limit?: number; offset?: number } = {};
     selects.push(st);
     const b: any = {
-      from() { return b; }, where() { return b; }, orderBy() { return b; }, leftJoin() { return b; },
+      from() { return b; }, where() { return b; }, orderBy() { return b; }, leftJoin() { return b; }, $dynamic() { return b; },
       limit(n: number) { st.limit = n; return b; },
       offset(n: number) { st.offset = n; return b; },
       then(res: any, rej: any) { return Promise.resolve([]).then(res, rej); },
@@ -58,12 +58,23 @@ const send = (method: string, path: string, body?: unknown) => app.request(path,
 
 // ── item: limit/offset parse ────────────────────────────────────────────────
 test('GET / with a non-numeric limit/offset keeps the default LIMIT 50 OFFSET 0', async () => {
-  for (const q of ['?limit=abc&offset=xyz', '?limit=&offset=', '?limit=NaN&offset=Infinity', '']) {
+  for (const q of ['?limit=abc&offset=xyz', '?limit=&offset=', '?limit=NaN&offset=Infinity']) {
     selects.length = 0;
     const r = await send('GET', `/${q}`);
     expect(r.status).toBe(200);
     expect(selects[0]).toEqual({ limit: 50, offset: 0 });
   }
+});
+
+test('GET / with no limit, offset or paginated reads every visible template (no LIMIT)', async () => {
+  for (const q of ['', '?name=pt-base']) {
+    selects.length = 0;
+    expect((await send('GET', `/${q}`)).status).toBe(200);
+    expect(selects[0]).toEqual({});
+  }
+  selects.length = 0;
+  expect((await send('GET', '/?paginated=true')).status).toBe(200);
+  expect(selects[0]).toEqual({ limit: 50, offset: 0 });
 });
 
 test('GET / clamps limit to 1..200 and offset to >= 0, as before', async () => {
@@ -154,4 +165,68 @@ test('from-patch: the gate runs before the body is parsed or the source is looke
   const route = src.slice(src.indexOf(".post('/from-patch'"), src.indexOf(".post('/:id/prepare'"));
   expect(route.indexOf('buildCreditGate(c, auth)')).toBeGreaterThan(0);
   expect(route.indexOf('buildCreditGate(c, auth)')).toBeLessThan(route.indexOf('.parse(await c.req.json())'));
+});
+
+// ── item: version, capture_condition, capture_env and step-list bounds ──────
+// Only the 8 MiB /v1 body cap bounded these. Prod maxima: version 19
+// characters, capture_condition 152 bytes, capture_env 197 bytes, build_spec
+// 661,388 bytes.
+const asAdmin = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const prev = currentAuth;
+  currentAuth = { role: 'admin', orgId: 'org_test', apiKeyId: null };
+  try { return await fn(); } finally { currentAuth = prev; }
+};
+const expect400 = async (r: Response, field: string) => {
+  expect(r.status).toBe(400);
+  const b = await r.json() as any;
+  expect(b.code).toBe('bad_request');
+  expect(b.error).toContain(field);
+};
+
+test('from-image and from-spec refuse a version over 64 characters, as PATCH does', async () => {
+  await expect400(await send('POST', '/from-image', { name: 'img-v', image: 'node:20', version: 'v'.repeat(65) }), 'version');
+  await expect400(await send('POST', '/from-spec', { name: 'spec-v', base_image: 'node:20', version: 'v'.repeat(65) }), 'version');
+  expect((await send('POST', '/from-spec', { name: 'spec-v', base_image: 'node:20', version: '1.'.repeat(32) })).status).toBe(202);
+});
+
+test('every route that takes capture_condition holds cmd to 16 KiB and the probe path to 2 KiB', async () => {
+  const longCmd = { cmd: 'x'.repeat(TEMPLATE_CMD_MAX + 1) };
+  const longPath = { http: { port: 8080, path: '/' + 'p'.repeat(2048) } };
+  for (const cond of [longCmd, longPath]) {
+    await expect400(await send('POST', '/from-image', { name: 'img-c', image: 'node:20', captureCondition: cond }), 'captureCondition');
+    await expect400(await send('POST', '/from-build', { name: 'build-c', context_s3_key: 'build-contexts/x.tar.gz', capture_condition: cond }), 'capture_condition');
+    await expect400(await send('POST', '/tpl_parent/derive', { name: 'seed-c', capture_condition: cond }), 'capture_condition');
+    await asAdmin(async () => expect400(await send('POST', '/', {
+      name: 'reg-c', kernelPath: '/k', rootfsPath: '/r', captureCondition: cond,
+    }), 'captureCondition'));
+  }
+  // At the bounds the body validates (the stub then has no parent to derive from).
+  const atCap = { cmd: 'x'.repeat(TEMPLATE_CMD_MAX), http: { port: 8080, path: '/' + 'p'.repeat(2047) } };
+  expect((await send('POST', '/tpl_parent/derive', { name: 'seed-c', capture_condition: atCap })).status).toBe(404);
+});
+
+test('every route that takes capture_env holds it to 256 names, 256-char names, 16 KiB values, 64 KiB in all', async () => {
+  const many = Object.fromEntries(Array.from({ length: 257 }, (_, i) => [`K${i}`, 'v']));
+  const longKey = { ['k'.repeat(257)]: 'v' };
+  const longValue = { A: 'v'.repeat(16_385) };
+  const bigTotal = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`K${i}`, 'v'.repeat(16_000)]));
+  for (const env of [many, longKey, longValue, bigTotal]) {
+    await expect400(await send('POST', '/from-image', { name: 'img-e', image: 'node:20', capture_env: env }), 'capture_env');
+    await expect400(await send('POST', '/from-build', { name: 'build-e', context_s3_key: 'build-contexts/x.tar.gz', capture_env: env }), 'capture_env');
+    await expect400(await send('POST', '/tpl_parent/derive', { name: 'seed-e', capture_env: env }), 'capture_env');
+    await asAdmin(async () => expect400(await send('POST', '/', {
+      name: 'reg-e', kernelPath: '/k', rootfsPath: '/r', captureEnv: env,
+    }), 'captureEnv'));
+  }
+  // 256 names, a 256-char name and a 16 KiB value, under 64 KiB in all: accepted.
+  const fine = { ...Object.fromEntries(Array.from({ length: 254 }, (_, i) => [`K${i}`, 'v'])), ['k'.repeat(256)]: 'v', BIG: 'v'.repeat(16_384) };
+  expect((await send('POST', '/tpl_parent/derive', { name: 'seed-e', capture_env: fine })).status).toBe(404);
+});
+
+test('from-spec refuses a step list over 2 MiB in all; a large one under it builds', async () => {
+  const chunk = 'x'.repeat(700_000);
+  const over = [{ op: 'run', cmd: chunk }, { op: 'run', cmd: chunk }, { op: 'run', cmd: chunk }, { op: 'run', cmd: chunk }];
+  const r = await send('POST', '/from-spec', { name: 'spec-s', base_image: 'node:20', steps: over });
+  await expect400(r, 'steps');
+  expect((await send('POST', '/from-spec', { name: 'spec-s', base_image: 'node:20', steps: over.slice(0, 2) })).status).toBe(202);
 });

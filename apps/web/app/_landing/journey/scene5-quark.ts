@@ -370,7 +370,7 @@ function makeLetter(ch: string): THREE.Texture {
   const ctx = c.getContext('2d')!;
   ctx.clearRect(0, 0, s, s);
   ctx.fillStyle = '#ffffff';
-  ctx.font = `600 ${Math.floor(s * 0.58)}px "JetBrains Mono", ui-monospace, monospace`;
+  ctx.font = `600 ${Math.floor(s * 0.58)}px ui-monospace, monospace`;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.shadowColor = 'rgba(0,0,0,0.75)'; ctx.shadowBlur = 10;
   const cy = s / 2 + s * 0.06;

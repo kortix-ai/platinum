@@ -79,7 +79,7 @@ dbTest('a root disk commit without its index lands on the head, with index_sha N
   const v = await volume('/');
   const { id, r } = await hostCommit(v, v.b, true);
   // The mount follows the operator's flags from its next commit.
-  expect((r.body as { ackPolicy?: unknown }).ackPolicy).toEqual({ l2: expect.any(Boolean), fastAck: expect.any(Boolean) });
+  expect((r.body as { ackPolicy?: unknown }).ackPolicy).toEqual({ l2: expect.any(Boolean), fastAck: expect.any(Boolean), reports: true });
   expect(r.status).toBe(200);
   expect((r.body as any).outcome).toBe('fast');
   const [c] = await pg`SELECT index_sha, on_head FROM volume_commits WHERE id = ${id}`;

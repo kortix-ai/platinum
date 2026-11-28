@@ -27,7 +27,7 @@ import { hostCommands, hosts, sandboxes } from './db/schema';
 import { regionScope } from './regionSql';
 
 /** A stop younger than this may still be uploading through the normal path. */
-export const SNAP_REPUSH_STALE_MIN = 20;
+const SNAP_REPUSH_STALE_MIN = 20;
 /** push_snap commands a host may have open at once. */
 export const SNAP_REPUSH_OPEN_PER_HOST = 6;
 /** New push_snap commands per host per pass. */
@@ -36,9 +36,9 @@ export const SNAP_REPUSH_PER_HOST_PER_PASS = 4;
  *  stranded images ARE the pressure, and no new work lands on it anyway. */
 export const SNAP_REPUSH_PRESSURED_BOOST = 2;
 /** A box asked within this window is not asked again. */
-export const SNAP_REPUSH_RETRY_AFTER_MIN = 120;
+const SNAP_REPUSH_RETRY_AFTER_MIN = 120;
 /** The pass runs at most this often (the reconciler cycles faster). */
-export const SNAP_REPUSH_INTERVAL_MS = 60_000;
+const SNAP_REPUSH_INTERVAL_MS = 60_000;
 
 export type StaleStopSnap = { id: string; host_id: string; snap_capture_token: string; open: number; pressured: boolean };
 
@@ -135,4 +135,3 @@ export async function repushStaleStopSnaps(now = Date.now()): Promise<number> {
   return picked.length;
 }
 
-export function _resetSnapRepushForTests(): void { lastPassAt = 0; }

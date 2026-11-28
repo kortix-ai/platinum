@@ -4,11 +4,14 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { browserProfilesRoute } from './browserProfiles';
+import { profileLoader } from '../browsers/profiles';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
+import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
@@ -18,6 +21,7 @@ const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
+  profile_id: z.string().min(1).max(64).optional(),
 }).strict();
 
 const CdpBody = z.object({
@@ -29,10 +33,14 @@ const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
 
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
+function refusal(c: any, e: BrowserError) {
+  if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  return c.json({ error: e.message, code: e.code }, e.status as any);
+}
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
   catch (e) {
-    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status);
+    if (e instanceof BrowserError) return refusal(c, e);
     throw e;
   }
 }
@@ -55,6 +63,9 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 };
 
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  // First, so /profiles is never read as a browser id.
+  .route('/', browserProfilesRoute)
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     const idemKey = c.req.header('idempotency-key')?.trim() || null;
@@ -64,12 +75,15 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
     try {
-      const out = await held(c, () => createBrowser(auth, parsed.data, idemKey));
+      // A profile is checked before any sandbox exists; its state loads once Chromium answers.
+      const { profile_id, ...input } = parsed.data;
+      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
+      const out = await held(c, () => createBrowser(auth, { ...input, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
       await audit(c, 'browser.create', on(null, false));
-      if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+      if (e instanceof BrowserError) return refusal(c, e);
       throw e;
     }
   })

@@ -75,7 +75,7 @@ export function emailEnabled(): boolean {
 // each configured provider for delivery to actually succeed. EMAIL_FROM_* is
 // the provider-neutral name; MAILTRAP_FROM_* is still read so existing deploys
 // keep their sender with no env change.
-export function emailFrom(): { email: string; name: string } {
+function emailFrom(): { email: string; name: string } {
   return {
     email: process.env.EMAIL_FROM_EMAIL || process.env.MAILTRAP_FROM_EMAIL || 'noreply@platinum.dev',
     name: process.env.EMAIL_FROM_NAME || process.env.MAILTRAP_FROM_NAME || 'Platinum',

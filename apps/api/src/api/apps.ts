@@ -21,24 +21,30 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { apps, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
-import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
+import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
+import { scopeAllows } from '../scopes';
 import { deploy } from '../apps/rollout';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
-import type { AuthCtx } from '../auth';
+import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
+import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
+import { imageRefZ } from '../imageRef';
+import { floatingImageRefusal } from '../imageTag';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
-const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+/** Days a deleted app's slug stays with the org that deleted it (see the create route). */
+export const SLUG_HOLD_DAYS = 30;
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
-  z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+  z.object({ kind: z.literal('image'), image: imageRefZ }),
+  // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
+  z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
   // if present, otherwise nixpacks framework detection).
@@ -76,17 +82,43 @@ function maskConnection(c: typeof gitConnections.$inferSelect) {
   return { id: c.id, provider: c.provider, kind: c.kind, name: c.name, account_login: c.accountLogin, installation_id: c.installationId, created_at: c.createdAt };
 }
 
-// Signed CSRF state binding a GitHub App install to the initiating org.
+// Signed state binding a GitHub App install to the org AND the Platinum user
+// who started it, for CONNECT_STATE_TTL_S. The callback is public, and the
+// state used to be orgId + HMAC(orgId): one value per org, forever, naming no
+// person. Anyone could fetch their own org's install link and send it to a
+// victim; the victim installing the App on their account came back carrying
+// the attacker's state, passed the installer check (the code is the victim's),
+// and bound the victim's installation — private repos — to the attacker's org.
+// The callback now also requires the browser it lands in to be signed in as
+// that same user with that org active (checkConnectCaller).
 const CONNECT_SECRET = resolveAppsRootSecret();
-function signState(orgId: string): string {
-  return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
+export const CONNECT_STATE_TTL_S = 15 * 60;
+function connectSig(payload: string): string {
+  return createHmac('sha256', CONNECT_SECRET).update('gh-connect:v2:' + payload).digest('hex').slice(0, 32);
 }
-function verifyState(state: string): string | null {
-  const i = state.lastIndexOf('.');
-  if (i < 0) return null;
-  const orgId = state.slice(0, i);
-  const want = Buffer.from(signState(orgId)), got = Buffer.from(state);
-  return want.length === got.length && timingSafeEqual(want, got) ? orgId : null;
+export function signState(orgId: string, userId: string, nowS: number = Math.floor(Date.now() / 1000)): string {
+  const payload = `${orgId}.${userId}.${nowS + CONNECT_STATE_TTL_S}`;
+  return `v2.${payload}.${connectSig(payload)}`;
+}
+export function verifyState(state: string, nowS: number = Math.floor(Date.now() / 1000)): { orgId: string; userId: string } | null {
+  const parts = state.split('.');
+  if (parts.length !== 5 || parts[0] !== 'v2') return null;
+  const [, orgId, userId, expRaw, sig] = parts;
+  if (!orgId || !userId || !/^\d{1,12}$/.test(expRaw)) return null;
+  const want = Buffer.from(connectSig(`${orgId}.${userId}.${expRaw}`)), got = Buffer.from(sig);
+  if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
+  if (Number(expRaw) < nowS) return null;
+  return { orgId, userId };
+}
+/** Why the browser finishing an install may not bind it to the state's org, or null. */
+export function checkConnectCaller(
+  st: { orgId: string; userId: string },
+  caller: { userId?: string | null; orgId?: string | null } | null,
+): string | null {
+  if (!caller?.userId) return 'Sign in to Platinum in this browser, then connect GitHub again from the dashboard.';
+  if (caller.userId !== st.userId) return 'This GitHub connection was started by a different Platinum user. Connect again from your own dashboard.';
+  if (caller.orgId !== st.orgId) return 'Switch back to the organization you started connecting GitHub from, then connect again.';
+  return null;
 }
 
 // PUBLIC — GitHub redirects here after a user installs the App. Stores an
@@ -95,10 +127,17 @@ function verifyState(state: string): string | null {
 export async function handleGithubCallback(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return c.text('not found', 404);
   const installationId = Number(c.req.query('installation_id') || 0);
-  const orgId = verifyState(c.req.query('state') || '');
+  const st = verifyState(c.req.query('state') || '');
   const setup = c.req.query('setup_action') || '';
   if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
-  if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
+  if (!st || !installationId) return c.html('<p>Invalid or expired install callback. Connect again from Platinum.</p>', 400);
+  // The browser GitHub sent back here must be the one that started the
+  // connection: signed in (session cookie, a top-level GET) as the state's
+  // user, with the state's org active.
+  const caller = await authenticateRequest(undefined, undefined, c.req.raw).catch(() => null);
+  const refusal = checkConnectCaller(st, caller);
+  if (refusal) return c.html(`<p>${refusal}</p>`, 403);
+  const orgId = st.orgId;
   // installation_id is a query parameter anyone can type: the signed state only
   // proves WHICH org receives the binding, not that the caller may bind THIS
   // installation. A member of org A could replay A's state with any other
@@ -131,12 +170,11 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 // values are encrypted at rest; build_env is plain (travels the build channel).
 const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
 
-function isPinned(image: string): boolean {
-  if (image.includes('@sha256:')) return true;
-  const tag = image.split(':')[1];
-  if (!tag) return false;                         // bare name = floating
-  return !FLOATING.has(tag.toLowerCase());
-}
+// The template build's own parser and 400 body (imageTag.ts): an untagged
+// image is :latest, a registry port is not a tag (`localhost:5000/img` is
+// untagged), and a digest pins.
+const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
+  source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
 // Encrypt secret values for storage; plain values stay {value}.
 function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
@@ -226,6 +264,74 @@ async function gitPushSpendRefusal(app: typeof apps.$inferSelect): Promise<{ sta
   return null;
 }
 
+// ── bounded read of a push delivery ─────────────────────────────────────────
+// The handler used c.req.text(): an unauthenticated body up to Bun's 128 MiB
+// request cap, buffered whole before the signature was checked. A flat 1 MiB
+// cap (the Stripe webhook's) would refuse real deliveries: a push payload lists
+// up to 2048 commits with every added/removed/modified path, and GitHub sends
+// up to 25 MB. So the read is streamed: the HMAC covers every byte, at most
+// GIT_PUSH_BUFFER_BYTES are kept, and past GIT_PUSH_MAX_BYTES (more than GitHub
+// ever sends) it stops with a 413.
+
+/** Most of a delivery the handler keeps in memory (its `ref` is the first key). */
+export const GIT_PUSH_BUFFER_BYTES = 1024 * 1024;
+/** GitHub caps a webhook delivery at 25 MB; nothing longer is one of its deliveries. */
+export const GIT_PUSH_MAX_BYTES = 25 * 1024 * 1024;
+
+export type GitPushRead =
+  | { ok: true; hmacHex: string; head: string; complete: boolean }
+  | { ok: false; tooLarge: true };
+
+/**
+ * HMAC-SHA256 of the whole body under `secret`, plus its first `bufferBytes`
+ * as text (`complete` when that is all of it). Refuses past `maxBytes`, by
+ * Content-Length before reading or by count while reading.
+ */
+export async function readGitPushBody(
+  req: Request, secret: string,
+  limits: { bufferBytes: number; maxBytes: number } = { bufferBytes: GIT_PUSH_BUFFER_BYTES, maxBytes: GIT_PUSH_MAX_BYTES },
+): Promise<GitPushRead> {
+  const declared = Number(req.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > limits.maxBytes) return { ok: false, tooLarge: true };
+  const mac = createHmac('sha256', secret);
+  const kept: Uint8Array[] = [];
+  let keptBytes = 0, total = 0;
+  const reader = req.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limits.maxBytes) {
+        reader.cancel().catch(() => {});
+        return { ok: false, tooLarge: true };
+      }
+      mac.update(value);
+      if (keptBytes < limits.bufferBytes) {
+        const take = value.subarray(0, limits.bufferBytes - keptBytes);
+        kept.push(take);
+        keptBytes += take.byteLength;
+      }
+    }
+  }
+  return {
+    ok: true,
+    hmacHex: mac.digest('hex'),
+    head: new TextDecoder().decode(Buffer.concat(kept)),
+    complete: total <= limits.bufferBytes,
+  };
+}
+
+/** The `ref` a GitHub push payload opens with (`{"ref":"refs/heads/…",…`), from its first bytes. */
+export function leadingPushRef(head: string): string | null {
+  const m = /^\s*\{\s*"ref"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
+  if (!m) return null;
+  try { return JSON.parse(`"${m[1]}"`); } catch { return null; }
+}
+
+const gitPushTooLarge = (c: any) =>
+  c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
+
 // PUBLIC handler (no auth middleware — registered before it in server.ts).
 // GitHub authenticates via the X-Hub-Signature-256 HMAC over the raw body. On a
 // push to the app's tracked branch we kick a blue-green redeploy (URL never drops).
@@ -234,15 +340,26 @@ export async function handleGitPush(c: any): Promise<Response> {
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
-  const raw = await c.req.text();
+  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app.id));
+  if (!read.ok) return gitPushTooLarge(c);
   const sig = c.req.header('x-hub-signature-256') || '';
-  const expected = 'sha256=' + createHmac('sha256', gitWebhookSecret(app.id)).update(raw).digest('hex');
+  const expected = 'sha256=' + read.hmacHex;
   const a = Buffer.from(sig), b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
   const event = c.req.header('x-github-event') || 'push';
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
-  let payload: any = {}; try { payload = JSON.parse(raw); } catch { /* tolerate */ }
+  let payload: any = {};
+  if (read.complete) {
+    try { payload = JSON.parse(read.head); } catch { /* tolerate */ }
+  } else {
+    // Signed by GitHub but longer than we keep: its ref is the first key. With
+    // no readable ref the branch filter cannot run, so it is refused, never
+    // deployed blind.
+    const ref = leadingPushRef(read.head);
+    if (ref === null) return gitPushTooLarge(c);
+    payload = { ref };
+  }
   const branch = String(payload.ref || '').replace('refs/heads/', '');
   const wantRef = (app.source as any).ref || '';
   if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
@@ -307,9 +424,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
-      return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
-    }
+    const unpinned = unpinnedImage(body.source);
+    if (unpinned) return c.json(unpinned, 400);
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -334,9 +451,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ambiguous slug, so the race degrades to "neither routes" rather than
     // "the wrong one routes". A global unique index is the durable fix and
     // wants its own expand-only migration.
+    // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
+    // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
+    // webhook registrations elsewhere, and a new owner claiming it at once
+    // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND deleted_at IS NULL AND org_id <> ${auth.orgId}
+       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+         AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
       return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
@@ -449,7 +571,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
-    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId))}`;
+    // Only a signed-in person can finish the install (the callback checks the
+    // browser's session against this state), so a key with no user cannot start one.
+    if (!auth.userId) return c.json({ error: 'connect GitHub from the dashboard, signed in as yourself', code: 'user_required' }, 400);
+    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId, auth.userId))}`;
     return c.json({ url });
   })
 
@@ -461,7 +586,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .orderBy(desc(appDeployments.seq)).limit(50);
     // git apps get a push-to-deploy webhook (url path + derived secret) so the
     // dashboard can show "add this to your GitHub repo → auto-deploy on push".
-    return c.json({ ...appView(app, deployments), git_webhook: gitWebhookInfo(app) });
+    // The secret signs a redeploy, so a credential that cannot write apps (an
+    // apps:read key or OAuth token) gets the path without it. A session (no
+    // scopes) and an apps:write key still see it.
+    const hook = gitWebhookInfo(app);
+    const auth = c.get('auth') as AuthCtx;
+    const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
+    return c.json({ ...appView(app, deployments), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always
@@ -529,9 +660,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
-      return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
-    }
+    const unpinned = unpinnedImage(body.source);
+    if (unpinned) return c.json(unpinned, 400);
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
     const sealed = sealSource(body.source);
     if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
     await audit(auth, 'app.deploy', app.id, c);

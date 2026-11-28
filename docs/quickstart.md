@@ -24,7 +24,7 @@ If you name no template, Platinum uses the built-in `pt-base`. On a self-hosted 
 
 ## Get an API key
 
-Create an API key in **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login`.
+Create an API key in **[the dashboard](https://www.platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login`.
 
 ```bash
 export PT_API_URL=https://api.platinum.dev

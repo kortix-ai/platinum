@@ -54,25 +54,6 @@ export type RetentionDeps = {
  *  margin: inside it a resend is idempotent, and a row that could still be
  *  resent must still exist. */
 const DEDUP_MARGIN_MS = 2 * 24 * 3600_000;
-/** Rows removed per statement, by default. Small enough that the delete never
- *  holds a long transaction on a table the settlement path inserts into.
- *
- * MEASURED (PostgreSQL 16.11, 950k-row outbox, 10k organizations, one row per
- * organization-hour so every row in a batch is its own rollup group -- the
- * worst case for the fold):
- *
- *     rows/statement   ms/statement   rows/s
- *              1,000             63   15,800
- *              2,500            152   16,400
- *              5,000            282   17,700
- *             10,000            635   15,700
- *             20,000          3,731    5,400
- *
- * Throughput is flat from 1k to 10k and collapses above it, so a bigger batch
- * buys nothing and only lengthens the transaction. The batch size is therefore
- * chosen for lock-hold time, and throughput comes from the run budget and the
- * cadence instead. */
-export const PRUNE_BATCH = 1_000;
 /** Hard ceiling on statements per run, whatever the budget says. A run that
  *  somehow issues this many statements is malfunctioning, not busy. */
 const MAX_BATCHES = 10_000;
@@ -99,7 +80,7 @@ export type PruneLimits = {
 
 /** The shipped limits, from config so an operator can slow a run that is
  *  costing too much without a deploy. */
-export function pruneLimits(): PruneLimits {
+function pruneLimits(): PruneLimits {
   return {
     batch: clamp(Math.round(cfgNumber(K.USAGE_EXPORT_RETENTION_BATCH_ROWS)), MIN_BATCH, 10_000),
     budgetMs: clamp(Math.round(cfgNumber(K.USAGE_EXPORT_RETENTION_RUN_BUDGET_MS)), 250, 60_000),
@@ -250,7 +231,7 @@ export async function pruneDelivered(
     runMs: Math.round(elapsed() - startedAt), batchAtEnd: batch, slowBatches };
 }
 
-export type RetentionLag = {
+type RetentionLag = {
   /** Seconds of history older than the cutoff that the pruner has not removed.
    *  0 means retention is keeping up. */
   lagSec: number;

@@ -21,9 +21,8 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { apps, appDeployments } from './schema';
 
-export const APP_STATES = ['created', 'deploying', 'running', 'degraded', 'stopped', 'failed'] as const;
-export const DEPLOYMENT_STATES = ['building', 'booting', 'healthy', 'live', 'superseded', 'failed'] as const;
-export type DeploymentState = (typeof DEPLOYMENT_STATES)[number];
+const DEPLOYMENT_STATES = ['building', 'booting', 'healthy', 'live', 'superseded', 'failed'] as const;
+type DeploymentState = (typeof DEPLOYMENT_STATES)[number];
 
 /** A deployment in one of these is a rollout some process is still driving. */
 export const IN_FLIGHT_DEPLOYMENT_STATES: readonly DeploymentState[] = ['building', 'booting'];
@@ -58,7 +57,7 @@ export async function markAppDeploying(appId: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-export type FlipResult =
+type FlipResult =
   | { ok: true; oldSandboxId: string | null; oldDeploymentId: string | null }
   | { ok: false; reason: 'deleted' };
 

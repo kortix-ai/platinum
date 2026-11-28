@@ -7,7 +7,7 @@ import { sql } from 'drizzle-orm';
 import { assertSingleWriter } from './rootVolume';
 import { volumeCommits, volumeSubimages } from '../db/schema';
 import * as files from './files';
-import { prepareOne, prepareMountSet, assertMountableBeside, resolveMountVolumes, openingVolumeAffinity, volumeAffinityHosts, replicaHostCap, type ResolvedVolumes } from './mounts';
+import { prepareOne, prepareMountSet, assertMountableBeside, resolveMountVolumes, openingVolumeAffinity, volumeAffinityHosts, type ResolvedVolumes } from './mounts';
 import { resolveVolume } from './service';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 import { createPhaseClock } from '../createPhaseClock';
@@ -25,7 +25,6 @@ afterAll(async () => {
       await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
       await pg`DELETE FROM volume_subimages WHERE volume_id = ${v}`;
       await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
-      await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v}`;
       await pg`UPDATE volumes SET head_commit_id = NULL WHERE id = ${v}`;
       await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
       await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -397,7 +396,7 @@ const earlyAffinity = async (ids: string[], scope = org) => {
   await Promise.all(resolveMountVolumes(scope, specs, resolved, ids));
   return await openingVolumeAffinity(scope, specs, resolved);
 };
-const orderedAffinity = (a: any) => ({ preferHostIds: [...a.preferHostIds], fullReplicaHostIds: [...a.fullReplicaHostIds].sort() });
+const orderedAffinity = (a: any) => ({ preferHostIds: [...a.preferHostIds] });
 
 dbTest('opening affinity matches legacy empty/history/multi-volume fallback and exact requested set', async () => {
   const a = await fixture(), b = await fixture(), c = await fixture();
@@ -413,46 +412,6 @@ dbTest('opening affinity matches legacy empty/history/multi-volume fallback and 
   await parity();
   await holder(c.v, c.h);
   expect((await earlyAffinity([a.v]))?.preferHostIds).toEqual([host]);
-});
-
-dbTest('opening affinity counts per replica, excludes full hosts and falls back excluding all full hosts', async () => {
-  const { v, h } = await fixture();
-  const second = await makeHost(pg);
-  const replicaA = 'vnr_' + newVolumeId().slice(4), replicaB = 'vnr_' + newVolumeId().slice(4);
-  try {
-    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, updated_at)
-      VALUES (${replicaA}, ${v}, ${org}, ${host}, 1, 'open', now() - interval '2 seconds'),
-             (${replicaB}, ${v}, ${org}, ${second}, 1, 'opening', now())`;
-    const parity = async () => expect(orderedAffinity(await earlyAffinity([v]))).toEqual(
-      orderedAffinity(await volumeAffinityHosts([{ vol: { id: v } }])));
-    await parity();
-    expect((await earlyAffinity([v]))?.preferHostIds).toEqual([second, host]);
-    const m = await holder(v, h);
-    // One statement seeds many attachments without adding dozens of sandbox
-    // fixtures. Keep every real FK and each mount's unique path intact.
-    const [row] = await pg`SELECT sandbox_id FROM volume_mounts WHERE id = ${m}`;
-    for (let i = 0; i < replicaHostCap(); i++) {
-      await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path,
-        generation, base_commit_id, mounted_commit_id, state, replica_id)
-        VALUES (${newMountId()}, ${v}, ${org}, ${row!.sandbox_id}, ${host}, ${'/cap' + i}, 1, ${h}, ${h}, 'mounted', ${replicaA})`;
-    }
-    await parity();
-    expect((await earlyAffinity([v]))?.preferHostIds).toEqual([second]);
-    await pg`UPDATE volume_node_replicas SET closed_at = now(), state = 'closed' WHERE id = ${replicaB}`;
-    await parity();
-    expect((await earlyAffinity([v]))?.preferHostIds).toEqual([]); // historic host is full
-    await pg`UPDATE volume_mounts SET host_id = ${second}, updated_at = now() WHERE id = ${m}`;
-    await parity();
-    expect((await earlyAffinity([v]))?.preferHostIds).toEqual([second]);
-    // A released attachment does not count toward the cap any more.
-    await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE replica_id = ${replicaA}`;
-    await parity();
-    expect((await earlyAffinity([v]))?.fullReplicaHostIds).toEqual([]);
-  } finally {
-    await pg`UPDATE volume_mounts SET replica_id = NULL, host_id = ${host} WHERE volume_id = ${v}`;
-    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v}`;
-    await pg`DELETE FROM hosts WHERE id = ${second}`;
-  }
 });
 
 dbTest('opening affinity isolates tenant, deleted and non-vold siblings even in an overbroad id list', async () => {

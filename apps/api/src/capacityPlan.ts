@@ -32,7 +32,7 @@
 // reads its inputs. The leader stores the result in region_state
 // 'capacity.plan' every 5 minutes for alert-cron and the admin page.
 
-export type Res = { cpu: number; ramMb: number; diskGb: number };
+type Res = { cpu: number; ramMb: number; diskGb: number };
 
 export type PlanHost = {
   region: string; pool: string; ready: boolean;
@@ -45,7 +45,7 @@ export type PlanOrg = {
   /** Archived (org_tombstones): its past use still counts as demand, but it holds no limit and is not listed. */
   archived?: boolean;
 };
-export type PlanParams = {
+type PlanParams = {
   windowDays: number;          // the demand window (7)
   growthMargin: number;        // 0.25 = buy for 125% of the capped peak
   leadDays: number;            // buy when the trend fills the pool within this many days
@@ -57,7 +57,7 @@ export type PlanParams = {
   cpuRatio: number;
 };
 
-export type PoolPlan = {
+type PoolPlan = {
   region: string; pool: string; hosts: number;
   host_shape: Res | null;              // the pool's most common host
   supply: Res;                         // allocatable, ratios applied
@@ -72,7 +72,7 @@ export type PoolPlan = {
   status: 'ok' | 'buy' | 'critical' | 'no_data';
   reason: string;
 };
-export type OrgPlan = {
+type OrgPlan = {
   org_id: string; name: string | null; tier: string | null;
   cap: Res;                            // the pool ENFORCED: min(configured, share ceiling)
   configured_cap: Res;                 // its tier / override
@@ -84,7 +84,7 @@ export type OrgPlan = {
   suggested_cap: Res;
   denials_1h: number;
 };
-export type PlanFinding = { severity: 'info' | 'warning' | 'critical'; key: string; message: string };
+type PlanFinding = { severity: 'info' | 'warning' | 'critical'; key: string; message: string };
 export type CapacityPlan = {
   region: string;
   generated_at: string;

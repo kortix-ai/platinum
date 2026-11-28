@@ -46,6 +46,14 @@
 //   8  canon(allow[])   ┐
 //   9  canon(headers[]) ├ THE ROUTING DECISION. See below.
 //  10  onEcho           ┘
+//  11  'mode=placeholder'  ONLY for a placeholder-mode secret. Absent for
+//                       header mode, so every header-mode envelope sealed before
+//                       the field existed opens unchanged. It is bound because
+//                       mode is part of the routing decision too: it decides
+//                       whether the proxy writes the value into a header it
+//                       chose or swaps it into one the guest built. A DB write
+//                       that flips the column in either direction fails the tag,
+//                       because the CP then builds the other AAD.
 //
 // Binding the routing decision is the single most important correction v2 makes
 // to v1. v1 excluded allow[] as "mutable by design" — but allow[] decides WHERE
@@ -85,9 +93,22 @@ export type SecretEnvelopeV2 = { v: 2; kid: string; n: string; c: string };
 
 // One constant per logical column. Adding a column means adding a member here,
 // never reusing an existing one — that is what closes cross-column paste.
-export type SecretPurpose = 'org_secret.value';
+// 'volume_source.keys' is volume_sources.keys_enc (vol/source/keys.ts).
+type SecretPurpose = 'org_secret.value' | 'volume_source.keys';
+const SECRET_PURPOSES: readonly string[] = ['org_secret.value', 'volume_source.keys'];
 
 export type SecretOnEcho = 'block' | 'redact';
+
+/**
+ * How a secret reaches a request.
+ *  - `header`: the egress proxy Sets the stored value into one of `headers`.
+ *    The sandbox holds nothing.
+ *  - `placeholder`: the sandbox's env holds a placeholder (`pt_secret_…`) and
+ *    the proxy swaps it, in place, inside one of `headers` the client wrote it
+ *    into. The stored value is the bare credential, without a scheme.
+ */
+export type SecretMode = 'header' | 'placeholder';
+export const SECRET_MODES: readonly SecretMode[] = ['header', 'placeholder'];
 
 /** Everything the AAD binds, i.e. every fact the ciphertext is only valid under. */
 export type SecretCtx = {
@@ -100,12 +121,14 @@ export type SecretCtx = {
   /** Request header names the value may be written into. Order-insensitive. */
   headers: string[];
   onEcho: SecretOnEcho;
+  /** Absent means `header`. See field 11 of the AAD. */
+  mode?: SecretMode;
 };
 
 export const SECRET_AAD_DOMAIN = 'pt.secret.v2';
 export const SECRET_ALG = 'AES-256-GCM';
-export const SECRET_NONCE_BYTES = 12;
-export const SECRET_TAG_BYTES = 16;
+const SECRET_NONCE_BYTES = 12;
+const SECRET_TAG_BYTES = 16;
 
 /**
  * Hard cap on a stored value. Bounds the response scrubber's carry window and
@@ -127,7 +150,7 @@ export const MAX_SECRET_BYTES = 4096;
 // is how a host api-key once resolved to super-admin in this codebase, and the
 // same shape of bug here would let a `k1` envelope open under the `K1` key.
 
-export type Keyring = { activeKid: string; keys: Map<string, Buffer> };
+type Keyring = { activeKid: string; keys: Map<string, Buffer> };
 
 const KID_RE = /^[A-Z0-9_]{1,32}$/;
 const KEY_ENV_PREFIX = 'PT_SECRETS_KEY_';
@@ -135,7 +158,7 @@ const KEY_ENV_PREFIX = 'PT_SECRETS_KEY_';
 // of this ring under any spelling.
 const RESERVED_KIDS = new Set(['LEGACY']);
 
-export class SecretKeyringError extends Error {
+class SecretKeyringError extends Error {
   constructor(message: string) { super(message); this.name = 'SecretKeyringError'; }
 }
 export class SecretCryptoError extends Error {
@@ -346,13 +369,13 @@ function canonList(items: readonly string[], normalize: (s: string) => string): 
 }
 
 /** Hostname normalization: lowercase + strip one trailing dot. Mirrors MatchDomain. */
-export function normalizeAllowHost(h: string): string {
+function normalizeAllowHost(h: string): string {
   const s = h.trim().toLowerCase();
   return s.endsWith('.') ? s.slice(0, -1) : s;
 }
 
 /** Header-name normalization: HTTP field names are case-insensitive. */
-export function normalizeHeaderName(h: string): string {
+function normalizeHeaderName(h: string): string {
   return h.trim().toLowerCase();
 }
 
@@ -378,7 +401,7 @@ export function canonicalHeaders(headers: readonly string[]): string[] {
 }
 
 function assertCtx(ctx: SecretCtx): void {
-  if (ctx.purpose !== 'org_secret.value') {
+  if (!SECRET_PURPOSES.includes(ctx.purpose)) {
     throw new SecretCryptoError(`unknown secret purpose ${JSON.stringify(ctx.purpose)}`);
   }
   if (!ctx.orgId) throw new SecretCryptoError('ctx.orgId is required');
@@ -391,6 +414,9 @@ function assertCtx(ctx: SecretCtx): void {
   }
   if (!Array.isArray(ctx.allow) || !Array.isArray(ctx.headers)) {
     throw new SecretCryptoError('ctx.allow and ctx.headers must be arrays');
+  }
+  if (ctx.mode !== undefined && !SECRET_MODES.includes(ctx.mode)) {
+    throw new SecretCryptoError(`ctx.mode must be 'header' or 'placeholder'; got ${JSON.stringify(ctx.mode)}`);
   }
 }
 
@@ -412,6 +438,9 @@ export function secretAad(kid: string, ctx: SecretCtx): Buffer {
     lpField(canonList(ctx.allow, normalizeAllowHost).toString('base64')),
     lpField(canonList(ctx.headers, normalizeHeaderName).toString('base64')),
     lpField(ctx.onEcho),
+    // Field 11 exists only in placeholder mode, so a header-mode AAD is
+    // byte-identical to the one every existing envelope was sealed under.
+    ...(ctx.mode === 'placeholder' ? [lpField('mode=placeholder')] : []),
   ]);
 }
 

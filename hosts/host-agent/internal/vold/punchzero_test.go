@@ -5,12 +5,9 @@ package vold
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -97,8 +94,8 @@ func TestPunchSkipsUnitsThatReadZero(t *testing.T) {
 	commitOldest(t, m)
 	base := m.ls.Load().base
 	for b := int64(0); b < base.NBlocks(); b++ {
-		if (b == 40) != !base.Blocks[b].IsZero() {
-			t.Fatalf("base block %d sha %x after the commit", b, base.Blocks[b])
+		if (b == 40) != !base.At(b).IsZero() {
+			t.Fatalf("base block %d sha %x after the commit", b, base.At(b))
 		}
 	}
 }
@@ -275,7 +272,8 @@ func seedSparse(t *testing.T, st *memStore, objs *memObjects, id, path string) C
 			if err != nil {
 				t.Fatal(err)
 			}
-			img.Blocks[b], _ = ParseSha(h)
+			s, _ := ParseSha(h)
+			img.Set(int64(b), s)
 		}
 		off = (b + 1) * BlockSize
 	}
@@ -288,83 +286,4 @@ func seedSparse(t *testing.T, st *memStore, objs *memObjects, id, path string) C
 	j := desc.Canonical()
 	objs.put(id+"/image.json", j)
 	return CommitRef{CommitID: id, ImageSha: sum(j).String(), SizeBytes: fi.Size()}
-}
-
-// TestTrimRealHostMount measures fstrim on the host kernel: a PT_TRIM_GIB
-// (default 8) GiB ext4 volume on a real ublk device, 256 MiB of files written
-// and committed, then reopened at that commit (a fresh fork) and trimmed. It
-// reports the blocks the trim left dirty. Root, ublk_drv and mkfs.ext4:
-// PT_VOL_REPLICA_REAL=1.
-func TestTrimRealHostMount(t *testing.T) {
-	if os.Getenv("PT_VOL_REPLICA_REAL") != "1" {
-		t.Skip("PT_VOL_REPLICA_REAL=1 runs it (root, ublk_drv, mkfs.ext4)")
-	}
-	gib := int64(8)
-	if s := os.Getenv("PT_TRIM_GIB"); s != "" {
-		gib, _ = strconv.ParseInt(s, 10, 64)
-	}
-	root := t.TempDir()
-	t.Cleanup(func() { _ = unix.Unmount(filepath.Join(root, "mnt"), unix.MNT_DETACH) })
-	img := filepath.Join(root, "fs.img")
-	if err := os.WriteFile(img, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(img, gib<<30); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-b", "4096", "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard", img).CombinedOutput(); err != nil {
-		t.Fatalf("mkfs: %v %s", err, out)
-	}
-	st, objs, cp := &memStore{m: map[string][]byte{}}, &memObjects{m: map[string][]byte{}}, newFastCP()
-	base := seedSparse(t, st, objs, "vc_base", img)
-	d, err := New(Config{DataDir: filepath.Join(root, "vol"), L1Dir: filepath.Join(root, "l1"), Store: st, Objects: objs, CP: cp,
-		Index: fakeIndex{pageBytes: 64}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.cancel()
-	if err := d.EnableReplicas(ReplicaConfig{Dir: filepath.Join(root, "replicas"), MntRoot: filepath.Join(root, "mnt")}); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	spec := ReplicaSpec{ReplicaID: "vr_trim", VolumeID: "vol_trim", OrgID: "org", Epoch: 1, Commit: base, BaseCommitID: base.CommitID}
-	ri, err := d.OpenReplica(ctx, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := make([]byte, 16<<20)
-	for i := range body {
-		body[i] = byte(i * 31)
-	}
-	for i := 0; i < 16; i++ {
-		body[0] = byte(i)
-		if err := os.WriteFile(filepath.Join(ri.Mountpoint, fmt.Sprintf("f%d", i)), body, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	res, err := d.CloseReplica(ctx, ReplicaCloseReq{ReplicaID: "vr_trim", Epoch: 1, Commit: true})
-	if err != nil || res.Commit == nil || res.Commit.Ref == nil {
-		t.Fatalf("close: %+v %v", res, err)
-	}
-	spec.Epoch, spec.Commit, spec.BaseCommitID = 2, *res.Commit.Ref, res.Commit.Ref.CommitID
-	ri, err = d.OpenReplica(ctx, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, _ := d.GetGen("vr_trim", 2)
-	// No background commit: what the trim dirtied stays in the active epoch.
-	m.stopLoop()
-	before := len(m.ls.Load().active.bm.dirtyBlocks())
-	t0 := time.Now()
-	out, err := exec.Command("fstrim", "-v", ri.Mountpoint).CombinedOutput()
-	if err != nil {
-		t.Fatalf("fstrim: %v %s", err, out)
-	}
-	el := time.Since(t0)
-	after := len(m.ls.Load().active.bm.dirtyBlocks())
-	t.Logf("fresh %d GiB fork (%d blocks): %s -> dirty blocks %d before the trim, %d after, in %s",
-		gib, (gib<<30)/BlockSize, strings.TrimSpace(string(out)), before, after, el.Round(time.Millisecond))
-	if _, err := d.CloseReplica(ctx, ReplicaCloseReq{ReplicaID: "vr_trim", Epoch: 2, Commit: false}); err != nil {
-		t.Fatal(err)
-	}
 }

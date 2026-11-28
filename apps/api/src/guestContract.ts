@@ -38,7 +38,16 @@
 // / while vold held it frozen for a commit (prod main2, ext4 WARNING).
 // 5 (2026-11-05): pt-init prefetches the in-VM agent during guest preparation;
 // rebuild default templates so they receive the updated boot path.
-export const GUEST_CONTRACT = 5;
+// 6 (2026-11-21, #3497 + #3560): pt-init no longer exports the image's own
+// /etc/environment when there is no create-time env. On Ubuntu images it put
+// literal quotes into PATH and replaced the image's ENV PATH. The build also
+// creates the image's WORKDIR, which buildah could leave out, and keeps what the
+// image ships in /tmp for pt-init to copy into the fresh /tmp, and HOME is root's
+// home even when the image's own /etc/environment names one (#3560). This rebuilds
+// default templates so they get all four. Merged after every prod host ran the
+// template-from-docker.sh carrying both (Production roll 44863286187, 5435fe12a,
+// 8/8 hosts), so the rebuild cannot bake the old one.
+export const GUEST_CONTRACT = 6;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -77,7 +86,26 @@ export const GUEST_CONTRACT = 5;
  *  guest kernel is kept again (only links planted where the copy writes are
  *  dropped), dnah-init is linked beside pt-init, and a vanished rootfs process
  *  no longer fails the build. The rootfs a well-formed image builds is main's. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '665ba2b6d8a74f89d41c7e8351e7901383483fbbd8f6b8b00c373b3d3283a59e';
+/* 2026-11-16 (no GUEST_CONTRACT bump): rfs_w replaces a device node, FIFO or
+ *  socket the image left at a path the build writes, instead of opening it as
+ *  host root. Such an image used to hang or write into a host device; every
+ *  other image's rootfs is byte-identical. */
+/* 2026-11-16 (digest only; GUEST_CONTRACT 6 followed): pt-init exports
+ *  /etc/environment only when it wrote the create-time env there this boot.
+ *  With no create-time env it exported the image's own pam_env file, so on
+ *  Ubuntu images every command got a PATH with literal quotes that replaced
+ *  the image's ENV PATH (infra/test/pt-init-image-environment.test.sh). And
+ *  the build creates the image's WORKDIR in the rootfs, which a final
+ *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh). And
+ *  what the image ships in /tmp, hidden by pt-init's fresh /tmp mount, is
+ *  kept at build and copied in at boot (pt-image-tmp.test.sh). pt-home and the
+ *  agent's HOME check no longer read the image's own /etc/environment, which
+ *  pt-init stopped exporting (guest-init-signals-home.test.sh).
+ *  Guest fixes, but the bump waits: prod hosts get this script by a manual
+ *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
+ *  a host still running the old script would bake the old pt-init under the
+ *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'f8fc719668ed90b9bf641ae45d5e320a39d930a738b30e1b665e40b8e10fd2e5';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

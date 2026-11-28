@@ -167,20 +167,8 @@ dbTest('template-locality outranks an equally-idle host (deterministic boost bea
   });
 });
 
-// ── OVER-PROVISION GUARD (thin-provision ENOSPC fix) ─────────────────────────
-// Behavioral proof of the diskOverProvisionGate projection against real Postgres.
-//
-// This used to re-type the formula as a local `sql` literal. That copy is exactly
-// how the guard's own tests drifted: when the gate moved from count(*) × a flat
-// 40 GiB to SUM(GREATEST(template size, disk_gb)), the copy kept asserting the
-// deleted arithmetic and kept passing, while the unit fence went red.
-//
-// So we now execute THE REAL FRAGMENT: render diskOverProvisionGate() and re-point
-// its table names at throwaway tables. There is no second copy of the formula to
-// drift, and every assertion below is a property the gate must hold no matter how
-// it is written.
-const WORST = 40 * 1024 * 1024 * 1024;   // WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
-const FRAC = 0.85;                        // DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
+// WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
+// DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
 const GIB = 1024 * 1024 * 1024;
 
 // (1) SOURCE: the constants in scheduler.ts must match what this replica asserts,

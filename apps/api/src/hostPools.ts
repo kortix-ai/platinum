@@ -1,6 +1,6 @@
 // HOST POOLS — named groups of hosts the scheduler places into.
 //
-// WHY. Vulcan (GitHub Actions runners) wants its CI jobs on a set of fast hosts
+// WHY. Kortix's CI-runner org (GitHub Actions runners) wants its CI jobs on a set of fast hosts
 // (Ryzen 9950X) and wants those hosts KEPT for it: an ordinary sandbox that did
 // not ask for them must never take their capacity. So a pool is not a soft
 // preference on a shared fleet, it is a fence.
@@ -71,7 +71,7 @@ export function normalizePool(pool: string | null | undefined): string | null {
   return p && p !== GENERAL_POOL ? p : null;
 }
 
-export type PoolRequest = { pool?: string | null; poolFallback?: PoolFallback | string | null };
+type PoolRequest = { pool?: string | null; poolFallback?: PoolFallback | string | null };
 
 /**
  * The ordered list of pools schedule() tries for a request: the named pool,

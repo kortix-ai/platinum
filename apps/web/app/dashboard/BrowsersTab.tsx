@@ -7,6 +7,10 @@
 // reachable over a CDP WebSocket URL. Gated on me.features.browsersEnabled.
 //
 // ISOLATED + REMOVABLE: this file, the import + `tab === 'browsers'` branch,
+import { Alert as UiAlert } from '@/components/ui/feedback';
+import { ToneBadge } from '@/components/tone-badge';
+import { AddIcon } from '@/components/add-icon';
+import { reportPageError } from '@/lib/page-error';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -15,11 +19,22 @@
 // storage or to the console.
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import {
+  ArrowRight, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
+  FloppyDisk, Globe, Lock, Memory, Pause, Play, Plus, Trash, X,
+} from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
+import { Button } from '@/components/ui/button';
+import { Frame } from '@/components/ui/data';
+import { Input, NativeSelect } from '@/components/ui/field';
+import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
 
 const h = React.createElement as any;
 
-const TRANSITIONAL = new Set(['starting', 'pausing', 'resuming']);
+// unresponsive: Chromium restarts by itself within seconds, so it is polled like a transition.
+const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']);
 
 // running = run style, paused = stopped style, failed = error, in flight = muted.
 const badgeClass = (s) =>
@@ -29,35 +44,14 @@ const label = (b) => b.name || b.id;
 
 const errText = (e) => String(e?.body?.error || e?.message || e);
 
-// ── icons (lucide paths) ────────────────────────────────────────────────────
+// ── icons: Phosphor, the site's one icon set. `Svg({ n, s })` keeps the old call shape. ──
 const ICONS = {
-  globe: ['c12,12,10', 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20', 'M2 12h20'],
-  cpu: ['r4,4,16,16', 'r9,9,6,6', 'M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2'],
-  mem: ['r2,6,20,12', 'M6 10v4M10 10v4M14 10v4M18 10v4'],
-  clock: ['c12,12,10', 'M12 6v6l4 2'],
-  copy: ['r8,8,14,14', 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'],
-  rotate: ['M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8', 'M21 3v5h-5', 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16', 'M8 16H3v5'],
-  max: ['M8 3H5a2 2 0 0 0-2 2v3', 'M21 8V5a2 2 0 0 0-2-2h-3', 'M3 16v3a2 2 0 0 0 2 2h3', 'M16 21h3a2 2 0 0 0 2-2v-3'],
-  lock: ['r5,11,14,10', 'M8 11V7a4 4 0 0 1 8 0v4'],
-  follow: ['c12,12,8', 'c12,12,2', 'M12 2v2M12 20v2M2 12h2M20 12h2'],
-  pointer: ['M4 4l7.07 16.97 2.51-7.39 7.39-2.51z'],
-  plus: ['M12 5v14', 'M5 12h14'],
-  x: ['M18 6 6 18', 'M6 6l12 12'],
-  arrow: ['M5 12h14', 'm12 5 7 7-7 7'],
-  chev: ['m6 9 6 6 6-6'],
-  pause: ['r6,4,4,16', 'r14,4,4,16'],
-  play: ['M6 3l14 9-14 9z'],
-  trash: ['M3 6h18', 'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6', 'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'],
-  check: ['M20 6 9 17l-5-5'],
+  globe: Globe, cpu: Cpu, mem: Memory, clock: Clock, copy: Copy, rotate: ArrowsClockwise, max: CornersOut, lock: Lock,
+  follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
+  trash: Trash, check: Check, save: FloppyDisk,
 };
 function Svg({ n, s = 14 }) {
-  return h('svg', { width: s, height: s, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75,
-    strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-    ICONS[n].map((d, i) => {
-      if (d[0] === 'c') { const [cx, cy, r] = d.slice(1).split(','); return h('circle', { key: i, cx, cy, r }); }
-      if (d[0] === 'r') { const [x, y, width, height] = d.slice(1).split(','); return h('rect', { key: i, x, y, width, height, rx: 1.5 }); }
-      return h('path', { key: i, d });
-    }));
+  return h(ICONS[n], { size: s, 'aria-hidden': true });
 }
 
 // ── top toasts (browser actions only; the dashboard's own toasts stay bottom-right) ──
@@ -91,11 +85,13 @@ const topToast = (text, sub) => pushTop?.(text, sub);
 // from "/sessions/<id>/cast" but registers only "/v1/sessions/cast", so every
 // upgrade is refused. Plain CDP needs no cooperation from that route.
 //
-// What the agent is doing is inferred: CDP emits NO event when a tab is brought
-// to front (Page.bringToFront / Target.activateTarget produce nothing on the
-// browser socket). The agent's tab is the one with the newest page or load.
-// Clicks and typing from another client are not visible over CDP at all, so the
-// activity list only carries tab and navigation events.
+// What the agent is doing is inferred (browser-tabs.ts): CDP emits NO event when
+// a tab is brought to front (Page.bringToFront / Target.activateTarget produce
+// nothing on the browser socket). The agent's tab is the one with the newest
+// open, URL or title change, or attach by another client; tabs open before the
+// view connected are dated by their page's navigation start. Clicks and typing
+// from another client are not visible over CDP at all, so the activity list
+// only carries tab and navigation events.
 const SHOT = { format: 'jpeg', quality: 72, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1 };
 const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 const b64Blob = (b64) => {
@@ -103,15 +99,11 @@ const b64Blob = (b64) => {
   for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
   return new Blob([u8], { type: 'image/jpeg' });
 };
-const isPage = (t) => t && t.type === 'page' && !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || '');
-const hostOf = (u) => { try { return new URL(u).host || u; } catch { return u; } };
-const pathOf = (u) => { try { const x = new URL(u); return x.pathname === '/' && !x.search ? '' : x.pathname + x.search; } catch { return ''; } };
-const tabName = (t) => t.title && t.title !== t.url ? t.title : (t.url && t.url !== 'about:blank' ? hostOf(t.url) : 'New tab');
-const hms = (ts) => new Date(ts).toLocaleTimeString([], { hour12: false });
 const TRAIL_MAX = 60;
+const PROBE_MS = 2500;
 
 function Fav({ url }) {
-  const host = hostOf(url || '');
+  const host = /^https?:/i.test(url || '') ? hostOf(url) : '';
   const letter = (host.replace(/^www\./, '')[0] || '•').toUpperCase();
   return h('span', { className: 'brw-fav' }, letter);
 }
@@ -119,8 +111,9 @@ function Fav({ url }) {
 function useLive(api, browser) {
   const [state, setState] = useState('idle');          // idle | connecting | live | closed
   const [note, setNote] = useState('');
-  const [tabs, setTabs] = useState([]);                // [{ id, title, url, t }]
+  const [tabs, setTabs] = useState([]);                // [{ id, title, url, t, attached }]
   const [watched, setWatched] = useState(null);
+  const [switching, setSwitching] = useState(false);   // the watched tab has not painted yet
   const [agent, setAgent] = useState(null);            // the tab with the newest activity
   const [trail, setTrail] = useState([]);              // newest first
   const [follow, setFollow] = useState(true);
@@ -129,7 +122,7 @@ function useLive(api, browser) {
   const sockRef = useRef(null);
   const sessRef = useRef({ sid: null, w: 1920, h: 1080 });
   const followRef = useRef(true);
-  const ctlRef = useRef({ watch: null });
+  const ctlRef = useRef({ watch: null, followAgent: null });
   const secretRef = useRef(null);                      // { url, exp }
   const genRef = useRef(0);                            // bumps on every start/stop: a stale start gives up
   followRef.current = follow;
@@ -151,7 +144,7 @@ function useLive(api, browser) {
   };
 
   const start = async () => {
-    stop(); setState('connecting'); setNote('');
+    stop(); setState('connecting'); setNote(''); setSwitching(false);
     const gen = genRef.current;
     let url;
     try { url = await freshUrl(); } catch (e) { if (gen === genRef.current) { setState('closed'); setNote(errText(e)); } return; }
@@ -160,86 +153,143 @@ function useLive(api, browser) {
     try { ws = new WebSocket(url); } catch { setState('closed'); setNote('could not open socket'); return; }
     sockRef.current = ws;
     const sess = sessRef.current; sess.sid = null;
-    const map = new Map();                             // targetId -> { id, title, url, t }
-    let seq = 0, want = null, ready = false;
+    const map = new Map();                             // targetId -> tab
+    const own = new Set();                             // targets this view attaches to itself
+    const early = [];                                  // activity before the seed lines are in
+    let seq = 0, want = null, discovered = false, ready = false;
     const cbs = {};
     const send = (method, params, sessionId, cb) => {
       if (ws.readyState !== 1) return;
       const id = ++seq; if (cb) cbs[id] = cb;
       ws.send(JSON.stringify({ id, method, params: params || {}, sessionId }));
     };
-    const newest = () => Array.from(map.values()).sort((a, b) => b.t - a.t)[0];
-    const sync = () => { setTabs(Array.from(map.values())); setAgent(newest()?.id || null); };
-    const log = (kind, text) => { if (ready) setTrail((l) => [{ k: Math.random(), at: Date.now(), kind, text }, ...l].slice(0, TRAIL_MAX)); };
-    const paint = async (b64) => {
+    const sync = () => { setTabs(Array.from(map.values())); setAgent(agentOf(map.values())?.id || null); };
+    const row = (e) => ({ ...e, k: Math.random() });
+    const log = (e) => { if (!e) return; if (ready) setTrail((l) => [row(e), ...l].slice(0, TRAIL_MAX)); else early.unshift(e); };
+    const clear = () => {
+      last.current = null;
+      for (const cv of canvases.current) cv.getContext('2d')?.clearRect(0, 0, cv.width, cv.height);
+    };
+    // A frame decoded after the view moved to another tab is dropped, never painted.
+    const paint = async (b64, sid) => {
       const bmp = await createImageBitmap(b64Blob(b64));
+      if (sid !== sess.sid || sockRef.current !== ws) { bmp.close?.(); return; }
       const off = last.current || (last.current = document.createElement('canvas'));
       for (const cv of [off, ...canvases.current]) {
         if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
         cv.getContext('2d').drawImage(bmp, 0, 0);
       }
       bmp.close?.();
-      if (sockRef.current === ws) { setState('live'); setNote(''); }
+      setState('live'); setNote(''); setSwitching(false);
     };
-    // One attached session at a time: stop + detach the old one, attach the new one.
+    // One attached session at a time: stop the old screencast and detach, then
+    // attach the new tab and start its screencast on the new session.
     const watch = (targetId) => {
       if (!targetId || targetId === want) return;
       if (sess.sid) {
         send('Page.stopScreencast', {}, sess.sid);
         send('Target.detachFromTarget', { sessionId: sess.sid });
       }
-      sess.sid = null; want = targetId; setWatched(targetId);
-      send('Target.attachToTarget', { targetId, flatten: true });
+      if (want) own.delete(want);
+      sess.sid = null; want = targetId; own.add(targetId);
+      setWatched(targetId); setSwitching(true); clear();
+      send('Target.attachToTarget', { targetId, flatten: true }, undefined, (r) => {
+        const sid = r.result?.sessionId;
+        if (!sid) { if (want === targetId) setNote('could not attach to the tab'); return; }
+        if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
+        sess.sid = sid;
+        send('Page.startScreencast', SHOT, sid);
+        // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
+        send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data) paint(s.result.data, sid).catch(() => {}); });
+      });
     };
-    ctlRef.current.watch = watch;
+    const followAgent = () => {
+      if (!ready) return;
+      const a = agentOf(map.values());
+      if (a) watch(a.id);
+      else { want = null; sess.sid = null; setWatched(null); clear(); setState('connecting'); setNote('no open page'); }
+    };
+    ctlRef.current = { watch, followAgent };
+
+    // Dates each page open before the view connected by its navigation start,
+    // clamped to before now so a skewed remote clock never outranks a live event.
+    const probe = (done) => {
+      const t0 = Date.now();
+      const left = new Set(Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank').map((t) => t.id));
+      let fin = false;
+      const finish = () => { if (!fin) { fin = true; done(); } };
+      if (!left.size) return finish();
+      setTimeout(finish, PROBE_MS);
+      for (const id of left) {
+        own.add(id);
+        const end = (sid) => {
+          if (sid) send('Target.detachFromTarget', { sessionId: sid }, undefined, () => { if (id !== want) own.delete(id); });
+          else if (id !== want) own.delete(id);
+          left.delete(id); if (!left.size) finish();
+        };
+        send('Target.attachToTarget', { targetId: id, flatten: true }, undefined, (r) => {
+          const sid = r.result?.sessionId; if (!sid) return end(null);
+          send('Runtime.evaluate', { expression: 'performance.timeOrigin', returnByValue: true }, sid, (e) => {
+            const v = Number(e.result?.result?.value), cur = map.get(id);
+            if (cur && v > 0 && !fin) cur.t = Math.max(cur.t, Math.min(v, t0 - 1));
+            end(sid);
+          });
+        });
+      }
+    };
 
     ws.onopen = () => {
-      send('Target.setDiscoverTargets', { discover: true });
-      send('Target.getTargets', {}, undefined, (m) => {
-        for (const t of m.result?.targetInfos || []) if (isPage(t) && !map.has(t.targetId)) map.set(t.targetId, { id: t.targetId, title: t.title, url: t.url, t: 0 });
-        ready = true; sync();
-        const first = Array.from(map.values()).find((t) => t.url !== 'about:blank') || newest();
-        if (first) watch(first.id); else setNote('no open page yet');
+      // Discovery replays a targetCreated for every existing target before it
+      // answers; those are the open tabs, not new ones.
+      send('Target.setDiscoverTargets', { discover: true }, undefined, () => {
+        discovered = true;
+        send('Target.getTargets', {}, undefined, (m) => {
+          for (const t of m.result?.targetInfos || []) addKnown(map, t);
+          sync();
+          probe(() => {
+            if (sockRef.current !== ws || ready) return;
+            ready = true; sync();
+            setTrail([...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX));
+            followAgent();
+          });
+        });
       });
+    };
+    // Chromium reports a tab's URL change at commit but not the title the page
+    // sets afterwards, so the tab is re-read a little after each navigation.
+    const REREAD_MS = [1500, 5000];
+    const onTarget = (method, p) => {
+      const id = p.targetInfo?.targetId || p.targetId;
+      const known = map.has(id);
+      const e = applyEvent(map, method, p, Date.now(), own);
+      if (!known && !map.has(id)) return;
+      sync(); log(e);
+      if (e?.kind === 'nav' || e?.kind === 'open') {
+        for (const ms of REREAD_MS) setTimeout(() => {
+          if (sockRef.current === ws && map.has(id)) send('Target.getTargetInfo', { targetId: id }, undefined, (r) => {
+            if (r.result?.targetInfo && map.has(id)) onTarget('Target.targetInfoChanged', { targetInfo: r.result.targetInfo });
+          });
+        }, ms);
+      }
+      if (method === 'Target.targetDestroyed' && id === want) { own.delete(id); want = null; sess.sid = null; }
+      if (ready && (followRef.current || !want)) followAgent();
     };
     ws.onmessage = (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (m.id && cbs[m.id]) { const f = cbs[m.id]; delete cbs[m.id]; f(m); return; }
       const p = m.params || {};
       switch (m.method) {
-        case 'Target.targetCreated': {
-          const t = p.targetInfo; if (!isPage(t) || map.has(t.targetId)) break;
-          map.set(t.targetId, { id: t.targetId, title: t.title, url: t.url, t: Date.now() }); sync();
-          log('open', 'opened a tab' + (t.url && t.url !== 'about:blank' ? ' · ' + hostOf(t.url) : ''));
-          if (ready && (followRef.current || !want)) watch(t.targetId);
+        case 'Target.targetCreated':
+        case 'Target.targetInfoChanged':
+        case 'Target.targetDestroyed':
+          if (!discovered && m.method === 'Target.targetCreated') { addKnown(map, p.targetInfo); sync(); break; }
+          onTarget(m.method, p);
           break;
-        }
-        case 'Target.targetInfoChanged': {
-          const t = p.targetInfo; const cur = map.get(t.targetId); if (!isPage(t) || !cur) break;
-          const moved = t.url !== cur.url && t.url !== 'about:blank';
-          map.set(t.targetId, { ...cur, title: t.title, url: t.url, t: moved ? Date.now() : cur.t }); sync();
-          if (moved) { log('nav', 'went to ' + hostOf(t.url) + pathOf(t.url)); if (followRef.current && t.targetId !== want) watch(t.targetId); }
-          break;
-        }
-        case 'Target.targetDestroyed': {
-          const cur = map.get(p.targetId); if (!cur) break;
-          map.delete(p.targetId); sync(); log('close', 'closed a tab' + (cur.url && cur.url !== 'about:blank' ? ' · ' + hostOf(cur.url) : ''));
-          if (p.targetId === want) { want = null; sess.sid = null; const n = newest(); if (n) watch(n.id); else { setWatched(null); setNote('no open page'); } }
-          break;
-        }
-        case 'Target.attachedToTarget': {
-          if (p.targetInfo.targetId !== want) { send('Target.detachFromTarget', { sessionId: p.sessionId }); break; }
-          sess.sid = p.sessionId;
-          send('Page.startScreencast', SHOT, sess.sid);
-          // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
-          send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sess.sid, (r) => { if (r.sessionId === sess.sid && r.result?.data) paint(r.result.data).catch(() => {}); });
-          break;
-        }
         case 'Page.screencastFrame': {
           if (m.sessionId !== sess.sid) break;
           send('Page.screencastFrameAck', { sessionId: p.sessionId }, sess.sid);
           if (p.metadata?.deviceWidth) { sess.w = p.metadata.deviceWidth; sess.h = p.metadata.deviceHeight; }
-          paint(p.data).catch(() => {});
+          paint(p.data, m.sessionId).catch(() => {});
           break;
         }
         default:
@@ -253,22 +303,22 @@ function useLive(api, browser) {
   // A different browser, or any state other than running, drops the socket.
   useEffect(() => () => stop(), [stop]);
   useEffect(() => {
-    stop(); setState('idle'); setTabs([]); setWatched(null); setAgent(null); setTrail([]); secretRef.current = null; last.current = null;
+    stop(); setState('idle'); setTabs([]); setWatched(null); setAgent(null); setTrail([]); setSwitching(false); secretRef.current = null; last.current = null;
   }, [browser.id, stop]);
   useEffect(() => {
     if (browser.status === 'running') start(); else { stop(); setState('idle'); }
   }, [browser.id, browser.status]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Follow mode keeps the screen on the agent's tab.
-  useEffect(() => { if (follow && agent) ctlRef.current.watch?.(agent); }, [follow, agent]);
+  // Turning follow back on jumps to the agent's tab; after that the socket handler keeps it there.
+  useEffect(() => { if (follow) ctlRef.current.followAgent?.(); }, [follow]);
 
   const restart = () => { secretRef.current = null; start(); };
-  const show = (id) => { setFollow(false); ctlRef.current.watch?.(id); };
+  const show = (id) => { followRef.current = false; setFollow(false); ctlRef.current.watch?.(id); };
   const cmd = (method, params) => {
     const ws = sockRef.current, sid = sessRef.current.sid;
     if (ws && ws.readyState === 1 && sid) ws.send(JSON.stringify({ id: 1e9 + Math.floor(Math.random() * 1e9), method, params, sessionId: sid }));
   };
-  return { state, note, tabs, watched, agent, trail, follow, setFollow, show, restart, start, cmd, canvases, last, sess: sessRef };
+  return { state, note, tabs, watched, switching, agent, trail, follow, setFollow, show, restart, start, cmd, canvases, last, sess: sessRef };
 }
 
 // A canvas that receives every frame; a newly mounted one starts on the newest frame.
@@ -286,54 +336,65 @@ function LiveCanvas({ live, innerRef, ...props }) {
 
 const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? 'off' : live.state === 'live' ? 'on' : live.state === 'closed' ? 'off' : 'wait');
 
-// The screen in the panel: the live page, a click enlarges it.
+// The screen in the panel: a slim bar naming the watched tab above the whole
+// page, scaled to fit; a click enlarges it.
 function LiveScreen({ live, browser, onOpen }) {
   const running = browser.status === 'running';
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = running && live.state === 'live';
   const msg = !running ? (browser.status === 'paused' ? 'paused · resume to watch' : browser.status + '…')
-    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? '' : live.note || 'connecting…';
-  return h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
-    'aria-label': isLive ? 'enlarge live view' : undefined,
-    onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
-    h(LiveCanvas, { live, className: 'brw-canvas' }),
-    isLive && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
-    isLive && h('div', { className: 'brw-badge' }, h('span', { className: 'brw-dot on' }), 'live'),
-    isLive && cur?.url && h('div', { className: 'brw-cap' }, h(Fav, { url: cur.url }), h('span', { className: 'brw-trunc' }, hostOf(cur.url) + pathOf(cur.url))),
-    msg && h('div', { className: 'brw-msg' },
-      running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
-      !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
-      h('span', null, msg),
-      running && live.state === 'closed' && h('button', { className: 'btn-ghost text-[11px]', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect')),
-  );
+    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+  return h('div', { className: 'brw-view' },
+    h('div', { className: 'brw-bar' },
+      cur ? h(Fav, { url: cur.url }) : null,
+      h('span', { className: 'brw-trunc flex-1' }, cur ? (urlLabel(cur.url) || tabName(cur)) : ''),
+      isLive && h('span', { className: 'brw-live' }, h('span', { className: 'brw-dot on' }), 'live')),
+    h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
+      'aria-label': isLive ? 'enlarge live view' : undefined,
+      onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
+      h(LiveCanvas, { live, className: 'brw-canvas' }),
+      isLive && !live.switching && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
+      msg && h('div', { className: 'brw-msg' },
+        running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
+        !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
+        h('span', null, msg),
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
 }
 
-const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow' };
+const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
 function Activity({ trail }) {
   const [more, setMore] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(t); }, []);
   if (!trail.length) return h('div', { className: 'text-[12px] text-zinc-500' }, 'Nothing yet. Tabs and page loads appear here.');
   const rows = more ? trail : trail.slice(0, 6);
   return h('div', { className: 'brw-tl' },
     rows.map((r, i) => h('div', { key: r.k, className: 'brw-tl-row' + (i === 0 ? ' first' : '') },
       h('span', { className: 'brw-tl-ic k-' + r.kind }, h(Svg, { n: KIND_ICON[r.kind] || 'arrow', s: 11 })),
-      h('span', { className: 'brw-trunc flex-1 ' + (i === 0 ? 'text-zinc-100' : 'text-zinc-400') }, r.text),
-      h('span', { className: 'brw-tm' }, hms(r.at)))),
+      h('span', { className: 'brw-trunc flex-1 ' + (i === 0 ? 'text-zinc-100' : 'text-zinc-400') }, r.text,
+        r.host && h('span', { className: 'text-zinc-500' }, '  ' + r.host)),
+      h('span', { className: 'brw-tm' }, ago(r.at, Math.max(now, r.at || 0))))),
     trail.length > 6 && h('button', { className: 'brw-more', onClick: () => setMore(!more) }, more ? 'Show less' : `${trail.length - 6} earlier`));
 }
 
+// Clicking a row switches the screen to that tab and stops following the agent.
 const TAB_FOLD = 4;
-function TabList({ live, onOpen }) {
+function TabList({ live }) {
   const [all, setAll] = useState(false);
   const agentTab = live.tabs.find((t) => t.id === live.agent);
   const ordered = [agentTab, ...live.tabs.filter((t) => t.id !== live.agent)].filter(Boolean);
   const shown = all ? ordered : ordered.slice(0, TAB_FOLD);
   return h('div', { className: 'brw-tabs' },
-    shown.map((t) => h('button', { key: t.id, className: 'brw-tab-row', title: t.url, onClick: () => onOpen(t.id) },
+    shown.map((t) => h('button', { key: t.id, className: 'brw-tab-row' + (t.id === live.watched ? ' on' : ''), title: t.url,
+      'aria-current': t.id === live.watched ? 'true' : undefined, onClick: () => live.show(t.id) },
       h(Fav, { url: t.url }),
       h('span', { className: 'brw-trunc flex-1 text-left' }, tabName(t)),
       t.id === live.agent ? h('span', { className: 'brw-agent' }, 'agent') : h('span', { className: 'brw-host' }, hostOf(t.url)))),
     ordered.length > TAB_FOLD && h('button', { className: 'brw-more', onClick: () => setAll(!all) }, all ? 'Show fewer' : `Show all ${ordered.length} tabs`));
 }
+
+const FollowToggle = ({ live }) => h('button', { className: 'brw-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow,
+  title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 12 }), 'Follow agent');
 
 // ── enlarged view: a browser window in the middle, the page blurred behind ──
 function LiveWindow({ live, browser, onClose }) {
@@ -408,7 +469,7 @@ function LiveWindow({ live, browser, onClose }) {
           }),
           h('div', { className: 'flex-1' }),
           compact && h('div', { className: 'relative', style: { marginBottom: 6 } },
-            h('button', { className: 'btn-ghost text-[11px]', onClick: () => setMenu(!menu) }, `${live.tabs.length} tabs `, h(Svg, { n: 'chev', s: 12 })),
+            h(Button, { variant: 'ghost', size: 'sm', onClick: () => setMenu(!menu) }, `${live.tabs.length} tabs `, h(Svg, { n: 'chev', s: 12 })),
             menu && h('div', { className: 'brw-menu' }, live.tabs.map((t) => h('button', { key: t.id, className: t.id === live.watched ? 'on' : '',
               onClick: () => { live.show(t.id); setMenu(false); } },
               h(Fav, { url: t.url }), h('span', { className: 'brw-trunc flex-1 text-left' }, tabName(t)),
@@ -416,7 +477,7 @@ function LiveWindow({ live, browser, onClose }) {
           h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close', style: { margin: '0 0 4px' } }, '×')),
         h('div', { className: 'brw-win-addr' },
           h('div', { className: 'brw-url' }, h(Svg, { n: 'lock', s: 12 }),
-            h('span', { className: 'brw-trunc' }, cur?.url ? hostOf(cur.url) + pathOf(cur.url) : (live.note || 'connecting…'))),
+            h('span', { className: 'brw-trunc' }, cur ? (urlLabel(cur.url) || tabName(cur)) : (live.note || 'connecting…'))),
           h('div', { className: 'brw-seg' },
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
@@ -430,7 +491,7 @@ function LiveWindow({ live, browser, onClose }) {
         h('div', { className: 'brw-win-foot' },
           h('span', { className: dotClass(live, browser.status) }),
           h('span', { className: 'text-zinc-300' }, label(browser)),
-          h('span', { className: 'brw-trunc flex-1' }, latest ? hms(latest.at) + '  ' + latest.text : ''),
+          h('span', { className: 'brw-trunc flex-1' }, latest ? latest.text : ''),
           h('span', null, interact ? 'you are driving · Esc to stop' : 'Esc to close')))),
     document.body);
 }
@@ -463,12 +524,12 @@ function Connect({ api, ui, browser, onRotated }) {
     if (await mint({ rotate: true }, 'URL rotated and copied', 'old URLs stopped working')) onRotated?.();
   };
   return h('div', { className: 'flex items-center gap-1.5' },
-    h('input', { readOnly: true, spellCheck: false, autoComplete: 'off', className: 'input font-mono flex-1 text-[12px]', style: { minWidth: 0 },
+    h(Input, { readOnly: true, spellCheck: false, autoComplete: 'off', className: 'flex-1', style: { minWidth: 0 },
       value: shown ? (shown.full || shown.masked) : '', placeholder: 'wss://… · a fresh URL is minted on copy',
       onFocus: (e) => e.target.select() }),
-    h('button', { className: 'btn-primary', disabled: busy || browser.status === 'failed', onClick: () => mint({}, 'CDP URL copied', 'expires in 1 h') },
+    h(Button, { variant: 'accent', disabled: busy || browser.status === 'failed', onClick: () => mint({}, 'CDP URL copied', 'expires in 1 h') },
       h(Svg, { n: 'copy', s: 13 }), busy ? 'Working…' : 'Copy'),
-    browser.status === 'running' && h('button', { className: 'icon-btn', title: 'Rotate: every older URL stops working', 'aria-label': 'rotate URL', disabled: busy, onClick: rotate },
+    browser.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Rotate: every older URL stops working', 'aria-label': 'rotate URL', disabled: busy, onClick: rotate },
       h(Svg, { n: 'rotate', s: 15 })));
 }
 
@@ -480,6 +541,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
   const [err, setErr] = useState('');
   const [tick, setTick] = useState(0);
   const [big, setBig] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -508,15 +570,15 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
   const status = busy ? busy.replace('…', '') : b?.status;
   const ram = sbx ? (sbx.ramMb ?? sbx.ram_mb) : null;
   const copyId = async (what, v) => { try { await navigator.clipboard.writeText(v); topToast(what + ' copied'); } catch {} };
-  const openOn = (tabId) => { if (tabId) live.show(tabId); setBig(true); };
 
   const title = h('span', { className: 'inline-flex items-center gap-3' },
     h('span', null, b ? label(b) : 'Browser'),
-    b && h('span', { className: 'badge ' + badgeClass(b.status) }, status));
+    b && h(ToneBadge, { cls: badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
-    b.status === 'running' && h('button', { className: 'icon-btn', title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
-    b.status === 'paused' && h('button', { className: 'icon-btn', title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
-    h('button', { className: 'icon-btn danger', title: 'Delete', 'aria-label': 'delete', disabled: !!busy, onClick: async () => { if (await act(b, 'delete')) onClose(); } }, h(Svg, { n: 'trash', s: 15 })));
+    b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
+    b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
+    b.status === 'paused' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
+    h(Button, { variant: 'danger-ghost', size: 'sm', icon: true, title: 'Delete', 'aria-label': 'delete', disabled: !!busy, onClick: async () => { if (await act(b, 'delete')) onClose(); } }, h(Svg, { n: 'trash', s: 15 })));
 
   const section = (name, extra, body) => h('div', { className: 'mt-7' },
     h('div', { className: 'flex items-baseline mb-2' }, h('div', { className: 'label flex-1', style: { marginBottom: 0 } }, name), extra),
@@ -527,20 +589,76 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     !b && !err && h('div', { className: 'text-[13px] text-zinc-500' }, 'loading…'),
     b && h(React.Fragment, null,
       b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true) }),
-      b.status === 'failed' && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, b.last_error || 'the browser failed to start'),
+      b.status === 'failed' && h(UiAlert, { variant: 'destructive' }, b.last_error || 'the browser failed to start'),
       h('div', { className: 'brw-meta' },
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
         sbx?.cpu != null && h('span', null, h(Svg, { n: 'cpu' }), sbx.cpu + ' vCPU'),
         ram != null && h('span', null, h(Svg, { n: 'mem' }), (ram / 1024).toFixed(ram % 1024 ? 1 : 0) + ' GiB'),
         h('span', null, h(Svg, { n: 'clock' }), ui.fmtDate(b.created_at))),
-      live.tabs.length > 0 && section('Tabs · ' + live.tabs.length, null, h(TabList, { live, onOpen: openOn })),
-      b.status !== 'failed' && section('Activity', h('span', { className: 'text-[11px] text-zinc-500' }, 'since you opened this'), h(Activity, { trail: live.trail })),
+      live.tabs.length > 0 && section('Tabs · ' + live.tabs.length, h(FollowToggle, { live }), h(TabList, { live })),
+      b.status !== 'failed' && section('Activity', null, h(Activity, { trail: live.trail })),
       section('Connect', null, h(Connect, { api, ui, browser: b, onRotated: () => { live.restart(); setTick((x) => x + 1); } })),
       h('div', { className: 'brw-ids' },
         h('button', { title: 'copy browser id', onClick: () => copyId('Browser id', b.id) }, h('span', null, b.id), h(Svg, { n: 'copy', s: 12 })),
         b.sandbox_id && h('button', { title: 'copy sandbox id', onClick: () => copyId('Sandbox id', b.sandbox_id) }, h('span', null, b.sandbox_id), h(Svg, { n: 'copy', s: 12 }))),
       big && h(LiveWindow, { live, browser: b, onClose: () => setBig(false) }),
+      saving && h(SaveProfileModal, { api, ui, browser: b, onClose: () => setSaving(false) }),
     ),
+  );
+}
+
+// ── saved profiles ──────────────────────────────────────────────────────────
+// The org's profiles for a picker; an empty list while they load or if the call fails.
+function useProfiles(api) {
+  const [profiles, setProfiles] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/profiles?limit=200', { quiet: true })
+      .then((r) => { if (!cancelled) setProfiles(r.rows || []); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return profiles;
+}
+
+// Saves the browser's cookies and localStorage into an existing profile, or a new one by name.
+function SaveProfileModal({ api, ui, browser, onClose }) {
+  const { Modal, Field, toast } = ui;
+  const profiles = useProfiles(api);
+  const [target, setTarget] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const isNew = target === '';
+
+  const save = async () => {
+    if (isNew && !name.trim()) { setErr('Name the new profile.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const pid = isNew ? (await api.post('/v1/browsers/profiles', { name: name.trim() }, { quiet: true })).id : target;
+      const p = await api.post(`/v1/browsers/${browser.id}/save-profile`, { profile_id: pid }, { quiet: true });
+      toast.success(`saved ${p.cookie_count} cookies to ${p.name}`);
+      onClose();
+    } catch (e) { setErr(errText(e)); setBusy(false); }
+  };
+
+  return h(Modal, {
+    title: 'Save to profile',
+    onClose: busy ? () => {} : onClose,
+    footer: h(React.Fragment, null,
+      h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
+      h(Button, { variant: 'accent', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save', working: 'Saving…' })),
+    ),
+  },
+    h(Field, { label: 'Profile' },
+      h(NativeSelect, { className: 'w-full', value: target, disabled: busy, onChange: (e) => setTarget(e.target.value) },
+        h('option', { value: '' }, 'New profile'),
+        profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
+    isNew && h(Field, { label: 'Name' },
+      h(Input, { className: 'w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
+        placeholder: 'work', onChange: (e) => setName(e.target.value),
+        onKeyDown: (e) => { if (e.key === 'Enter' && !busy) save(); } })),
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Saves cookies and localStorage, replacing what the profile held. A profile signs in without a password: keep it private.'),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
   );
 }
 
@@ -548,13 +666,15 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
 function NewBrowserModal({ api, ui, onClose, onCreated }) {
   const { Modal, Field, toast } = ui;
   const [name, setName] = useState('');
+  const profiles = useProfiles(api);
+  const [profile, setProfile] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
   const create = async () => {
     setBusy(true); setErr('');
     try {
-      const body = name.trim() ? { name: name.trim() } : {};
+      const body = { ...(name.trim() ? { name: name.trim() } : {}), ...(profile ? { profile_id: profile } : {}) };
       // Creation waits server-side (up to ~90 s) for Chromium to be reachable.
       const r = await api.post('/v1/browsers', body, { quiet: true });
       toast.success('browser ready');
@@ -566,16 +686,21 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
     title: 'New browser',
     onClose: busy ? () => {} : onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
-      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, busy ? 'Starting browser…' : 'Create'),
+      h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
+      h(Button, { variant: 'accent', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
     ),
   },
     h(Field, { label: 'Name (optional)' },
-      h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
+      h(Input, { className: 'w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
-    busy && h('div', { className: 'text-[12px] text-zinc-500' }, 'This can take up to a minute and a half.'),
-    err && h('div', { className: 'text-[12px] text-red-300 mt-2' }, err),
+    profiles.length > 0 && h(Field, { label: 'Start from profile' },
+      h(NativeSelect, { className: 'w-full', value: profile, disabled: busy, onChange: (e) => setProfile(e.target.value) },
+        h('option', { value: '' }, 'None'),
+        profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
+    // Always shown: a hint that mounted only while busy snapped the modal open and shut.
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
   );
 }
 
@@ -596,7 +721,7 @@ export function BrowsersTab({ api, me, ui }) {
     let cancelled = false;
     api.get('/v1/browsers?limit=100', { quiet: true })
       .then((r) => { if (!cancelled) { setRows(r?.rows || []); setErr(''); } })
-      .catch((e) => { if (!cancelled) setErr(errText(e)); })
+      .catch((e) => { if (!cancelled) setErr(reportPageError(e, errText(e))); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [api, tick]);
@@ -633,17 +758,21 @@ export function BrowsersTab({ api, me, ui }) {
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'flex-1' }),
-      h('button', { className: 'btn-primary whitespace-nowrap', onClick: () => setShowNew(true) }, 'New browser'),
+      // An empty list's own empty state carries the one "New browser"; while
+      // loading the header keeps its place hidden so nothing flashes or shifts.
+      // A failed load keeps it, so there is always a way to create.
+      h(Button, { variant: 'accent', className: 'whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
+        'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
+        onClick: () => setShowNew(true) }, h(AddIcon), 'New browser'),
     ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     !loading && rows.length === 0 && !err
       ? h(EmptyState, {
           art: EaArt.browser(), title: 'No browsers yet',
           hint: 'A browser is a headless Chromium you drive over CDP, with a profile that persists across pauses.',
-          action: h('button', { className: 'btn-primary', onClick: () => setShowNew(true) }, 'New browser'),
+          action: h(Button, { variant: 'accent', onClick: () => setShowNew(true) }, h(AddIcon), 'New browser'),
         })
-      : h('div', { className: 'frame overflow-x-auto' },
+      : h(Frame, { className: 'overflow-x-auto' },
           h('table', { className: 'w-full data-table' },
             h('thead', { className: 'bg-zinc-950 text-zinc-500' },
               h('tr', null,
@@ -656,7 +785,7 @@ export function BrowsersTab({ api, me, ui }) {
                     const busy = pending[b.id];
                     return h('tr', { key: b.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(b.id) },
                       h('td', { className: 'text-zinc-200 ' + (b.name ? '' : 'font-mono text-[13px]') }, label(b)),
-                      h('td', null, h('span', { className: 'badge ' + badgeClass(b.status) }, busy || b.status)),
+                      h('td', null, h(ToneBadge, { cls: badgeClass(b.status) }, busy || b.status)),
                       h('td', { className: 'text-zinc-400 text-[13px]' }, b.region || '—'),
                       h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(b.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },

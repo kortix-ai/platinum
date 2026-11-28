@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -63,11 +63,17 @@ const COLS: Column[] = [
 // citty gives a string for one --secret and an array for several. Commas split
 // too, because a secret name and a `sec_…` id can never contain one (both are
 // [a-z0-9_-] / Crockford base32), so there is no ambiguity to trade away.
-const secretRefs = (v: unknown): string[] =>
+// `name=ENV` names the variable a placeholder-mode secret is delivered as
+// (`--secret openai=OPENAI_API_KEY`); `=` can appear in neither a name nor an id.
+export const secretRefs = (v: unknown): Array<string | { secret: string; env: string }> =>
   (v === undefined ? [] : (Array.isArray(v) ? v : [v]))
     .flatMap((s) => String(s).split(','))
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((s) => {
+      const i = s.indexOf('=');
+      return i > 0 ? { secret: s.slice(0, i), env: s.slice(i + 1) } : s;
+    });
 
 // Any *fail*/*error* state (failed, failed-start, error, boot-error…), a lost
 // host, or a delete is terminal — bail immediately instead of polling until the
@@ -241,7 +247,7 @@ const create = defineCommand({
     pool: { type: 'string', description: "Host pool to place on (e.g. fast); default: the general fleet" },
     'pool-fallback': { type: 'string', description: "With --pool: 'any' (default) falls back to the general fleet when the pool is full, 'none' fails instead" },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
-    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
+    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id; name=ENV_VAR for a placeholder-mode secret). Repeatable; comma-separated also works' },
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
@@ -287,7 +293,7 @@ const create = defineCommand({
     const residential = residentialFlag(args);
     if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
-    let sb;
+    let sb: any;
     try {
       sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
@@ -307,6 +313,11 @@ const create = defineCommand({
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
+    // The create answer leaves out size and template (only GET carries them),
+    // so the table printed `-` for cpu, ram_mb and template.
+    if (sb.cpu === undefined && sb.ramMb === undefined && sb.ram_mb === undefined) {
+      sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
+    }
     render(publicSandbox(sb), ctx.output);
   }),
 });
@@ -883,13 +894,33 @@ const events = defineCommand({
   }),
 });
 
+// The state each lifecycle verb settles in. The API waits for it server-side
+// (`wait_for_state`, as create does for running); archive has no wait.
+const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
+
 function lifecycle(name: string, verb: string, doneVerb = verb) {
+  const target = LIFECYCLE_TARGET[verb];
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
-    args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+    args: {
+      ...GLOBAL_ARGS,
+      id: { type: 'positional', required: true },
+      ...(target ? {
+        'no-wait': { type: 'boolean', description: `Return as soon as the ${verb} is accepted, without waiting for ${target}` },
+        timeout: { type: 'string', description: `Seconds to wait for ${target} (default 120)` },
+      } : {}),
+    },
     run: handler(async (ctx, args) => {
-      await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {});
-      note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      const query = target && !noWait(args)
+        ? { wait_for_state: target, wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) }
+        : undefined;
+      const r: any = await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {}, query);
+      // Say what the sandbox actually is. `✓ stopped` used to print while it was
+      // still `stopping` (docs verification on prod, 2026-11-16).
+      const state = r?.state ?? r?.sandbox?.state;
+      if (target && state === target) note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      else if (state) note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id} is ${stateColor(String(state))}`);
+      else note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id}`);
     }),
   });
 }
@@ -994,7 +1025,7 @@ const network = defineCommand({
     if (allowOut) body.allow_out = allowOut;
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
-    if (args['no-internet']) body.allow_internet_access = false;
+    if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
@@ -1017,7 +1048,10 @@ const network = defineCommand({
 const SECRET_COLS: Column[] = [
   { key: 'alias' },
   { key: 'secret_name', header: 'secret' },
-  { key: 'header', get: (r) => r.header || '-' },
+  { key: 'mode', get: (r) => r.mode || 'header' },
+  // Header mode: the header the proxy writes. Placeholder mode: the env var the
+  // guest reads the placeholder from.
+  { key: 'header', header: 'header/env', get: (r) => (r.mode === 'placeholder' ? '$' + (r.env || r.alias) : r.header || '-') },
   { key: 'hosts', get: (r) => (r.hosts || []).join(',') || '-' },
   { key: 'gen', get: (r) => r.gen ?? '-' },
   { key: 'state', get: (r) => (r.state === 'armed' ? paint.green(r.state) : r.state === 'arming' ? paint.yellow(r.state) : paint.red(String(r.state ?? '-'))) },
@@ -1100,7 +1134,7 @@ export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
-async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
+export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
   const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });

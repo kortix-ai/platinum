@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { BLOCK_SIZE, SEGMENT_BLOCKS, parseImageJson, parseMapSegment } from './format';
-import { encodeImageJson, growImage, padMapSegment, segLen, type GrowIO } from './grow';
+import { BYTES_PER_INODE, encodeImageJson, growImage, growTarget, padMapSegment, segLen, type GrowIO } from './grow';
 
 const GIB = 1024 ** 3;
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -115,5 +115,59 @@ describe('growImage', () => {
     s.objs.set(`maps/${s.segments[2]}`, segment([hex('f')]));
     await expect(growImage(s.io, s.imageSha, 100 * GIB)).rejects.toThrow('failed verification');
     expect(s.objs.has('dst/image.json')).toBe(false);
+  });
+});
+
+describe('growTarget: the class a volume moves to when a writable mount is prepared', () => {
+  const at = (sizeGiB: number, usedGiB: number, files = 0) => ({ sizeBytes: sizeGiB * GIB, logicalBytes: usedGiB * GIB, fileCount: files });
+
+  test('under half full it stays; at half full it moves one class up', () => {
+    expect(growTarget(at(100, 49.9), 1024)).toBeNull();
+    for (const [from, to] of [[10, 50], [50, 100], [100, 250], [250, 500], [500, 1024]] as const) {
+      expect(growTarget(at(from, from / 2), 1024)).toBe(to * GIB);
+      // One step is enough: the grown volume is at most a quarter full.
+      expect(growTarget(at(to, from / 2), 1024)).toBeNull();
+    }
+    expect(growTarget(at(10, 10), 1024)).toBe(50 * GIB);
+  });
+
+  test('a tree of small files moves on its inode use alone', () => {
+    const inodes = (100 * GIB) / BYTES_PER_INODE;
+    expect(growTarget(at(100, 1, inodes / 2 - 1), 1024)).toBeNull();
+    expect(growTarget(at(100, 1, inodes / 2), 1024)).toBe(250 * GIB);
+  });
+
+  test('never past the ceiling, never smaller: free stays at 10 GiB and a volume above its ceiling keeps its size', () => {
+    expect(growTarget(at(10, 9.9), 10)).toBeNull();
+    expect(growTarget(at(1024, 1000), 1024)).toBeNull();
+    expect(growTarget(at(100, 99), 100)).toBeNull();
+    expect(growTarget(at(250, 200), 100)).toBeNull();
+    expect(growTarget(at(100, 60), 250)).toBe(250 * GIB);
+    expect(growTarget(at(250, 200), 250)).toBeNull();
+  });
+
+  test('a size between classes moves to the next class above it', () => {
+    expect(growTarget(at(1, 0.6), 1024)).toBe(10 * GIB);
+    expect(growTarget(at(60, 40), 1024)).toBe(100 * GIB);
+    expect(growTarget({ sizeBytes: 0, logicalBytes: 0, fileCount: 0 }, 1024)).toBeNull();
+  });
+
+  test('a volume never grows past VOL_GROW_MAX_GIB: the larger classes are made at their size', () => {
+    expect(growTarget(at(1024, 1000), 10485760)).toBeNull();
+    expect(growTarget(at(500, 400), 10485760)).toBe(1024 * GIB);
+  });
+});
+
+describe('growImage past 8 PiB', () => {
+  test('a 10 PiB size (no safe integer, a whole number of blocks) is exact through image.json', async () => {
+    const s = store(10 * GIB, {});
+    const to = 10 * 1024 * 1024 * GIB; // 10 PiB = 2^53.3 bytes
+    expect(Number.isSafeInteger(to)).toBe(false);
+    const out = (await growImage(s.io, s.imageSha, to))!;
+    expect(out.sizeBytes).toBe(to);
+    const d = parseImageJson(s.objs.get('dst/image.json')!);
+    expect(d.sizeBytes).toBe(to);
+    expect(d.segments.length).toBe(to / BLOCK_SIZE / SEGMENT_BLOCKS);
+    await expect(growImage(s.io, s.imageSha, to + 4096)).rejects.toThrow('bad size');
   });
 });

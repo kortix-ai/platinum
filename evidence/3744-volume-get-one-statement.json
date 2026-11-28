@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-get-one-statement",
+  "pr": 3744,
+  "commit": "98f7e6a3cd617f3a5017b376ca1249f0101ce662",
+  "claim": "GET /v1/volumes/{v} reads in 1 statement instead of 8, and a volume write reads 1 billing interval row instead of every open one.",
+  "metrics": [
+    {
+      "name": "statements GET /v1/volumes/{v} sends for an fsync volume with one live sub_path mount",
+      "unit": "statements",
+      "before": 8,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "before: a scratch int test on origin/main 2f9703c42 running the handler's reads (resolveVolume, then liveMountCounts, storedBytesEstimate, mountedFolderSizes, volumeDurabilityEffective, sourceView) under test/statementLog.ts statementsRunBy; after: apps/api/src/vol/volumeView.int.test.ts 'the view is one statement' (readVolumeView), both on a scratch Postgres with both migration lanes"
+    },
+    {
+      "name": "volume_billing_intervals rows read by one volume UPDATE that leaves its bill as it is, beside 3,000 other open intervals",
+      "unit": "rows",
+      "before": 3001,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/volumeBillingTriggerIndex.int.test.ts (pg_stat_xact_user_tables seq_tup_read + idx_tup_fetch); before = the same test with volume_billing_capture_resource re-created as before migration 0209 (TG_TABLE_NAME, collation \"C\")"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/volumeBillingTriggerIndex.int.test.ts: a volume write that leaves its bill as it is reads its open interval by index, not every interval",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volumeBillingTriggerIndex.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the trigger as before migration 0209: expected < 10, received 3001"
+    },
+    {
+      "id": "apps/api/src/vol/volumeView.int.test.ts: the view is one statement, and answers what the separate reads answered (live mounts, folders, durability, stored bytes, bucket)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volumeView.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/volcache/volcache.int.test.ts: save makes a hidden, uncounted volume; restore forks it into the caller's volume",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volcache/volcache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with readVolumeView not applying resolveVolume's cache-volume rule (liveVolumeWhere): GET /v1/volumes/{cache entry volume} expected 404, received 200"
+    },
+    {
+      "id": "apps/api/src/vol/commits.int.test.ts: a lost host ends its live mounts but keeps the unflushed and parked ones",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/commits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_view.py::volume.view.get_one_statement_answers_mounts_folders_usage",
+      "kind": "giga",
+      "command": "load lane, Benchmaxxer / dynamic on head 013761cd9065 (lane git:2f809ad41): giga run --check volume.view.get_one_statement_answers_mounts_folders_usage",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "98f7e6a3cd617f3a5017b376ca1249f0101ce662",
+      "result": "pass",
+      "detail": "locally on the merge of origin/main 2f9703c42: tsc --noEmit clean; volumeView, volumeBillingTriggerIndex, commits, volcache and volumes.shareDetachParked int suites pass against a scratch Postgres 16 with both migration lanes",
+      "source": "cd apps/api && bunx tsc --noEmit && bun test src/vol/volumeView.int.test.ts (and each suite named in detail, one file at a time)"
+    },
+    {
+      "kind": "giga",
+      "commit": "013761cd9065ae403e0c8a9f52aa4a45acc48b25",
+      "result": "pass",
+      "detail": "load lane on this head: volume.view.get_one_statement_answers_mounts_folders_usage PASS, light 219/219, heavy and destructive 129/129, the change's own checks 36/36; lane timings within noise of 2f9703c42",
+      "source": "Benchmaxxer / dynamic status on 013761cd9065 (2026-11-26 08:59 UTC, lane 2f809ad41); the PR's lane report comment"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the hostVolSave scan of volume_mounts on prod",
+      "why": "the partial index is a hand-lane file applied by an operator; its effect is read on prod's pg_stat_user_tables after it is applied, not before"
+    },
+    {
+      "what": "GET latency on prod",
+      "why": "nothing is run on prod; the statement count is the change, and its latency follows from the round trips it removes"
+    }
+  ],
+  "rollback": "git revert of the PR; migration 0209 only replaces the trigger function's body (same signature), and the hand-lane index can stay or be dropped CONCURRENTLY"
+}

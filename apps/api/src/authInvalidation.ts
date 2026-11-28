@@ -59,10 +59,10 @@ export const POLL_MS = Math.min(10_000, Math.max(200, parseInt(process.env.PT_AU
 /** How far behind the newest seen row each poll re-reads, for revokes that
  *  committed after a later one. A revoke transaction's insert is its last
  *  statement, so the real skew is one round trip; a minute is ample. */
-export const OVERLAP_MS = 60_000;
+const OVERLAP_MS = 60_000;
 /** Rows per poll. Prod revokes a handful of credentials a day; reaching this
  *  inside one overlap window flushes the cache rather than paging. */
-export const BATCH_LIMIT = 5_000;
+const BATCH_LIMIT = 5_000;
 /** Older rows are worthless (every entry they could describe has expired by
  *  TTL) and are pruned by the global leader. */
 const RETENTION = sql`interval '1 hour'`;

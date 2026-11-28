@@ -45,7 +45,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
 
 ## Create a key
 
-You can also mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys).
+You can also mint from the dashboard → [API keys](https://www.platinum.dev/dashboard#apikeys).
 
 **The token appears once, at mint.** It never appears again — not in the dashboard, not in the key list. Store it immediately.
 
@@ -53,15 +53,15 @@ You can also mint from the dashboard → [API keys](https://platinum.dev/dashboa
 const key = await client.request("POST", "/v1/auth/api-keys", {
   name: "ci-bot",
   scopes: ["sandboxes:*"],
-  expires_at: "2026-10-15T00:00:00Z",
+  expires_at: "2027-06-30T00:00:00Z",
 });
 ```
 
 ```python
-key = client.request("POST", "/v1/auth/api-keys", {
+key = client.request("POST", "/v1/auth/api-keys", json={
     "name": "ci-bot",
     "scopes": ["sandboxes:*"],
-    "expires_at": "2026-10-15T00:00:00Z",
+    "expires_at": "2027-06-30T00:00:00Z",
 })
 ```
 
@@ -73,7 +73,7 @@ pt key create --name ci-bot --scope "sandboxes:*" --expires-in 90
 curl -X POST $PT_API_URL/v1/auth/api-keys \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{ "name": "ci-bot", "scopes": ["sandboxes:*"], "expires_at": "2026-10-15T00:00:00Z" }'
+  -d '{ "name": "ci-bot", "scopes": ["sandboxes:*"], "expires_at": "2027-06-30T00:00:00Z" }'
 ```
 
 | Field | Rules |
@@ -82,11 +82,11 @@ curl -X POST $PT_API_URL/v1/auth/api-keys \
 | `scopes` | optional `string[]`, defaults to `["*"]` |
 | `expires_at` | optional ISO 8601, must be in the future; omit for a key that never expires |
 
-For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, set `PLATINUM_API_KEY` to override it.
+For local dev, `pt login` mints a key and stores it in `~/.config/platinum/credentials`, readable only by you. In CI, set `PLATINUM_API_KEY` to override it.
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Six resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Seven resources are scopeable, each matching its `/v1/<resource>` route group:
 
 | Resource | Covers | Actions |
 |---|---|---|
@@ -96,6 +96,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `apps` | Long-running deployments | `read`, `write` |
 | `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
 | `inference` | Model inference — [inference](inference.md). `read` lists models and usage; `write` sends completions | `read`, `write` |
+| `browsers` | Headless Chromium driven over CDP — [browsers](browsers.md) | `read`, `write` |
 
 | Scope token | Grants |
 |---|---|
@@ -104,7 +105,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `<resource>:write` | Write, implies read |
 | `secrets:use` | Bind a secret to a sandbox |
 
-`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. The one exception is `GET /v1/auth/me`.
+`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. Three exceptions: any key may call `GET /v1/auth/me`; a key with read on `sandboxes`, `templates`, `apps` or `browsers` may call `GET /v1/regions`; and a key with read on `sandboxes` may call `GET /v1/runtimes`, `GET /v1/capacity` and `GET /v1/gpu/capacity`.
 
 A token naming an action its resource does not list is rejected at mint. `sandboxes:use` is an error.
 
@@ -143,18 +144,16 @@ A `sandbox:<id>` scope confines a key to one sandbox and its direct children. Th
 
 Use this to give an agent running inside a sandbox its own credential. Inject the key when you create the sandbox. The agent can then drive its own sandbox and create child sandboxes, and it cannot reach any other sandbox you own.
 
-A sandbox cannot mint a key for itself. You create the key and inject it.
-
 ```ts
-// The SDK has no key-management surface. Mint the key with the CLI or REST below,
-// then inject the token when you create the child sandbox.
-await client.sandboxes.create({ template: "pt-base", parent_id: sbx.id, env: { PT_TOKEN: scopedToken } });
+const sbx = await client.sandboxes.create({ template: "pt-base" });
+const key = await sbx.createKey({ name: "agent" });   // scope sandbox:<sbx.id>, 24 h
+await sbx.setEnv({ PT_TOKEN: key.token });
 ```
 
 ```python
-# The SDK has no key-management surface. Mint the key with the CLI or REST below,
-# then inject the token when you create the child sandbox.
-client.sandboxes.create(template="pt-base", parent_id=sbx["id"], env={"PT_TOKEN": scoped_token})
+sbx = client.sandboxes.create(template="pt-base")
+key = sbx.create_key(name="agent")                    # scope sandbox:<sbx.id>, 24 h
+sbx.set_env({"PT_TOKEN": key["token"]})
 ```
 
 ```bash
@@ -162,8 +161,8 @@ pt key create --name agent --scope "sandbox:sbx_01K…"
 ```
 
 ```curl
-curl -X POST "$PT_API_URL/v1/auth/api-keys" -H "Authorization: Bearer $PT_TOKEN" \
-  -H 'Content-Type: application/json' -d '{ "name": "agent", "scopes": ["sandbox:sbx_01K…"] }'
+curl -X POST "$PT_API_URL/v1/sandboxes/sbx_01K…/keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{ "name": "agent" }'
 ```
 
 The key grants these, and nothing more:
@@ -173,15 +172,52 @@ The key grants these, and nothing more:
 | Any call on the scoped sandbox | Allowed |
 | Any call on a direct child of it | Allowed |
 | Create a sandbox | Allowed, as a child of the scoped sandbox |
+| Mint a key for a direct child | Allowed. See [Hand a child sandbox its own key](#hand-a-child-sandbox-its-own-key) |
+| Create a cell (`runtime: "cell"`) | 403 `insufficient_scope`. A cell joins a Worker, which needs a full-access key |
 | Fork or clone the scoped sandbox or a child | Allowed. The copy is a child of the scoped sandbox |
 | Any call on another sandbox | 403 `sandbox_out_of_scope` |
 | Templates, volumes, apps, secrets | 403 — add those scopes separately |
 
-**Warning:** the scope covers one level. A grandchild is out of scope.
+**Warning:** the scope covers one level. A grandchild is out of scope. Its parent's own key reaches it.
 
 Listing sandboxes with this key returns only the scoped sandbox and its children.
 
 `sandbox:*` is rejected. Organization-wide sandbox access is the `sandboxes` scope.
+
+## Hand a child sandbox its own key
+
+`POST /v1/sandboxes/:id/keys` mints a key confined to sandbox `:id`. Called with a key that is itself confined to a sandbox, it works only for that sandbox's direct children. An agent gives each child it creates a key for that child alone, and the child's agent does the same one level down.
+
+```ts
+// Inside the parent sandbox, with its own sandbox key as PT_TOKEN:
+const child = await client.sandboxes.create({ template: "pt-base" });   // born a child of this sandbox
+const key = await child.createKey({ name: "worker-1" });
+await child.setEnv({ PT_TOKEN: key.token });
+```
+
+```python
+child = client.sandboxes.create(template="pt-base")
+key = child.create_key(name="worker-1")
+child.set_env({"PT_TOKEN": key["token"]})
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$CHILD/keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{ "name": "worker-1" }'
+```
+
+| Rule | Detail |
+|---|---|
+| Narrower only | A confined key mints only for a direct child. For its own sandbox: 403 `key_not_narrower` |
+| Expiry | 24 h by default, at most 30 days, and never later than the key making the call. Pass `expires_at` to choose |
+| Revocation | Revoking a key revokes every key minted from it, down the chain |
+| Depth | Keys are minted at most 15 levels below a root sandbox: 409 `delegation_too_deep` deeper |
+| Counts | At most 5 live keys per sandbox (409 `sandbox_key_limit`) and 1,000 per organization (409 `delegated_key_limit`). They do not count toward the organization's key limit below |
+| Deleted sandboxes | A key for a deleted sandbox is revoked at the organization's next mint, so it stops counting |
+
+A [`max_cost_usd`](billing.md) on any ancestor counts the spend of every sandbox these keys create below it.
+
+`GET /v1/sandboxes/:id/keys` lists the sandbox's live keys without their tokens (`listKeys`, `list_keys`). `DELETE /v1/sandboxes/:id/keys/:keyId` revokes one, with every key minted from it (`revokeKey`, `revoke_key`).
 
 
 ## List keys

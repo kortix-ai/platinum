@@ -81,3 +81,65 @@ dbTest('count and stored-bytes limits follow the tier, and an override wins over
   expect(volLimits(orgId).volMaxStoredGiB).toBeNull();
   expect(await code(assertStoredBudget(v, 2 * GIB))).toBe('ok');
 });
+
+dbTest('paid tiers: unlimited count, 1024 GiB ceiling, new volumes at 100 GiB, and the stored budget each derived before', async () => {
+  const { patchOrgOverride, volLimits, VOL_SIZE_CLASSES_GIB } = await import('../config');
+  expect([...VOL_SIZE_CLASSES_GIB]).toEqual([10, 50, 100, 250, 500, 1024, 16384, 40960, 131072, 1048576, 10485760]);
+  await patchOrgOverride(orgId, { unset: ['volMaxCount', 'volMaxGiB', 'volMaxStoredGiB'] }, 'test');
+  // Before: t1 10 x 50 GiB x 4, the rest 25 x 100 GiB x 4 (ultra explicit).
+  for (const [tier, stored] of [['t1', 2000], ['t2', 10000], ['t3', 10000], ['t4', 10000], ['pro', 10000], ['enterprise', 10000], ['ultra', 51200]] as const) {
+    await patchOrgOverride(orgId, { set: { tier } }, 'test');
+    expect(volLimits(orgId)).toMatchObject({ volMaxCount: null, volMaxGiB: 1024, volNewGiB: 100, volMaxStoredGiB: stored });
+  }
+  // Free is unchanged: 3 volumes of a fixed 10 GiB, 120 GiB stored.
+  await patchOrgOverride(orgId, { set: { tier: 'free' } }, 'test');
+  expect(volLimits(orgId)).toMatchObject({ volMaxCount: 3, volMaxGiB: 10, volNewGiB: 10, volMaxStoredGiB: 120 });
+});
+
+dbTest('volMaxGiB rounds up to a size class; above a tier that derives its budget it needs one; past 1024 only an exact class is taken', async () => {
+  const { patchOrgOverride, volLimits } = await import('../config');
+  await patchOrgOverride(orgId, { set: { tier: 'free' }, unset: ['volMaxCount', 'volMaxGiB', 'volMaxStoredGiB'] }, 'test');
+  // Free derives its budget (count x class x factor): raising the size alone would raise it.
+  await expect(patchOrgOverride(orgId, { set: { volMaxGiB: 250 } }, 'test')).rejects.toThrow(/needs an explicit volMaxStoredGiB/);
+  expect(volLimits(orgId).volMaxGiB).toBe(10);
+  await patchOrgOverride(orgId, { set: { volMaxStoredGiB: 4096 } }, 'test');
+  for (const [asked, cls] of [[11, 50], [100, 100], [101, 250], [251, 500], [501, 1024], [1024, 1024]] as const) {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: asked } }, 'test');
+    expect(volLimits(orgId).volMaxGiB).toBe(cls);
+  }
+  // A new volume never starts past 100, whatever the ceiling.
+  expect(volLimits(orgId)).toMatchObject({ volMaxGiB: 1024, volNewGiB: 100, volMaxStoredGiB: 4096 });
+  await expect(patchOrgOverride(orgId, { unset: ['volMaxStoredGiB'] }, 'test')).rejects.toThrow(/needs an explicit volMaxStoredGiB/);
+  await expect(patchOrgOverride(orgId, { set: { volMaxGiB: 1025 } }, 'test')).rejects.toThrow(/volMaxGiB must be at most 1024, or exactly one of the size classes/);
+  // A paid tier names its budget, so a size override there needs none.
+  await patchOrgOverride(orgId, { set: { tier: 'pro' }, unset: ['volMaxGiB', 'volMaxStoredGiB'] }, 'test');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 250 } }, 'test');
+  expect(volLimits(orgId)).toMatchObject({ volMaxGiB: 250, volNewGiB: 100, volMaxStoredGiB: 10000 });
+  await patchOrgOverride(orgId, { unset: ['volMaxGiB'] }, 'test');
+  expect(volLimits(orgId).volMaxGiB).toBe(1024);
+});
+
+dbTest('a size class past 1024 GiB is reached only by an org override, never by a tier, and a volume is made at it', async () => {
+  const { patchOrgOverride, setConfig, volLimits, K } = await import('../config');
+  await patchOrgOverride(orgId, { unset: ['volMaxStoredGiB'], set: { tier: 't2' } }, 'test');
+  // A stored tier past 1024 resolves to 1024.
+  await setConfig(K.TIERS, { free: { inflight: 10 }, t2: { volMaxGiB: 5000 } }, 'volLimits.int.test');
+  expect(volLimits(orgId).volMaxGiB).toBe(1024);
+  const at = async (gib: number) => {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: gib } }, 'test');
+    return volLimits(orgId).volMaxGiB;
+  };
+  expect(await at(60)).toBe(100);
+  expect(await at(500)).toBe(500);
+  const storedAt1024 = (await at(1024), volLimits(orgId).volMaxStoredGiB);
+  // A class past 1024 is made at its size, and the stored budget does not grow with it.
+  expect(await at(10485760)).toBe(10485760);
+  expect(volLimits(orgId)).toMatchObject({ volNewGiB: 10485760, volMaxStoredGiB: storedAt1024 });
+  expect(await at(16384)).toBe(16384);
+  // Past 1024 only an exact class is taken.
+  await expect(patchOrgOverride(orgId, { set: { volMaxGiB: 20000 } }, 'test')).rejects.toThrow(/exactly one of the size classes/);
+  await expect(patchOrgOverride(orgId, { set: { volMaxGiB: 2 ** 30 } }, 'test')).rejects.toThrow(/exactly one of the size classes/);
+  expect(volLimits(orgId).volMaxGiB).toBe(16384);
+  await patchOrgOverride(orgId, { unset: ['volMaxGiB'] }, 'test');
+  await setConfig(K.TIERS, { free: { inflight: 10 } }, 'volLimits.int.test');
+});

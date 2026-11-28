@@ -47,10 +47,13 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/claimed-ips': 'machine channel — a read-only query (the guest IPs claimed on this host by resumable rows, including archived ones the host cannot see); POST only so the agent can send the hash it holds for diffing (claimedGuestIps.ts). Added with #1533 without its exemption, which failed this test and blocked deploys.',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
+  'hosts.ts:POST:/:id/runner-cache/binding': 'machine channel — a read-only query (which org, repository and job a runner VM at this guest address serves, for the host\'s cache); POST only so the host reuses its JSON client',
+  'hosts.ts:POST:/:id/runner-cache/git-source': 'machine channel — a read-only query (a repository\'s name and a short-lived contents:read token for the host\'s git warm cache); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
   'hosts.ts:POST:/:id/cell-state': 'machine channel: every running cell\'s celld /state summary every 30 s, replacing the host\'s previous report (cellStates.ts)',
   'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
-  'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
+  'hosts.ts:POST:/:id/egress-flows': 'machine channel: which of the host\'s sandboxes are runner VMs, and their new internet destinations every 30 s; a mining-pool hit is recorded as runner_abuse_flags and audited by the abuse response (runners/egressFlows.ts)',
+  'hosts.ts:POST:/:id/vsock-cert':'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/guest-caps': 'machine channel — a create\'s guest caps, template evidence',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
@@ -63,15 +66,18 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/commits': 'machine channel — every volume commit, up to every few seconds per mount; recorded in volume_commits',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/head': 'machine channel — a read-only long-poll; POST only for helpers that only post',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/ext4-features': 'machine channel — a writer reporting ext4 features its image carries that the host does not read; recorded as a host_event when the set changes',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
   'hosts.ts:POST:/:id/vol/merges/:commandId/extend': 'machine channel — a running merge renewing its deadline every few minutes; recorded as host_commands.visibility_timeout_s',
   'hosts.ts:POST:/:id/vol/commits/:commitId/index': 'machine channel — a host reports the late file index of a commit accepted without one (ptxp-v2 P1); recorded as volume_commits.index_sha',
   'hosts.ts:POST:/:id/vol/commits/:commitId/lookup': 'machine channel — a read: what was recorded for a commit id, asked before a retry writes the commit\'s files',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
-  'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
-  'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
-  'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunks',
+  'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by clearing their pending-block records',
+  'hosts.ts:POST:/:id/vol/reports': 'machine channel — a host\'s queued flushed, meta-flushed and stored reports in one request; recorded as each of those routes records them',
+  'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunk_refs',
+  'hosts.ts:POST:/:id/vol/chunks/stored': 'machine channel — where a format 2 commit stored a pack of chunks; recorded in volume_chunk_refs',
+  'hosts.ts:POST:/:id/vol/sharedfs/credentials': 'machine channel — mints short-lived shared volume credentials for the attachments the host serves, on every refresh; writes nothing',
   // Volume data-plane traffic from a user credential.
   'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',
   'volumes.ts:PUT:/:v/files/upload/:uploadId/blocks/:sha': 'one request per MiB of an upload; the plan and the commit are audited',
@@ -107,6 +113,8 @@ const EXEMPT: Record<string, string> = {
   'sandboxes.ts:DELETE:/:id/files': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/mkdir': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',
+  // Retired: answers 410 gone and changes nothing.
+  'sandboxes.ts:POST:/:id/move': 'retired route — always 410 gone, mutates nothing',
   
   // ── Unauthenticated public form: no AuthCtx to attribute, and org_id-NULL
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
@@ -115,6 +123,10 @@ const EXEMPT: Record<string, string> = {
   // open or choice. The record IS its card_link_scans row, capped per card per
   // minute; an audit row each would duplicate it with no actor to name.
   'cardLinksAdmin.ts:POST:/:id/scan': 'unauthenticated scan record — the card_link_scans row is the record',
+  // A landing on a referral link (platinum.dev/?r=<code>): anonymous, one per
+  // visit. The record IS a count in referral_hits; it stores nothing about the
+  // visitor, so there is no actor to attribute.
+  'referrals.ts:POST:/hit': 'unauthenticated landing count — the referral_hits counter is the record',
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
   // Audio inference, like chat completions on the same router (whose catch-all
   // the scan does not see): one request per spoken sentence or heard turn,

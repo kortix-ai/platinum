@@ -1,0 +1,94 @@
+// BACKGROUND WORK ON ITS OWN POOL, WITHOUT THREADING A CLIENT THROUGH IT.
+//
+// The volume reapers (vol/gc.ts runReapers) call into a dozen modules that all
+// import `db` from db/client. They ran on the request pool: during a database
+// stall on prod they held its connections for 40-48 s at a time and user
+// requests queued behind them. Passing a client into every function they reach
+// would touch most of vol/. Instead the request pool's client routes: inside
+// runInLane(client, fn), every statement and transaction that reaches the
+// request pool goes to `client`, wherever in the call tree it is sent from.
+//
+// The routing follows async context (AsyncLocalStorage), so work started inside
+// the lane and not awaited (a `void dispatchMerge()`) stays in it, and nothing
+// a request handler does is ever routed: a request is never inside a lane.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const lane = new AsyncLocalStorage<object>();
+
+/** Run `fn` with every request-pool statement it reaches sent to `client` instead. */
+export function runInLane<T>(client: object | null, fn: () => Promise<T>): Promise<T> {
+  return client ? lane.run(client, fn) : fn();
+}
+
+/** Whether a lane is active here (tests). */
+export const inLane = (): boolean => lane.getStore() !== undefined;
+
+/**
+ * The request pool's client, routed: the lane's client when one is active,
+ * `base` otherwise. Wraps the outermost client, so a routed statement goes
+ * through everything the lane's client is built with (retries, prepare) and
+ * nothing of the request pool's.
+ */
+export function laneRouted<T extends object>(base: T): T {
+  return new Proxy(base, {
+    apply(target, thisArg, args) {
+      const to = lane.getStore() ?? target;
+      return Reflect.apply(to as any, thisArg, args);
+    },
+    get(target, prop) {
+      const to = lane.getStore() ?? target;
+      return Reflect.get(to, prop, to);
+    },
+  }) as T;
+}
+
+/**
+ * A statement deadline enforced by the client: each statement still unanswered
+ * `ms` after it is sent (queued on the pool counts) is cancelled, and fails
+ * with 57014 as a server statement_timeout would. The server's own
+ * statement_timeout cannot be set per pool here: it is a startup parameter the
+ * transaction pooler rejects (db-client-guards.test.ts), and a session SET
+ * does not survive a pooler either. Statements inside a transaction get the
+ * same deadline each; a cancelled one aborts its transaction.
+ *
+ * Wraps the raw postgres() client, inside the retry and prepare proxies.
+ */
+export function withStatementDeadline<T extends object>(client: T, ms: number): T {
+  const arm = (q: any): any => {
+    if (!q || typeof q.cancel !== 'function' || typeof q.resolve !== 'function' || typeof q.reject !== 'function') return q;
+    let settled = false;
+    const t = setTimeout(() => {
+      // Only a statement that was sent: a fragment interpolated into another
+      // statement is never executed, and cancelling it would reject a promise
+      // nobody awaits.
+      if (!settled && q.executed) { try { q.cancel(); } catch { /* the statement ended meanwhile */ } }
+    }, ms);
+    (t as any).unref?.();
+    const resolve = q.resolve;
+    const reject = q.reject;
+    q.resolve = (x: unknown) => { settled = true; clearTimeout(t); return resolve(x); };
+    q.reject = (e: unknown) => { settled = true; clearTimeout(t); return reject(e); };
+    return q;
+  };
+  const handler: ProxyHandler<any> = {
+    apply(target, thisArg, args) { return arm(Reflect.apply(target, thisArg, args)); },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') return (...a: any[]) => arm(target.unsafe(...a));
+      if (prop === 'commitWithTail') {
+        return (build: (tail: any) => any) => target.commitWithTail((tail: any) => build(new Proxy(tail, handler)));
+      }
+      if (prop === 'begin' || prop === 'savepoint' || prop === 'savepointPipelined') {
+        return (...args: any[]) => {
+          const last = args.length - 1;
+          if (typeof args[last] === 'function') {
+            const fn = args[last];
+            args[last] = (tx: any) => fn(new Proxy(tx, handler));
+          }
+          return target[prop](...args);
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  };
+  return new Proxy(client, handler) as T;
+}

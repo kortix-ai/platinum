@@ -41,6 +41,34 @@ describe('which cookies are the platform\'s', () => {
   });
 });
 
+// The web's referral cookies (apps/web/lib/referral.ts), also Domain=.platinum.dev:
+// a preview that sets its own pt_ref is paid the referral of whoever really
+// brought the user (apps/api/src/referrals.ts refFromCookieHeader).
+const REFERRAL = ['pt_ref', 'pt_ref_hit'].flatMap((n) => [n, `__Secure-${n}`, `__Host-${n}`]);
+
+describe('the referral cookies are the platform\'s too', () => {
+  test('pt_ref and pt_ref_hit, with or without a browser prefix, in any case', () => {
+    for (const n of [...REFERRAL, 'PT_REF', ' pt_ref_hit ']) expect(isPlatformCookieName(n), n).toBe(true);
+  });
+
+  test('only those two names: a guest cookie that merely starts with pt_ stays the guest\'s', () => {
+    for (const n of ['pt_refs', 'pt_ref_hits', 'pt_referrer', 'xpt_ref', 'pt_re', 'pt_ref.x', 'pt_preview_8080']) {
+      expect(isPlatformCookieName(n), n).toBe(false);
+    }
+  });
+
+  test('a guest cannot toss a referral cookie onto platinum.dev, by any attribute or spelling', () => {
+    expect(isPlatformSetCookie('pt_ref=attacker1; Domain=platinum.dev; Path=/api/auth; Max-Age=7776000')).toBe(true);
+    expect(isPlatformSetCookie('pt_ref_hit=attacker1; Domain=.platinum.dev; Path=/')).toBe(true);
+    expect(isPlatformSetCookie('=pt_ref=attacker1; Domain=.platinum.dev')).toBe(true);
+    for (const n of REFERRAL) expect(isPlatformSetCookie(`${n}=; Max-Age=0; Domain=platinum.dev`), n).toBe(true);
+  });
+
+  test('the request a guest receives loses them as well', () => {
+    expect(stripPlatformCookies('pt_ref=abcd2345; theirs=1; pt_ref_hit=abcd2345')).toBe('theirs=1');
+  });
+});
+
 describe('the request Cookie header a guest receives', () => {
   test('THE REPORTED CASE: the session goes, the app\'s cookie stays', () => {
     expect(stripPlatformCookies('__Secure-pt.session_token=X; theirs=1')).toBe('theirs=1');

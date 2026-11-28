@@ -20,7 +20,7 @@ it is removed from every box and from Scaleway, so never pass it again. Hosts ca
 `pt-prod-ci-2026-11` (CI; `deploy-hosts.yml` needs it) and per-person keys.
 
 **Keep install keys out of the prod project between installs.** The Scaleway Instances in
-that project (the EU CP, vulcan-app, kdrive-1) run `scw-fetch-ssh-keys` at boot, which writes
+that project (the EU CP, the CI-runner app instance, kdrive-1) run `scw-fetch-ssh-keys` at boot, which writes
 **every** project SSH key into `/root/.ssh/authorized_keys`. A key left in the project
 becomes root on the control plane at its next reboot. Re-create the operator key for an
 install (`scw iam ssh-key create name=pt-hosts-operator-2026-11 project-id=<prod> public-key="<pub>"`)

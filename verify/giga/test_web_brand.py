@@ -29,14 +29,22 @@ FILES = ([f"/brand/platinum-{n}.svg" for n in ("wordmark-black", "wordmark-white
          + [f"/brand/platinum-{n}.png" for n in ("wordmark-black-1200", "mark-black-512", "app-icon-dark-512", "app-icon-dark-1024")]
          + [f"/brand/wallpapers/platinum-wallpaper-{g}-{k}.{'png' if g in ('ink', 'paper') else 'jpg'}" for g in ("field", "quiet", "ink", "paper") for k in ("desktop", "phone")]
          + ["/brand/platinum-brand-assets.zip", "/brand/wallpapers/preview/platinum-ground-field.jpg"])
+RENDERS = [f"/brand/3d/platinum-3d-{i}-1920x1200.jpg" for i in ("platform", "ion-drive", "lattice", "atom", "quark", "foam", "cube", "launch")]
+PREVIEWS = [r.replace("/3d/", "/3d/preview/") for r in RENDERS]
+VOXELS = [f"/brand/voxel/platinum-voxel-{i}-{g}.svg" for i in ("isolate", "pause", "fork", "boot", "scale", "hallmark", "coding-agents",
+          "code-interpreter", "evaluations", "data-analysis", "research-agents", "vibe-coding", "not-found") for g in ("dark", "light")]
+VIEWER = '<button type="button" class="pt-btn-primary" aria-pressed="false">Turn on 3D</button>'
 
 
-def page(stated=STATED, files=FILES, sections=b.SECTIONS):
+def page(stated=STATED, files=FILES, sections=b.SECTIONS, renders=RENDERS, viewer=VIEWER, voxels=VOXELS):
     return ('<title>Brand and design system — Platinum</title><link rel="stylesheet" href="/_next/static/chunks/a.css" data-precedence="next"/>'
             '<h1 class="pt-hero-h1">Brand and design system.</h1>'
             + "".join(f'<section id="{s}"></section>' for s in sections)
             + "".join(f'<a href="{f}" download>x</a>' for f in files if not f.endswith("ground-field.jpg"))
             + '<div class="chip" style="background-image:url(/brand/wallpapers/preview/platinum-ground-field.jpg)"></div>'
+            + "".join(f'<img src="{r.replace("/3d/", "/3d/preview/")}" loading="lazy"/><a class="pt-ds-chip" href="{r}" download>JPG</a>' for r in renders)
+            + viewer
+            + "".join(f'<a class="pt-ds-chip" href="{v}" download>SVG</a>' for v in voxels)
             + "".join(row(k, *v) for k, v in stated.items()))
 
 
@@ -71,7 +79,17 @@ class WebDesignSystem(unittest.TestCase):
     def test_the_page_passes_and_records_what_it_checked(self):
         ctx = self.run_check()
         ctx.metric.assert_any_call("design_system_colors_checked", 2 * len(STATED))
-        ctx.metric.assert_any_call("design_system_files_checked", len(FILES))
+        ctx.metric.assert_any_call("design_system_files_checked", len(FILES) + len(RENDERS) + len(PREVIEWS) + len(VOXELS))
+        ctx.metric.assert_any_call("design_system_voxel_files", len(VOXELS))
+        ctx.metric.assert_any_call("design_system_3d_renders", len(RENDERS))
+
+    def test_the_3d_section_needs_every_render_and_the_viewer(self):
+        with self.assertRaisesRegex(Fail, r"offers 7 3D renders, wanted"):
+            self.run_check(get=site(body=page(renders=RENDERS[:7])))
+        with self.assertRaisesRegex(Fail, r"offers 25 voxel SVGs, wanted"):
+            self.run_check(get=site(body=page(voxels=VOXELS[:25])))
+        with self.assertRaisesRegex(Fail, r"no live 3D viewer"):
+            self.run_check(get=site(body=page(viewer="")))
 
     def test_prod_today_has_no_page(self):
         with self.assertRaisesRegex(Fail, r"/design-system -> 404"):

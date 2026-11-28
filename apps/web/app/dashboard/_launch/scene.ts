@@ -180,8 +180,8 @@ function drawLabel(): HTMLCanvasElement {
   c.width = Math.round(stripW * pxPerM);
   c.height = Math.round(stripH * pxPerM);
   const ctx = c.getContext('2d')!;
-  const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
-  const face = `${fam ? fam + ', ' : ''}"JetBrains Mono", ui-monospace, Menlo, monospace`;
+  const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-obel').trim();
+  const face = `${fam ? fam + ', ' : ''}ui-monospace, Menlo, monospace`;
   const text = 'PLATINUM';
   const cap = 2.0; // metres per letter, inside a LABEL.pitch panel
   // size the font so the measured cap height is exactly `cap` metres
@@ -349,8 +349,8 @@ export function mountLaunch(canvas: HTMLCanvasElement, opts: LaunchOptions = {})
       if (aniso) g.texParameterf(g.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, g.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
       if (!running) draw();
     };
-    const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim();
-    (document.fonts?.load ? document.fonts.load(`400 200px ${fam || '"JetBrains Mono"'}`) : Promise.resolve())
+    const fam = getComputedStyle(document.documentElement).getPropertyValue('--font-obel').trim();
+    (document.fonts?.load ? document.fonts.load(`400 200px ${fam || 'ui-monospace'}`) : Promise.resolve())
       .catch(() => undefined)
       .then(uploadLabel);
 

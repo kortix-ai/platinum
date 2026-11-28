@@ -42,6 +42,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // org-owned definitions edited in the dashboard: apps and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'org_secrets', 'org_secret_versions',
+  // saved browser profiles: an org's credential, loadable by a browser in any
+  // region. Read and written through dbGlobal (browsers/profiles.ts).
+  'browser_profiles',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -61,6 +64,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // printed promo codes: made in the admin surface, and every scan record is
   // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
   'card_links', 'card_link_scans',
+  // The referral program (referrals.ts): codes, attributions, landing counts,
+  // earnings and payout requests. Global beside the users and orgs they name and
+  // the credit_ledger rows they are paid from; every write goes through dbGlobal,
+  // and a credits payout writes its payout row and its ledger row in one
+  // dbGlobal transaction.
+  'referral_codes', 'referrals', 'referral_hits', 'referral_earnings', 'referral_payouts',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
@@ -92,11 +101,31 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
+  // The org's GitHub link and repositories sit with them, so one transaction
+  // covers a webhook delivery; runners run in the region that holds the link.
+  'runner_installations', 'runner_repos', 'runner_runs', 'runner_jobs', 'runner_vms',
+  'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
+  // a runner VM's CPU and memory samples, read from its sandbox row
+  'runner_metric_points',
+  // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
+  'runner_sticky_disks', 'runner_sticky_leases',
+  // test analytics: written by the runner VMs' uploads, read beside their jobs
+  'runner_test_tokens', 'runner_test_uploads', 'runner_test_cases', 'runner_test_results', 'runner_test_settings',
+  // the Runners service's incidents: with the runner tables they describe
+  'runner_incidents', 'runner_incident_updates',
+  // the shared runner cache's entries, counters, retention and sweep leases:
+  // written by this region's cache nodes beside the runner VMs they serve
+  'runner_cache_entries', 'runner_cache_repo_stats', 'runner_cache_policies', 'runner_cache_sweeps',
+  // runner image builds and rebuild requests: built from this region's templates by its leader
+  'runner_images', 'runner_image_requests',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
   // storage
   'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
+  // a volume cache entry names a volume of this region (volcache/schema.ts)
+  'volume_cache_entries',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
@@ -114,9 +143,11 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
+  // A volume's connected bucket, its per-object sync records and its sync runs.
+  'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
-  'volume_chunks',
+  'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger
   // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
   // hand-off queue and lives with its producer)
@@ -155,11 +186,11 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'host_cas_tier_hourly', 'host_cas_tier_cursor',
   // Network egress metering: reported by this region's hosts for this region's
   // sandboxes, settled into the global ledger through the settlement outbox.
-  'sandbox_egress_cursor', 'sandbox_egress_hourly',
+  'sandbox_egress_cursor', 'sandbox_egress_hourly', 'sandbox_schedules',
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';
