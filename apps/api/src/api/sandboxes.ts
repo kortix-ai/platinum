@@ -4949,14 +4949,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           preparedMounts = set.prepared;
           heldMounts = set.held;
           // An optional mount on another object store than the required ones
-          // cannot share their host: held failed, the create goes on.
-          const fp = (p: PreparedMount) => p.vol.storageConfigFingerprint ?? '';
-          const anchor = preparedMounts.find((p) => !p.optional) ?? preparedMounts[0];
-          for (const p of preparedMounts.filter((q) => q.optional && anchor && fp(q) !== fp(anchor))) {
+          // cannot share their host: held failed, the create goes on. A volume
+          // with no store (a shared volume is served by metad, not the host's
+          // store) mounts on any host, as hostMountsWith reads it.
+          const fp = (p: PreparedMount | undefined) => !p ? null : (p.vol.fsType === 'sharedfs' ? null : p.vol.storageConfigFingerprint) || null;
+          const anchorFp = fp(preparedMounts.find((p) => !p.optional && fp(p)) ?? preparedMounts.find((p) => fp(p)));
+          const mismatch = (p: PreparedMount) => !!anchorFp && !!fp(p) && fp(p) !== anchorFp;
+          for (const p of preparedMounts.filter((q) => q.optional && mismatch(q))) {
             const why = withCode(new VolConflict(409, 'conflict', `volume ${p.vol.name} lives on a different object store than the sandbox's other volumes`), 'volume_store_mismatch');
             heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
           }
-          preparedMounts = preparedMounts.filter((p) => !p.optional || !anchor || fp(p) === fp(anchor));
+          preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
         }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.
