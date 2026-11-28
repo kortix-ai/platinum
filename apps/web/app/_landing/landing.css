@@ -1077,13 +1077,11 @@
 }
 
 /* ── LANDING NAV — the site navigation on top of the right pane (landing-nav.tsx) ──
- * Its links start on the sections' content edge (px-6 / sm:px-10 / lg:px-14,
- * less a link's 10 px padding). No lockup: the journey pane has the page's
+ * Mirrored ends: the first link's text and the last button's edge both sit
+ * 24 px in (the left padding is 24 less a link's own 10 px). No lockup: the journey pane has the page's
  * one logo. Hover lights a 1 px rule under a link
  * (colour only: nothing on the site moves on hover). */
 .landing-root .pt-landing-top .pt-landing-bar { max-width: none; padding-left: 14px; padding-right: 24px; gap: 20px; }
-@media (min-width: 640px) { .landing-root .pt-landing-top .pt-landing-bar { padding-left: 30px; padding-right: 40px; } }
-@media (min-width: 1024px) { .landing-root .pt-landing-top .pt-landing-bar { padding-left: 46px; padding-right: 56px; } }
 .landing-root .pt-landing-top .pt-site-link::before {
   content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 1px;
   background: transparent;
