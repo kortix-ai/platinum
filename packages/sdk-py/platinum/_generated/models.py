@@ -43,6 +43,27 @@ class SandboxSchedule(BaseModel):
     created_at: AwareDatetime
 
 
+class SandboxKey(BaseModel):
+    """
+    An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.
+    """
+    id: str
+    name: str
+    prefix: str = Field(..., description='The leading part of the token, to tell keys apart.')
+    scopes: list[str]
+    sandbox_id: str
+    parent_key_id: str | None = Field(..., description='The key that minted this one; null when a session did.')
+    created_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class SandboxKeyMinted(SandboxKey):
+    """
+    A new sandbox key with its token. The token is returned once, here, and never again.
+    """
+    token: str
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.

@@ -173,7 +173,8 @@ import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mou
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS, refuseOAuth } from './_helpers';
+import { mintSandboxKey, listSandboxKeys, revokeSandboxKey } from '../sandboxKeys';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   committedCreateSecretsQueries, committedCreateSecretsState,
@@ -949,6 +950,12 @@ const ScheduleBody = z.object({
 }).strict();
 
 const schedulesOff = (c: any) => err(c, 403, 'schedules_not_enabled', 'schedules are not enabled in this environment');
+
+// POST /:id/keys (sandboxKeys.ts): a key confined to this sandbox.
+const SandboxKeyBody = z.object({
+  name: z.string().min(1).max(120).optional(),
+  expires_at: z.string().datetime({ offset: true }).optional(),
+}).strict();
 
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
@@ -8773,6 +8780,44 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(await deleteSchedule(id, scheduleId))) return err(c, 404, 'schedule_not_found', 'schedule not found');
     await audit(auth, 'sandbox.schedule.delete', id, c, { schedule_id: scheduleId });
     return c.json({ id: scheduleId, deleted: true });
+  })
+
+  // ── delegated keys ───────────────────────────────────────────────────────
+  // A key confined to this sandbox (scope sandbox:<id>). A caller whose own key
+  // is confined to a sandbox mints only for that sandbox's direct children, so a
+  // tree of agents hands each level its own, narrower key (sandboxKeys.ts).
+  // docs/api-keys.md#hand-a-child-sandbox-its-own-key.
+  .post('/:id/keys', async (c) => {
+    { const no = refuseOAuth(c, 'minting an API key'); if (no) return no; }
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (auth.impersonatedBy) return err(c, 403, 'impersonated_session', 'an impersonation session cannot mint API keys');
+    let body: z.infer<typeof SandboxKeyBody>;
+    try { body = SandboxKeyBody.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
+    const r = await mintSandboxKey(auth, { id, orgId: sbx.orgId },
+      { name: body.name, expiresAt: body.expires_at ? new Date(body.expires_at) : undefined });
+    if (!r.ok) return c.json({ error: r.error, code: r.code, ...(r.extra ?? {}) }, r.status);
+    await writeAudit(c, 'apikey.created', {
+      resourceType: 'apikey', resourceId: r.key.id, sync: true, orgId: sbx.orgId,
+      metadata: { name: r.key.name, scopes: r.key.scopes, sandbox_id: id, parent_key_id: r.key.parent_key_id, expiresAt: r.key.expires_at },
+    });
+    return c.json(r.key, 201);
+  })
+  .get('/:id/keys', async (c) => {
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    return c.json({ keys: await listSandboxKeys(sbx.orgId, id) });
+  })
+  .delete('/:id/keys/:keyId', async (c) => {
+    { const no = refuseOAuth(c, 'revoking an API key'); if (no) return no; }
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const keyId = c.req.param('keyId');
+    if (!(await revokeSandboxKey(sbx.orgId, id, keyId))) return err(c, 404, 'api_key_not_found', 'api key not found');
+    await writeAudit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true, orgId: sbx.orgId,
+      metadata: { sandbox_id: id } });
+    return c.json({ id: keyId, revoked: true });
   })
 
   .get('/:id/usage', async (c) => {

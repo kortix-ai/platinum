@@ -1430,6 +1430,20 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
     return out
 
 
+
+# ``resume=True`` on exec/run_code: the API starts a stopped sandbox before the
+# call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+# server, so the client's deadline grows by that much.
+_RESUME_SLACK_S = 60.0
+
+
+def _resume_query(resume: bool) -> str:
+    return "?resume=true" if resume else ""
+
+
+def _resume_slack_s(resume: bool) -> float:
+    return _RESUME_SLACK_S if resume else 0.0
+
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
@@ -1581,6 +1595,29 @@ class Sandbox:
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
+    def create_key(self, name: Optional[str] = None,
+                   expires_at: Any = None) -> dict[str, Any]:
+        """Mint an API key confined to this sandbox (scope ``sandbox:<id>``): it
+        acts on this sandbox and its direct children, and creates sandboxes only
+        as its children. Called with a key that is itself confined to a sandbox,
+        it works only on that sandbox's direct children, so each level of an
+        agent tree gets its own, narrower key. Expires in 24 h by default, at
+        most 30 days, never after the calling key. ``token`` is returned only here."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    def list_keys(self) -> list[dict[str, Any]]:
+        """The live keys confined to this sandbox that create_key() minted."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Revoke one of this sandbox's keys, and every key minted from it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Merge environment variables into this sandbox. A ``None`` value
         REMOVES that key; keys you do not mention are left untouched.
@@ -1678,18 +1715,20 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
-    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
-        plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        plain string (``"echo hi && ls"``, wrapped in sh -c by the API).
+        ``resume=True`` starts a stopped or archived sandbox first
+        (``?resume=true``) instead of the API answering 409 sandbox_not_running."""
         # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
         # by the API, which says so on the response — refusing it here would
         # break callers whose commands finish well inside the budget anyway.
         #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec{_resume_query(resume)}",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
-                            timeout=timeout_ms / 1000.0 + 10.0)
+                            timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         if r.get("error"):
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
@@ -1698,10 +1737,10 @@ class Sandbox:
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
-    def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
-        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
+    def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
-    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000,
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000, resume: bool = False,
                  context: Optional[str] = None, reset: bool = False) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
         ``language`` applies (server default: python). With ``context``, it runs
@@ -1709,8 +1748,8 @@ class Sandbox:
         loaded data between calls, and the result carries ``results`` and
         ``exception``. ``reset=True`` starts the context fresh first."""
         body = _run_code_body(code, lang, timeout_ms, context, reset)
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
-                            json=body, timeout=timeout_ms / 1000.0 + 10.0)
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
+                            json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         return _run_code_result(r)
 
     # ── networking ──
@@ -2906,6 +2945,15 @@ def _run_code_result(r: Dict[str, Any]) -> "ExecResult":
                       context_started=r.get("context_started"), timed_out=r.get("timed_out"))
 
 
+def _key_body(name: Optional[str], expires_at: Any) -> dict[str, Any]:
+    """POST /v1/sandboxes/:id/keys body: an ISO string, or a datetime made into one."""
+    if expires_at is not None and hasattr(expires_at, "isoformat"):
+        if getattr(expires_at, "tzinfo", None) is None:
+            raise ValueError("expires_at: pass a timezone-aware datetime or an ISO 8601 string with an offset")
+        expires_at = expires_at.isoformat()
+    return _compact({"name": name, "expires_at": expires_at})
+
+
 def _compact(d: dict[str, Any]) -> dict[str, Any]:
     """Drop None values so unset optionals are ABSENT on the wire — the API
     validates optional fields with schemas that reject explicit null."""
@@ -2996,6 +3044,7 @@ class Template:
     steps: list[dict[str, Any]] = field(default_factory=list)
     _entrypoint: Optional[str] = None
     _ready_cmd: Optional[str] = None
+    _capture: Optional[dict[str, Any]] = None
 
     # ── base image factories ──
     @staticmethod
@@ -3084,6 +3133,22 @@ class Template:
         self._ready_cmd = cmd
         return self
 
+    def stateful(self, when: Optional[dict[str, Any]] = None,
+                 env: Optional[dict[str, str]] = None) -> "Template":
+        """Capture the running builder, memory included, once ``when`` passes.
+
+        ``when`` is the API's capture condition: ``{"cmd": "..."}`` (capture
+        once it exits 0), ``{"http": {"port": 8000, "path": "/health"}}``
+        (capture once it returns 2xx), and an optional ``"timeoutSec"``
+        (default 180, at most 1800). With neither, the capture happens as soon
+        as the builder boots. Sandboxes created from the template start from
+        the capture with its processes running. ``env`` is set in the builder
+        only, and every sandbox inherits it through the capture. Needs
+        ``build()``: an inline ``image`` at sandbox create cannot be captured.
+        """
+        self._capture = {"when": when, "env": env}
+        return self
+
     # ── build ──
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
@@ -3102,6 +3167,9 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
+            "capture": "stateful" if self._capture is not None else None,
+            "capture_condition": (self._capture or {}).get("when"),
+            "capture_env": (self._capture or {}).get("env"),
         })
 
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
@@ -3110,6 +3178,9 @@ class Template:
                       size_mb: Optional[int] = None) -> dict[str, Any]:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
+        if self._capture is not None:
+            raise ValueError("stateful(): an inline image cannot be captured. "
+                             "Build a named template with build() and create from its name.")
         return _compact({
             "base_image": self.base,
             "steps": self.steps,

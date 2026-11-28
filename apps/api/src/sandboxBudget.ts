@@ -28,6 +28,7 @@ import { sandboxes } from './db/schema';
 import { getSandboxUsage } from './billing';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { auditRaw } from './audit';
+import { TREE_DEPTH_MAX } from './sandboxTree';
 
 /** Largest cap accepted, in dollars. */
 export const MAX_COST_USD_MAX = 1_000_000;
@@ -44,8 +45,8 @@ export async function spentMicros(orgId: string, sandboxId: string, createdAt: D
   return usdToMicros(usage.cost_usd);
 }
 
-/** Deepest tree a cap reaches below its sandbox, and the most ancestors a check walks up. */
-const TREE_DEPTH_MAX = 16;
+/** TREE_DEPTH_MAX (sandboxTree.ts): deepest tree a cap reaches below its sandbox, and the most
+ *  ancestors a check walks up. */
 
 /** What a sandbox and all its descendants have cost since `since`, in micro-dollars, in one read. */
 export async function treeSpentMicros(orgId: string, rootId: string, since: Date | string | number): Promise<number> {

@@ -127,6 +127,76 @@
           "created_at"
         ]
       },
+      "SandboxKey": {
+        "type": "object",
+        "description": "An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "The leading part of the token, to tell keys apart."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "parent_key_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key that minted this one; null when a session did."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "scopes",
+          "sandbox_id",
+          "parent_key_id",
+          "created_at",
+          "expires_at"
+        ]
+      },
+      "SandboxKeyMinted": {
+        "type": "object",
+        "description": "A new sandbox key with its token. The token is returned once, here, and never again.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SandboxKey"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "token": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "token"
+            ]
+          }
+        ]
+      },
       "Browser": {
         "type": "object",
         "properties": {
@@ -4719,6 +4789,62 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/keys/{keyId}": {
+      "delete": {
+        "operationId": "deleteV1SandboxesIdKeysKeyId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "keyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The key and every key minted from it are revoked.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "revoked": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "revoked"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/processes/{handle}": {
       "delete": {
         "operationId": "deleteV1SandboxesIdProcessesHandle",
@@ -7606,6 +7732,108 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/keys": {
+      "get": {
+        "operationId": "getV1SandboxesIdKeys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SandboxKey"
+                      }
+                    }
+                  },
+                  "required": [
+                    "keys"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1SandboxesIdKeys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Mint a key confined to this sandbox. A key that is itself confined to a sandbox mints only for that sandbox's direct children: 403 key_not_narrower for its own sandbox. 409 delegation_too_deep more than 15 levels below a root, sandbox_key_limit past 5 live keys per sandbox, delegated_key_limit past 1000 per organization.",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxKeyMinted"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

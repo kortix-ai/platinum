@@ -717,6 +717,15 @@ export interface SandboxUpdate {
   auto_resume?: boolean;
 }
 
+/** An API key confined to one sandbox (`Sandbox.createKey()`). */
+export interface SandboxKey {
+  id: string; name: string; prefix: string; scopes: string[]; sandbox_id: string;
+  /** The key that minted this one; null when a session did. */
+  parent_key_id: string | null; created_at: string; expires_at: string;
+}
+/** createKey()'s answer: the key plus its token, returned only once. */
+export interface SandboxKeyMinted extends SandboxKey { token: string }
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -1735,6 +1744,13 @@ export interface SandboxInit {
  */
 export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
+// `resume: true` on exec/runCode: the API starts a stopped sandbox before the
+// call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+// server, so the client's deadline grows by that much.
+const RESUME_SLACK_MS = 60_000;
+const resumeQuery = (resume?: boolean) => (resume ? '?resume=true' : '');
+const resumeSlackMs = (resume?: boolean) => (resume ? RESUME_SLACK_MS : 0);
+
 export class Sandbox {
   public readonly id: string;
   /** Display label set at create (or via .rename()), or null if none. */
@@ -1941,6 +1957,26 @@ export class Sandbox {
   async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
     return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
   }
+  /** Mint an API key confined to this sandbox (scope `sandbox:<id>`): it acts on
+   *  this sandbox and its direct children, and creates sandboxes only as its
+   *  children. Called with a key that is itself confined to a sandbox, it works
+   *  only on that sandbox's direct children, so each level of an agent tree
+   *  gets its own, narrower key. Expires in 24 h by default, at most 30 days,
+   *  never after the calling key. `token` is returned only here. */
+  async createKey(opts?: { name?: string; expiresAt?: string | Date }): Promise<SandboxKeyMinted> {
+    const expires_at = opts?.expiresAt instanceof Date ? opts.expiresAt.toISOString() : opts?.expiresAt;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/keys`,
+      { ...(opts?.name ? { name: opts.name } : {}), ...(expires_at ? { expires_at } : {}) });
+  }
+  /** The live keys confined to this sandbox that createKey() minted. */
+  async listKeys(): Promise<SandboxKey[]> {
+    const r = await this.client.request<{ keys: SandboxKey[] }>('GET', `/v1/sandboxes/${this.id}/keys`);
+    return r.keys ?? [];
+  }
+  /** Revoke one of this sandbox's keys, and every key minted from it. */
+  async revokeKey(keyId: string): Promise<{ id: string; revoked: boolean }> {
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/keys/${encodeURIComponent(keyId)}`);
+  }
   /** Whether an inbound request to an exposed port may wake this sandbox while
    *  it is stopped or archived. Off = only start()/resume() bring it back. */
   async setAutoResume(enabled: boolean): Promise<SandboxState> {
@@ -2027,19 +2063,21 @@ export class Sandbox {
 
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
-   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
-  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). `resume: true`
+   *  starts a stopped or archived sandbox first (`?resume=true`), instead of
+   *  the API answering 409 sandbox_not_running. */
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
     // API, which says so on the response — refusing it here would break callers
     // whose commands finish well inside the budget anyway.
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/exec`,
+      'POST', `/v1/sandboxes/${this.id}/exec${resumeQuery(opts?.resume)}`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
       // + queued-path hold so the server always answers first. `signal` (if the
       // caller passed one) can cancel the wait independently of the timer.
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
@@ -2047,24 +2085,24 @@ export class Sandbox {
       undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
-  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  /** Run a snippet. With `context`, it runs in that named Python interpreter,
-   *  which keeps variables, imports and loaded data from one call to the next,
-   *  and the result carries `results` and `exception`. `reset` starts the
-   *  context fresh first. */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; context?: string; reset?: boolean }): Promise<ExecResult> {
+  /** With `context`, it runs in that named Python interpreter, which keeps
+   *  variables, imports and loaded data from one call to the next, and the
+   *  result carries `results` and `exception`. `reset` starts the context
+   *  fresh first. */
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; resume?: boolean; context?: string; reset?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked; see exec() above for why an over-budget value is not
     // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
     const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean; results?: CellResult[]; exception?: CellException | null; context_started?: boolean; timed_out?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/run-code`,
+      'POST', `/v1/sandboxes/${this.id}/run-code${resumeQuery(opts?.resume)}`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs, context: opts?.context, ...(opts?.reset ? { reset: true } : {}) },
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
       r.timeout_ms, r.timeout_ms_clamped, r.results, r.exception, r.context_started, r.timed_out);

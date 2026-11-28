@@ -65,6 +65,12 @@ export const apiKeys = pgTable('api_keys', {
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   // Optional expiry — NULL means never expires. Enforced in authenticate().
   expiresAt: timestamp('expires_at', { withTimezone: true }),
+  // Delegated sandbox keys (POST /v1/sandboxes/:id/keys, sandboxKeys.ts): the
+  // sandbox the key is confined to, and the key that minted it (null when a
+  // session or ADMIN_TOKEN did). Revoking a key revokes every key whose
+  // parent_key_id chain leads to it. Both null for every ordinary key.
+  sandboxId: text('sandbox_id'),
+  parentKeyId: text('parent_key_id'),
 }, (t) => ({
   // Bootstrap-register + /vsock-cert ask "does this host already hold a live
   // minted credential?" on a cold path. Partial: only host keys are ever

@@ -134,6 +134,14 @@ await client.sandboxes.update(sbx.id, { auto_resume: false });  // or by id
 
 An API call that needs a running sandbox answers `409 sandbox_not_running` while it is stopped or archived. Add `?resume=true` and the call starts the sandbox first, then runs. This works on `exec`, `run-code`, the file routes and the `processes` routes.
 
+```ts
+const r = await sbx.exec(["python3", "-c", "print(42)"], { resume: true });
+```
+
+```python
+r = sbx.exec(["python3", "-c", "print(42)"], resume=True)
+```
+
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"cmd": ["python3", "-c", "print(42)"]}'
@@ -438,6 +446,7 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 - The host is low on disk.
 - The sandbox was itself resumed moments ago, and its memory had not finished loading.
 - The sandbox boots from a volume (`root_volume`).
+- The sandbox started from a [stateful template's capture](templates.md#start-sandboxes-with-processes-running) (its create answered `via: "restore"`).
 - A backup check found the root filesystem damaged. The next start repairs it with the sandbox down.
 
 The stop still succeeds, and says so:

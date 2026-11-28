@@ -256,6 +256,8 @@ const CONTROL_PLANE_ROUTES: Record<string, string> = {
   '/:id/expose': 'edge exposure; celld\'s internal ports are refused by celldInternalPortRefusal',
   '/:id/expose/:port': 'edge exposure',
   '/:id/expose/revoke': 'edge exposure',
+  '/:id/keys': 'API keys confined to this sandbox: api_keys rows, nothing reaches the guest (sandboxKeys.ts)',
+  '/:id/keys/:keyId': 'revokes one of those keys',
   '/:id/logs': 'a platform-chosen file, read through the agent (sandboxLogs.ts)',
   '/:id/metrics': 'host counters',
   '/:id/migrate': 'placement',

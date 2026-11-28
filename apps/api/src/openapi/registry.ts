@@ -71,6 +71,26 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'sandbox_id', 'cron', 'cmd', 'timeout_s', 'stop_after', 'next_run_at', 'running', 'last_run', 'created_at'],
   },
+  SandboxKey: {
+    type: 'object',
+    description: 'An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string' },
+      prefix: { type: 'string', description: 'The leading part of the token, to tell keys apart.' },
+      scopes: { type: 'array', items: { type: 'string' } },
+      sandbox_id: { type: 'string' },
+      parent_key_id: { type: ['string', 'null'], description: 'The key that minted this one; null when a session did.' },
+      created_at: { type: 'string', format: 'date-time' },
+      expires_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'prefix', 'scopes', 'sandbox_id', 'parent_key_id', 'created_at', 'expires_at'],
+  },
+  SandboxKeyMinted: {
+    type: 'object',
+    description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
+    allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -1479,6 +1499,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/keys': {
+    type: 'object',
+    description: 'Mint a key confined to this sandbox. A key that is itself confined to a sandbox mints only for that sandbox\'s direct children: 403 key_not_narrower for its own sandbox. 409 delegation_too_deep more than 15 levels below a root, sandbox_key_limit past 5 live keys per sandbox, delegated_key_limit past 1000 per organization.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 120 },
+      expires_at: { type: 'string', format: 'date-time', description: 'Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call.' },
+    },
+    additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/schedules': {
     type: 'object',
     description: 'Schedule a command on this sandbox. 403 schedules_not_enabled while the feature is off; 400 invalid_cron with the reason; 409 too_many_schedules past 10 per sandbox.',
@@ -1758,6 +1787,22 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         handle: { type: 'string' }, pid: { type: 'integer' }, pty: { type: 'boolean' },
       },
       required: ['handle', 'pid'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/keys': { '201': ref('SandboxKeyMinted') },
+  'GET /v1/sandboxes/{id}/keys': {
+    '200': {
+      type: 'object',
+      properties: { keys: { type: 'array', items: ref('SandboxKey') } },
+      required: ['keys'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/keys/{keyId}': {
+    '200': {
+      type: 'object',
+      description: 'The key and every key minted from it are revoked.',
+      properties: { id: { type: 'string' }, revoked: { type: 'boolean' } },
+      required: ['id', 'revoked'],
     },
   },
   'POST /v1/sandboxes/{id}/schedules': { '201': ref('SandboxSchedule') },

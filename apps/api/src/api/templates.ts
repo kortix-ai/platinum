@@ -1154,10 +1154,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Region pin. If set, the build runs on a host in that region and the
       // resulting template is region-scoped (since the rootfs is host-local).
       region:         z.string().min(1).max(64).optional(),
-      // Stateful capture (opt-in): snapshot the template WARM once
-      // captureCondition matches; spawns CoW-fork that running state.
-      // See docs/stateful-templates.md. Same shape as POST /v1/templates.
+      // Stateful capture (opt-in): snapshot the template WARM once its capture
+      // condition passes; spawns CoW-fork that running state (docs/templates.md).
+      // capture_condition is the spelling /derive, /from-build and /from-spec
+      // read. This route read only captureCondition, so a caller using the
+      // snake_case name lost the condition without an error, and the bake
+      // snapshotted the builder the moment it booted. Both spellings work.
       capture:        z.enum(['none', 'stateful']).default('none'),
+      capture_condition: captureCondition.optional(),
       captureCondition: captureCondition.optional(),
       capture_env:    captureEnv.optional(),
     }).parse(await c.req.json());
@@ -1200,7 +1204,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       image: body.image,
       entrypoint: body.entrypoint ?? null,
       capture: body.capture,
-      captureCondition: body.captureCondition ?? null,
+      captureCondition: body.capture_condition ?? body.captureCondition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
     });
@@ -1283,6 +1287,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       size_mb:        z.number().int().min(128).max(512000).default(1024),
       // Region pin (same semantics as /from-image).
       region:         z.string().min(1).max(64).optional(),
+      // Stateful capture, the same three fields /from-build and /derive take.
+      // The SDKs' Template.build() posts here, so without them a template
+      // built from code could never be captured warm.
+      capture:           z.enum(['none', 'stateful']).default('none'),
+      capture_condition: captureCondition.optional(),
+      capture_env:       captureEnv.optional(),
     }).parse(await c.req.json());
     // Qualify the FROM base so `podman build` resolves it (see from-image).
     body.base_image = qualifyImageRef(body.base_image);
@@ -1311,7 +1321,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       image: body.base_image,
       entrypoint: body.entrypoint ?? null,
       readyCmd: body.ready_cmd ?? null,
-      buildSpec: body as unknown,
+      capture: body.capture,
+      captureCondition: body.capture_condition ?? null,
+      captureEnv: body.capture_env ?? null,
+      // capture_env stays out of the recipe: it lives in its own column, which
+      // the GET strips and masks per scope, while build_spec reaches admin reads.
+      buildSpec: { ...body, capture_env: undefined } as unknown,
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
