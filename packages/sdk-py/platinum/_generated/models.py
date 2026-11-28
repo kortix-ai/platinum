@@ -600,6 +600,24 @@ class MountedByItem(BaseModel):
     name: str | None
 
 
+class User(BaseModel):
+    id: str
+    name: str | None
+    email: str | None
+    image: str | None
+    sandboxes: int
+
+
+class MountSummary(BaseModel):
+    """
+    GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.
+    """
+    sandboxes: int
+    read_only: int
+    user_count: int
+    users: list[User]
+
+
 class Direction(Enum):
     import_ = 'import'
     export = 'export'
@@ -1324,6 +1342,7 @@ class Volume(BaseModel):
     last_commit_at: str | None = None
     live_mounts: int | None = None
     mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
+    mount_summary: MountSummary | None = Field(None, description="GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.")
     source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
     durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
     durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')

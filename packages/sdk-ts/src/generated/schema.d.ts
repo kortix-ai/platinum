@@ -2167,6 +2167,19 @@ export interface components {
                 id: string;
                 name: string | null;
             }[];
+            /** @description GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image. */
+            mount_summary?: {
+                sandboxes: number;
+                read_only: number;
+                user_count: number;
+                users: {
+                    id: string;
+                    name: string | null;
+                    email: string | null;
+                    image: string | null;
+                    sandboxes: number;
+                }[];
+            };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */

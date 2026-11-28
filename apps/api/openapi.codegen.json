@@ -2234,6 +2234,66 @@
               ]
             }
           },
+          "mount_summary": {
+            "type": "object",
+            "description": "GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.",
+            "properties": {
+              "sandboxes": {
+                "type": "integer"
+              },
+              "read_only": {
+                "type": "integer"
+              },
+              "user_count": {
+                "type": "integer"
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "email": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "image": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "sandboxes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "email",
+                    "image",
+                    "sandboxes"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "sandboxes",
+              "read_only",
+              "user_count",
+              "users"
+            ]
+          },
           "source": {
             "oneOf": [
               {

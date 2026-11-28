@@ -17,6 +17,7 @@ import {
   Clock,
   Code,
   Package as Container,
+  Cube,
   CopySimple as Copy,
   Database,
   DotsThree as Ellipsis,
@@ -51,10 +52,11 @@ import { Frame } from '@/components/ui/data';
 import { BusyLabel } from '@/components/busy-label';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { AddIcon } from '@/components/add-icon';
+import { Avatar } from './Avatar';
 import { BucketFields, RailSection, SourceChip, SourceSection, type TestState } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
-  looksBinary, mountSnippet, normalizeVolPath, planBatches, previewKind, sandboxInitials, shortCommit, toneIndex, uploadPlan, volAncestors, volBase, volCrumbs,
+  looksBinary, mountSnippet, normalizeVolPath, planBatches, previewKind, mountsView, shortCommit, uploadPlan, volAncestors, volBase, volCrumbs,
   volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES, VOL_SUGGESTED_MOUNT,
   type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
 } from '@/lib/volumes';
@@ -127,12 +129,6 @@ function Crumbs({ trail }: { trail: Array<{ label: string; onClick?: () => void 
         : h('span', { className: 'text-zinc-200 truncate', 'aria-current': 'page' }, t.label))));
 }
 
-const AVATAR_TONES = ['bg-violet-300', 'bg-sky-300', 'bg-emerald-300', 'bg-amber-300', 'bg-rose-300', 'bg-teal-300'];
-/** A sandbox as a small round avatar: its initials on a tone its id picks. */
-const SandboxAvatar = ({ s, ring = 'ring-zinc-950' }: { s: { id: string; name?: string | null }; ring?: string }) => h('span', {
-  title: s.name ? `${s.name} · ${s.id}` : s.id,
-  className: `inline-grid place-items-center h-5 w-5 rounded-full ring-2 ${ring} text-[9px] font-semibold uppercase text-zinc-950 ${AVATAR_TONES[toneIndex(s.id, AVATAR_TONES.length)]}`,
-}, sandboxInitials(s));
 
 /**
  * A ⋯ button and its menu, portalled so a table's overflow cannot clip it.
@@ -236,14 +232,24 @@ function usedText(u: Usage | null | undefined) {
   return fmtVolBytes(u.used_bytes);
 }
 
-/** The Mounts cell: up to three sandbox avatars and the count, or "none". */
+const FACES = 3;
+const FACE_RING = 'ring-2 ring-zinc-950 group-hover:ring-zinc-900';
+/**
+ * The Mounts cell: the Sandboxes cube and how many sandboxes have the volume
+ * mounted, then the people who made those sandboxes as overlapping faces (up
+ * to three, or two and a +N tile). One person still shows: their face says
+ * whose sandboxes these are. The hover names everyone and the read-only count.
+ */
 function MountsCell({ v }: { v: any }) {
-  const n = Number(v.live_mounts ?? 0);
-  if (!n) return h('span', { className: 'text-zinc-600 font-mono text-[12px]' }, 'none');
-  const who: any[] = Array.isArray(v.mounted_by) ? v.mounted_by : [];
-  return h('span', { className: 'inline-flex items-center', title: `${plural(n, 'sandbox', 'sandboxes')} mounted now` },
-    who.length > 0 && h('span', { className: 'inline-flex -space-x-1.5 mr-2' }, who.map((s) => h(SandboxAvatar, { key: s.id, s, ring: 'ring-zinc-950 group-hover:ring-zinc-900' }))),
-    h('span', { className: 'font-mono text-[12px] text-zinc-300 tabular-nums' }, n.toLocaleString()));
+  const m = mountsView(v);
+  if (!m.sandboxes) return h('span', { className: 'inline-flex items-center gap-1.5 font-mono text-[12px] text-zinc-600 tabular-nums', title: m.title }, ic(Cube, 14, 'text-zinc-700'), '0');
+  const shown = m.users.slice(0, m.userCount > FACES ? FACES - 1 : FACES);
+  const rest = m.userCount - shown.length;
+  return h('span', { className: 'inline-flex items-center gap-2', title: m.title },
+    h('span', { className: 'inline-flex items-center gap-1.5 font-mono text-[12px] text-zinc-300 tabular-nums' }, ic(Cube, 14, 'text-zinc-500'), m.sandboxes.toLocaleString()),
+    m.userCount > 0 && h('span', { className: 'inline-flex items-center -space-x-[3px]' },
+      shown.map((u) => h(Avatar, { key: u.id, user: u, size: 18, className: FACE_RING })),
+      rest > 0 && h('span', { className: `inline-grid place-items-center h-[18px] min-w-[18px] px-1 bg-zinc-900 border border-zinc-800 font-mono text-[9px] text-zinc-400 ${FACE_RING}` }, `+${rest}`)));
 }
 
 const headIcon = (Icon: any, label: string) => h('span', { className: 'inline-flex items-center gap-1.5 whitespace-nowrap' }, ic(Icon, 13, 'text-zinc-600'), label);
@@ -390,7 +396,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'name', label: headIcon(HardDrive, 'Name') }),
             h(SortTh, { sort, onSort, k: '_used', label: headIcon(Database, 'Used') }),
-            h(SortTh, { sort, onSort, k: 'live_mounts', label: headIcon(Container, 'Mounts') }),
+            h(SortTh, { sort, onSort, k: 'live_mounts', label: headIcon(Cube, 'Mounts') }),
             h(SortTh, { sort, onSort, k: '_changed', label: headIcon(HistoryIcon, 'Last change'), className: 'hidden sm:table-cell' }),
             h('th', { className: 'text-right' }, h('span', { className: 'sr-only' }, 'actions')),
           ),

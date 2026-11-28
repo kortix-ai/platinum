@@ -506,21 +506,30 @@ export const VOL_SUGGESTED_MOUNT = '/mnt/data';
 /** The sandbox-create field that mounts a volume, as the TypeScript SDK takes it. */
 export const mountSnippet = (name: string, path = VOL_SUGGESTED_MOUNT) => `volumes: { ${JSON.stringify(path)}: ${JSON.stringify(name || 'my-volume')} }`;
 
-/** Two letters for a sandbox avatar: the name's first two word starts, else the id's tail. */
-export function sandboxInitials(s: { id: string; name?: string | null }): string {
-  const name = String(s?.name ?? '').trim();
-  if (name) {
-    const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
-    return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toLowerCase();
-  }
-  return String(s?.id ?? '').replace(/^sbx_/, '').slice(-2).toLowerCase() || '?';
-}
+export type MountPerson = { id: string; name: string | null; email: string | null; image: string | null; sandboxes: number };
+export type MountsView = { sandboxes: number; readOnly: number; userCount: number; users: MountPerson[]; title: string };
 
-/** A stable tone index (0..n-1) for an id, so one sandbox keeps one colour everywhere. */
-export function toneIndex(id: string, n: number): number {
-  let x = 0;
-  for (const ch of String(id ?? '')) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
-  return n > 0 ? x % n : 0;
+const count = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/**
+ * What the list's Mounts cell shows for a volume: the sandboxes with it
+ * mounted now, the people who made them (most sandboxes first) and the hover
+ * text. Reads `mount_summary` (GET /v1/volumes), else falls back to the
+ * `live_mounts` count from an API that does not send it yet.
+ */
+export function mountsView(v: any): MountsView {
+  const s = v?.mount_summary;
+  const sandboxes = Number(s?.sandboxes ?? v?.live_mounts ?? 0) || 0;
+  const readOnly = Number(s?.read_only ?? 0) || 0;
+  const users: MountPerson[] = Array.isArray(s?.users) ? s.users : [];
+  const userCount = Math.max(Number(s?.user_count ?? 0) || 0, users.length);
+  if (!sandboxes) return { sandboxes: 0, readOnly: 0, userCount: 0, users: [], title: 'Not mounted' };
+  const head = [count(sandboxes, 'sandbox', 'sandboxes')];
+  if (userCount) head.push(count(userCount, 'person', 'people'));
+  if (readOnly) head.push(`${readOnly.toLocaleString()} read-only`);
+  const lines = users.map((u) => `${u.name || u.email || 'Former member'}: ${count(Number(u.sandboxes) || 0, 'sandbox', 'sandboxes')}`);
+  if (userCount > users.length) lines.push(`and ${count(userCount - users.length, 'other', 'others')}`);
+  return { sandboxes, readOnly, userCount, users, title: [head.join(' · '), ...lines].join('\n') };
 }
 
 /** The folders on the way to `dir`, root first. The tree keeps them open so the folder in view shows in it. */

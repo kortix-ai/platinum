@@ -195,6 +195,56 @@ export async function liveMountSandboxes(volumeIds: string[], perVolume = 3): Pr
   return out;
 }
 
+export type MountUser = { id: string; name: string | null; email: string | null; image: string | null; sandboxes: number };
+export type MountSummary = { sandboxes: number; read_only: number; user_count: number; users: MountUser[] };
+
+/**
+ * Who has each volume mounted now, for the dashboard's Mounts cell: distinct
+ * sandboxes, read-only mounts, and the people who created those sandboxes
+ * (sandboxes.created_by; an API key's sandbox carries the key's minter),
+ * most sandboxes first. A creator who is no longer a member of `orgId` keeps
+ * the count but loses name, email and image, as on the members list.
+ * Sandboxes with no creator (system tokens) count toward `sandboxes` only.
+ * Two queries for a page of volumes.
+ */
+export async function liveMountSummaries(orgId: string, volumeIds: string[], perVolume = 5): Promise<Map<string, MountSummary>> {
+  const out = new Map<string, MountSummary>();
+  if (!volumeIds.length) return out;
+  const live = sql`m.volume_id IN (${sql.join(volumeIds.map((id) => sql`${id}`), sql`, `)})
+         AND m.unmounted_at IS NULL AND m.retry_at IS NULL
+         AND m.state IN (${sql.join(LIVE_MOUNT_STATES.map((st) => sql`${st}`), sql`, `)})`;
+  const [totals, people] = await Promise.all([
+    db.execute(sql`
+      SELECT m.volume_id, count(DISTINCT m.sandbox_id)::int AS sandboxes,
+             (count(*) FILTER (WHERE m.read_only))::int AS read_only
+        FROM volume_mounts m WHERE ${live} GROUP BY m.volume_id`) as unknown as Promise<Array<{ volume_id: string; sandboxes: number; read_only: number }>>,
+    db.execute(sql`
+      SELECT t.volume_id, t.user_id, t.n, t.users, u.name, u.email, u.image FROM (
+        SELECT volume_id, user_id, n,
+               row_number() OVER (PARTITION BY volume_id ORDER BY n DESC, user_id) AS rank,
+               count(*) OVER (PARTITION BY volume_id) AS users
+          FROM (SELECT m.volume_id, s.created_by AS user_id, count(DISTINCT m.sandbox_id)::int AS n
+                  FROM volume_mounts m JOIN sandboxes s ON s.id = m.sandbox_id
+                 WHERE ${live} AND s.created_by IS NOT NULL
+                 GROUP BY m.volume_id, s.created_by) g
+      ) t
+      LEFT JOIN bauth_member mb ON mb.user_id = t.user_id AND mb.organization_id = ${orgId}
+      LEFT JOIN bauth_user u ON u.id = mb.user_id
+      WHERE t.rank <= ${perVolume}
+      ORDER BY t.volume_id, t.rank`) as unknown as Promise<Array<{ volume_id: string; user_id: string; n: number; users: number; name: string | null; email: string | null; image: string | null }>>,
+  ]);
+  for (const r of totals) out.set(r.volume_id, { sandboxes: Number(r.sandboxes), read_only: Number(r.read_only), user_count: 0, users: [] });
+  for (const r of people) {
+    const s = out.get(r.volume_id);
+    if (!s) continue;
+    s.user_count = Number(r.users);
+    s.users.push({ id: r.user_id, name: r.name ?? null, email: r.email ?? null, image: r.image ?? null, sandboxes: Number(r.n) });
+  }
+  return out;
+}
+
+const NO_MOUNTS: MountSummary = { sandboxes: 0, read_only: 0, user_count: 0, users: [] };
+
 // ── empty images (volume.gateway.mkempty) ─────────────────────────────────
 
 const emptyKey = (fingerprint: string, sizeGiB: number) => `vol.empty.${fingerprint}.${sizeGiB}`;
@@ -898,10 +948,13 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const ids = page.map((r) => r.id);
-  const [counts, who] = await Promise.all([liveMountCounts(ids), liveMountSandboxes(ids)]);
+  const [counts, who, summary] = await Promise.all([liveMountCounts(ids), liveMountSandboxes(ids), liveMountSummaries(orgId, ids)]);
   return {
     // mounted_by: up to three of the sandboxes behind live_mounts, list only.
-    volumes: page.map((r) => ({ ...serializeVolume(r, counts.get(r.id) ?? 0), mounted_by: who.get(r.id) ?? [] })),
+    // mount_summary: distinct sandboxes, read-only mounts and their creators, list only.
+    volumes: page.map((r) => ({
+      ...serializeVolume(r, counts.get(r.id) ?? 0), mounted_by: who.get(r.id) ?? [], mount_summary: summary.get(r.id) ?? NO_MOUNTS,
+    })),
     next_cursor: rows.length > opts.limit ? page[page.length - 1]!.id : null,
   };
 }
