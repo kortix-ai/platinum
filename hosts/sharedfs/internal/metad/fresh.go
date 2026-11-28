@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 )
@@ -35,20 +36,25 @@ type freshChunk struct {
 	state []byte // sha256 state after raw (nil: unknown)
 }
 
-// freshMax bounds the raw bytes held for queued uploads.
+// freshMax bounds the raw bytes held for queued uploads, across every org
+// store of the process (freshTotal).
 const freshMax = 256 << 20
+
+var freshTotal atomic.Int64
 
 func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.fresh[sha] != nil || s.freshBytes+int64(len(fc.raw)) > freshMax {
+	n := int64(len(fc.raw))
+	if s.fresh[sha] != nil || freshTotal.Load()+n > freshMax {
 		return
 	}
 	if s.fresh == nil {
 		s.fresh = map[string]*freshChunk{}
 	}
 	s.fresh[sha] = fc
-	s.freshBytes += int64(len(fc.raw))
+	s.freshBytes += n
+	freshTotal.Add(n)
 }
 
 // takeFresh hands the upload what the chunk's PUT kept, once.
@@ -59,6 +65,7 @@ func (s *ChunkStore) takeFresh(sha string) *freshChunk {
 	if fc != nil {
 		delete(s.fresh, sha)
 		s.freshBytes -= int64(len(fc.raw))
+		freshTotal.Add(-int64(len(fc.raw)))
 	}
 	return fc
 }
