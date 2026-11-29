@@ -48,7 +48,7 @@ export function withHoldCode<E extends Error>(e: E, code: string): E {
 /** Codes whose cause is in the data or the request: no retry clears them while nothing changes. */
 const DETERMINISTIC = new Set([
   'sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region',
-  'ref_not_found', 'ref_expired', 'conflict', 'template_lacks_volume_support', 'volume_store_mismatch',
+  'ref_not_found', 'ref_expired', 'conflict', 'template_lacks_volume_support', 'template_lacks_shared_volume_support', 'volume_store_mismatch',
   'bad_request', 'insufficient_scope', 'read_only_mount', 'path_exists', 'mount_path_invalid',
 ]);
 

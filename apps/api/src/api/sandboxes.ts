@@ -157,7 +157,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
-import { sharedfsServed } from '../vol/sharedfs';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -5251,6 +5251,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
+          // A shared volume on a template whose guest agent predates shared
+          // volumes (its caps, as observed, lack the share cap): the guest
+          // answers every share mount 'unknown op'. Refused up front; an
+          // optional one is held failed and the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && guestSharesFromCaps(tpl.guestCaps) === false) {
+            if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
+              return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
+            }
+            const why = withCode(new VolConflict(409, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG), GUEST_LACKS_SHARE);
+            for (const p of preparedMounts.filter((q) => q.sharedfs)) {
+              heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false }, why, mayWriteVolumes(auth)));
+            }
+            preparedMounts = preparedMounts.filter((p) => !p.sharedfs);
+          }
         }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.

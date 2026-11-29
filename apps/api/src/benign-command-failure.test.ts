@@ -44,6 +44,13 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('sandbox.create', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
   });
 
+  test('a share attach to a guest agent from before shared volumes is benign (prod 2026-11-29)', () => {
+    expect(isBenignCommandFailure('volume.share.attach', 'template_lacks_shared_volume_support: the guest agent has no vol_share_mount')).toBe(true);
+    // A host before the code: the guest's raw answer.
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: mount_failed nope')).toBe(false);
+  });
+
   test('a mount path the caller chose and the guest refused is benign (prod 2026-10-09)', () => {
     expect(isBenignCommandFailure('volume.mount',
       'mount_path_in_use: /drives/me overlaps volume pvahxrgg6fwsnj-1 mounted at /drives/me')).toBe(true);

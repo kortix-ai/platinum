@@ -198,12 +198,13 @@ func failedStepOutput(logs string) string {
 	return b.String()
 }
 
-// isTemplateVolumeRefusal: a create refused because the tenant's template
-// predates volume support. The CP answers the tenant with 409 and refuses the
-// next create up front; nothing on the host is broken, so it does not page.
+// isTemplateVolumeRefusal: a create or mount refused because the tenant's
+// template predates volume support, or a share attach because it predates
+// shared volumes. The CP answers the tenant with 409 and refuses the next one
+// up front; nothing on the host is broken, so it does not page.
 func isTemplateVolumeRefusal(result any) bool {
 	r, ok := result.(map[string]any)
-	return ok && r["code"] == volTemplateLacksSupport
+	return ok && (r["code"] == volTemplateLacksSupport || r["code"] == volTemplateLacksShare)
 }
 
 // isVolumeBusyRefusal: a pull, unmount or sync refused because the tenant's

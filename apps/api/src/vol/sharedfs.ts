@@ -216,13 +216,55 @@ export const SHARE_ATTACH_OP = 'volume.share.attach';
 export const SHARE_DETACH_OP = 'volume.share.detach';
 export const SHARE_OPS = new Set([SHARE_ATTACH_OP, SHARE_DETACH_OP]);
 
+/** The guest agent cap for a node share mount (invm-agent volshare.go volShareCap). */
+export const GUEST_SHARE_CAP = 'vol1.nodefs';
+
+/**
+ * A guest whose agent has no vol_share_mount (a template built before shared
+ * volumes) answers every share attach 'unknown op', and no retry changes the
+ * guest: the agent is baked into the template. Code and message the caller
+ * sees instead of a host command that fails every time (prod 2026-11-29: 323
+ * such commands in a day from 3 sandboxes, each one a page).
+ */
+export const GUEST_LACKS_SHARE = 'template_lacks_shared_volume_support';
+export const GUEST_LACKS_SHARE_MSG = "this sandbox's template is too old for shared volumes: its in-VM agent cannot mount one. Build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it";
+
+/** A failed share attach that says the guest cannot mount shares (the host's code, or an older host's raw guest answer). */
+export function isGuestLacksShare(code: unknown, error: unknown): boolean {
+  return code === GUEST_LACKS_SHARE || (typeof error === 'string' && error.includes('unknown op: vol_share_mount'));
+}
+
+/** From a template's observed guest caps: false when they are known and lack GUEST_SHARE_CAP, null when unknown. */
+export function guestSharesFromCaps(caps: unknown): boolean | null {
+  return Array.isArray(caps) ? caps.includes(GUEST_SHARE_CAP) : null;
+}
+
+/**
+ * Can this sandbox's guest mount a shared volume? The sandbox's own last
+ * finished share attach decides (its guest may differ from its template's: an
+ * agent upgrade), then its template's caps. Unknown is yes: the first attach
+ * finds out, and its failure answers every later one.
+ */
+export async function guestCanShare(sandboxId: string, templateId: string | null | undefined): Promise<boolean> {
+  const [last] = await db.execute(sql`
+    SELECT status, error_message, result->>'code' AS code FROM host_commands
+     WHERE sandbox_id = ${sandboxId} AND op = ${SHARE_ATTACH_OP} AND status IN ('done', 'failed')
+     ORDER BY created_at DESC LIMIT 1`) as Array<{ status: string; error_message: string | null; code: string | null }>;
+  if (last?.status === 'done') return true;
+  if (last && isGuestLacksShare(last.code, last.error_message)) return false;
+  if (!templateId) return true;
+  const [t] = await db.execute(sql`SELECT guest_caps FROM templates WHERE id = ${templateId}`) as Array<{ guest_caps: unknown }>;
+  return guestSharesFromCaps(t?.guest_caps) !== false;
+}
+
+
 type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /** End a shared-volume attachment's row: it is no longer served. */
-async function endAttachment(mountId: string, state: 'unmounted' | 'failed', error: string | null): Promise<void> {
+async function endAttachment(mountId: string, state: 'unmounted' | 'failed', error: string | null, errorCode: string | null = null): Promise<void> {
   const now = new Date();
-  await db.update(volumeMounts).set({ state, unmountedAt: now, updatedAt: now, error })
+  await db.update(volumeMounts).set({ state, unmountedAt: now, updatedAt: now, error, ...(errorCode ? { errorCode } : {}) })
     .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
   notifyVol(mountKey(mountId));
 }
@@ -240,9 +282,15 @@ export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promis
         .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
       notifyVol(mountKey(mountId));
       if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
-    } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+    } else {
+      // A guest that cannot mount shares at all ends with the fix in its
+      // message, whatever the host said (an older host sends no code).
+      const lacks = isGuestLacksShare(r.code, body.errorMessage);
+      const code = lacks ? GUEST_LACKS_SHARE : r.code;
       // An optional attachment is held instead.
-      await endAttachment(mountId, 'failed', (body.errorMessage ?? r.code ?? 'share attach failed').slice(0, 1000));
+      if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code, error: body.errorMessage }))) {
+        await endAttachment(mountId, 'failed', lacks ? GUEST_LACKS_SHARE_MSG : (body.errorMessage ?? r.code ?? 'share attach failed').slice(0, 1000), lacks ? GUEST_LACKS_SHARE : null);
+      }
     }
     return;
   }

@@ -65,7 +65,7 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
-import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
+import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
@@ -1890,6 +1890,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
+    }
+    // A guest whose agent predates shared volumes answers every share attach
+    // 'unknown op' and no retry changes it: refused here, required or not,
+    // like a template without volumes, never sent to the host to fail.
+    if (prepared?.sharedfs && !(await guestCanShare(sbx.id, sbx.templateId))) {
+      return err(c, 409, GUEST_LACKS_SHARE as any, GUEST_LACKS_SHARE_MSG, { template_id: sbx.templateId });
     }
     // An optional attach whose volume does not resolve has no row to hold.
     if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
