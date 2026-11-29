@@ -3253,6 +3253,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
 		// so a later failure cannot leave it behind.
 		releaseCellS3Identity(p.SandboxID)
+		// A stop-snapshot push still running for this sandbox reads a staging
+		// clone removeSandboxLocalArtifacts deletes below; stop it now rather
+		// than let it upload the rest of the image and then fail
+		// (cancelSnapUploadForDelete).
+		if cancelSnapUploadForDelete(p.SandboxID) {
+			log.Printf("[host-agent] sandbox.delete %s: cancelled its stop-snapshot upload", p.SandboxID)
+		}
 		// Final commit of every volume mount while the guest can still freeze.
 		// A failed one keeps its overlay and keeps retrying through the merge
 		// path; the delete itself goes on.

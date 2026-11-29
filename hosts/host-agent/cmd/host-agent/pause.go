@@ -201,6 +201,41 @@ func supersedeInFlightSnapUpload(sandboxID string) bool {
 	return true
 }
 
+// snapUploadCauses: sandboxID -> the CancelCauseFunc under the same push's
+// context, so a canceller can say why. Registered and removed with
+// snapUploadCancels. A newer stop still cancels through snapUploadCancels and
+// reads as superseded; only a delete names a cause (cancelSnapUploadForDelete).
+var snapUploadCauses sync.Map // sandboxID -> context.CancelCauseFunc
+
+// errSnapSandboxDeleted is the cause sandbox.delete cancels a push with.
+var errSnapSandboxDeleted = errors.New("the sandbox was deleted")
+
+// cancelSnapUploadForDelete stops the stop-snapshot push of a sandbox being
+// deleted. Returns whether a push was running.
+//
+// The delete removes the push's staging clone under it
+// (removeSandboxLocalArtifacts), so the push can only end badly: it went on
+// reading and uploading the rest of the image for a sandbox that no longer
+// exists, then logged "snap→S3 failed … resume sidecar incomplete: included 0
+// of 3 required files" and posted a snap-ref clear for a tombstoned row. Prod
+// 2026-11-29 12:47: five create→stop→start→delete probes, about 1.5 s each, did
+// exactly that on node-4, node-6 and node-7. Cancelled first, the push ends as
+// abandoned, publishes nothing and posts nothing. The row's previous
+// snap-refs stay as they were, which is what the purge reads.
+func cancelSnapUploadForDelete(sandboxID string) bool {
+	c, ok := snapUploadCauses.Load(sandboxID)
+	if !ok {
+		return false
+	}
+	c.(context.CancelCauseFunc)(errSnapSandboxDeleted)
+	return true
+}
+
+// snapUploadDeleted reports whether ctx was cancelled by a delete.
+func snapUploadDeleted(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errSnapSandboxDeleted)
+}
+
 // stopLockWait bounds how long a stop waits for the previous upload to yield
 // after being cancelled. Long enough for a staging clone that cannot be
 // interrupted (p95 67 s, max 102 s measured in snapupload_stage.go), short
@@ -1550,15 +1585,24 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				return
 			}
 			defer cleanup()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			causeCtx, cancelCause := context.WithCancelCause(context.Background())
+			defer cancelCause(nil)
+			ctx, cancel := context.WithTimeout(causeCtx, 30*time.Minute)
 			defer cancel()
 			// Registered for the life of the push, removed before the lock is
 			// released (defers run last-registered first; mu.Unlock above runs
-			// last of all). A later stop finds it here and cancels us.
+			// last of all). A later stop finds it here and cancels us; so does
+			// a delete, with a cause.
 			snapUploadCancels.Store(sandboxID, cancel)
 			defer snapUploadCancels.Delete(sandboxID)
+			snapUploadCauses.Store(sandboxID, cancelCause)
+			defer snapUploadCauses.Delete(sandboxID)
 			release, serr := acquireSnapPushSlot(ctx, sandboxID)
 			if serr != nil {
+				if snapUploadDeleted(ctx) {
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned while queued — the sandbox was deleted", sandboxID)
+					return
+				}
 				if errors.Is(ctx.Err(), context.Canceled) {
 					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned while queued — superseded by a newer stop", sandboxID)
 					clearStaleSnapRefs(sandboxID, "a newer stop superseded the queued upload", token)
@@ -1574,6 +1618,12 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
 			uploaded, _ := takeUploadedChunks(refs.Generation)
 			if err != nil {
+				if snapUploadDeleted(ctx) {
+					// Nothing to publish or clear: the row is tombstoned and the
+					// delete has already removed what we were reading.
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned — the sandbox was deleted", sandboxID)
+					return
+				}
 				if errors.Is(ctx.Err(), context.Canceled) {
 					// Not a failure: a newer stop owns this sandbox now and our
 					// image is already out of date. Publish nothing, point at
