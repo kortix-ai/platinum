@@ -115,9 +115,17 @@
 .pt-docs-root #nd-sidebar {
   background: var(--pt-docs-cell);
   border: 0;
-  inset-inline-end: 1px;
-  width: auto;
+  box-shadow: none;
   font-size: 0.875rem;
+}
+/* folded away, the sidebar peeks out on hover as a card of its own over the page, with no shadow */
+.pt-docs-root #nd-sidebar[data-collapsed='true'] { border-radius: var(--pt-docs-r) !important; border: 1px solid var(--pt-docs-line); }
+/* the sidebar and search buttons left on screen while the sidebar is folded: square, flat, no shadow */
+.pt-docs-root [data-sidebar-panel] {
+  box-shadow: none;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
+  color: var(--color-fd-muted-foreground);
 }
 .pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, .pt-docs-automation, #nd-subnav, .pt-index-cell, .pt-api-cell) {
   border-radius: var(--pt-docs-r) !important;
@@ -140,51 +148,58 @@
 }
 .pt-docs-root #nd-docs-layout::before { grid-column: 1; margin-inline-end: 1px; }
 .pt-docs-root #nd-docs-layout::after { grid-column: -2; margin-inline-start: 1px; }
-/* the sidebar's own column is a card too, so folding the sidebar away leaves a card, not bare ground */
-.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar) {
+/* a page with "On this page" gives the right-hand space to it: one card to the window's edge, no blank card */
+.pt-docs-root #nd-docs-layout:has(#nd-toc)::after { display: none; }
+.pt-docs-root #nd-docs-layout #nd-toc { grid-column-end: -1; width: auto; }
+/* the sidebar's own column is a card behind the sidebar. Only while it is open: folded, this layer (z-index 20, no
+   pointer events) would paint over the sidebar and search buttons Fumadocs leaves at the top left, and the blank
+   card on the left (the grid's ::before) takes the space instead. */
+.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar[data-collapsed='false']) {
   background: var(--pt-docs-cell);
   border-radius: var(--pt-docs-r) !important;
   margin-inline-end: 1px;
 }
-.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar) #nd-sidebar { inset-inline-end: 0; }
-/* The article is taller than the screen, so its own rounded corners scroll away. A sticky strip at its top and
-   one at its foot paint the ground into the four corners of what is on screen, so the card always shows rounded
-   corners against the window's edges. They take no room (negative margins) and catch no clicks. */
+/* The article is taller than the screen, so its own rounded corners scroll away. Its top and bottom padding are
+   two sticky strips instead (no padding on the card itself): each paints the ground into two corners, the top one
+   stuck to the window's top edge and the bottom one to its bottom edge, so the card always shows rounded corners
+   against the window. Being the padding, they sit on the card's edges in every browser (a sticky box stays inside
+   its parent's content box, so negative margins put it wrong in Firefox). Transparent apart from the corners, and
+   they catch no clicks. */
 .pt-docs-root :is(#nd-page, .pt-index)::before, .pt-docs-root :is(#nd-page, .pt-index)::after {
   content: '';
   position: sticky;
   z-index: 20;
   display: block;
   flex: none;
-  height: var(--pt-docs-r);
   margin-inline: calc(-1 * var(--pt-page-px, 0px));
   pointer-events: none;
+  background-repeat: no-repeat;
+  background-size: var(--pt-docs-r) var(--pt-docs-r);
 }
-/* the strips sit on the card's own edges, outside its padding */
-.pt-docs-root #nd-page::before { margin-top: calc(-1 * var(--pt-page-py)); }
-.pt-docs-root #nd-page::after { margin-bottom: calc(-1 * var(--pt-page-py)); }
 .pt-docs-root :is(#nd-page, .pt-index)::before {
   top: 0;
-  margin-bottom: calc(-1 * var(--pt-docs-r));
-  background:
-    radial-gradient(circle at 100% 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) left top / var(--pt-docs-r) var(--pt-docs-r) no-repeat,
-    radial-gradient(circle at 0 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) right top / var(--pt-docs-r) var(--pt-docs-r) no-repeat;
+  background-image:
+    radial-gradient(circle at 100% 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)),
+    radial-gradient(circle at 0 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r));
+  background-position: left top, right top;
 }
 .pt-docs-root :is(#nd-page, .pt-index)::after {
   bottom: 0;
-  margin-top: calc(-1 * var(--pt-docs-r));
-  background:
-    radial-gradient(circle at 100% 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) left bottom / var(--pt-docs-r) var(--pt-docs-r) no-repeat,
-    radial-gradient(circle at 0 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) right bottom / var(--pt-docs-r) var(--pt-docs-r) no-repeat;
+  background-image:
+    radial-gradient(circle at 100% 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)),
+    radial-gradient(circle at 0 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r));
+  background-position: left bottom, right bottom;
 }
-.pt-docs-root .pt-index::before { margin-bottom: calc(-1 * var(--pt-docs-r) - 1px); }
-.pt-docs-root .pt-index::after { margin-top: calc(-1 * var(--pt-docs-r) - 1px); }
+/* the article: the strips are its top and bottom padding (less the 1rem gap Fumadocs keeps between its children) */
+.pt-docs-root #nd-page::before, .pt-docs-root #nd-page::after { height: calc(var(--pt-page-py) - 1rem); }
+/* the /docs rows: thin strips that take back their own height and the 1 px gap, so the rows do not move */
+.pt-docs-root .pt-index::before { height: var(--pt-docs-r); margin-bottom: calc(-1 * var(--pt-docs-r) - 1px); }
+.pt-docs-root .pt-index::after { height: var(--pt-docs-r); margin-top: calc(-1 * var(--pt-docs-r) - 1px); }
 
 /* "On this page": a card down the right */
 .pt-docs-root #nd-toc {
   background: var(--pt-docs-cell);
   margin-inline-start: 1px;
-  width: calc(var(--fd-toc-width) - 1px);
   padding: 3.25rem 1.25rem 1rem 1.25rem;
 }
 /* phones and tablets: the bar on top and the "On this page" strip are cards too */
@@ -278,14 +293,12 @@
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); }
 
-/* the theme control (components/docs-theme-toggle.tsx): two labelled halves, the current one filled */
+/* the theme control (components/docs-theme-toggle.tsx): two tabs, Light and Dark, the current one in full strength
+   over an accent underline, the same tabs as the code blocks */
 .pt-theme-seg {
-  display: inline-flex;
+  display: flex;
   width: 100%;
-  padding: 2px;
-  gap: 2px;
-  border: 1px solid var(--pt-docs-line);
-  background: var(--pt-docs-cell-2);
+  border-bottom: 1px solid var(--pt-docs-line);
 }
 .pt-theme-seg button {
   flex: 1;
@@ -293,29 +306,25 @@
   align-items: center;
   justify-content: center;
   gap: 0.375rem;
-  height: 1.75rem;
+  height: 2.25rem;
   border: 0;
   background: transparent;
   color: var(--color-fd-muted-foreground);
   font: 500 0.8125rem/1 var(--pt-docs-sans);
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: color 120ms ease, box-shadow 160ms ease;
 }
 @media (hover: hover) and (pointer: fine) {
   .pt-theme-seg button:not([data-on]):hover { color: var(--color-fd-foreground); }
 }
-.pt-theme-seg button[data-on] {
-  background: var(--pt-docs-cell);
-  color: var(--color-fd-foreground);
-  box-shadow: 0 0 0 1px var(--pt-docs-line);
-}
+.pt-theme-seg button[data-on] { color: var(--color-fd-foreground); box-shadow: inset 0 -2px 0 var(--pt-accent); }
 .pt-theme-seg button:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 
 /* ── article ── */
 .pt-docs-root #nd-page {
   --pt-page-px: clamp(1.25rem, 3.4vw, 3rem);
   --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
-  padding: var(--pt-page-py) var(--pt-page-px);
+  padding: 0 var(--pt-page-px);
 }
 /* the page's section, over its title: `// Sandboxes` */
 .pt-docs-eyebrow {
