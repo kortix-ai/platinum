@@ -12,6 +12,8 @@ package metad
 //     volume with no write since its last collection is skipped.
 //   - TrimOps: deletes idempotency records older than the cutoff (and
 //     OpRetain), except those of clients that hold a lease.
+//   - TrimLocks: deletes the expired lock entries, rows and lock leases of
+//     clients that are gone (locks.go).
 //
 // A volume whose history the retention pass collects (it has clock marks,
 // ("clk", ns), written by Retain on every pass) gets TrimOps only: Retain
@@ -182,6 +184,9 @@ func GCVolume(kv KV, prefix, vol string, cutoff []byte, g *gcSchedStats) (delete
 		}
 	}
 	opRows, err = TrimOps(kv, prefix, vol, cutoff)
+	if err == nil {
+		_, err = TrimLocks(kv, prefix, vol, time.Now().UnixNano())
+	}
 	return deleted, collapsed, logRows, opRows, err
 }
 

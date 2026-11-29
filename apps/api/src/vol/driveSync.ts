@@ -32,6 +32,7 @@ import { subPathsOverlap } from './paths';
 import { monotonicFactory } from 'ulid';
 import { policyFor } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
+import { eachPage, FAN_OUT_PAGE } from './pages';
 
 /** Hosts from this vol_v on run volume.sync. */
 export const DRIVE_SYNC_MIN_VOL_V = 3;
@@ -51,7 +52,8 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
          SELECT 1 FROM volume_merge_jobs j JOIN volume_commits s ON s.id = j.side_commit_id
           WHERE j.volume_id = m.volume_id AND j.state IN ('pending', 'running') AND s.mount_id = m.id)`
     : sql``;
-  const rows = await db.execute(sql`
+  // A page of receivers per read, each page's commands in one insert.
+  return eachPage<{ id: string; sandbox_id: string; host_id: string }>((after) => db.execute(sql`
     SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
       JOIN volumes v ON v.id = m.volume_id
       JOIN hosts h ON h.id = m.host_id
@@ -59,7 +61,7 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
       -- closed by that transition, which commits what it holds, and its next
       -- start mounts at head.
       JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
-     WHERE ${where}
+     WHERE ${where} AND m.id > ${after}
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        -- A shared-volume attachment has no device of its own to catch up.
        AND m.share_effective IS DISTINCT FROM 'node'
@@ -83,10 +85,9 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
           WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.sync' AND c.status IN ('pending', 'in_progress')
             AND c.payload->>'mountId' = m.id)
        ${inFlight}
-     LIMIT 500
-  `) as any[];
-  await queueSyncs(rows.map((r) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id } })));
-  return rows.length;
+     ORDER BY m.id LIMIT ${FAN_OUT_PAGE}
+  `) as Promise<any[]>,
+  (rows) => queueSyncs(rows.map((r) => ({ hostId: r.host_id, sandboxId: r.sandbox_id, payload: { sandboxId: r.sandbox_id, mountId: r.id } }))));
 }
 
 const syncIds = monotonicFactory();

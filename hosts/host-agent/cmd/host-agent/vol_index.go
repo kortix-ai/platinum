@@ -456,7 +456,16 @@ func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) e
 	if err != nil {
 		return vold.ReplayVerdict(ctx, err, img.imageErr())
 	}
-	return fs.Close()
+	if err := fs.Close(); err != nil {
+		return vold.ReplayVerdict(ctx, err, img.imageErr())
+	}
+	// The image failed the helper under a replay that still answered (a
+	// read it took as the image's, a write past the scratch): the replay is
+	// not the image's. Retried, or final for a scratch too small.
+	if ierr := img.imageErr(); ierr != nil {
+		return vold.ReplayVerdict(ctx, fmt.Errorf("journal replay: the image failed under it: %w", ierr), ierr)
+	}
+	return nil
 }
 
 // volDropTransient keeps the temp file of an atomic replace (a drive sync's
