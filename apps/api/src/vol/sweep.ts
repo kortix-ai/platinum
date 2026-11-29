@@ -3,10 +3,13 @@
 //
 // The key space is cut into shards by the leading hex digits of the sha (256
 // shards of sha[:2] by default), taken a pass at a time. The retained roots
-// are walked ONCE per run, not once per pass: every sha a volume reaches is
-// appended, with its owner, to the local spill file of the pass its shard
-// belongs to, and each pass then builds its slice of the live set from its own
-// file. Memory is one pass's live slice, one shard's sizes, the spill buffers
+// are walked once per group of shards, not once per pass: every sha a volume
+// reaches in the group is appended, with its owner, to the local spill file of
+// its shard, and each pass then builds its slice of the live set from its
+// shards' files. A group is as many shards as fit the spill budget
+// (SPILL_BUDGET_BYTES), so the disk a walk takes is bounded however big the
+// org is; a big org takes several walks. Memory is one pass's live slice
+// (bounded by PASS_BYTES of records), one shard's sizes, the spill buffers
 // and a bounded cache of parsed map segments. The walk holds a fixed number of
 // bytes however much a volume reaches: each volume's shas are deduped by an
 // external sort (fixed-size runs on local disk, then merged), records stream
@@ -44,7 +47,7 @@
 // progress is kept so the next run resumes where this one stopped.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFile, mkdir, open, readdir, rm, stat, statfs, writeFile, type FileHandle } from 'node:fs/promises';
+import { appendFile, mkdir, open, readdir, rename, rm, stat, statfs, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHUNK_REC } from './format';
@@ -193,6 +196,8 @@ export type SweepProgress = {
   census?: Census;
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
+  /** Spill bytes one shard took in the run's last walk: sizes the next walk's group of shards (SPILL_BUDGET_BYTES). */
+  spillPerShard?: number;
 };
 type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number; kept?: number };
 
@@ -238,6 +243,12 @@ type SweepOpts = {
   sliceMs?: number;
   /** Where the pass spill files go (default: the OS temp dir). */
   tmpDir?: string;
+  /** Pass spill bytes one walk collects before it leaves shards to the next (default SPILL_BUDGET_BYTES). */
+  spillBudget?: number;
+  /** Pass spill bytes one pass builds its live slice from (default PASS_BYTES); one shard past it is a pass alone. */
+  passBytes?: number;
+  /** A mergeable spill file's first merge, in bytes (default COMPACT_BYTES). */
+  compactBytes?: number;
   /** The spill's disk floor: see SpillFloor. Unset: SPILL_MIN_FREE_BYTES, read with statfs every 64 MiB written. */
   spillDisk?: SpillDiskOpts;
   /** Heads a sliced call measures before it samples instead (default HEAD_SLICED_MAX); the sample is this many. */
@@ -337,6 +348,12 @@ export type SweepOutcome = SweepCounters & {
   reachHits: number;
   /** Candidates left in place by `quarantineMax` this call. */
   capped?: number;
+  /** Walks this call made: one per group of shards whose records fit the spill budget. */
+  walks: number;
+  /** The most pass spill one walk held at once (what the budget bounds). */
+  peakSpillBytes: number;
+  /** The largest chunked block spill a walk ended with (merged: about 36 bytes a distinct block). */
+  blockSpillBytes: number;
   /**
    * A dry run only: what it would have quarantined, the objects that are
    * unreferenced, past the trash window and older than the oldest intent,
@@ -348,6 +365,22 @@ export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<
 
 const DEFAULT_SHARDS = 256;
 const DEFAULT_SHARDS_PER_PASS = 16;
+/**
+ * Pass spill bytes one walk collects. The pass spill holds one record per
+ * (volume, sha) every root reaches, so it grows with the org: prod 2026-11-28,
+ * two orgs (74 volumes / 336 GB, 21,439 volumes / 1,065 GB) needed more than
+ * the CP's root disk had above the floor, every call stopped mid-walk with no
+ * shard done, and neither was billed or reclaimed again. A walk now collects
+ * the shards that fit this and leaves the rest to the next walk of the call:
+ * more walks (each re-reads the volumes' recorded reach and resolves the
+ * recipes again), never more disk.
+ */
+const SPILL_BUDGET_BYTES = 2 ** 30;
+/**
+ * Pass spill bytes a pass reads into its live slice: at most PASS_BYTES / 20
+ * distinct keys in memory, however big the org.
+ */
+const PASS_BYTES = 64 * 2 ** 20;
 /**
  * A run's saved progress is resumed until its clock is this old, and a run
  * older than this starts over: its finished shards' bill and its clock are
@@ -801,6 +834,8 @@ const CHUNK = REC * 32_768;
  * in place of 36: the pass spill and the live set's keys are 44% smaller.
  */
 const LIVE_KEY = 16;
+/** A mergeable spill file (Spill.within) is first merged at this size. */
+const COMPACT_BYTES = 1 << 20;
 const LIVE_HEX = LIVE_KEY * 2;
 
 const SPILL_PREFIX = 'pt-vol-sweep-';
@@ -947,29 +982,114 @@ class Spill {
   private spare: Buffer[] = [];
   /** One record: the u32 owner and the first `key` bytes of the sha. */
   readonly rec: number;
+  /** Bytes added to each file (written, queued or buffered); a dropped file's are gone. */
+  private bytes: number[] = [];
+  /** Bytes added to every file. */
+  total = 0;
+  /** The most `total` was at once. */
+  peak = 0;
+  private dropped: boolean[] = [];
+  /**
+   * A spill whose records can be merged (see `within`): one file is rewritten
+   * with one record per sha once it holds `compactAt` bytes, the threshold
+   * doubling while the file stays more than half that after it.
+   */
+  private reduce: ((cur: number, next: number) => number) | null = null;
+  private compactAt: number[] = [];
+  private compactBase = Infinity;
+  private compacting: Promise<void> = Promise.resolve();
+  compactions = 0;
   private constructor(readonly dir: string, private pending: Pool, private meter: Meter, readonly floor: SpillFloor, readonly key: number = SHA) {
     this.rec = 4 + key;
   }
-  /** A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it), of whole shas. */
-  static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter, floor: SpillFloor): Promise<Spill> {
+  /**
+   * A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it), of whole shas.
+   * With `reduce` a file's records of one sha merge into one, `reduce` folding their owners in the order they
+   * were added: a file holds one record per (volume, sha) a walk reaches, and every volume that forks or shares
+   * a block adds one, so it grows with the org's volumes; merged, with the shas it holds (prod 2026-11-28: one
+   * org's 21,439 volumes took the spill past the disk floor). `reduce` must be what the reader folds with, so a
+   * merged file reads as the whole one did.
+   */
+  static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter, floor: SpillFloor, reduce?: (cur: number, next: number) => number, compactBytes: number = COMPACT_BYTES): Promise<Spill> {
     const s = new Spill(dir, pending, meter, floor);
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / parts / REC) * REC));
+    s.reduce = reduce ?? null;
+    s.compactBase = compactBytes;
     for (let p = 0; p < parts; p++) {
       s.files.push(join(dir, `${name}-${p}`));
       await writeFile(s.files[p]!, '');
       s.cur.push(Buffer.allocUnsafe(s.size));
       s.off.push(0);
       s.chain.push(Promise.resolve());
+      s.bytes.push(0);
+      s.dropped.push(false);
+      s.compactAt.push(compactBytes);
     }
     meter.add(parts * s.size);
     return s;
   }
+  /** Bytes file `p` holds. */
+  sizeOf(p: number): number { return this.bytes[p]!; }
   /**
-   * The pass spill, of LIVE_KEY-byte sha prefixes, in a new dir under `base`,
-   * else under whichever of spillCandidates() has the most free space. Every
-   * candidate's dead spills are removed first, so what they held counts.
+   * Stops collecting file `p` and removes what it held: its records are left to a later walk. Nothing may be added
+   * to it after this.
    */
-  static async open(passes: number, pending: Pool, meter: Meter, base?: string, disk?: SpillDiskOpts): Promise<Spill> {
+  drop(p: number): void {
+    if (this.dropped[p]) return;
+    this.dropped[p] = true;
+    this.off[p] = 0;
+    this.total -= this.bytes[p]!;
+    this.bytes[p] = 0;
+    this.chain[p] = this.chain[p]!.catch(() => {}).then(() => writeFile(this.files[p]!, ''));
+    this.chain[p]!.catch(() => {});
+  }
+  /** Rewrites file `p` with one record per key, owners folded by `reduce` in file order. */
+  private compact(p: number): Promise<void> {
+    const run = this.compacting.then(async () => {
+      if (this.dropped[p]) return;
+      const reduce = this.reduce!;
+      const m = new Map<string, number>();
+      let before = 0;
+      for await (const chunk of this.read(p)) {
+        before += chunk.length;
+        for (let o = 0; o < chunk.length; o += this.rec) {
+          const k = chunk.toString('latin1', o + 4, o + this.rec);
+          const owner = chunk.readUInt32LE(o);
+          const cur = m.get(k);
+          m.set(k, cur === undefined ? owner : reduce(cur, owner));
+        }
+      }
+      const after = m.size * this.rec;
+      this.floor.note(after);
+      const tmp = `${this.files[p]!}-c`;
+      const fh = await open(tmp, 'w');
+      try {
+        const out = Buffer.allocUnsafe(this.rec * 4096);
+        let o = 0;
+        for (const [k, owner] of m) {
+          out.writeUInt32LE(owner, o);
+          out.write(k, o + 4, this.rec - 4, 'latin1');
+          o += this.rec;
+          if (o === out.length) { await fh.write(out, 0, o); o = 0; }
+        }
+        if (o) await fh.write(out, 0, o);
+      } finally { await fh.close(); }
+      await rename(tmp, this.files[p]!);
+      this.compactions++;
+      this.bytes[p]! -= before - after;
+      this.total -= before - after;
+      this.compactAt[p] = Math.max(this.compactBase, after * 2);
+    });
+    this.compacting = run.catch(() => {});
+    return run;
+  }
+  /**
+   * The pass spill, of LIVE_KEY-byte sha prefixes, one file per shard, in a
+   * new dir under `base`, else under whichever of spillCandidates() has the
+   * most free space. Every candidate's dead spills are removed first, so what
+   * they held counts.
+   */
+  static async open(shards: number, pending: Pool, meter: Meter, base?: string, disk?: SpillDiskOpts): Promise<Spill> {
     const roots = base !== undefined ? [base] : spillCandidates();
     for (const r of roots) await reapDeadSpills(r);
     const freeOf = disk?.freeBytes ?? statfsFree;
@@ -991,16 +1111,19 @@ class Spill {
     }
     if (!floor) throw err ?? new SweepAbort('no spill directory');
     const s = new Spill(dir, pending, meter, floor, LIVE_KEY);
-    // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
-    s.size = Math.max(s.rec * 256, Math.min(s.rec * 32_768, Math.floor(SPILL_OPEN_BYTES / passes / s.rec) * s.rec));
-    for (let p = 0; p < passes; p++) {
-      s.files.push(join(s.dir, `pass-${p}`));
+    // Every shard has a buffer open at once: they share SPILL_OPEN_BYTES.
+    s.size = Math.max(s.rec * 256, Math.min(s.rec * 32_768, Math.floor(SPILL_OPEN_BYTES / shards / s.rec) * s.rec));
+    for (let p = 0; p < shards; p++) {
+      s.files.push(join(s.dir, `shard-${p}`));
       await writeFile(s.files[p]!, '');
       s.cur.push(Buffer.allocUnsafe(s.size));
       s.off.push(0);
       s.chain.push(Promise.resolve());
+      s.bytes.push(0);
+      s.dropped.push(false);
+      s.compactAt.push(Infinity);
     }
-    meter.add(passes * s.size);
+    meter.add(shards * s.size);
     return s;
   }
   /** A returned promise means too much is queued for the disk: await it before adding more. */
@@ -1009,6 +1132,9 @@ class Spill {
     b.writeUInt32LE(owner, this.off[p]!);
     src.copy(b, this.off[p]! + 4, at, at + this.key);
     this.off[p]! += this.rec;
+    // Counted as added, buffered or not: the budget (sweepSharded) sees every record a shard holds.
+    this.bytes[p]! += this.rec;
+    if ((this.total += this.rec) > this.peak) this.peak = this.total;
     return this.off[p] === this.size ? this.flush(p) : undefined;
   }
   private flush(p: number): Promise<void> | undefined {
@@ -1021,6 +1147,11 @@ class Spill {
     this.off[p] = 0;
     this.pending.charge(n);
     this.chain[p] = this.chain[p]!.then(() => appendFile(this.files[p]!, data)).finally(() => { this.spare.push(full); this.pending.give(n); });
+    if (this.reduce && this.bytes[p]! >= this.compactAt[p]!) {
+      // Queued behind the file's own writes, so it reads every record added before it.
+      this.compactAt[p] = Infinity;
+      this.chain[p] = this.chain[p]!.then(() => this.compact(p));
+    }
     this.chain[p]!.catch(() => {}); // surfaced by seal()
     // Last: a stop thrown here must leave a fresh buffer. Thrown with this one
     // still full, the next walker's add wrote past its end, and the sweep failed
@@ -1352,6 +1483,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let census: Census = emptyCensus();
   let censusPartial = !!opts.keep;
   let resumed = false;
+  let perShard: number | undefined;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
     const why = !p ? null
@@ -1365,6 +1497,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       for (const i of p.done) done.add(i);
       for (const [k, v] of Object.entries(p.bill)) bill.set(k, v);
       heads = p.heads ?? null;
+      perShard = p.spillPerShard;
       headObjs = p.headObjs ? HeadObjs.from(p.headObjs) : null;
       // Progress saved before the census was kept lacks the shards it did: no census this run.
       if (p.census) census = JSON.parse(JSON.stringify(p.census)); else if (p.done.length) censusPartial = true;
@@ -1384,7 +1517,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
-    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters }, ...(heads ? { heads } : {}), ...(headObjs ? { headObjs: headObjs.toJSON() } : {}), ...(censusPartial ? {} : { census: JSON.parse(JSON.stringify(census)) }) };
+    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters }, ...(heads ? { heads } : {}), ...(headObjs ? { headObjs: headObjs.toJSON() } : {}), ...(perShard !== undefined ? { spillPerShard: perShard } : {}), ...(censusPartial ? {} : { census: JSON.parse(JSON.stringify(census)) }) };
     saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
@@ -1409,11 +1542,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const laterOf = new Map<ObjKind, ObjKind[]>(kinds.map((k, i) => [k, kinds.slice(i + 1)]));
   const HEAD_KINDS = new Set<ObjKind>(['blocks', 'recipes', 'packs']);
 
-  const todo = prefixes.map((_, i) => i).filter((i) => !done.has(i));
-  const passes: number[][] = [];
-  for (let at = 0; at < todo.length; at += perPass) passes.push(todo.slice(at, at + perPass));
-  const passOf = new Int32Array(nShards).fill(-1);
-  passes.forEach((pass, p) => { for (const i of pass) passOf[i] = p; });
+  let todo = prefixes.map((_, i) => i).filter((i) => !done.has(i));
   const shardOfRaw = (b: Buffer, at: number) => plen === 0 ? 0 : plen === 1 ? b[at]! >> 4 : b[at]!;
 
   let peakLive = 0;
@@ -1421,9 +1550,12 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let mapReads = 0;
   let rootReads = 0;
   let reachHits = 0;
-  if (!passes.length) {
+  let walks = 0;
+  let peakSpillBytes = 0;
+  let blockSpillBytes = 0;
+  if (!todo.length) {
     await saving;
-    return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
+    return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
   }
 
   const volParallel = Math.max(1, opts.volumeParallel ?? 8);
@@ -1431,544 +1563,614 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const spare: Workspace[] = [];
   const ioPool = new Pool(MAP_READS_BYTES, meter);
   const pending = new Pool(SPILL_PENDING_BYTES, meter);
-  const spill = await Spill.open(passes.length, pending, meter, opts.tmpDir, opts.spillDisk);
   // Progress lines, for a run that takes days: where it is, how fast, and
   // when it would start over. Only for a named sweep (gc.ts): a handful per
   // org per call, never inside the delete loop.
   const say = (line: string) => { if (opts.label) console.log(`[vol-gc] sweep ${opts.label}: ${line}`); };
-  const walkStart = Date.now();
-  try {
-    // Format 2: every sha a chunked volume reaches, by the sha's own 256-way
-    // shard and NEVER filtered by pass. A resumed call drops the shas of the
-    // shards it already did from the pass spill, but a block in a done shard
-    // may name a pack in a shard still to do: resolved from the filtered
-    // spill, that pack would lose its only reference and be reclaimed live.
-    const cblk = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter, spill.floor) : null;
-    // The dedup figure (HeadDedup): every block a measured head reaches, by
-    // the same partitions as cblk, read beside it when the packs are resolved.
-    // Not when an earlier call of this run measured it (progress holds it).
-    // A sliced call samples a big org's heads; a later call that is not
-    // sliced measures a sampled figure over again, whole.
-    const sliced = opts.sliceMs !== undefined || opts.deadline !== undefined;
-    let tally: HeadTally | null = null;
-    if (cblk && (!heads || (heads.sample && !sliced))) {
-      try { tally = { hblk: await Spill.within(spill.dir, 'hblk', CBLK_PARTS, pending, meter, spill.floor), chunks: new HeadChunks(), objs: new HeadObjs(), whole: [0, 0], failed: false }; } catch { tally = null; }
-    }
-    let sampled: { heads: number; of: number } | undefined;
-    const headSum = { own: { volumes: 0, logical: 0 }, all: { volumes: 0, logical: 0 } };
-    /** The measured volumes and their head roots, as the walk finds them; read after it. */
-    const headRoots: Array<{ v: SweepVolume; r: SweepRoot }> = [];
-    // 1. Every sha every retained root reaches, once, into the spill of its
-    //    pass. Owner: the index of the volume, a deleted one (still in the
-    //    trash window, billed up to its delete) ranked after every live one,
-    //    or NONE for held metadata (live, but billed to nobody).
-    const ages: string[] = [];
-    const ids: string[] = [];
-    const toSpill = (owner: number): Sink => (b, at) => {
-      const p = passOf[shardOfRaw(b, at)]!;
-      return p >= 0 ? spill.add(p, owner, b, at) : undefined;
-    };
-    /** What a volume reaches, to its pass spill and, for a chunked one, to the block spill. */
-    const reachSink = (v: SweepVolume, owner: number): Sink => {
-      const s = toSpill(owner);
-      if (!cblk || !v.chunked) return s;
-      return (b, at) => {
-        cblkRecords++;
-        const c = cblk.add(b[at]!, owner, b, at);
-        const w = s(b, at);
-        return c && w ? Promise.all([c, w]).then(() => {}) : (c ?? w);
-      };
-    };
-    let rootsSeen = 0;
-    let reached = 0;
-    let seq = 0;
-    const missing = { n: 0 };
-    const readMap = async (sha: string, v: SweepVolume): Promise<Buffer | null> => {
-      const hit = cache.get(sha);
-      if (hit) return hit;
-      mapReads++;
-      const got = await io.readMap(sha, v);
-      if (!got) return null;
-      let shas: Buffer;
-      if (Array.isArray(got)) {
-        shas = Buffer.allocUnsafe(got.length * SHA);
-        got.forEach((s, i) => { if (s.length !== 64 || shas.write(s, i * SHA, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`); });
-      } else {
-        if (got.length % SHA) throw new SweepAbort(`maps/${sha} is torn`);
-        shas = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
+  const gib = (n: number) => (n / 2 ** 30).toFixed(2);
+  // Walks of a bounded spill (see SPILL_BUDGET_BYTES). Each walk collects the
+  // records of a group of the shards left, sized from the bytes a shard took
+  // the last time it was measured; with no measure yet it starts with them
+  // all, and drops the group's last shards while the spill is past the budget.
+  // A shard's records are all of them or none, so each shard the passes take
+  // rests on a whole walk, as with one walk.
+  const budget = Math.max(1, opts.spillBudget ?? SPILL_BUDGET_BYTES);
+  const passMax = Math.max(1, opts.passBytes ?? PASS_BYTES);
+  let stopAt: number | undefined;
+  let measured = false;
+  for (let walkNo = 0; todo.length; walkNo++) {
+    if (walkNo > 0 && stopAt !== undefined && Date.now() > stopAt) break;
+    const take = perShard !== undefined ? Math.max(1, Math.min(todo.length, Math.floor(budget / Math.max(1, perShard)))) : todo.length;
+    const group = todo.slice(0, take);
+    const inGroup = new Uint8Array(nShards);
+    for (const i of group) inGroup[i] = 1;
+    let kept = group.length;
+    const keptShards = () => group.filter((i) => inGroup[i]);
+    const span = (xs: number[]) => (xs.length ? `${prefixes[xs[0]!] || '*'}..${prefixes[xs[xs.length - 1]!] || '*'}` : 'none');
+    let spillRef: Spill | null = null;
+    let cblkRef: Spill | null = null;
+    let where = () => `walk ${walkNo + 1} (shards ${span(keptShards())}, ${kept} of ${todo.length} left; ${done.size}/${nShards} done)`;
+    const scratch = () => `spill ${gib(spillRef?.total ?? 0)} GiB of a ${gib(budget)} GiB budget, chunked blocks ${gib(cblkRef?.total ?? 0)} GiB`;
+    walks++;
+    const walkStart = Date.now();
+    // What the census reads from the walk: this walk's alone.
+    logicalLive = 0;
+    headVols.length = 0;
+    try {
+      const spill = spillRef = await Spill.open(nShards, pending, meter, opts.tmpDir, opts.spillDisk);
+      const ages: string[] = [];
+      const ids: string[] = [];
+      // Format 2: every sha a chunked volume reaches, by the sha's own 256-way
+      // shard and NEVER filtered by pass. A resumed call drops the shas of the
+      // shards it already did from the pass spill, but a block in a done shard
+      // may name a pack in a shard still to do: resolved from the filtered
+      // spill, that pack would lose its only reference and be reclaimed live.
+      // Merged as it grows: a block keeps the oldest volume reaching it, as resolvePacks folds them.
+      const cblk = cblkRef = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter, spill.floor, (cur, next) => (ages[next]! < ages[cur]! ? next : cur), opts.compactBytes) : null;
+      // The dedup figure (HeadDedup): every block a measured head reaches, by
+      // the same partitions as cblk, read beside it when the packs are resolved.
+      // Not when an earlier call of this run measured it (progress holds it).
+      // A sliced call samples a big org's heads; a later call that is not
+      // sliced measures a sampled figure over again, whole.
+      const sliced = opts.sliceMs !== undefined || opts.deadline !== undefined;
+      let tally: HeadTally | null = null;
+      // Measured once a call: a later walk of the same call reads the same heads.
+      if (cblk && !measured && (!heads || (heads.sample && !sliced))) {
+        measured = true;
+        try { tally = { hblk: await Spill.within(spill.dir, 'hblk', CBLK_PARTS, pending, meter, spill.floor, Math.max, opts.compactBytes), chunks: new HeadChunks(), objs: new HeadObjs(), whole: [0, 0], failed: false }; } catch { tally = null; }
       }
-      cache.set(sha, shas);
-      return shas;
-    };
-    /** Adds what `roots` of `v` reach to `into`. Strict for a live volume; a deleted one's losses are counted. */
-    const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
-      const seenMaps = new Set<string>();
-      const walk = async (r: SweepRoot) => {
-        // A big volume's walk is minutes of reads: progress, root by root.
-        alive();
-        rootReads++;
-        const root = await io.readRoot(r);
-        if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
-        const segs: string[] = [];
-        const named: string[] = [...root.pages];
-        for (const seg of root.segments) {
-          if (!seg) continue;
-          named.push(seg);
-          if (seenMaps.has(seg)) continue;
-          seenMaps.add(seg);
-          meter.add(SEEN_ENTRY_BYTES);
-          segs.push(seg);
+      let sampled: { heads: number; of: number } | undefined;
+      const headSum = { own: { volumes: 0, logical: 0 }, all: { volumes: 0, logical: 0 } };
+      /** The measured volumes and their head roots, as the walk finds them; read after it. */
+      const headRoots: Array<{ v: SweepVolume; r: SweepRoot }> = [];
+      // 1. Every sha every retained root reaches, once, into the spill of its
+      //    pass. Owner: the index of the volume, a deleted one (still in the
+      //    trash window, billed up to its delete) ranked after every live one,
+      //    or NONE for held metadata (live, but billed to nobody).
+      /** Past the budget: the group's last shards are left to a later walk, until the rest are under 3/4 of it. */
+      const shrink = () => {
+        for (let j = group.length - 1; j > 0 && kept > 1 && spill.total > budget * 0.75; j--) {
+          const i = group[j]!;
+          if (!inGroup[i]) continue;
+          inGroup[i] = 0;
+          kept--;
+          spill.drop(i);
         }
-        await into.addHex(named);
-        await eachLimit(segs, par, async (seg) => {
-          await ioPool.take(MAP_READ_BYTES);
-          try {
-            const blocks = await readMap(seg, v);
-            if (!blocks) {
-              if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
-              missing.n++;
-              return;
-            }
-            await into.add(blocks, 0, blocks.length / SHA);
-          } finally { ioPool.give(MAP_READ_BYTES); }
-        });
       };
-      try {
-        // A deleted volume's roots are kept only through the trash window and
-        // nothing live depends on them: one missing or torn must not stop the
-        // org's reclamation. What a live volume shares with it is protected by
-        // that volume's own walk.
-        await eachLimit(roots, par, v.deleted ? async (r) => { try { await walk(r); } catch { missing.n++; } } : walk);
-      } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
-    };
-    /**
-     * The blocks of `v`'s head, to the dedup figure's block spill. From the
-     * head's record when it is of this head (one read), else walked (its
-     * image and map segments) and recorded. Only counts: it never fails the
-     * sweep (the caller catches), and the walk decides what is live.
-     */
-    const measureHead = async (v: SweepVolume, r: SweepRoot): Promise<void> => {
-      const h = v.head!;
-      const flag = h.fork ? 0 : 1;
-      const sink: Sink = (b, at) => tally!.hblk.add(b[at]!, flag, b, at);
-      const base = join(spill.dir, `h${seq++}`);
-      const rid = [rootId(r)];
-      await volumesPool.take(VOLUME_BYTES);
-      const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws, spill.floor);
-      try {
-        let rec: Awaited<ReturnType<typeof checkReach>> = null;
-        if (io.loadHead) {
-          await ioPool.take(REACH_PART_BYTES);
-          let got = false;
-          try { got = await io.loadHead(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
-          if (got) rec = await checkReach(`${base}-old`, ws.stageB, REACH_VERSION_HEAD);
-        }
-        if (rec && rec.roots.size === 1 && rec.roots.has(rid[0]!)) {
-          const rd = await Reader.open(`${base}-old`, rec.start, rec.end, ws.stageB);
-          try {
-            while (await rd.fill()) {
-              for (let at = 0; at < rd.len; at += SHA) { const w = sink(rd.buf, at); if (w) await w; }
-            }
-          } finally { await rd.close(); }
+      const toSpill = (owner: number): Sink => (b, at) => {
+        const i = shardOfRaw(b, at);
+        if (!inGroup[i]) return undefined;
+        const w = spill.add(i, owner, b, at);
+        if (spill.total > budget && kept > 1) shrink();
+        return w;
+      };
+      /** What a volume reaches, to its pass spill and, for a chunked one, to the block spill. */
+      const reachSink = (v: SweepVolume, owner: number): Sink => {
+        const s = toSpill(owner);
+        if (!cblk || !v.chunked) return s;
+        return (b, at) => {
+          cblkRecords++;
+          const c = cblk.add(b[at]!, owner, b, at);
+          const w = s(b, at);
+          return c && w ? Promise.all([c, w]).then(() => {}) : (c ?? w);
+        };
+      };
+      let rootsSeen = 0;
+      let reached = 0;
+      let seq = 0;
+      const missing = { n: 0 };
+      const readMap = async (sha: string, v: SweepVolume): Promise<Buffer | null> => {
+        const hit = cache.get(sha);
+        if (hit) return hit;
+        mapReads++;
+        const got = await io.readMap(sha, v);
+        if (!got) return null;
+        let shas: Buffer;
+        if (Array.isArray(got)) {
+          shas = Buffer.allocUnsafe(got.length * SHA);
+          got.forEach((s, i) => { if (s.length !== 64 || shas.write(s, i * SHA, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`); });
         } else {
+          if (got.length % SHA) throw new SweepAbort(`maps/${sha} is torn`);
+          shas = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
+        }
+        cache.set(sha, shas);
+        return shas;
+      };
+      /** Adds what `roots` of `v` reach to `into`. Strict for a live volume; a deleted one's losses are counted. */
+      const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
+        const seenMaps = new Set<string>();
+        const walk = async (r: SweepRoot) => {
+          // A big volume's walk is minutes of reads: progress, root by root.
+          alive();
           rootReads++;
           const root = await io.readRoot(r);
-          if (!root) return;
-          const segs = [...new Set(root.segments.filter((x): x is string => !!x))];
+          if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
+          const segs: string[] = [];
+          const named: string[] = [...root.pages];
+          for (const seg of root.segments) {
+            if (!seg) continue;
+            named.push(seg);
+            if (seenMaps.has(seg)) continue;
+            seenMaps.add(seg);
+            meter.add(SEEN_ENTRY_BYTES);
+            segs.push(seg);
+          }
+          await into.addHex(named);
           await eachLimit(segs, par, async (seg) => {
             await ioPool.take(MAP_READ_BYTES);
             try {
               const blocks = await readMap(seg, v);
-              if (!blocks) throw new SweepAbort(`maps/${seg} is missing`);
+              if (!blocks) {
+                if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
+                missing.n++;
+                return;
+              }
               await into.add(blocks, 0, blocks.length / SHA);
             } finally { ioPool.give(MAP_READ_BYTES); }
           });
-          const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD, spill.floor) : null;
-          try {
-            await into.drain((b, at) => {
-              const a = save?.push(b, at);
-              const w = sink(b, at);
-              return a && w ? Promise.all([a, w]).then(() => {}) : (a ?? w);
+        };
+        try {
+          // A deleted volume's roots are kept only through the trash window and
+          // nothing live depends on them: one missing or torn must not stop the
+          // org's reclamation. What a live volume shares with it is protected by
+          // that volume's own walk.
+          await eachLimit(roots, par, v.deleted ? async (r) => { try { await walk(r); } catch { missing.n++; } } : walk);
+        } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
+      };
+      /**
+       * The blocks of `v`'s head, to the dedup figure's block spill. From the
+       * head's record when it is of this head (one read), else walked (its
+       * image and map segments) and recorded. Only counts: it never fails the
+       * sweep (the caller catches), and the walk decides what is live.
+       */
+      const measureHead = async (v: SweepVolume, r: SweepRoot): Promise<void> => {
+        const h = v.head!;
+        const flag = h.fork ? 0 : 1;
+        const sink: Sink = (b, at) => tally!.hblk.add(b[at]!, flag, b, at);
+        const base = join(spill.dir, `h${seq++}`);
+        const rid = [rootId(r)];
+        await volumesPool.take(VOLUME_BYTES);
+        const ws = spare.pop() ?? workspace();
+        const into = new ShaRun(base, ws, spill.floor);
+        try {
+          let rec: Awaited<ReturnType<typeof checkReach>> = null;
+          if (io.loadHead) {
+            await ioPool.take(REACH_PART_BYTES);
+            let got = false;
+            try { got = await io.loadHead(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
+            if (got) rec = await checkReach(`${base}-old`, ws.stageB, REACH_VERSION_HEAD);
+          }
+          if (rec && rec.roots.size === 1 && rec.roots.has(rid[0]!)) {
+            const rd = await Reader.open(`${base}-old`, rec.start, rec.end, ws.stageB);
+            try {
+              while (await rd.fill()) {
+                for (let at = 0; at < rd.len; at += SHA) { const w = sink(rd.buf, at); if (w) await w; }
+              }
+            } finally { await rd.close(); }
+          } else {
+            rootReads++;
+            const root = await io.readRoot(r);
+            if (!root) return;
+            const segs = [...new Set(root.segments.filter((x): x is string => !!x))];
+            await eachLimit(segs, par, async (seg) => {
+              await ioPool.take(MAP_READ_BYTES);
+              try {
+                const blocks = await readMap(seg, v);
+                if (!blocks) throw new SweepAbort(`maps/${seg} is missing`);
+                await into.add(blocks, 0, blocks.length / SHA);
+              } finally { ioPool.give(MAP_READ_BYTES); }
             });
+            const save = !opts.dryRun && io.saveHead ? await ReachWriter.open(`${base}-new`, rid, ws.stageB, REACH_VERSION_HEAD, spill.floor) : null;
+            try {
+              await into.drain((b, at) => {
+                const a = save?.push(b, at);
+                const w = sink(b, at);
+                return a && w ? Promise.all([a, w]).then(() => {}) : (a ?? w);
+              });
+            } catch (e) { await save?.abandon(); throw e; }
+            if (save) {
+              await save.finish();
+              await io.saveHead!(v, `${base}-new`).catch(() => {});
+            }
+          }
+          for (const x of h.fork ? [headSum.all] : [headSum.all, headSum.own]) { x.volumes++; x.logical += h.logicalBytes; }
+        } finally {
+          await into.dispose();
+          spare.push(ws);
+          volumesPool.give(VOLUME_BYTES);
+          await rm(`${base}-old`, { force: true }).catch(() => {});
+          await rm(`${base}-new`, { force: true }).catch(() => {});
+        }
+      };
+      const reach = async (v: SweepVolume, owner: number) => {
+        alive();
+        if (v.sharedfs) return opts.keep ? undefined : reachShared(v, owner);
+        let roots = await io.roots(v);
+        rootsSeen += roots.length;
+        if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
+        if (v.head && v.chunked && !v.deleted) headVols.push(v.id);
+        if (tally && v.head && v.chunked && !v.deleted) {
+          const r = roots.find((x) => x.commitId === v.head!.commitId && !x.indexPending);
+          if (r) headRoots.push({ v, r });
+        }
+        const base = join(spill.dir, `v${seq++}`);
+        // The volume's working memory, held until its reach is in the spill.
+        await volumesPool.take(VOLUME_BYTES);
+        const ws = spare.pop() ?? workspace();
+        const into = new ShaRun(base, ws, spill.floor);
+        try {
+          if (v.deleted) {
+            await walkRoots(v, roots, into);
+            reached += await into.drain(reachSink(v, owner));
+            if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
+            if (!opts.dryRun) await io.dropHead?.(v).catch(() => {});
+            return;
+          }
+          // An index.bin can appear while its DB hash is still pending. Its
+          // pages are mutable reach despite the unchanged image/key identity.
+          // Walk those roots each pass and keep them outside the cached union;
+          // settled roots can still reuse their bounded reach record.
+          const pending = roots.filter((r) => r.indexPending);
+          if (pending.length) {
+            const fresh = new ShaRun(`${base}-pending`, ws, spill.floor);
+            try {
+              await walkRoots(v, pending, fresh);
+              reached += await fresh.drain(reachSink(v, owner));
+            } finally { await fresh.dispose(); }
+            roots = roots.filter((r) => !r.indexPending);
+            if (!roots.length) {
+              if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
+              return;
+            }
+          }
+          const rids = roots.map(rootId);
+          const cur = new Set(rids);
+          let rec: Awaited<ReturnType<typeof checkReach>> = null;
+          // A chunked volume's record is of its own version: one written before
+          // records held only immutable shas could name packs, and is ignored.
+          const version = v.chunked ? REACH_VERSION_CHUNKED : REACH_VERSION;
+          if (io.loadReach) {
+            await ioPool.take(REACH_PART_BYTES);
+            let got = false;
+            // A record is a cache: one that cannot be read is a walk, not an abort.
+            try { got = await io.loadReach(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
+            if (got) rec = await checkReach(`${base}-old`, ws.stageB, version);
+          }
+          const usable = rec !== null && [...rec.roots].every((r) => cur.has(r));
+          if (usable && rec!.roots.size === cur.size) {
+            // Unchanged: the record is the reach, streamed straight to the spill.
+            reachHits++;
+            const r = await Reader.open(`${base}-old`, rec!.start, rec!.end, ws.stageB);
+            const sink = reachSink(v, owner);
+            try {
+              while (await r.fill()) {
+                for (let at = 0; at < r.len; at += SHA) { const w = sink(r.buf, at); if (w) await w; }
+              }
+            } finally { await r.close(); }
+            reached += rec!.n;
+            return;
+          }
+          // Gained roots only: walk the new ones and merge in the record. Lost
+          // any (or no usable record): walk them all.
+          await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
+          const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version, spill.floor) : null;
+          const spillSink = reachSink(v, owner);
+          const sink: Sink = save
+            ? (b, at) => {
+              const a = save.push(b, at);
+              const s = spillSink(b, at);
+              return a && s ? Promise.all([a, s]).then(() => {}) : (a ?? s);
+            }
+            : spillSink;
+          try {
+            reached += await into.drain(sink, usable ? { path: `${base}-old`, start: rec!.start, end: rec!.end } : undefined);
           } catch (e) { await save?.abandon(); throw e; }
           if (save) {
             await save.finish();
-            await io.saveHead!(v, `${base}-new`).catch(() => {});
+            // A record is a cache: failing to write one only costs the next run a walk.
+            await io.saveReach!(v, `${base}-new`).catch(() => {});
           }
+        } finally {
+          await into.dispose();
+          spare.push(ws);
+          volumesPool.give(VOLUME_BYTES);
+          await rm(`${base}-old`, { force: true }).catch(() => {});
+          await rm(`${base}-new`, { force: true }).catch(() => {});
         }
-        for (const x of h.fork ? [headSum.all] : [headSum.all, headSum.own]) { x.volumes++; x.logical += h.logicalBytes; }
-      } finally {
-        await into.dispose();
-        spare.push(ws);
-        volumesPool.give(VOLUME_BYTES);
-        await rm(`${base}-old`, { force: true }).catch(() => {});
-        await rm(`${base}-new`, { force: true }).catch(() => {});
-      }
-    };
-    const reach = async (v: SweepVolume, owner: number) => {
-      alive();
-      if (v.sharedfs) return opts.keep ? undefined : reachShared(v, owner);
-      let roots = await io.roots(v);
-      rootsSeen += roots.length;
-      if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
-      if (v.head && v.chunked && !v.deleted) headVols.push(v.id);
-      if (tally && v.head && v.chunked && !v.deleted) {
-        const r = roots.find((x) => x.commitId === v.head!.commitId && !x.indexPending);
-        if (r) headRoots.push({ v, r });
-      }
-      const base = join(spill.dir, `v${seq++}`);
-      // The volume's working memory, held until its reach is in the spill.
-      await volumesPool.take(VOLUME_BYTES);
-      const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws, spill.floor);
-      try {
-        if (v.deleted) {
-          await walkRoots(v, roots, into);
-          reached += await into.drain(reachSink(v, owner));
-          if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
-          if (!opts.dryRun) await io.dropHead?.(v).catch(() => {});
-          return;
-        }
-        // An index.bin can appear while its DB hash is still pending. Its
-        // pages are mutable reach despite the unchanged image/key identity.
-        // Walk those roots each pass and keep them outside the cached union;
-        // settled roots can still reuse their bounded reach record.
-        const pending = roots.filter((r) => r.indexPending);
-        if (pending.length) {
-          const fresh = new ShaRun(`${base}-pending`, ws, spill.floor);
-          try {
-            await walkRoots(v, pending, fresh);
-            reached += await fresh.drain(reachSink(v, owner));
-          } finally { await fresh.dispose(); }
-          roots = roots.filter((r) => !r.indexPending);
-          if (!roots.length) {
-            if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
-            return;
-          }
-        }
-        const rids = roots.map(rootId);
-        const cur = new Set(rids);
-        let rec: Awaited<ReturnType<typeof checkReach>> = null;
-        // A chunked volume's record is of its own version: one written before
-        // records held only immutable shas could name packs, and is ignored.
-        const version = v.chunked ? REACH_VERSION_CHUNKED : REACH_VERSION;
-        if (io.loadReach) {
-          await ioPool.take(REACH_PART_BYTES);
-          let got = false;
-          // A record is a cache: one that cannot be read is a walk, not an abort.
-          try { got = await io.loadReach(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
-          if (got) rec = await checkReach(`${base}-old`, ws.stageB, version);
-        }
-        const usable = rec !== null && [...rec.roots].every((r) => cur.has(r));
-        if (usable && rec!.roots.size === cur.size) {
-          // Unchanged: the record is the reach, streamed straight to the spill.
-          reachHits++;
-          const r = await Reader.open(`${base}-old`, rec!.start, rec!.end, ws.stageB);
-          const sink = reachSink(v, owner);
-          try {
-            while (await r.fill()) {
-              for (let at = 0; at < r.len; at += SHA) { const w = sink(r.buf, at); if (w) await w; }
-            }
-          } finally { await r.close(); }
-          reached += rec!.n;
-          return;
-        }
-        // Gained roots only: walk the new ones and merge in the record. Lost
-        // any (or no usable record): walk them all.
-        await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
-        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version, spill.floor) : null;
-        const spillSink = reachSink(v, owner);
-        const sink: Sink = save
-          ? (b, at) => {
-            const a = save.push(b, at);
-            const s = spillSink(b, at);
-            return a && s ? Promise.all([a, s]).then(() => {}) : (a ?? s);
-          }
-          : spillSink;
-        try {
-          reached += await into.drain(sink, usable ? { path: `${base}-old`, start: rec!.start, end: rec!.end } : undefined);
-        } catch (e) { await save?.abandon(); throw e; }
-        if (save) {
-          await save.finish();
-          // A record is a cache: failing to write one only costs the next run a walk.
-          await io.saveReach!(v, `${base}-new`).catch(() => {});
-        }
-      } finally {
-        await into.dispose();
-        spare.push(ws);
-        volumesPool.give(VOLUME_BYTES);
-        await rm(`${base}-old`, { force: true }).catch(() => {});
-        await rm(`${base}-new`, { force: true }).catch(() => {});
-      }
-    };
-    /** A shared volume: its reach, read whole from its metadata service every call (no record). */
-    const reachShared = async (v: SweepVolume, owner: number) => {
-      if (!io.sharedReach) throw new SweepAbort(`shared volume ${v.id}: no reach source`);
-      if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
-      const base = join(spill.dir, `v${seq++}`);
-      await volumesPool.take(VOLUME_BYTES);
-      const ws = spare.pop() ?? workspace();
-      const into = new ShaRun(base, ws, spill.floor);
-      try {
-        for await (const b of io.sharedReach(v)) {
-          alive();
-          if (b.length % SHA) throw new SweepAbort(`shared volume ${v.id}: torn reach`);
-          await into.add(b, 0, b.length / SHA);
-        }
-        reached += await into.drain(reachSink(v, owner));
-      } finally {
-        await into.dispose();
-        spare.push(ws);
-        volumesPool.give(VOLUME_BYTES);
-      }
-    };
-    for await (const page of io.volumes()) {
-      const owners = page.map((v) => {
-        ages.push(v.deleted ? `${DELETED_RANK}${v.ageKey}` : v.ageKey);
-        ids.push(v.id);
-        return ids.length - 1;
-      });
-      await eachLimit(page.map((v, i) => ({ v, owner: owners[i]! })), volParallel, ({ v, owner }) => reach(v, owner));
-    }
-    const heldSink = toSpill(NONE);
-    const one = Buffer.allocUnsafe(SHA);
-    for (const s of await io.held()) {
-      if (s.length !== 64 || one.write(s, 0, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`);
-      reached++;
-      const w = heldSink(one, 0);
-      if (w) await w;
-    }
-    if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
-    if (!resumed) counters.deletedMissing = missing.n;
-    if (tally) {
-      // The dedup figure's heads: all of them, or a deterministic sample of
-      // headSampleMax when the call is sliced (a slice has a time budget the
-      // walk of thousands of heads would spend) or the org is past HEAD_RUN_MAX.
-      // Sampled by a hash of the volume id, so the same volumes are measured
-      // every call. Never fatal.
-      const sampleMax = opts.headSampleMax ?? HEAD_SLICED_MAX;
-      const sample = headRoots.length > HEAD_RUN_MAX || (sliced && headRoots.length > sampleMax);
-      let toMeasure = headRoots;
-      if (sample) {
-        const rank = (id: string) => createHash('sha256').update(id).digest('hex');
-        toMeasure = headRoots.map((h) => ({ h, k: rank(h.v.id) })).sort((a, b) => (a.k < b.k ? -1 : 1)).slice(0, sampleMax).map((x) => x.h);
-        say(`${headRoots.length} heads: dedup figure sampled over ${toMeasure.length}`);
-      }
-      sampled = sample ? { heads: toMeasure.length, of: headRoots.length } : undefined;
-      await eachLimit(toMeasure, volParallel, async ({ v, r }) => { alive(); await measureHead(v, r).catch(() => {}); });
-      try { await tally.hblk.seal(); } catch { tally.failed = true; }
-    }
-    if (cblk) {
-      await cblk.seal();
-      const t0 = Date.now();
-      await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; }, tally?.failed ? null : tally);
-      resolveMs = Date.now() - t0;
-      if (tally && !tally.failed) {
-        const { raw: [own, all], stored: [ownStored, allStored] } = tally.chunks.totals();
-        // A block stored whole counts its raw size as stored: its object's size is not known here.
-        heads = {
-          own: { ...headSum.own, raw: own + tally.whole[0], stored: ownStored + tally.whole[0] },
-          all: { ...headSum.all, raw: all + tally.whole[1], stored: allStored + tally.whole[1] },
-          sampleLevel: tally.chunks.level,
-          at: now,
-          ...(sampled ? { sample: sampled } : {}),
-        };
-        if (done.size > 0) {
-          // Shards already done were split by another sample (or none): blending
-          // two would be wrong, so the rest of this run has no at-head split.
-          headObjs = null;
-          for (const k of Object.values(census.kinds)) if (k) delete k.atHead;
-        } else headObjs = tally.objs;
-      }
-    }
-    await spill.seal();
-    say(`walk done, ${rootsSeen} roots, spill ${(spill.floor.total / 2 ** 30).toFixed(2)} GiB in ${spill.dir}, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
-      + `${done.size}/${nShards} shards done${resumed ? ` (resumed, run clock ${iso(now)})` : ''}`);
-    const passStart = Date.now();
-    const doneAtWalk = done.size;
-    peakReachBytes = meter.peak;
-    const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
-
-    for (let pi = 0; pi < passes.length; pi++) {
-      if (pi > 0 && stopAt !== undefined && Date.now() > stopAt) break;
-      alive();
-      const pass = passes[pi]!;
-      // This pass's slice of the live set. Value: the volume billed for the
-      // sha (the oldest live one reaching it, else the oldest deleted one),
-      // NONE when only held metadata does.
-      // Keyed by the sha's first LIVE_KEY bytes (see LIVE_KEY), asked by the whole sha.
-      const liveKeys = new Map<string, number>();
-      const rec = spill.rec;
-      for await (const chunk of spill.read(pi)) {
-        for (let o = 0; o < chunk.length; o += rec) {
-          const owner = chunk.readUInt32LE(o);
-          const key = chunk.toString('hex', o + 4, o + rec);
-          const cur = liveKeys.get(key);
-          if (cur === undefined || (owner !== NONE && (cur === NONE || ages[owner]! < ages[cur]!))) liveKeys.set(key, owner);
-        }
-      }
-      const live = {
-        has: (sha: string) => liveKeys.has(sha.slice(0, LIVE_HEX)),
-        get: (sha: string) => liveKeys.get(sha.slice(0, LIVE_HEX)),
-        get size() { return liveKeys.size; },
       };
-      peakLive = Math.max(peakLive, live.size);
-      counters.live += live.size;
-
-      // 2. The oldest active intent bounds what may be old enough to reclaim.
-      const oldestIntentMs = await io.oldestIntentMs();
-      const cutoff = now - opts.trashMs;
-      const candidate = (o: SweepListed, sha: string) => Number.isFinite(o.mtimeMs) && !live.has(sha) && o.mtimeMs < cutoff
-        && (oldestIntentMs === null || o.mtimeMs < oldestIntentMs);
-
-      // 3. Each shard of the pass: list, quarantine, empty its trash, bill.
-      await eachLimit(pass, opts.shardParallel ?? 4, async (i) => {
-        alive();
-        const shard = prefixes[i]!;
-        const sizes = new Map<string, number>();
-        const justQuarantined = new Set<string>();
-        const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
-          const tk = io.trashKey(c.kind, c.sha);
-          try {
-            await io.copy(c.key, tk);
-          } catch (e) {
-            // A candidate is unreferenced, and nothing is deleted without its copy in trash, so an object
-            // whose bytes the store lost is left where it is and counted: one such object used to abort the
-            // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
-            // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
-            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
-              // A copy that failed only for now leaves the candidate in place for the next pass, the same
-              // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
-              // in one run is the store, not one object, and aborts.
-              if (!io.transient?.(e)) throw e;
-              counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
-              console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
-              if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
-              return;
-            }
-            counters.unreadable = (counters.unreadable ?? 0) + 1;
-            console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
-            if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
-            return;
+      /** A shared volume: its reach, read whole from its metadata service every call (no record). */
+      const reachShared = async (v: SweepVolume, owner: number) => {
+        if (!io.sharedReach) throw new SweepAbort(`shared volume ${v.id}: no reach source`);
+        if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
+        const base = join(spill.dir, `v${seq++}`);
+        await volumesPool.take(VOLUME_BYTES);
+        const ws = spare.pop() ?? workspace();
+        const into = new ShaRun(base, ws, spill.floor);
+        try {
+          for await (const b of io.sharedReach(v)) {
+            alive();
+            if (b.length % SHA) throw new SweepAbort(`shared volume ${v.id}: torn reach`);
+            await into.add(b, 0, b.length / SHA);
           }
-          const st = await io.stat(c.key);
-          // Compared at whole seconds: a store may list milliseconds and answer HEAD in seconds.
-          if (st && !sameLastModified(st.mtimeMs, c.mtimeMs)) {
-            // Claimed by a deduping writer since it was listed: withdraw the copy.
-            await io.del(tk);
-            counters.skippedRelive++;
-            return;
-          }
-          if (st) await io.del(c.key);
-          justQuarantined.add(tk);
-          counters.quarantined++;
-        };
-        const drain = async <T>(items: T[], fn: (x: T) => Promise<void>) => { if (items.length) { alive(); await eachLimit(items, par, fn); } };
-        // Kinds are separate key prefixes with no state between them but the
-        // sizes (merged below in kind order) and the pack list, so a shard's
-        // kinds run side by side: each kind's list, quarantine and trash
-        // pass is the serial one, only the round trips overlap.
-        const sizesOf = new Map<ObjKind, Map<string, number>>();
-        const gonepacks: string[] = [];
-        await eachLimit(kinds, opts.kindParallel ?? 3, async (kind) => {
-          const ks = new Map<string, number>();
-          sizesOf.set(kind, ks);
-          let page: Array<{ key: string; kind: ObjKind; sha: string; mtimeMs: number }> = [];
-          for await (const o of io.listObjects(kind, shard)) {
-            const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-            // A listing with few candidates drains rarely: progress, a page at a time.
-            if (++counters.listed % 1000 === 0) alive();
-            ks.set(sha, o.size);
-            if (!candidate(o, sha)) continue;
-            if (opts.dryRun) {
-              const k = (wouldQuarantine.kinds[kind] ??= { objects: 0, bytes: 0 });
-              k.objects++;
-              k.bytes += o.size;
-              wouldQuarantine.objects++;
-              wouldQuarantine.bytes += o.size;
-              continue;
-            }
-            if (opts.keep) { counters.kept = (counters.kept ?? 0) + 1; continue; }
-            if (quarantineLeft <= 0) { capped++; continue; }
-            quarantineLeft--;
-            page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
-            if (page.length >= 1000) { await drain(page, quarantine); page = []; }
-          }
-          await drain(page, quarantine);
-          if (opts.dryRun || opts.keep) return;
-          const handle = async (o: SweepListed) => {
-            const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-            // What this pass moved to the trash sits there a full window
-            // whatever the clocks say.
-            const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, opts.trashMs);
-            if (act === 'keep') return;
-            if (act === 'restore') {
-              const orig = io.objKey(kind, sha);
-              if (!(await io.stat(orig))) await io.copy(o.key, orig);
-              await io.del(o.key);
-              counters.trashRestored++;
-              return;
-            }
-            await io.del(o.key);
-            counters.trashDeleted++;
-            if (kind === 'packs') gonepacks.push(sha);
-          };
-          let tpage: SweepListed[] = [];
-          for await (const o of io.listTrash(kind, shard)) {
-            tpage.push(o);
-            if (tpage.length >= 1000) { await drain(tpage, handle); tpage = []; }
-          }
-          await drain(tpage, handle);
+          reached += await into.drain(reachSink(v, owner));
+        } finally {
+          await into.dispose();
+          spare.push(ws);
+          volumesPool.give(VOLUME_BYTES);
+        }
+      };
+      for await (const page of io.volumes()) {
+        const owners = page.map((v) => {
+          ages.push(v.deleted ? `${DELETED_RANK}${v.ageKey}` : v.ageKey);
+          ids.push(v.id);
+          return ids.length - 1;
         });
-        for (const kind of kinds) {
-          for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, size);
+        await eachLimit(page.map((v, i) => ({ v, owner: owners[i]! })), volParallel, ({ v, owner }) => reach(v, owner));
+      }
+      const heldSink = toSpill(NONE);
+      const one = Buffer.allocUnsafe(SHA);
+      for (const s of await io.held()) {
+        if (s.length !== 64 || one.write(s, 0, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`);
+        reached++;
+        const w = heldSink(one, 0);
+        if (w) await w;
+      }
+      if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
+      if (!resumed && walkNo === 0) counters.deletedMissing = missing.n;
+      if (tally) {
+        // The dedup figure's heads: all of them, or a deterministic sample of
+        // headSampleMax when the call is sliced (a slice has a time budget the
+        // walk of thousands of heads would spend) or the org is past HEAD_RUN_MAX.
+        // Sampled by a hash of the volume id, so the same volumes are measured
+        // every call. Never fatal.
+        const sampleMax = opts.headSampleMax ?? HEAD_SLICED_MAX;
+        const sample = headRoots.length > HEAD_RUN_MAX || (sliced && headRoots.length > sampleMax);
+        let toMeasure = headRoots;
+        if (sample) {
+          const rank = (id: string) => createHash('sha256').update(id).digest('hex');
+          toMeasure = headRoots.map((h) => ({ h, k: rank(h.v.id) })).sort((a, b) => (a.k < b.k ? -1 : 1)).slice(0, sampleMax).map((x) => x.h);
+          say(`${headRoots.length} heads: dedup figure sampled over ${toMeasure.length}`);
         }
-        // The catalog must not send a writer to a pack that is gone (a
-        // writer that finds one gone also drops its rows).
-        if (!opts.dryRun && gonepacks.length && io.forgetPacks) await io.forgetPacks(gonePacksOnce(gonepacks));
-        // Billed bytes: each distinct live object's stored size, charged to the
-        // volume that owns it (above).
-        for (const [sha, size] of sizes) {
-          const owner = live.get(sha);
-          if (owner === undefined || owner === NONE) continue;
-          const id = ids[owner]!;
-          bill.set(id, (bill.get(id) ?? 0) + size);
+        sampled = sample ? { heads: toMeasure.length, of: headRoots.length } : undefined;
+        await eachLimit(toMeasure, volParallel, async ({ v, r }) => { alive(); await measureHead(v, r).catch(() => {}); });
+        try { await tally.hblk.seal(); } catch { tally.failed = true; }
+      }
+      if (cblk) {
+        await cblk.seal();
+        const t0 = Date.now();
+        await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; }, tally?.failed ? null : tally);
+        resolveMs = Date.now() - t0;
+        if (tally && !tally.failed) {
+          const { raw: [own, all], stored: [ownStored, allStored] } = tally.chunks.totals();
+          // A block stored whole counts its raw size as stored: its object's size is not known here.
+          heads = {
+            own: { ...headSum.own, raw: own + tally.whole[0], stored: ownStored + tally.whole[0] },
+            all: { ...headSum.all, raw: all + tally.whole[1], stored: allStored + tally.whole[1] },
+            sampleLevel: tally.chunks.level,
+            at: now,
+            ...(sampled ? { sample: sampled } : {}),
+          };
+          if (done.size > 0) {
+            // Shards already done were split by another sample (or none): blending
+            // two would be wrong, so the rest of this run has no at-head split.
+            headObjs = null;
+            for (const k of Object.values(census.kinds)) if (k) delete k.atHead;
+          } else headObjs = tally.objs;
         }
-        // The census of the same objects, in the same turn as the bill, so a
-        // saved snapshot never holds one without the other.
-        for (const kind of kinds) {
-          const ks = sizesOf.get(kind);
-          if (!ks?.size) continue;
-          const e = (census.kinds[kind] ??= { objects: 0, billed: 0, held: 0, unreferenced: 0 });
-          const later = laterOf.get(kind);
-          for (const [sha, size] of ks) {
-            e.objects++;
-            const owner = live.get(sha);
-            if (later?.some((k) => sizesOf.get(k)?.has(sha)) || owner === undefined) e.unreferenced += size;
-            else if (owner === NONE) e.held += size;
-            else {
-              e.billed += size;
-              if (headObjs && HEAD_KINDS.has(kind) && headObjs.has(sha)) e.atHead = (e.atHead ?? 0) + size * 2 ** headObjs.level;
+      }
+      await spill.seal();
+      // The shards this walk collected, and what a shard takes: the next walk's group is sized from it.
+      const walked = keptShards();
+      perShard = Math.max(1, walked.reduce((n, i) => n + spill.sizeOf(i), 0) / walked.length);
+      // Passes of consecutive shards, each holding at most passMax bytes of records (one shard past it alone):
+      // a pass's live slice is built from them, so memory is bounded by passMax, not by the org.
+      const passes: number[][] = [];
+      for (let at = 0, bytes = 0; at < walked.length; at++) {
+        const i = walked[at]!;
+        const last = passes[passes.length - 1];
+        if (last && last.length < perPass && bytes + spill.sizeOf(i) <= passMax) { last.push(i); bytes += spill.sizeOf(i); }
+        else { passes.push([i]); bytes = spill.sizeOf(i); }
+      }
+      say(`walk ${walkNo + 1} done, ${rootsSeen} roots, ${walked.length} of ${todo.length} shards left collected, ${scratch()} (peak ${gib(spill.peak)}, ${spill.floor.total ? gib(spill.floor.total) : '0'} GiB written) in ${spill.dir}, `
+        + `${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; ${done.size}/${nShards} shards done${resumed ? ` (resumed, run clock ${iso(now)})` : ''}`);
+      const passStart = Date.now();
+      const doneAtWalk = done.size;
+      peakReachBytes = Math.max(peakReachBytes, meter.peak);
+      if (walkNo === 0) stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
+
+      for (let pi = 0; pi < passes.length; pi++) {
+        if (pi > 0 && stopAt !== undefined && Date.now() > stopAt) break;
+        alive();
+        const pass = passes[pi]!;
+        where = () => `pass ${pi + 1}/${passes.length} of walk ${walkNo + 1} (shards ${span(pass)}; ${done.size}/${nShards} done)`;
+        // This pass's slice of the live set. Value: the volume billed for the
+        // sha (the oldest live one reaching it, else the oldest deleted one),
+        // NONE when only held metadata does.
+        // Keyed by the sha's first LIVE_KEY bytes (see LIVE_KEY), asked by the whole sha.
+        const liveKeys = new Map<string, number>();
+        const rec = spill.rec;
+        for (const i of pass) {
+          for await (const chunk of spill.read(i)) {
+            for (let o = 0; o < chunk.length; o += rec) {
+              const owner = chunk.readUInt32LE(o);
+              const key = chunk.toString('hex', o + 4, o + rec);
+              const cur = liveKeys.get(key);
+              if (cur === undefined || (owner !== NONE && (cur === NONE || ages[owner]! < ages[cur]!))) liveKeys.set(key, owner);
             }
           }
         }
-        done.add(i);
-        await save();
-      });
-      const hours = Math.max(1e-9, (Date.now() - passStart) / 3_600_000);
-      const rate = (done.size - doneAtWalk) / hours;
-      say(`${done.size}/${nShards} shards, ${Math.round(rate)}/h, ETA ~${rate > 0 ? Math.ceil((nShards - done.size) / rate) : '?'}h; `
-        + `starts over at ${iso(now + MAX_RUN_AGE_MS)} if unfinished; live set ${live.size}, rss ${Math.round(process.memoryUsage().rss / 1048576)} MB`);
+        const live = {
+          has: (sha: string) => liveKeys.has(sha.slice(0, LIVE_HEX)),
+          get: (sha: string) => liveKeys.get(sha.slice(0, LIVE_HEX)),
+          get size() { return liveKeys.size; },
+        };
+        peakLive = Math.max(peakLive, live.size);
+        counters.live += live.size;
+
+        // 2. The oldest active intent bounds what may be old enough to reclaim.
+        const oldestIntentMs = await io.oldestIntentMs();
+        const cutoff = now - opts.trashMs;
+        const candidate = (o: SweepListed, sha: string) => Number.isFinite(o.mtimeMs) && !live.has(sha) && o.mtimeMs < cutoff
+          && (oldestIntentMs === null || o.mtimeMs < oldestIntentMs);
+
+        // 3. Each shard of the pass: list, quarantine, empty its trash, bill.
+        await eachLimit(pass, opts.shardParallel ?? 4, async (i) => {
+          alive();
+          const shard = prefixes[i]!;
+          const sizes = new Map<string, number>();
+          const justQuarantined = new Set<string>();
+          const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
+            const tk = io.trashKey(c.kind, c.sha);
+            try {
+              await io.copy(c.key, tk);
+            } catch (e) {
+              // A candidate is unreferenced, and nothing is deleted without its copy in trash, so an object
+              // whose bytes the store lost is left where it is and counted: one such object used to abort the
+              // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
+              // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
+              if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
+                // A copy that failed only for now leaves the candidate in place for the next pass, the same
+                // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
+                // in one run is the store, not one object, and aborts.
+                if (!io.transient?.(e)) throw e;
+                counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
+                console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
+                if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
+                return;
+              }
+              counters.unreadable = (counters.unreadable ?? 0) + 1;
+              console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
+              if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
+              return;
+            }
+            const st = await io.stat(c.key);
+            // Compared at whole seconds: a store may list milliseconds and answer HEAD in seconds.
+            if (st && !sameLastModified(st.mtimeMs, c.mtimeMs)) {
+              // Claimed by a deduping writer since it was listed: withdraw the copy.
+              await io.del(tk);
+              counters.skippedRelive++;
+              return;
+            }
+            if (st) await io.del(c.key);
+            justQuarantined.add(tk);
+            counters.quarantined++;
+          };
+          const drain = async <T>(items: T[], fn: (x: T) => Promise<void>) => { if (items.length) { alive(); await eachLimit(items, par, fn); } };
+          // Kinds are separate key prefixes with no state between them but the
+          // sizes (merged below in kind order) and the pack list, so a shard's
+          // kinds run side by side: each kind's list, quarantine and trash
+          // pass is the serial one, only the round trips overlap.
+          const sizesOf = new Map<ObjKind, Map<string, number>>();
+          const gonepacks: string[] = [];
+          await eachLimit(kinds, opts.kindParallel ?? 3, async (kind) => {
+            const ks = new Map<string, number>();
+            sizesOf.set(kind, ks);
+            let page: Array<{ key: string; kind: ObjKind; sha: string; mtimeMs: number }> = [];
+            for await (const o of io.listObjects(kind, shard)) {
+              const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
+              // A listing with few candidates drains rarely: progress, a page at a time.
+              if (++counters.listed % 1000 === 0) alive();
+              ks.set(sha, o.size);
+              if (!candidate(o, sha)) continue;
+              if (opts.dryRun) {
+                const k = (wouldQuarantine.kinds[kind] ??= { objects: 0, bytes: 0 });
+                k.objects++;
+                k.bytes += o.size;
+                wouldQuarantine.objects++;
+                wouldQuarantine.bytes += o.size;
+                continue;
+              }
+              if (opts.keep) { counters.kept = (counters.kept ?? 0) + 1; continue; }
+              if (quarantineLeft <= 0) { capped++; continue; }
+              quarantineLeft--;
+              page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
+              if (page.length >= 1000) { await drain(page, quarantine); page = []; }
+            }
+            await drain(page, quarantine);
+            if (opts.dryRun || opts.keep) return;
+            const handle = async (o: SweepListed) => {
+              const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
+              // What this pass moved to the trash sits there a full window
+              // whatever the clocks say.
+              const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, opts.trashMs);
+              if (act === 'keep') return;
+              if (act === 'restore') {
+                const orig = io.objKey(kind, sha);
+                if (!(await io.stat(orig))) await io.copy(o.key, orig);
+                await io.del(o.key);
+                counters.trashRestored++;
+                return;
+              }
+              await io.del(o.key);
+              counters.trashDeleted++;
+              if (kind === 'packs') gonepacks.push(sha);
+            };
+            let tpage: SweepListed[] = [];
+            for await (const o of io.listTrash(kind, shard)) {
+              tpage.push(o);
+              if (tpage.length >= 1000) { await drain(tpage, handle); tpage = []; }
+            }
+            await drain(tpage, handle);
+          });
+          for (const kind of kinds) {
+            for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, size);
+          }
+          // The catalog must not send a writer to a pack that is gone (a
+          // writer that finds one gone also drops its rows).
+          if (!opts.dryRun && gonepacks.length && io.forgetPacks) await io.forgetPacks(gonePacksOnce(gonepacks));
+          // Billed bytes: each distinct live object's stored size, charged to the
+          // volume that owns it (above).
+          for (const [sha, size] of sizes) {
+            const owner = live.get(sha);
+            if (owner === undefined || owner === NONE) continue;
+            const id = ids[owner]!;
+            bill.set(id, (bill.get(id) ?? 0) + size);
+          }
+          // The census of the same objects, in the same turn as the bill, so a
+          // saved snapshot never holds one without the other.
+          for (const kind of kinds) {
+            const ks = sizesOf.get(kind);
+            if (!ks?.size) continue;
+            const e = (census.kinds[kind] ??= { objects: 0, billed: 0, held: 0, unreferenced: 0 });
+            const later = laterOf.get(kind);
+            for (const [sha, size] of ks) {
+              e.objects++;
+              const owner = live.get(sha);
+              if (later?.some((k) => sizesOf.get(k)?.has(sha)) || owner === undefined) e.unreferenced += size;
+              else if (owner === NONE) e.held += size;
+              else {
+                e.billed += size;
+                if (headObjs && HEAD_KINDS.has(kind) && headObjs.has(sha)) e.atHead = (e.atHead ?? 0) + size * 2 ** headObjs.level;
+              }
+            }
+          }
+          done.add(i);
+          await save();
+        });
+        const hours = Math.max(1e-9, (Date.now() - passStart) / 3_600_000);
+        const rate = (done.size - doneAtWalk) / hours;
+        say(`${done.size}/${nShards} shards, ${Math.round(rate)}/h, ETA ~${rate > 0 ? Math.ceil((nShards - done.size) / rate) : '?'}h; `
+          + `starts over at ${iso(now + MAX_RUN_AGE_MS)} if unfinished; live set ${live.size}, rss ${Math.round(process.memoryUsage().rss / 1048576)} MB`);
+      }
+    } catch (e) {
+      // Where it stopped and how much scratch it held, for the alert: a big org that cannot finish names its
+      // walk or pass, not just the org. Only the sweep's own stops are reworded: an error gc.ts classes (a
+      // database blip it retries) passes through as it is.
+      if (e instanceof SweepAbort) throw new SweepAbort(`${where()}, ${scratch()}: ${e.message}`, { cause: e });
+      console.warn(`[vol-gc] sweep ${label}: stopped in ${where()}, ${scratch()}`);
+      throw e;
+    } finally {
+      peakSpillBytes = Math.max(peakSpillBytes, spillRef?.peak ?? 0);
+      blockSpillBytes = Math.max(blockSpillBytes, cblkRef?.total ?? 0);
+      await spillRef?.close().catch(() => {});
     }
-  } finally {
-    await spill.close().catch(() => {});
+    todo = todo.filter((i) => !done.has(i));
   }
   await saving;
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**
