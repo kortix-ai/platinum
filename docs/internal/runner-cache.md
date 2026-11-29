@@ -37,6 +37,9 @@ control plane's side), `infra/systemd/platinum-runner-cache.service`,
   (`apps/api/src/runners/images/options.ts`), and `run-job.sh` writes it into
   the runner's `.env` as `http://<default gateway>:7470/` only once `/healthz`
   answers there, so a dead cache never takes artifacts and logs down with it.
+  `/healthz` is 200 only while the cache can pass those calls on: with no
+  results upstream, or GitHub's results service unreachable from the host, it
+  is 503 and jobs talk to GitHub directly (and skip the cache).
   Upstream `actions/runner` takes the URL from the job message; with it
   (`PT_RUNNER_FLAVOR=upstream`) the cache simply goes unused.
 
