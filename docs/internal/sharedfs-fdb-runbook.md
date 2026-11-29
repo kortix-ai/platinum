@@ -13,7 +13,7 @@ run is the lab rehearsal below.
 | | |
 |---|---|
 | Boxes | 3 × Scaleway EM-A116X-SSD (4 cores, 32 GB, 2 × 1 TB SSD), Ubuntu 24.04, one private network |
-| FoundationDB | 7.3.77 (`infra/fdb/versions.env`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
+| FoundationDB | 7.3.79, the lab bench version (`infra/fdb/versions.env`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
 | Processes per box | `:4500` stateless (and the coordinator), `:4501` transaction (log), `:4502` storage, one `backup_agent` |
 | metad | on boxes A and B (`platinum-sharedfs-metad-fdb`), ports 7600 ops, 7601 chunks, 7602 file API |
 | Data disk | `/var/platinum/data`: RAID1 of both SSDs, ext4, label `pt-fdbdata`. FDB data in `foundationdb/`, metad's chunk cache in `sharedfs/` |
@@ -49,7 +49,7 @@ PT_BUILD_SHAREDFS_FDB=1 infra/build-host-binaries.sh   # host binaries and pt-sh
 
 The headers and `libfdb_c.so` come from the pinned `foundationdb-clients` package (sha256 in
 `versions.env`), the one the boxes install. The build fails if the binary does not link `libfdb_c.so`
-or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.77`.
+or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.79`.
 Every host roll (`deploy-hosts.yml`) also builds it and keeps it as the run's artifact
 `pt-sharedfs-fdb-<sha>` for 30 days; nothing installs it automatically.
 
