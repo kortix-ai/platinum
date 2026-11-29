@@ -86,10 +86,10 @@
   .landing-root.pt-ct.pl-root .pt-ct-write { display: flex; flex-direction: column; justify-content: center; }
   .landing-root.pt-ct.pl-root .pt-ct-main { display: flex; flex-direction: column; justify-content: flex-end; }
 }
-/* the form's cell: a faint wash of the brand violet at its top that fades out by the middle (the old grey card
-   gradient read as a lighter box; the owner asked for a different colour) */
+/* the form's cell: a faint wash of the foreground at 3% at its top that fades out by the middle. Neutral, never
+   the accent (the owner's call, 2026-11-30) */
 .landing-root.pt-ct.pl-root .pt-ct-write {
   background:
-    radial-gradient(120% 60% at 50% 0%, color-mix(in srgb, var(--pt-accent) 13%, transparent) 0%, transparent 70%),
+    radial-gradient(120% 60% at 50% 0%, color-mix(in srgb, var(--pt-100) 3%, transparent) 0%, transparent 70%),
     var(--pl-cell);
 }

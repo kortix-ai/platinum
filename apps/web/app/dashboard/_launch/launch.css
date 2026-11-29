@@ -32,10 +32,8 @@
   min-height: calc(100dvh - 2px);
   border-radius: var(--pl-r);
   overflow: clip;
-  /* a soft violet light falls from the top of the form's cell, as on the contact page */
-  background:
-    radial-gradient(70% 46% at 50% 0%, rgba(167, 139, 250, 0.08), transparent 70%),
-    var(--pl-cell);
+  /* plain cell, no gradient (the owner's call, 2026-11-30) */
+  background: var(--pl-cell);
 }
 
 .pt-launch {
@@ -139,10 +137,10 @@
   font-size: 12px;
   letter-spacing: 0.02em;
   color: #c2c2c9;
-  border-bottom: 1px solid #3c3c42;
-  transition: color 0.16s ease, border-color 0.16s ease;
+  /* no underline (the owner's call, 2026-11-30): the arrow already says it is a link */
+  transition: color 0.16s ease;
 }
-.pt-launch-cta:hover { color: #f4f4f7; border-color: #d6d6db; }
+.pt-launch-cta:hover { color: #f4f4f7; }
 .pt-launch-quote {
   min-width: 0;
   font-size: 15px;

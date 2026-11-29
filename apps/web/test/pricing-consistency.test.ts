@@ -10,8 +10,11 @@ const WEB = resolve(import.meta.dirname, '..');
 const src = (p: string) => readFileSync(join(WEB, p), 'utf8');
 const billing = readFileSync(resolve(WEB, '..', '..', 'docs', 'billing.md'), 'utf8');
 
-test('/pricing redirects to the home page pricing section, which exists', () => {
-  assert.match(src('next.config.ts'), /\{ source: "\/pricing", destination: "\/#pricing", permanent: false \}/);
+test('/pricing is a page of its own, and the home page keeps its pricing section', () => {
+  const page = src('app/pricing/page.tsx');
+  assert.ok(page.includes('export default function PricingPage'), 'app/pricing/page.tsx exists');
+  assert.ok(page.includes('<Economics />'), 'it shows the landing\'s calculator');
+  assert.doesNotMatch(src('next.config.ts'), /source: "\/pricing"/, 'no redirect shadows the page');
   assert.match(src('app/page.tsx'), /<Row\b[^>]*\bid="pricing"/);
 });
 

@@ -7,6 +7,7 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { SiteShell } from '../_site/site-chrome';
 import Row from '../_landing/row';
+import CtaRow from '../_landing/cta-row';
 import { changesByWeek, weekLabel, type Change } from '@/lib/changelog';
 import { formatDate } from '@/lib/blog';
 
@@ -26,7 +27,7 @@ function Entry({ c }: { c: Change }) {
   return (
     <li className="pt-cl-item">
       <p className="pt-cl-tags">
-        <span className="pt-cl-kind" data-kind={c.kind}><span aria-hidden className="pt-cl-sq" />{c.kind}</span>
+        <span className="pt-cl-kind" data-kind={c.kind}>{c.kind}</span>
         <span>{c.area}</span>
       </p>
       <h3>{c.link ? <a href={c.link.href} className="pt-cl-title"><Inline text={c.title} /></a> : <Inline text={c.title} />}</h3>
@@ -67,6 +68,13 @@ export default function ChangelogPage() {
           </section>
         </Row>
       ))}
+      <CtaRow
+        eyebrow="Get started"
+        title={<>Try what <strong>shipped this week.</strong></>}
+        lead="Every change above is live. Create a sandbox and pay only for the seconds it runs."
+        primary={{ label: 'Start building', href: '/dashboard?ref=changelog' }}
+        secondary={{ label: 'Read the docs', href: '/docs' }}
+      />
     </SiteShell>
   );
 }

@@ -5,6 +5,7 @@
 // is the site's 404, as are the feed and the cards.
 import { BlogCover, BlogShell } from './shell';
 import { BlogFilter } from './blog-filter';
+import CtaRow from '../_landing/cta-row';
 import { Row } from './blog-row';
 import { posts } from '@/lib/blog-source';
 import { blogIndexJsonLd, blogIndexMetadata, formatDate, jsonLdScript, requirePosts } from '@/lib/blog';
@@ -83,6 +84,14 @@ export default function BlogIndex() {
       <BlogFilter
         tabs={topTags(list)}
         items={list.map((p, i) => ({ tags: p.tags, featured: i === 0, card: <Card post={p} /> }))}
+      />
+
+      <CtaRow
+        eyebrow="Platinum"
+        title={<>The sandbox cloud <strong>for AI agents.</strong></>}
+        lead="MicroVM sandboxes that boot in under a second, and stop and resume on demand."
+        primary={{ label: 'Start building', href: '/dashboard?ref=blog' }}
+        secondary={{ label: 'Read the docs', href: '/docs' }}
       />
     </BlogShell>
   );

@@ -9,9 +9,9 @@ import { BlogCover, BlogShell } from '../shell';
 import { CodeBlock } from '../code-block';
 import Row from '../../_landing/row';
 import { getPost, posts } from '@/lib/blog-source';
-import { blogCover } from '@/lib/blog-covers';
 import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes, shownUpdate } from '@/lib/blog';
 import { BLOG_PATH, blogMarkdownPath } from '@/lib/blog-routes';
+import CtaRow from '../../_landing/cta-row';
 import { SITE_ORIGIN } from '@/lib/site';
 import { notFound } from 'next/navigation';
 import type { ComponentProps } from 'react';
@@ -80,7 +80,6 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
           ) : null}
           <article className="pt-blog-article">
             <a className="pt-blog-up hit-area-y-3" href={BLOG_PATH}><span aria-hidden>←</span> Blog</a>
-            <p className="pt-label pt-blog-topic">{blogCover(post).label}</p>
             <h1 className="pt-blog-h1 pt-metal">{post.title}</h1>
             <p className="pt-blog-meta tabular-nums">
               <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
@@ -124,19 +123,13 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
         </Row>
       ) : null}
 
-      <Row>
-        <div className="pt-post-cta">
-          <div>
-            <span className="pt-eyebrow">Platinum</span>
-            <h2 className="pt-section-h">The sandbox cloud <strong>for AI agents.</strong></h2>
-            <p>MicroVM sandboxes that boot in under a second, and stop and resume on demand.</p>
-          </div>
-          <div className="pt-post-cta-btns">
-            <a className="pt-btn-primary" href="/dashboard?ref=blog">Start building</a>
-            <a className="pt-btn-secondary" href="/docs">Read the docs</a>
-          </div>
-        </div>
-      </Row>
+      <CtaRow
+        eyebrow="Platinum"
+        title={<>Run your agents in <strong>their own sandbox.</strong></>}
+        lead="MicroVM sandboxes that boot in under a second, and stop and resume on demand."
+        primary={{ label: 'Start building', href: '/dashboard?ref=blog' }}
+        secondary={{ label: 'Read the docs', href: '/docs' }}
+      />
     </BlogShell>
   );
 }

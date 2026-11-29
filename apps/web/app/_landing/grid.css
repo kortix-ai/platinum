@@ -31,7 +31,11 @@
 .landing-root.pl-root .pt-site-top::before {
   content: ''; position: absolute; inset: 1px; z-index: -1; background: var(--pl-cell); border-radius: var(--pl-r);
 }
-.landing-root.pl-root .pt-site-panel { left: 1px; right: 1px; border: 0; border-radius: var(--pl-r); overflow: clip; }
+.landing-root.pl-root .pt-site-panel {
+  left: 1px; right: 1px; border: 0; border-radius: var(--pl-r); overflow: clip;
+  /* a 1px seam of the ground on its sides and bottom, so the open sheet reads as its own cell over the page */
+  box-shadow: 0 0 0 1px var(--pl-gap), var(--shadow-lg);
+}
 /* the current page's violet bar sits inside the header's cell, just above the seam */
 .landing-root.pl-root :is(.pt-site-link[aria-current='page'], .pt-site-link[data-current])::after { bottom: 1px; }
 
@@ -335,6 +339,10 @@
 }
 
 /* ── closing call to action: one quiet cell ───────────────────────────── */
+/* the CTA reads in Inter on every page it is used, as on the landing */
+.landing-root.pl-root .pl-cta, .landing-root.pl-root .pl-cta * { font-family: var(--font-inter), Inter, system-ui, sans-serif !important; }
+/* the CTA's eyebrow always carries the landing's '// ', on every page it is used */
+.landing-root.pl-root .pl-cta .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
 .pl-root .pl-cta { padding: clamp(64px, 9vw, 120px) var(--pl-px); display: flex; flex-direction: column; align-items: center; text-align: center; }
 .landing-root.pl-root .pl-cta .pt-section-h { max-width: 16em; }
 .pl-root .pl-cta p { margin: 18px 0 0; max-width: 40ch; font-size: 15.5px; line-height: 1.6; color: var(--pt-400); text-wrap: balance; }

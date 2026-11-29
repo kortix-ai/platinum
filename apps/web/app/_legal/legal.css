@@ -1,0 +1,42 @@
+/* The legal pages (/terms, /privacy) on the landing's cell grid (grid.css): the head in one cell, the text in the
+   next, centred like a blog post. Inter throughout, as on the landing; the text set for reading, not as fine print. */
+
+.landing-root.pt-legal, .landing-root.pt-legal :not(pre, code, pre *, code *, svg, svg *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pt-legal .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
+
+/* head */
+.pt-legal .lg-head { padding: clamp(48px, 7vw, 96px) var(--pl-px) clamp(32px, 4vw, 48px); }
+.pt-legal .lg-head-in { max-width: 720px; margin-inline: auto; }
+.landing-root.pt-legal .lg-h1 { margin: 10px 0 0; }
+.pt-legal .lg-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 18px 0 0; font-size: 13px; color: var(--pt-500); }
+.pt-legal .lg-meta a { color: var(--pt-300); text-decoration: none; }
+.pt-legal .lg-meta a:hover { color: var(--pt-100); }
+.pt-legal .lg-intro { margin: 22px 0 0; font-size: 16px; line-height: 1.7; color: var(--pt-300); text-wrap: pretty; }
+
+/* the other legal page, one click away */
+.pt-legal .lg-switch { display: flex; gap: 6px; margin-top: 28px; }
+.pt-legal .lg-switch a {
+  display: inline-flex; align-items: center; height: 32px; padding: 0 12px; font-size: 13px;
+  color: var(--pt-400); text-decoration: none; background: var(--pl-cell-2);
+  transition: color .14s ease, background-color .14s ease;
+}
+.pt-legal .lg-switch a[aria-current='page'] { color: var(--pt-100); box-shadow: inset 0 0 0 1px var(--pl-line); }
+@media (hover: hover) and (pointer: fine) { .pt-legal .lg-switch a:hover { color: var(--pt-100); } }
+.pt-legal .lg-switch a:focus-visible { outline: none; box-shadow: var(--pt-focus); }
+
+/* the text */
+.pt-legal .lg-body { padding: clamp(40px, 6vw, 72px) var(--pl-px) clamp(56px, 8vw, 104px); }
+.pt-legal .legal-prose { max-width: 720px; margin-inline: auto; }
+.pt-legal .legal-prose h2 { margin: 48px 0 14px; font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.015em; color: var(--pt-100); }
+.pt-legal .legal-prose h2:first-child { margin-top: 0; }
+.pt-legal .legal-prose h3 { margin: 28px 0 10px; font-size: 16px; font-weight: 600; color: var(--pt-100); }
+.pt-legal .legal-prose :is(p, li) { font-size: 15px; line-height: 1.75; color: var(--pt-300); }
+.pt-legal .legal-prose p { margin: 0 0 16px; }
+.pt-legal .legal-prose ul { margin: 0 0 18px; padding-left: 20px; list-style: square; }
+.pt-legal .legal-prose li { margin-bottom: 8px; }
+.pt-legal .legal-prose li::marker { color: var(--pt-600); }
+.pt-legal .legal-prose strong { font-weight: 600; color: var(--pt-100); }
+.pt-legal .legal-prose a { color: var(--pt-100); text-decoration: underline; text-decoration-color: var(--pt-600); text-underline-offset: 3px; }
+.pt-legal .legal-prose a:hover { text-decoration-color: var(--pt-200); }

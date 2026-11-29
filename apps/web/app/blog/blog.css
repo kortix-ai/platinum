@@ -156,13 +156,16 @@
 @media (hover: hover) and (pointer: fine) { .landing-root .pt-blog-md:hover { color: var(--pt-100); } }
 
 /* ── the post on the cell grid ── */
-/* the article starts on the header's text line; a long post's "On this page" list sits to its right */
+/* the article sits in the middle of its cell (the owner's call, 2026-11-30); a long post's "On this page" list sits
+   in the right-hand column, with an equal empty column on the left so the article stays centred */
 .landing-root.pt-blog .pt-post-cell { padding: clamp(40px, 6vw, 80px) var(--pl-px) clamp(48px, 7vw, 96px); }
+.landing-root.pt-blog .pt-post-cell .pt-blog-article { width: 100%; max-width: 720px; margin-inline: auto; }
 @media (min-width: 1024px) {
-  .landing-root.pt-blog .pt-blog-post.pt-post-cell { grid-template-columns: minmax(0, 720px) 200px; column-gap: 64px; justify-content: space-between; }
-  .landing-root.pt-blog .pt-blog-post.pt-post-cell.no-toc { grid-template-columns: minmax(0, 720px); justify-content: start; }
-  .landing-root.pt-blog .pt-post-cell .pt-blog-toc { grid-column: 2; grid-row: 1; }
-  .landing-root.pt-blog .pt-post-cell .pt-blog-article { grid-column: 1; grid-row: 1; }
+  .landing-root.pt-blog .pt-blog-post.pt-post-cell { grid-template-columns: minmax(180px, 1fr) minmax(0, 720px) minmax(180px, 1fr); column-gap: 48px; }
+  .landing-root.pt-blog .pt-blog-post.pt-post-cell.no-toc { grid-template-columns: minmax(0, 720px); justify-content: center; }
+  .landing-root.pt-blog .pt-post-cell .pt-blog-toc { grid-column: 3; grid-row: 1; justify-self: end; width: 100%; max-width: 200px; }
+  .landing-root.pt-blog .pt-post-cell .pt-blog-article { grid-column: 2; grid-row: 1; }
+  .landing-root.pt-blog .pt-post-cell.no-toc .pt-blog-article { grid-column: 1; }
 }
 /* newer and older: two cells */
 .landing-root.pt-blog .pt-post-pager { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; }
@@ -175,10 +178,6 @@
 .landing-root.pt-blog .pt-post-pager-k { font-size: 13px; color: var(--pt-500); }
 .landing-root.pt-blog .pt-post-pager-t { font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 17px; line-height: 1.4; font-weight: 500; letter-spacing: -0.01em; color: var(--pt-100); text-wrap: balance; }
 /* the call to start: heading and line on the left, the two buttons on the right */
-.landing-root.pt-blog .pt-post-cta { display: flex; align-items: flex-end; justify-content: space-between; gap: 28px 48px; flex-wrap: wrap; padding: clamp(40px, 6vw, 72px) var(--pl-px); }
-.landing-root.pt-blog .pt-post-cta p { margin: 14px 0 0; max-width: 46ch; font-size: 15.5px; line-height: 1.6; color: var(--pt-400); }
-.landing-root.pt-blog .pt-post-cta-btns { display: flex; flex-wrap: wrap; gap: 10px; }
-.landing-root.pt-blog .pt-post-cta-btns a { height: 42px; padding: 0 18px; text-decoration: none; }
 
 @media (max-width: 639px) {
   .landing-root .pt-blog-prose { font-size: 16px; }
@@ -290,3 +289,14 @@
 }
 .landing-root.pt-blog .pt-bl-card:hover { background: var(--bl-muted); }
 @media (prefers-reduced-motion: reduce) { .landing-root.pt-blog :is(.pt-bl-card, .pt-bl-lead-art, .pt-bl-read, .pt-bl-tab > span) { transition: none; } }
+
+/* ── a post reads in Inter, like the landing: no mono face anywhere on it except code (the owner's call,
+   2026-11-30). The topic eyebrow above the title is gone too. */
+.landing-root.pt-blog .pt-blog-post :not(pre, code, pre *, code *, svg, svg *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pt-blog .pt-blog-post .pt-blog-up { font-size: 13px; }
+.landing-root.pt-blog .pt-blog-post .pt-blog-h1 { font-weight: 600; letter-spacing: -0.03em; }
+.landing-root.pt-blog .pt-blog-post .pt-blog-meta { font-size: 13px; letter-spacing: 0; }
+.landing-root.pt-blog .pt-blog-post :is(.pt-label, .pt-blog-tags *) { text-transform: none; letter-spacing: 0; }
+.landing-root.pt-blog .pt-blog-up + .pt-blog-h1 { margin-top: 28px; }

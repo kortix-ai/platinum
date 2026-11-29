@@ -10,7 +10,8 @@ import './_landing/grid.css';
 import '@/components/ui/ui.css';
 import './_site/site.css';
 import { SiteFooter, SiteHeader } from './_site/site-chrome';
-import CubeFieldMount, { ShaderWavesMount } from './_landing/cube-field-mount';
+import CubeFieldMount from './_landing/cube-field-mount';
+import CtaRow from './_landing/cta-row';
 import Row from './_landing/row';
 import Stats from './_landing/stats';
 import CodeDemo from './_landing/code-demo';
@@ -240,19 +241,15 @@ export default async function Home() {
           </div>
         </Row>
 
-        {/* ── CALL TO ACTION ────────────────────────────────────────────── */}
-        {/* shader waves (shader-waves.tsx): the hero's stream with no shape in it, rising from the bottom-left to the top-right across all three cells */}
-        <Row id="start" className="pl-row-wave" overlay={<ShaderWavesMount />}>
-          <div className="pl-cta">
-            <span className="pt-eyebrow">Get started</span>
-            <h2 className="pt-section-h">Create your <strong>first sandbox.</strong></h2>
-            <p>Sign up, install the CLI or an SDK, and pay only for the seconds it runs.</p>
-            <div className="pl-cta-btns">
-              <a href="/dashboard#signup" className="pt-btn-primary pl-btn">Start building</a>
-              <a href="/contact" className="pt-btn-secondary pl-btn">Talk to us</a>
-            </div>
-          </div>
-        </Row>
+        {/* ── CALL TO ACTION: the shader waves across the row (cta-row.tsx, shared with the blog and changelog) ── */}
+        <CtaRow
+          id="start"
+          eyebrow="Get started"
+          title={<>Create your <strong>first sandbox.</strong></>}
+          lead="Sign up, install the CLI or an SDK, and pay only for the seconds it runs."
+          primary={{ label: 'Start building', href: '/dashboard#signup' }}
+          secondary={{ label: 'Talk to us', href: '/contact' }}
+        />
 
         <Row className="pl-row-foot">
           <SiteFooter />
