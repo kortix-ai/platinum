@@ -112,6 +112,17 @@ run 10.0.0.1 $((NOW + 1900)) >/dev/null
 cp "$BASE" "$T/status"; OUT=$(run 10.0.0.1 $((NOW + 1960)))
 [ ! -e "$T/state/alerts/commit_latency" ] && echo "$OUT" | grep -q 'cleared: commit_latency' && pass "a cleared alert is logged and forgotten" || fail "clear: $OUT"
 
+# 7. A real cluster's status json is bigger than one exec argument may be (Linux: 128 KiB).
+# 27 processes, each carrying ~8 KB of fields the watch does not read, like a 7.3 cluster's.
+reset; jq --arg pad "$(head -c 8000 /dev/zero | tr '\0' x)" '
+  .cluster.processes as $p | ($p | to_entries) as $e
+  | .cluster.processes = ([range(0; 27) as $i | $e[$i % ($e | length)] | .value + {address: "10.0.0.\(($i % 3) + 1):\(4500 + $i)", unread: $pad}
+      | {key: "q\($i)", value: .}] | from_entries)' "$BASE" > "$T/status"
+[ "$(wc -c < "$T/status")" -gt 200000 ] || fail "the big status fixture is only $(wc -c < "$T/status") bytes"
+OUT=$(run); RC=$?
+[ $RC -eq 0 ] && jq -e '.processes == 27 and .available' "$T/state/status.json" >/dev/null \
+  && pass "a $(($(wc -c < "$T/status") / 1024)) KiB status json (27 processes) is read: it goes to jq on stdin" || fail "big status: rc=$RC $OUT"
+
 bash -n "$S" && pass "fdb-watch.sh parses" || fail "bash -n"
 echo "fdb-watch: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

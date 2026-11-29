@@ -99,7 +99,10 @@ t=$("$JQ" -n \
   --argjson backup_lag_crit_s "$(num "${PT_FDB_WATCH_BACKUP_LAG_CRIT_S:-}" 3600)" \
   '$ARGS.named')
 
-if ! result=$("$JQ" -n --argjson s "$status" --argjson local "$local_json" --argjson t "$t" --arg myip "$MYIP" -f "$FILTER"); then
+# The status goes in on stdin, never as an argument: a 27-process cluster's
+# status json is ~170 KB, over Linux's 128 KiB limit on one argument
+# (MAX_ARG_STRLEN), and exec would fail with "Argument list too long".
+if ! result=$(printf '%s' "$status" | "$JQ" --argjson local "$local_json" --argjson t "$t" --arg myip "$MYIP" -f "$FILTER"); then
   log 3 "the status filter failed"; exit 1
 fi
 printf '%s\n' "$result" | "$JQ" --argjson at "$NOW" '.essentials + {at: $at, leader: .leader, alerts: [.alerts[].key]}' > "$STATE/status.json.new" \

@@ -47,8 +47,13 @@ fdb_cluster_id() { sed -n '1{s/@.*//;p;}' "$1" 2>/dev/null; }
 # The database `configure new` creates (install-fdb-box.sh --configure-new,
 # fdb-reset.sh): two copies on two boxes, the Redwood storage engine, and the
 # role counts the lab bench ran with on three EM-I220E boxes (9 processes each).
+# The proxies are what FDB recruits there: the lab asked for 3 commit and 2 GRV
+# proxies and got 2 and 1 (status json roles, 2026-11-29), as did the first
+# production cluster; the 6 stateless processes also carry the cluster
+# controller, master, data distributor, ratekeeper and resolver. More proxies
+# need more stateless processes (install-fdb-box.sh) and a bench run first.
 # shellcheck disable=SC2034 # read by the scripts that source this file
-FDB_CONFIGURE_NEW="double ssd-redwood-1 logs=3 commit_proxies=3 grv_proxies=2 resolvers=1"
+FDB_CONFIGURE_NEW="double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1"
 
 # A systemd CPUAffinity list: CPU numbers and ranges, space or comma separated.
 fdb_valid_cpus() { [[ "$1" =~ ^[0-9]+(-[0-9]+)?([ ,][0-9]+(-[0-9]+)?)*$ ]]; }

@@ -15,7 +15,10 @@
 # (docs/internal/sharedfs-fdb-runbook.md, Layout).
 #
 # What it does, in order:
-#   1. time sync: chrony (replaces systemd-timesyncd), optional --ntp servers
+#   1. time sync: chrony (replaces systemd-timesyncd), optional --ntp servers;
+#      swap off (swapoff -a, swap lines in /etc/fstab commented out): an
+#      fdbserver paged out stalls every commit it is on, and fdbmonitor
+#      restarts a process the OOM killer takes. 9 x 8 GiB fits the 119 GB box.
 #   2. two disks, see "Disks" below: the transaction log's at /var/platinum/fdblog
 #      (ext4, label pt-fdblog), storage's at /var/platinum/data (label pt-fdbdata)
 #   3. the cluster file, before the server package (whose first start would
@@ -131,6 +134,17 @@ fi
 run systemctl enable --now chrony
 if [ -z "$RENDER" ] && ! chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal'; then
   fdb_log "WARNING: chrony is not synchronised yet (chronyc tracking); check again before configure new"
+fi
+
+# Swap off, and off after a reboot. The stock Scaleway install has a swap
+# partition (swappiness 1, but still used under pressure).
+if [ -n "$RENDER" ]; then echo "would run: swapoff -a; comment out swap in /etc/fstab" >> "$RENDER/commands.log"
+else
+  if [ -n "$(swapon --noheadings --show=NAME 2>/dev/null)" ]; then swapoff -a; fdb_log "swap turned off"; fi
+  if grep -qE '^[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]]' /etc/fstab; then
+    sed -i.pt-bak -E 's/^([^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]].*)$/# swap off for FoundationDB (install-fdb-box.sh): \1/' /etc/fstab
+    fdb_log "swap lines in /etc/fstab commented out (backup /etc/fstab.pt-bak)"
+  fi
 fi
 
 # --- 2. disks --------------------------------------------------------------------

@@ -13,11 +13,12 @@ run is the lab rehearsal below.
 | | |
 |---|---|
 | Boxes | 3 × Scaleway EM-I220E-NVMe (AMD EPYC 8124P 16 cores / 32 threads, one NUMA node, 119 GB, 2 × 960 GB datacenter NVMe), Ubuntu 24.04, one private network |
-| FoundationDB | 7.3.81 (`infra/fdb/versions.sh`; the lab bench ran 7.3.79), `double` redundancy, Redwood engine, 3 logs, 3 commit proxies, 2 GRV proxies, 1 resolver, 3 coordinators (one per box) |
+| FoundationDB | 7.3.81 (`infra/fdb/versions.sh`; the lab bench ran 7.3.79), `double` redundancy, Redwood engine, 3 logs, 2 commit proxies, 1 GRV proxy, 1 resolver (what 6 stateless processes recruit; the lab asked for 3 and 2 and got these), 3 coordinators (one per box) |
 | Processes per box | `:4500`, `:4501` stateless (`:4500` also the coordinator), `:4502` transaction (log), `:4503`-`:4508` storage, one `backup_agent`: 27 processes, 18 storage servers |
 | CPUs | fdbserver (all of `foundationdb.service`) on cores 0-11 and their SMT siblings 16-27; metad on cores 12-15 and 28-31 (systemd `CPUAffinity` drop-ins) |
 | metad | on boxes A and B (`platinum-sharedfs-metad-fdb`), ports 7600 ops, 7601 chunks, 7602 file API |
 | Disks | root: the stock RAID1 over both NVMe, ~100 GiB, the OS only. Log disk `/var/platinum/fdblog` (label `pt-fdblog`, the first NVMe): the transaction log. Data disk `/var/platinum/data` (label `pt-fdbdata`, the second NVMe): the storage servers in `foundationdb/`, metad's chunk cache in `sharedfs/`. ext4, no RAID |
+| Memory | 9 fdbserver × 8 GiB (the default) = 72 GB of 119; swap off (`install-fdb-box.sh` runs `swapoff -a` and comments the swap lines out of `/etc/fstab`): a paged-out fdbserver stalls every commit it serves, while one the OOM killer takes is restarted by fdbmonitor |
 | Chunks | in S3 (`-durability s3`, as today); the local chunk dir is a bounded cache (`-cache-max`, 200G by default) |
 | Firewall | nft table `inet platinum_fdb`: 4500-4509 and 7600-7602 from the private CIDRs only; SSH from `--ssh-from` if given |
 | Backups | continuous `fdbbackup` to a bucket of its own on Scaleway Object Storage nl-ams |
@@ -112,9 +113,11 @@ unless it says otherwise.
    `--render /tmp/x` shows every file it would write without touching anything.
 3. On box A, once all three are installed:
    `infra/fdb/install-fdb-box.sh ... --configure-new` runs
-   `configure new double ssd-redwood-1 logs=3 commit_proxies=3 grv_proxies=2 resolvers=1`
+   `configure new double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1`
    (`FDB_CONFIGURE_NEW` in `infra/fdb/lib.sh`). `fdbcli --exec 'status details'` must show 27
-   processes, `double`, `Healthy`. `taskset -cp <pid>` on any fdbserver reads `0-11,16-27`.
+   processes, `double`, `Healthy`. `taskset -cp <pid>` on any fdbserver reads `0-11,16-27`; `swapon --show` prints nothing.
+   A cluster configured with the earlier request of 3 commit and 2 GRV proxies:
+   `fdbcli --exec 'configure commit_proxies=2 grv_proxies=1'` makes its configuration say what runs.
    A cluster configured now is for burn-in and the lab bench only: the cutover wipes it (Cutover, why).
 4. metad on boxes A and B (installed, not started):
    ```

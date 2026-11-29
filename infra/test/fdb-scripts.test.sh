@@ -150,7 +150,7 @@ grep -q 'getrangekeys "\\x02" "\\x03" 1' "$T/fdbcli.calls" && pass "the key chec
 prep_reset; echo 'not json' > "$T/status"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/c/foundationdb/4503" ] && echo "$out" | grep -q 'cannot prove' && pass "reset refuses a cluster it cannot read" || fail "reset unreadable: $out"
 prep_reset; for b in a b c; do mkdir -p "$T/etc"; done; out=$(reset_run --yes-wipe-fdb-cluster); rc=$?
 [ $rc = 0 ] && [ ! -e "$T/data/a/foundationdb/4503" ] && [ ! -e "$T/data/c/foundationdb/4503" ] && [ ! -e "$T/log/b/foundationdb/4502" ] \
-  && grep -q 'configure new double ssd-redwood-1 logs=3 commit_proxies=3 grv_proxies=2 resolvers=1' "$T/fdbcli.calls" \
+  && grep -q 'configure new double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1' "$T/fdbcli.calls" \
   && [ "$(grep -c 'stop foundationdb' "$T/systemctl.calls")" = 3 ] && echo "$out" | grep -q '12345' \
   && pass "an empty cluster is wiped on every box (data and log disk), configured anew with the lab layout's roles, and its version printed" || fail "reset: rc=$rc $out $(cat "$T/fdbcli.calls")"
 

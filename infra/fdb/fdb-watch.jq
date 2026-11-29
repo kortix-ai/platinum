@@ -1,8 +1,10 @@
 # infra/fdb/fdb-watch.jq: what fdb-watch.sh reads from `fdbcli status json`,
 # and the alerts it raises. Run as
 #
-#   jq -n --argjson s "<status json or null>" --argjson local '{...}' \
+#   <status json, or null> | jq --argjson local '{...}' \
 #         --argjson t '{...thresholds}' --arg myip 10.0.0.5 -f fdb-watch.jq
+#
+# The status comes on stdin: it is too big for an argument on a real cluster.
 #
 # Output: {essentials: {...}, leader: bool, alerts: [{key, severity, message}]}
 #
@@ -22,7 +24,8 @@ def r1: if . == null then null else ((. * 10 | round) / 10) end;
 def gib: if . == null then "?" else ((. / 1073741824 * 10 | round) / 10 | tostring) + " GiB" end;
 def ms: if . == null then "?" else ((. * 1000 | round) | tostring) + " ms" end;
 
-($s // {}) as $st
+. as $s
+| ($s // {}) as $st
 | ($st.cluster // {}) as $c
 | ([($c.processes // {}) | to_entries[] | .value]) as $procs
 | ([$procs[] | select(any(.roles[]?; .role == "cluster_controller")) | .address][0]) as $cc
