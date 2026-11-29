@@ -45,10 +45,15 @@ out=$(bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/2
       --cluster-file "$T/fdb.cluster" --ssh-from 203.0.113.0/24 --ntp ntp.example --render "$R" 2>&1); rc=$?
 [ $rc = 0 ] && pass "install-fdb-box --render runs" || fail "render rc=$rc: $out"
 C="$R/etc/foundationdb/foundationdb.conf"
+cls() { grep -A1 "^\\[fdbserver.$1\\]" "$C" | sed -n 's/^class = //p'; }
+classes=$(for p in 4500 4501 4502 4503 4504 4505 4506 4507 4508; do cls $p; done | tr '\n' ' ')
 grep -q '^public-address = 10.0.0.2:\$ID$' "$C" && grep -q '^datadir = /var/platinum/data/foundationdb/\$ID$' "$C" \
-  && grep -q '^\[fdbserver.4500\]' "$C" && grep -A1 '^\[fdbserver.4501\]' "$C" | grep -q 'class = transaction' \
-  && grep -A1 '^\[fdbserver.4502\]' "$C" | grep -q 'class = storage' && grep -q '^\[backup_agent.1\]' "$C" \
-  && pass "foundationdb.conf: private address, data disk, stateless/transaction/storage, one backup agent" || fail "conf: $(cat "$C")"
+  && [ "$classes" = "stateless stateless transaction storage storage storage storage storage storage " ] \
+  && [ "$(grep -c '^\[fdbserver\.' "$C")" = 9 ] && grep -q '^\[backup_agent.1\]' "$C" \
+  && pass "foundationdb.conf: private address, 2 stateless + 1 transaction + 6 storage, one backup agent" || fail "conf: $classes $(cat "$C")"
+[ "$(grep -A2 '^\[fdbserver.4502\]' "$C" | sed -n 's/^datadir = //p')" = '/var/platinum/fdblog/foundationdb/$ID' ] \
+  && [ "$(grep -c '^datadir = ' "$C")" = 2 ] \
+  && pass "the transaction log is on the log disk, every other process on the data disk" || fail "datadirs: $(grep '^datadir' "$C")"
 grep -q '^locality-zoneid = ' "$C" && pass "each box is its own zone (double keeps copies on two boxes)" || fail "zoneid"
 [ "$(cat "$R/etc/foundationdb/fdb.cluster")" = "$line" ] && pass "the cluster file is installed as given" || fail "cluster file"
 N="$R/etc/platinum/fdb-firewall.nft"
@@ -56,7 +61,11 @@ grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr { 10.0.0.0/22,172.16.0.0/16
   && grep -q 'tcp dport 22 ip saddr != { 203.0.113.0/24, 10.0.0.0/22,172.16.0.0/16 } drop' "$N" && grep -q '^delete table inet platinum_fdb' "$N" \
   && pass "firewall: FDB and metad ports from the private CIDRs only, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
 if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$N" && pass "the firewall parses (nft -c)" || fail "nft -c"; fi
-grep -q 'RequiresMountsFor=/var/platinum/data' "$R/etc/systemd/system/foundationdb.service.d/platinum.conf" && pass "fdbserver never starts without the data disk" || fail "mount drop-in"
+D="$R/etc/systemd/system/foundationdb.service.d/platinum.conf"
+grep -q '^RequiresMountsFor=/var/platinum/fdblog /var/platinum/data$' "$D" && pass "fdbserver never starts without both disks" || fail "mount drop-in: $(cat "$D")"
+grep -q '^CPUAffinity=0-11 16-27$' "$D" && pass "fdbserver is pinned to cores 0-11 (and their SMT siblings) by default" || fail "fdb cpus: $(cat "$D")"
+R2="$T/render2"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-cpus "0-7,16-23" --render "$R2" >/dev/null 2>&1 \
+  && grep -q '^CPUAffinity=0-7,16-23$' "$R2/etc/systemd/system/foundationdb.service.d/platinum.conf" && pass "--fdb-cpus sets the pin" || fail "--fdb-cpus"
 grep -q '^server ntp.example iburst$' "$R/etc/chrony/sources.d/platinum.sources" && pass "--ntp adds chrony sources" || fail "ntp"
 grep -q '^PT_FDB_PRIVATE_IP=10.0.0.2$' "$R/etc/platinum/fdb-box.env" && pass "fdb-box.env names the private IP for the watch" || fail "box env"
 # A second render changes nothing.
@@ -70,7 +79,7 @@ bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cl
 printf '%s@10.0.0.1:4500,10.0.0.2:4500,10.0.0.4:4500\n' "${line%%@*}" > "$R/etc/foundationdb/fdb.cluster"
 bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --render "$R" >/dev/null 2>&1 \
   && grep -q '10.0.0.4:4500' "$R/etc/foundationdb/fdb.cluster" && pass "a coordinator change FDB wrote into the cluster file is kept" || fail "coordinator rewrite"
-for bad in "--private-ip x" "--allow-cidr 10.0.0.0"; do
+for bad in "--private-ip x" "--allow-cidr 10.0.0.0" "--fdb-cpus 0-11;reboot" "--log-dev /dev/x"; do
   # shellcheck disable=SC2086
   bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --cluster-file "$T/fdb.cluster" $bad --render "$R" >/dev/null 2>&1 && fail "accepted $bad" || pass "refused: $bad"
 done
@@ -94,6 +103,9 @@ grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=SK$' "$E"
   && pass "the token and S3 keys are carried, the Postgres settings dropped" || fail "env vars: $(cut -d= -f1 "$E" | tr '\n' ' ')"
 [ "$(stat -c %a "$E" 2>/dev/null || stat -f %Lp "$E")" = 600 ] && pass "the env file is 0600" || fail "env mode"
 echo "$out" | grep -q 'tok-secret\|SK' && fail "a secret was printed" || pass "no secret is printed"
+MD="$M/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf"
+grep -q '^CPUAffinity=12-15 28-31$' "$MD" && pass "metad is pinned to cores 12-15 (and their SMT siblings), off fdbserver's" || fail "metad cpus: $(cat "$MD" 2>/dev/null)"
+bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" --cpus x --render "$T/mbad" >/dev/null 2>&1 && fail "--cpus x accepted" || pass "refused: --cpus x"
 U="$HERE/systemd/platinum-sharedfs-metad-fdb.service"
 grep -q '^ExecStartPre=/usr/bin/test -f /etc/platinum/sharedfs-metad-fdb.copied$' "$U" && grep -q '^ExecStart=/usr/local/bin/pt-sharedfs metad \$METAD_ARGS$' "$U" \
   && pass "the metad unit refuses to start before the store is copied in" || fail "metad unit guard"
@@ -104,7 +116,7 @@ cat > "$T/bin/ssh" <<EOF
 #!/usr/bin/env bash
 box=\$1; shift; [ "\$1" = sudo ] && shift
 echo "\$box" >> "$T/ssh.boxes"
-PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" "\$@"
+PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" PT_FDB_LOG_DIR="$T/log/\$box" "\$@"
 EOF
 cat > "$T/bin/fdbcli" <<EOF
 #!/usr/bin/env bash
@@ -129,17 +141,18 @@ chmod +x "$T/bin/"*
 avail='{"client":{"database_status":{"available":true}},"cluster":{"configuration":{"redundancy_mode":"double"},"layers":{"backup":{"instances_running":3}}}}'
 reset_run() { PATH="$T/bin:$PATH" PT_FDB_SSH="$T/bin/ssh" bash "$F/fdb-reset.sh" --boxes a,b,c "$@" 2>&1; }
 prep_reset() { rm -f "$T/ssh.boxes" "$T/fdbcli.calls" "$T/systemctl.calls" "$T/metad_active" "$T/keys"; echo "$avail" > "$T/status"; echo 12345 > "$T/version"
-  for b in a b c; do mkdir -p "$T/data/$b/foundationdb/4502"; echo x > "$T/data/$b/foundationdb/4502/storage.sqlite"; done; }
-prep_reset; out=$(reset_run); [ -d "$T/data/a/foundationdb/4502" ] && echo "$out" | grep -q 'yes-wipe-fdb-cluster' && pass "reset refuses without --yes-wipe-fdb-cluster" || fail "reset flag: $out"
-prep_reset; touch "$T/metad_active"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/a/foundationdb/4502" ] && echo "$out" | grep -q 'runs platinum-sharedfs-metad-fdb' && pass "reset refuses while a metad serves the cluster" || fail "reset metad: $out"
+  for b in a b c; do mkdir -p "$T/data/$b/foundationdb/4503" "$T/log/$b/foundationdb/4502"; echo x > "$T/data/$b/foundationdb/4503/storage.redwood"; echo x > "$T/log/$b/foundationdb/4502/log.fdq"; done; }
+prep_reset; out=$(reset_run); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'yes-wipe-fdb-cluster' && pass "reset refuses without --yes-wipe-fdb-cluster" || fail "reset flag: $out"
+prep_reset; touch "$T/metad_active"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'runs platinum-sharedfs-metad-fdb' && pass "reset refuses while a metad serves the cluster" || fail "reset metad: $out"
 prep_reset; printf '\nRange limited to 1 keys\n`\\x02sfs\\x00\\x02v\\x00'"'"'\n' > "$T/keys"; out=$(reset_run --yes-wipe-fdb-cluster)
-[ -d "$T/data/b/foundationdb/4502" ] && echo "$out" | grep -q 'holds sharedfs keys' && pass "reset refuses a cluster holding sharedfs keys" || fail "reset keys: $out"
+[ -d "$T/data/b/foundationdb/4503" ] && echo "$out" | grep -q 'holds sharedfs keys' && pass "reset refuses a cluster holding sharedfs keys" || fail "reset keys: $out"
 grep -q 'getrangekeys "\\x02" "\\x03" 1' "$T/fdbcli.calls" && pass "the key check reads the metad tuple-string range [\\x02, \\x03)" || fail "range: $(cat "$T/fdbcli.calls")"
-prep_reset; echo 'not json' > "$T/status"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/c/foundationdb/4502" ] && echo "$out" | grep -q 'cannot prove' && pass "reset refuses a cluster it cannot read" || fail "reset unreadable: $out"
+prep_reset; echo 'not json' > "$T/status"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/c/foundationdb/4503" ] && echo "$out" | grep -q 'cannot prove' && pass "reset refuses a cluster it cannot read" || fail "reset unreadable: $out"
 prep_reset; for b in a b c; do mkdir -p "$T/etc"; done; out=$(reset_run --yes-wipe-fdb-cluster); rc=$?
-[ $rc = 0 ] && [ ! -e "$T/data/a/foundationdb/4502" ] && [ ! -e "$T/data/c/foundationdb/4502" ] && grep -q 'configure new double ssd' "$T/fdbcli.calls" \
+[ $rc = 0 ] && [ ! -e "$T/data/a/foundationdb/4503" ] && [ ! -e "$T/data/c/foundationdb/4503" ] && [ ! -e "$T/log/b/foundationdb/4502" ] \
+  && grep -q 'configure new double ssd-redwood-1 logs=3 commit_proxies=3 grv_proxies=2 resolvers=1' "$T/fdbcli.calls" \
   && [ "$(grep -c 'stop foundationdb' "$T/systemctl.calls")" = 3 ] && echo "$out" | grep -q '12345' \
-  && pass "an empty cluster is wiped on every box, configured anew, and its version printed" || fail "reset: rc=$rc $out"
+  && pass "an empty cluster is wiped on every box (data and log disk), configured anew with the lab layout's roles, and its version printed" || fail "reset: rc=$rc $out $(cat "$T/fdbcli.calls")"
 
 # --- backup -------------------------------------------------------------------------------
 cat > "$T/backup.env" <<'EOF'

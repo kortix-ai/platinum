@@ -84,7 +84,7 @@ local_json=$("$JQ" -n --argjson fa "$fdb_active" --argjson me "$metad_enabled" -
 t=$("$JQ" -n \
   --arg redundancy "${PT_FDB_WATCH_REDUNDANCY:-double}" \
   --argjson replicas "$(num "${PT_FDB_WATCH_REPLICAS:-}" 2)" \
-  --argjson processes "$(num "${PT_FDB_WATCH_PROCESSES:-}" 9)" \
+  --argjson processes "$(num "${PT_FDB_WATCH_PROCESSES:-}" 27)" \
   --argjson commit_warn_s "$(num "${PT_FDB_WATCH_COMMIT_WARN_S:-}" 0.1)" \
   --argjson commit_crit_s "$(num "${PT_FDB_WATCH_COMMIT_CRIT_S:-}" 0.5)" \
   --argjson read_warn_s "$(num "${PT_FDB_WATCH_READ_WARN_S:-}" 0.1)" \

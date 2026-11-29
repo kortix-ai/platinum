@@ -4,7 +4,8 @@
 # install-fdb-box.sh. Idempotent. docs/internal/sharedfs-fdb-runbook.md.
 #
 #   infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip 10.0.0.1 \
-#       --from-env /root/sharedfs-metad.env [--cache-max 200G] [--force-env] [--start]
+#       --from-env /root/sharedfs-metad.env [--cache-max 200G] [--cpus "12-15 28-31"] \
+#       [--force-env] [--start]
 #   ... --render DIR     # write the files under DIR, touch nothing
 #
 # --from-env is a copy of the env file of the metad that serves the store
@@ -22,6 +23,12 @@
 # The rendered file is never printed (it holds secrets); an existing one is
 # kept unless --force-env.
 #
+# --cpus pins metad (a systemd CPUAffinity drop-in) to the cores
+# install-fdb-box.sh leaves free of fdbserver: on the EM-I220E, cores 12-15
+# and their SMT siblings 28-31. The lab bench ran metad pinned this way; at
+# 5,000 creates/s it used 1.6-2.8 of its 4 cores, and fdbserver never
+# competed with it for a core.
+#
 # The unit is installed but neither enabled nor started: it refuses to start
 # until /etc/platinum/sharedfs-metad-fdb.copied exists, which the cutover
 # creates after the copy (runbook, Cutover). --start enables and starts it
@@ -32,13 +39,14 @@ FDB_LOG_TAG=install-metad
 # shellcheck source=infra/fdb/lib.sh
 . "$HERE/lib.sh"
 
-BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G FORCE_ENV=0 START=0 RENDER=""
+BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G CPUS="12-15 28-31" FORCE_ENV=0 START=0 RENDER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) BIN=$2; shift 2 ;;
     --private-ip) PRIVATE_IP=$2; shift 2 ;;
     --from-env) FROM_ENV=$2; shift 2 ;;
     --cache-max) CACHE_MAX=$2; shift 2 ;;
+    --cpus) CPUS=$2; shift 2 ;;
     --force-env) FORCE_ENV=1; shift ;;
     --start) START=1; shift ;;
     --render) RENDER=$2; shift 2 ;;
@@ -48,6 +56,8 @@ done
 [[ "$PRIVATE_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fdb_die "--private-ip must be this box's private IPv4 address"
 [ -f "$FROM_ENV" ] || fdb_die "--from-env must name a copy of the current metad's env file"
 [[ "$CACHE_MAX" =~ ^[0-9]+[KMGT]?$ ]] || fdb_die "--cache-max like 200G"
+fdb_valid_cpus "$CPUS" || fdb_die "--cpus like \"12-15 28-31\" (CPU numbers and ranges)"
+if [ -z "$RENDER" ] && [ "$(fdb_cpus_max "$CPUS")" -ge "$(nproc --all)" ]; then fdb_die "--cpus $CPUS names a CPU this box does not have"; fi
 ROOT=${RENDER:-}
 DATA=/var/platinum/data
 ENV=/etc/platinum/sharedfs-metad-fdb.env
@@ -95,6 +105,12 @@ if [ -f "$ROOT$ENV" ] && ! cmp -s "$new" "$ROOT$ENV"; then
 elif [ ! -f "$ROOT$ENV" ]; then
   install -m 0600 "$new" "$ROOT$ENV"; fdb_log "wrote $ENV"
 fi
+
+# The CPU pin, a drop-in next to the shipped unit.
+DROPIN=/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf
+mkdir -p "$(dirname "$ROOT$DROPIN")"
+printf '[Service]\n# metad on the cores fdbserver does not use (install-fdb-box.sh --fdb-cpus).\nCPUAffinity=%s\n' "$CPUS" > "$new"
+cmp -s "$new" "$ROOT$DROPIN" 2>/dev/null || { install -m 0644 "$new" "$ROOT$DROPIN"; fdb_log "wrote $DROPIN (CPUAffinity=$CPUS)"; }
 
 if [ -n "$RENDER" ]; then
   mkdir -p "$RENDER/etc/systemd/system"

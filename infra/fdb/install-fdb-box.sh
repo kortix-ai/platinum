@@ -5,40 +5,50 @@
 #
 #   infra/fdb/install-fdb-box.sh --private-ip 10.0.0.1 --allow-cidr 10.0.0.0/22 \
 #       --cluster-file /root/fdb.cluster [--configure-new] [--yes] \
+#       [--log-dev /dev/nvme0n1p3 --data-dev /dev/nvme1n1p3] [--fdb-cpus "0-11 16-27"] \
 #       [--ntp ntp.example] [--ssh-from 203.0.113.0/24] [--sentry-dsn-from /etc/platinum/host.env]
 #   infra/fdb/install-fdb-box.sh ... --render DIR   # write every file under DIR, touch nothing
 #
+# The box: Scaleway EM-I220E-NVMe (AMD EPYC 8124P, 16 cores / 32 threads, one
+# NUMA node, 119 GB, 2 x 960 GB datacenter NVMe with power-loss protection).
+# The layout below is the one the lab bench ran on that box
+# (docs/internal/sharedfs-fdb-runbook.md, Layout).
+#
 # What it does, in order:
 #   1. time sync: chrony (replaces systemd-timesyncd), optional --ntp servers
-#   2. data disk at /var/platinum/data (ext4, label pt-fdbdata), see "Disk" below
+#   2. two disks, see "Disks" below: the transaction log's at /var/platinum/fdblog
+#      (ext4, label pt-fdblog), storage's at /var/platinum/data (label pt-fdbdata)
 #   3. the cluster file, before the server package (whose first start would
 #      otherwise make a one-node database of its own)
 #   4. foundationdb-clients + -server, the pinned .debs (infra/fdb/versions.sh)
-#   5. /etc/foundationdb/foundationdb.conf: 3 processes (stateless :4500 also
-#      the coordinator, transaction :4501, storage :4502) on the private IP,
-#      data on the data disk, one backup_agent
+#   5. /etc/foundationdb/foundationdb.conf: 9 processes on the private IP:
+#      :4500 and :4501 stateless (:4500 also the coordinator), :4502 transaction
+#      (log) on the log disk, :4503-:4508 storage on the data disk; one backup_agent.
+#      foundationdb.service is pinned to --fdb-cpus (cores 0-11 with their SMT
+#      siblings 16-27); install-metad.sh pins metad to the other four cores.
 #   6. firewall: FDB (4500-4509) and metad (7600-7602) ports only from
 #      --allow-cidr, in its own nft table; SSH only from --ssh-from if given
 #   7. the watch timer (fdb-watch.sh) and /etc/platinum/fdb-box.env
 #   8. --configure-new (first box only, after all three are installed):
-#      `configure new double ssd` if the database has no configuration yet
+#      `configure new $FDB_CONFIGURE_NEW` (lib.sh) if the database has no
+#      configuration yet
 #
-# Disk. Each box has two SSDs. The data disk is a RAID1 mirror of both:
-#   - a dead SSD (the common hardware fault) then costs nothing: the box keeps
-#     serving and FDB keeps both copies. Separate data/log disks would make
-#     one SSD loss a box loss for the storage server on it: with 3 boxes in
-#     `double`, the cluster re-replicates onto the 2 left and has no margin
-#     until the box is back;
-#   - FDB already keeps 2 copies across boxes; the mirror protects the box,
-#     not the data, and halves the capacity (1 TB usable per box);
-#   - the transaction log and storage server share the mirror's fsyncs. On
-#     SSDs that is the price of the above; measure commit latency in the lab
-#     (fdb-watch commit_latency) before deciding otherwise.
-# The script uses, in this order: a filesystem labelled pt-fdbdata; or two
-# free, unmounted partitions of >= 100 GiB on two different disks, mirrored
-# with mdadm (needs --yes: they are wiped); or, on a stock Scaleway install
-# whose root filesystem is already a RAID1 over both disks, a directory on
-# root. Anything else is refused.
+# Disks. One NVMe holds the transaction log, the other the storage servers;
+# no RAID under FDB data:
+#   - the log's fsyncs are the commit path. On its own NVMe they never queue
+#     behind storage writes (lab: log NVMe 454 writes/s at 0.8% util, storage
+#     NVMe 0.4%, during 500 creates/s);
+#   - FDB keeps 2 copies across boxes (double): a dead NVMe takes that box's
+#     log or storage out, the cluster re-replicates onto the other two boxes,
+#     and no data is lost (lab: one whole box killed, 0 acknowledged files
+#     lost). A mirror would protect the box, not the data, at half the capacity;
+#   - the root filesystem (the stock Scaleway RAID1 over both disks, ~100 GiB)
+#     holds the OS only.
+# The script uses, in this order: filesystems labelled pt-fdblog and pt-fdbdata;
+# or --log-dev and --data-dev; or two free (no filesystem, unmounted)
+# partitions of >= 100 GiB on two different disks, the first by name for the
+# log. A partition is formatted only with --yes (it is wiped). Anything else
+# (one label without the other, both on one disk) is refused.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FDB_LOG_TAG=install-fdb-box
@@ -46,6 +56,7 @@ FDB_LOG_TAG=install-fdb-box
 . "$HERE/lib.sh"
 
 PRIVATE_IP="" CLUSTER_SRC="" CONFIGURE_NEW=0 YES=0 RENDER="" SSH_FROM="" ENV_FROM=""
+LOG_DEV="" DATA_DEV="" FDB_CPUS="0-11 16-27"
 ALLOW=() NTP=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +65,9 @@ while [ $# -gt 0 ]; do
     --cluster-file) CLUSTER_SRC=$2; shift 2 ;;
     --configure-new) CONFIGURE_NEW=1; shift ;;
     --yes) YES=1; shift ;;
+    --log-dev) LOG_DEV=$2; shift 2 ;;
+    --data-dev) DATA_DEV=$2; shift 2 ;;
+    --fdb-cpus) FDB_CPUS=$2; shift 2 ;;
     --ntp) NTP+=("$2"); shift 2 ;;
     --ssh-from) SSH_FROM=$2; shift 2 ;;
     --sentry-dsn-from) ENV_FROM=$2; shift 2 ;;
@@ -70,11 +84,16 @@ for c in "${ALLOW[@]}"; do cidr_ok "$c" || fdb_die "--allow-cidr $c is not an IP
 [ -f "$CLUSTER_SRC" ] || fdb_die "--cluster-file must name the cluster file (infra/fdb/make-cluster-file.sh)"
 CLUSTER_LINE=$(head -1 "$CLUSTER_SRC" | tr -d '[:space:]')
 fdb_valid_cluster_line "$CLUSTER_LINE" || fdb_die "$CLUSTER_SRC is not a cluster file line (description:ID@ip:port,...)"
+fdb_valid_cpus "$FDB_CPUS" || fdb_die "--fdb-cpus like \"0-11 16-27\" (CPU numbers and ranges)"
+if [ -n "$LOG_DEV$DATA_DEV" ] && { [ -z "$LOG_DEV" ] || [ -z "$DATA_DEV" ]; }; then fdb_die "--log-dev and --data-dev go together"; fi
 
 ROOT=${RENDER:-}
 DATA=/var/platinum/data
 FDB_DATA=$DATA/foundationdb
+LOGDISK=/var/platinum/fdblog
+FDB_LOG=$LOGDISK/foundationdb
 LABEL=pt-fdbdata
+LOG_LABEL=pt-fdblog
 HOSTNAME_=$(hostname -s 2>/dev/null || hostname)
 run() { if [ -n "$RENDER" ]; then echo "would run: $*" >> "$RENDER/commands.log"; else "$@"; fi; }
 put() { # put MODE PATH: write stdin to $ROOT/PATH atomically, report a change
@@ -92,13 +111,16 @@ else
   . /etc/os-release
   if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ]; then fdb_die "Ubuntu 24.04 only (this is ${PRETTY_NAME:-unknown})"; fi
   ip -o -4 addr show | grep -q " $PRIVATE_IP/" || fdb_die "no interface has $PRIVATE_IP"
+  ncpu=$(nproc --all)
+  [ "$(fdb_cpus_max "$FDB_CPUS")" -lt "$ncpu" ] || fdb_die "--fdb-cpus $FDB_CPUS names a CPU this box (CPUs 0-$((ncpu - 1))) does not have"
+  [ "$ncpu" = 32 ] || fdb_log "WARNING: $ncpu CPUs, not the 32 of the EM-I220E this layout is for: check --fdb-cpus and install-metad.sh --cpus"
 fi
 
 # --- 1. time --------------------------------------------------------------------
 if [ -z "$RENDER" ]; then
   export DEBIAN_FRONTEND=noninteractive
   missing=()
-  for p in chrony mdadm nftables jq curl; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
+  for p in chrony nftables jq curl; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
   if [ "${#missing[@]}" -gt 0 ]; then apt-get update -qq; apt-get install -y -qq "${missing[@]}" >/dev/null; fi
 fi
 if [ "${#NTP[@]}" -gt 0 ]; then
@@ -111,48 +133,56 @@ if [ -z "$RENDER" ] && ! chronyc -n tracking 2>/dev/null | grep -q '^Leap status
   fdb_log "WARNING: chrony is not synchronised yet (chronyc tracking); check again before configure new"
 fi
 
-# --- 2. data disk -------------------------------------------------------------------
-prepare_disk() {
-  if [ -n "$RENDER" ]; then echo "would prepare the data disk at $DATA" >> "$RENDER/commands.log"; return; fi
-  if blkid -L "$LABEL" >/dev/null 2>&1; then
-    :
-  else
-    local parts=() disks=() dev parent sz
-    for dev in /dev/nvme*n*p[0-9]* /dev/sd[a-z][0-9]*; do
-      [ -b "$dev" ] || continue
-      [ "$(lsblk -dno TYPE "$dev" 2>/dev/null)" = part ] || continue
-      [ -z "$(lsblk -dno MOUNTPOINT "$dev" 2>/dev/null)" ] || continue
-      [ -z "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" ] || continue
-      sz=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
-      [ "$sz" -ge $((100 * 1024 * 1024 * 1024)) ] || continue
-      parent=$(lsblk -dno PKNAME "$dev")
-      case " ${disks[*]} " in *" $parent "*) continue ;; esac
-      parts+=("$dev"); disks+=("$parent")
-    done
-    if [ "${#parts[@]}" -ge 2 ]; then
-      [ "$YES" = 1 ] || fdb_die "would mirror ${parts[0]} and ${parts[1]} (WIPED) into the data disk; run again with --yes"
-      mdadm --create /dev/md/ptfdb --level=1 --raid-devices=2 --metadata=1.2 \
-        --homehost=any --name=ptfdb --run "${parts[0]}" "${parts[1]}"
-      mdadm --detail --scan | grep -i ptfdb >> /etc/mdadm/mdadm.conf
-      update-initramfs -u >/dev/null 2>&1 || true
-      mkfs.ext4 -q -L "$LABEL" -E lazy_itable_init=1 /dev/md/ptfdb
-    else
-      local src level
-      src=$(findmnt -no SOURCE /)
-      level=$(mdadm --detail "$src" 2>/dev/null | sed -n 's/^ *Raid Level : //p')
-      if [ "$level" = raid1 ]; then
-        fdb_log "no free partitions; the root filesystem ($src) is a RAID1 over both disks: the data directory lives on it"
-        mkdir -p "$DATA"
-        return
-      fi
-      fdb_die "no data disk: no pt-fdbdata filesystem, no two free partitions on two disks, and / ($src) is not RAID1. See the Disk note in $0"
-    fi
-  fi
-  mkdir -p "$DATA"
-  grep -q "^LABEL=$LABEL " /etc/fstab || echo "LABEL=$LABEL $DATA ext4 defaults,noatime 0 2" >> /etc/fstab
-  findmnt -n "$DATA" >/dev/null || mount "$DATA"
+# --- 2. disks --------------------------------------------------------------------
+# free_part DEV: a partition with no filesystem, not mounted, of >= 100 GiB.
+free_part() {
+  [ -b "$1" ] || return 1
+  [ "$(lsblk -dno TYPE "$1" 2>/dev/null)" = part ] || return 1
+  [ -z "$(lsblk -dno MOUNTPOINT "$1" 2>/dev/null)" ] || return 1
+  [ "$(blockdev --getsize64 "$1" 2>/dev/null || echo 0)" -ge $((100 * 1024 * 1024 * 1024)) ]
 }
-prepare_disk
+prepare_disks() {
+  if [ -n "$RENDER" ]; then echo "would prepare the log disk at $LOGDISK and the data disk at $DATA" >> "$RENDER/commands.log"; return; fi
+  local have_log=0 have_data=0
+  blkid -L "$LOG_LABEL" >/dev/null 2>&1 && have_log=1
+  blkid -L "$LABEL" >/dev/null 2>&1 && have_data=1
+  if [ "$have_log$have_data" = 10 ] || [ "$have_log$have_data" = 01 ]; then
+    fdb_die "only one of the labels $LOG_LABEL and $LABEL exists (blkid): finish or undo that by hand. See the Disks note in $0"
+  fi
+  if [ "$have_log$have_data" = 00 ]; then
+    local log=$LOG_DEV data=$DATA_DEV dev parent
+    if [ -n "$log" ]; then
+      for dev in "$log" "$data"; do
+        if [ ! -b "$dev" ] || [ "$(lsblk -dno TYPE "$dev" 2>/dev/null)" != part ]; then fdb_die "$dev is not a partition"; fi
+        [ -z "$(lsblk -dno MOUNTPOINT "$dev" 2>/dev/null)" ] || fdb_die "$dev is mounted"
+      done
+    else
+      local parts=() disks=()
+      for dev in /dev/nvme*n*p[0-9]* /dev/sd[a-z][0-9]*; do
+        free_part "$dev" || continue
+        [ -z "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" ] || continue
+        parent=$(lsblk -dno PKNAME "$dev")
+        case " ${disks[*]} " in *" $parent "*) continue ;; esac
+        parts+=("$dev"); disks+=("$parent")
+      done
+      [ "${#parts[@]}" -ge 2 ] || fdb_die "no disks: no $LOG_LABEL/$LABEL filesystems, no --log-dev/--data-dev, and not two free partitions of >= 100 GiB on two disks. See the Disks note in $0"
+      log=${parts[0]} data=${parts[1]}
+    fi
+    [ "$(lsblk -dno PKNAME "$log")" != "$(lsblk -dno PKNAME "$data")" ] || fdb_die "$log and $data are on the same disk: the log needs a disk of its own"
+    [ "$YES" = 1 ] || fdb_die "would format $log (WIPED) as the log disk and $data (WIPED) as the data disk; run again with --yes"
+    mkfs.ext4 -q -F -L "$LOG_LABEL" -E lazy_itable_init=1 "$log"
+    mkfs.ext4 -q -F -L "$LABEL" -E lazy_itable_init=1 "$data"
+    fdb_log "formatted $log ($LOG_LABEL) and $data ($LABEL)"
+  fi
+  local l m
+  for l in "$LOG_LABEL:$LOGDISK" "$LABEL:$DATA"; do
+    m=${l#*:}; l=${l%%:*}
+    mkdir -p "$m"
+    grep -q "^LABEL=$l " /etc/fstab || echo "LABEL=$l $m ext4 defaults,noatime 0 2" >> /etc/fstab
+    findmnt -n "$m" >/dev/null || mount "$m"
+  done
+}
+prepare_disks
 
 # --- 3. cluster file ---------------------------------------------------------------
 CF=/etc/foundationdb/fdb.cluster
@@ -180,7 +210,7 @@ if [ -z "$RENDER" ]; then
     fi
   done
   chown foundationdb:foundationdb "$CF"
-  install -d -o foundationdb -g foundationdb -m 0755 "$FDB_DATA"
+  install -d -o foundationdb -g foundationdb -m 0755 "$FDB_DATA" "$FDB_LOG"
 else
   echo "would install $FDB_CLIENTS_DEB and $FDB_SERVER_DEB (sha256 from versions.sh)" >> "$RENDER/commands.log"
 fi
@@ -211,14 +241,29 @@ logdir = /var/log/foundationdb
 locality-machineid = $HOSTNAME_
 locality-zoneid = $HOSTNAME_
 
-# 4 cores, 32 GB per box: three fdbserver processes at the 8 GiB default
-# memory, a core and ~8 GB left for metad and the page cache. Starting
-# values: tune them from the lab bench.
+# The lab layout for the EM-I220E (16 cores, 119 GB, 2 NVMe): 2 stateless,
+# 1 transaction (log) on the log NVMe, 6 storage on the data NVMe; per cluster
+# 3 logs, 18 storage servers. At the 8 GiB default memory per process that is
+# 72 GB, leaving ~45 GB for metad and the page cache. fdbserver runs on CPUs
+# $FDB_CPUS (foundationdb.service drop-in); metad has the rest.
 [fdbserver.4500]
 class = stateless
 [fdbserver.4501]
-class = transaction
+class = stateless
 [fdbserver.4502]
+class = transaction
+datadir = $FDB_LOG/\$ID
+[fdbserver.4503]
+class = storage
+[fdbserver.4504]
+class = storage
+[fdbserver.4505]
+class = storage
+[fdbserver.4506]
+class = storage
+[fdbserver.4507]
+class = storage
+[fdbserver.4508]
 class = storage
 
 [backup_agent]
@@ -231,8 +276,10 @@ EOF
 # The package's default datadir, never ours.
 if [ -z "$RENDER" ]; then rm -rf /var/lib/foundationdb/data/4500; fi
 
-# Never start fdbserver on the root filesystem when the data disk is missing.
-printf '[Unit]\nRequiresMountsFor=%s\n' "$DATA" | put 0644 /etc/systemd/system/foundationdb.service.d/platinum.conf || true
+# Never start fdbserver on the root filesystem when a data disk is missing;
+# fdbmonitor and every fdbserver it starts stay on the FDB cores.
+printf '[Unit]\nRequiresMountsFor=%s %s\n\n[Service]\nCPUAffinity=%s\n' "$LOGDISK" "$DATA" "$FDB_CPUS" \
+  | put 0644 /etc/systemd/system/foundationdb.service.d/platinum.conf || true
 
 # --- 6. firewall -------------------------------------------------------------------
 allow_set=$(IFS=,; echo "${ALLOW[*]}")
@@ -295,11 +342,11 @@ if [ "$CONFIGURE_NEW" = 1 ] && [ -z "$RENDER" ]; then
   if printf '%s' "$st" | jq -e '.cluster.configuration.redundancy_mode' >/dev/null 2>&1; then
     fdb_log "the database is already configured ($(printf '%s' "$st" | jq -r '.cluster.configuration.redundancy_mode')); configure new skipped"
   else
-    out=$(fdbcli -C "$CF" --exec 'configure new double ssd' --timeout 120 2>&1) || true
+    out=$(fdbcli -C "$CF" --exec "configure new $FDB_CONFIGURE_NEW" --timeout 120 2>&1) || true
     case "$out" in
-      *"Database created"*) fdb_log "configure new double ssd: database created" ;;
+      *"Database created"*) fdb_log "configure new $FDB_CONFIGURE_NEW: database created" ;;
       *"already exists"*) fdb_log "the database already exists; configure new skipped" ;;
-      *) fdb_die "configure new double ssd failed: $out" ;;
+      *) fdb_die "configure new $FDB_CONFIGURE_NEW failed: $out" ;;
     esac
   fi
   fdb_log "cluster: $(fdbcli -C "$CF" --exec 'status minimal' --timeout 20 2>&1 | head -1)"

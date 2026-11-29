@@ -22,8 +22,9 @@
 #     tuple-string range [\x02, \x03) where every metad key lives; the backup
 #     canary \x01platinum/backup-canary is outside it), or has no database yet.
 # Then, on every box: removes /etc/platinum/sharedfs-metad-fdb.copied, stops
-# foundationdb, deletes the FoundationDB data directory, starts it; and on the
-# first box runs `configure new double ssd` and prints the read version.
+# foundationdb, deletes the FoundationDB data directories (storage on the data
+# disk, the transaction log on the log disk), starts it; and on the first box
+# runs `configure new $FDB_CONFIGURE_NEW` (lib.sh) and prints the read version.
 # The cluster file is kept: same coordinators, same description:ID.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -84,21 +85,23 @@ for b in "${boxes[@]}"; do
   fdb_log "$b: stop, delete the FoundationDB data, start"
   on "$b" <<'EOF'
 set -eu
-data=${PT_FDB_DATA_DIR:-/var/platinum/data}/foundationdb
 rm -f /etc/platinum/sharedfs-metad-fdb.copied
 systemctl stop foundationdb
-[ -d "$data" ] && find "$data" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+for d in "${PT_FDB_DATA_DIR:-/var/platinum/data}/foundationdb" "${PT_FDB_LOG_DIR:-/var/platinum/fdblog}/foundationdb"; do
+  if [ -d "$d" ]; then find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi
+done
 systemctl start foundationdb
 EOF
 done
 
 # 4. Create the database on the first box.
-fdb_log "${boxes[0]}: configure new double ssd"
-on "${boxes[0]}" <<'EOF'
+fdb_log "${boxes[0]}: configure new $FDB_CONFIGURE_NEW"
+# ssh joins the arguments into one command line, so the words arrive split: "$*".
+on "${boxes[0]}" "$FDB_CONFIGURE_NEW" <<'EOF'
 set -u
 cf=/etc/foundationdb/fdb.cluster
 for i in $(seq 1 60); do
-  out=$(fdbcli -C "$cf" --exec 'configure new double ssd' --timeout 30 2>&1)
+  out=$(fdbcli -C "$cf" --exec "configure new $*" --timeout 30 2>&1)
   case "$out" in *"Database created"*|*"already exists"*) break ;; esac
   [ "$i" = 60 ] && { echo "configure new failed: $out" >&2; exit 1; }
   sleep 5

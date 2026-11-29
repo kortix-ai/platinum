@@ -43,7 +43,7 @@ reset() { rm -rf "$T/state" "$T/alerts" "$T/fdbcli.calls" "$T/status_rc" "$T"/ac
 mutate() { jq "$1" "$BASE" > "$T/status"; }
 run() { env -u INVOCATION_ID PT_FDB_WATCH_STATE="$T/state" PT_FDB_WATCH_FDBCLI="$T/bin/fdbcli" PT_FDB_WATCH_SYSTEMCTL="$T/bin/systemctl" \
           PT_FDB_WATCH_DF="$T/bin/df" PT_FDB_WATCH_ALERT="$T/bin/alert" PT_FDB_WATCH_NOW="${2:-$NOW}" PT_FDB_PRIVATE_IP="${1:-10.0.0.1}" \
-          bash "$S" 2>&1; }
+          PT_FDB_WATCH_PROCESSES=9 bash "$S" 2>&1; }
 alerts() { [ -f "$T/alerts" ] && wc -l < "$T/alerts" | tr -d ' ' || echo 0; }
 has() { grep -q "^platinum-fdb-$1 | " "$T/alerts" 2>/dev/null; }
 

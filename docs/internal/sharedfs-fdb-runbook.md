@@ -12,30 +12,65 @@ run is the lab rehearsal below.
 
 | | |
 |---|---|
-| Boxes | 3 × Scaleway EM-A116X-SSD (4 cores, 32 GB, 2 × 1 TB SSD), Ubuntu 24.04, one private network |
-| FoundationDB | 7.3.79, the lab bench version (`infra/fdb/versions.sh`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
-| Processes per box | `:4500` stateless (and the coordinator), `:4501` transaction (log), `:4502` storage, one `backup_agent` |
+| Boxes | 3 × Scaleway EM-I220E-NVMe (AMD EPYC 8124P 16 cores / 32 threads, one NUMA node, 119 GB, 2 × 960 GB datacenter NVMe), Ubuntu 24.04, one private network |
+| FoundationDB | 7.3.81 (`infra/fdb/versions.sh`; the lab bench ran 7.3.79), `double` redundancy, Redwood engine, 3 logs, 3 commit proxies, 2 GRV proxies, 1 resolver, 3 coordinators (one per box) |
+| Processes per box | `:4500`, `:4501` stateless (`:4500` also the coordinator), `:4502` transaction (log), `:4503`-`:4508` storage, one `backup_agent`: 27 processes, 18 storage servers |
+| CPUs | fdbserver (all of `foundationdb.service`) on cores 0-11 and their SMT siblings 16-27; metad on cores 12-15 and 28-31 (systemd `CPUAffinity` drop-ins) |
 | metad | on boxes A and B (`platinum-sharedfs-metad-fdb`), ports 7600 ops, 7601 chunks, 7602 file API |
-| Data disk | `/var/platinum/data`: RAID1 of both SSDs, ext4, label `pt-fdbdata`. FDB data in `foundationdb/`, metad's chunk cache in `sharedfs/` |
+| Disks | root: the stock RAID1 over both NVMe, ~100 GiB, the OS only. Log disk `/var/platinum/fdblog` (label `pt-fdblog`, the first NVMe): the transaction log. Data disk `/var/platinum/data` (label `pt-fdbdata`, the second NVMe): the storage servers in `foundationdb/`, metad's chunk cache in `sharedfs/`. ext4, no RAID |
 | Chunks | in S3 (`-durability s3`, as today); the local chunk dir is a bounded cache (`-cache-max`, 200G by default) |
 | Firewall | nft table `inet platinum_fdb`: 4500-4509 and 7600-7602 from the private CIDRs only; SSH from `--ssh-from` if given |
 | Backups | continuous `fdbbackup` to a bucket of its own on Scaleway Object Storage nl-ams |
 
-Why a mirror and not separate data and log disks: with three boxes in `double`, a box that loses its
-storage disk is a box lost for the data on it, and the cluster re-replicates onto the two left with no
-margin until it is back. A RAID1 box rides out a dead SSD, the most common hardware fault, with both
-copies intact. The cost is half the raw capacity (1 TB usable per box) and the log and storage
-processes sharing one mirror's fsyncs. Whether that sharing costs commit latency on these SSDs is
-**not measured**: read `commit_s` in `/run/platinum-fdb/status.json` during the lab bench before
-deciding otherwise. `install-fdb-box.sh` documents the order it picks a disk in.
+This is the layout the lab bench ran on three EM-I220E-NVMe boxes (2026-11-29, FDB 7.3.79, same roles
+and process counts, same pinning). What it measured (two load boxes, 50-100 client hosts):
+
+- 5,000 writers at 0.1 creates/s each (500/s): create+write+fsync p50 3.8 ms, p99 26.2 ms, 0 errors.
+  10,000 writers at 0.1/s (1,000/s): p99 45.6 ms.
+- 5,000 writers at 1/s (5,000/s): p99 37.5 ms with the load boxes' client cache on tmpfs; 565 ms with
+  it on a network block volume (see Hosts: the client cache).
+- Disk fsync (fio, 4 KiB, qd1) p99 0.10-0.15 ms on these drives. During 500 creates/s the log NVMe ran
+  454 writes/s at 0.8% util, the storage NVMe 0.4%; the box was 94% idle, metad used 0.8 of its 4 cores.
+- One FDB box killed (all its processes) under load: writes stalled ~10.8 s while the cluster
+  recovered, then resumed; 0 errors, 0 acknowledged files lost. One metad killed: no second without
+  acknowledgements, clients moved to the other.
+- Every acknowledged file of every run read back (5.2 M files, 0 missing, 0 wrong).
+
+Not measured on this layout: 7.3.81 itself, a dead NVMe (as opposed to a whole box), the chunk cache
+writing to the data disk under load, and a run longer than 5 minutes.
+
+Why no RAID under FDB data, and the log on its own disk: the log's fsyncs are the commit path, and on
+their own NVMe they never queue behind storage writes. FDB already keeps two copies on two boxes. A
+dead NVMe takes that box's log or storage servers out of the cluster, which re-replicates onto the two
+other boxes and loses nothing; until the disk is replaced the cluster has no margin for a second
+failure (as with a box down). A mirror would protect the box, not the data, at half the capacity, and
+make the log share every storage fsync. `install-fdb-box.sh` documents how it finds the two disks.
 
 Why `-peer` is not used: `-durability s3` acknowledges a chunk only once S3 holds it
 (`docs/internal/sharedfs-deploy.md`, "Chunks on more than one disk"), so neither metad's cache holds
 the only copy of anything. `install-metad.sh` drops `-peer` from the copied flags.
 
-Capacity: `double` keeps two copies across three boxes, so the cluster holds about 1.5 TB of logical
-data at 1 TB a box, less the free space FDB needs to move data (`fdb-watch` warns at 20% free).
-Growing means adding boxes (Add a box), not bigger disks.
+Capacity: storage is the data disk only, ~850 GB a box (960 GB less the root partition), shared with
+metad's chunk cache (`-cache-max`). `double` keeps two copies across three boxes, so the cluster holds
+about 1.2 TB of logical data, less the cache and the free space FDB needs to move data (`fdb-watch`
+warns at 20% free). Growing means adding boxes (Add a box), not bigger disks.
+
+## Hosts: the client cache
+
+Each shared-volume mount is a `pt-sharedfs` client with a cache directory of its own:
+`$DATA_ROOT/sharedfs/<volume>/cache` (`hosts/host-agent/cmd/host-agent/sharedfs.go:119`, `:396`,
+`:416`; `DATA_ROOT` defaults to `/var/platinum/data`, `main.go:126`). It holds the client's lease
+journals: one file per lease, written under the lease's lock before a create is acknowledged and
+fsynced once a second for every dirty lease (`JournalSync`, `hosts/sharedfs/internal/client2/client.go:120-121`).
+
+**Put it on local NVMe, never on network block storage.** In the lab, 2,500 leases per client box made
+~2,000 small fsyncs a second; on a 40 GB network block volume that filled ext4's journal, and creates
+waited in `jbd2_log_wait_for_space` for hundreds of milliseconds: p99 413-565 ms against 37.5 ms with
+the same load and the cache on tmpfs, the servers ~87% idle in both. Before a host mounts shared
+volumes, check `findmnt -T /var/platinum/data/sharedfs` names a local NVMe device (which disk each
+production host's `DATA_ROOT` is on is **not verified** here); one on a network volume must move it. The same rule holds for load generators: a bench whose
+client cache is on a network disk measures that disk.
+
 
 ## Build
 
@@ -49,14 +84,17 @@ PT_BUILD_SHAREDFS_FDB=1 infra/build-host-binaries.sh   # host binaries and pt-sh
 
 The headers and `libfdb_c.so` come from the pinned `foundationdb-clients` package (sha256 in
 `versions.sh`), the one the boxes install. The build fails if the binary does not link `libfdb_c.so`
-or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.79`.
+or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.81`.
 Every host roll (`deploy-hosts.yml`) also builds it and keeps it as the run's artifact
 `pt-sharedfs-fdb-<sha>` for 30 days; nothing installs it automatically.
 
 ## Bring-up
 
 Before: three boxes rented in the same private network (tell Allen what, where and the monthly cost
-first), and a repo checkout copied to each (`/root/platinum`). Every command runs as root on the box
+first), and a repo checkout copied to each (`/root/platinum`). Install each with Scaleway's custom
+partitioning: root (~100 GiB) as the RAID1 over both NVMe, and the rest of each NVMe as one partition
+with no filesystem (`install-fdb-box.sh` formats them). Before anything runs on them, run the lab
+bench on the pinned version (the bench ran 7.3.79, the pin is 7.3.81). Every command runs as root on the box
 unless it says otherwise.
 
 1. Cluster file, once, anywhere:
@@ -67,22 +105,26 @@ unless it says otherwise.
    infra/fdb/install-fdb-box.sh --private-ip <this box> --allow-cidr <private CIDR> \
      --cluster-file /root/fdb.cluster --sentry-dsn-from <a host.env with PT_SENTRY_DSN> [--yes]
    ```
-   `--yes` only when it reports the two partitions it would mirror (they are wiped). A stock install,
-   whose root is already a RAID1 over both disks, needs no `--yes` and keeps the data on root.
+   `--yes` only when it reports the two partitions it would format (they are wiped): the first, by
+   name, becomes the log disk. `--log-dev`/`--data-dev` name them instead. A second run finds the
+   `pt-fdblog`/`pt-fdbdata` labels and formats nothing. `--fdb-cpus` changes the fdbserver pin
+   (default `0-11 16-27`, the EM-I220E); the script warns on a box without 32 CPUs.
    `--render /tmp/x` shows every file it would write without touching anything.
 3. On box A, once all three are installed:
-   `infra/fdb/install-fdb-box.sh ... --configure-new` runs `configure new double ssd`.
-   `fdbcli --exec 'status details'` must show 9 processes, `double`, `Healthy`.
+   `infra/fdb/install-fdb-box.sh ... --configure-new` runs
+   `configure new double ssd-redwood-1 logs=3 commit_proxies=3 grv_proxies=2 resolvers=1`
+   (`FDB_CONFIGURE_NEW` in `infra/fdb/lib.sh`). `fdbcli --exec 'status details'` must show 27
+   processes, `double`, `Healthy`. `taskset -cp <pid>` on any fdbserver reads `0-11,16-27`.
    A cluster configured now is for burn-in and the lab bench only: the cutover wipes it (Cutover, why).
 4. metad on boxes A and B (installed, not started):
    ```
    infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip <this box> \
-     --from-env /root/sharedfs-metad.env
+     --from-env /root/sharedfs-metad.env [--cpus "12-15 28-31"]
    ```
    `--from-env` is a copy of the current metad's `/etc/platinum/sharedfs-metad.env`. The new
    `/etc/platinum/sharedfs-metad-fdb.env` keeps its token, S3 keys and flags and replaces the store,
    addresses and chunk dirs. It refuses a binary that is not an fdb build or does not resolve
-   `libfdb_c.so`.
+   `libfdb_c.so`. `--cpus` (default `12-15 28-31`) pins metad off fdbserver's cores.
 5. Backups (below) and the watch: `systemctl list-timers platinum-fdb-watch.timer` on every box,
    `jq . /run/platinum-fdb/status.json`. Until the backup runs, set
    `PT_FDB_WATCH_BACKUP_REQUIRED=0` in `/etc/platinum/fdb-watch.env` or it pages.
@@ -110,7 +152,7 @@ measured limits.
 | `redundancy_degraded` | leader | data distribution unhealthy | fewer than 2 replicas, or no zone may fail without data loss |
 | `redundancy_mode`, `unconfigured` | leader | | not `double`, or no database |
 | `coordinators` | leader | one unreachable | half or more |
-| `processes_missing` | leader | fewer than 9 | |
+| `processes_missing` | leader | fewer than 27 | |
 | `commit_latency` | leader | probe > 100 ms | > 500 ms |
 | `read_latency` | leader | read or start probe > 100 ms | |
 | `queues` | leader | storage queue > 0.9 GB or log queue > 1.5 GB | |
@@ -218,8 +260,8 @@ step 6 is 10 minutes):
 4. Fresh FDB: from a machine with SSH to all three boxes:
    `infra/fdb/fdb-reset.sh --boxes ubuntu@A,ubuntu@B,ubuntu@C --yes-wipe-fdb-cluster`. It refuses
    while any FDB metad runs or the cluster holds sharedfs keys; it removes
-   `/etc/platinum/sharedfs-metad-fdb.copied`, wipes, runs `configure new double ssd`, prints the
-   version.
+   `/etc/platinum/sharedfs-metad-fdb.copied`, wipes the data and log directories, runs
+   `configure new` with the layout's roles, prints the version.
 5. Dry run, on box A with the source DSN in `SFS_PG_DSN`:
    `pt-sharedfs metad-kvcopy -from-kv pg -to-kv fdb -to /etc/foundationdb/fdb.cluster`.
    It prints the source stamp, the target version and the `advanceversion` to run. Run it at once:
@@ -261,7 +303,7 @@ other).
 ## Add a box
 
 1. Install it (Bring-up step 2) with the current cluster file (`/etc/foundationdb/fdb.cluster` from a
-   live box: FDB keeps it current). It joins with its three processes; data distribution moves shards
+   live box: FDB keeps it current). It joins with its nine processes; data distribution moves shards
    onto it.
 2. With five boxes, move to five coordinators so two may fail:
    `fdbcli --exec 'coordinators auto'`. FDB rewrites every box's cluster file.
@@ -273,7 +315,7 @@ A box that is gone, or one to retire:
 
 1. Exclude its processes so its data is re-replicated first (a live box: wait until the command
    returns; it reports when the processes can be removed safely):
-   `fdbcli --exec 'exclude <ip>:4500 <ip>:4501 <ip>:4502'`.
+   `fdbcli --exec 'exclude <ip>'` (every process on that address, 4500-4508).
    For a dead box, `exclude failed <ip>:...` (only once it can never come back: FDB treats its data as
    lost).
 2. If it was a coordinator: `fdbcli --exec 'coordinators auto'` (or name three healthy boxes).
@@ -283,8 +325,13 @@ A box that is gone, or one to retire:
    `--start`, and replace its address in `PT_SHAREDFS_METAD`, `PT_SHAREDFS_FILES_URL` and
    `PT_ALERT_SHAREDFS_METAD_STATS`.
 
-A dead SSD in the mirror is not a box replacement: `cat /proc/mdstat`, replace the disk,
-`mdadm --manage /dev/md/ptfdb --add <new partition>`.
+A dead NVMe takes the processes on it out (the log if it was the first disk, the six storage servers
+if the second); data distribution re-replicates their data onto the other boxes (`status details`,
+`fdb-watch` `redundancy_degraded`). Wait for `Healthy`, then have the disk replaced, partition it as at
+bring-up and run `install-fdb-box.sh` again: it refuses while only one label exists, so first
+`mkfs.ext4 -L <the missing label> <the new partition>` by hand. The processes start empty and data
+distribution fills them. If the NVMe also carried half of the root RAID1, re-add it to that mirror
+(`cat /proc/mdstat`, `mdadm --manage <md> --add <partition>`).
 
 ## Upgrade FoundationDB
 
