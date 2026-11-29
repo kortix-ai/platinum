@@ -36,7 +36,7 @@ import { forgetPacks, reapPendingChunks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
-import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
+import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
@@ -1989,6 +1989,7 @@ async function reapAll(): Promise<void> {
     for (const r of lost) await markHostMountsLost(r.host_id);
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
+  await step('archived-sandboxes', parkArchivedSandboxMountsHourly);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
@@ -2048,6 +2049,21 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
     `);
   }
   if (full) deletedMountsFullAt = Date.now();
+}
+
+/**
+ * The rows of archived sandboxes still marked as held by a device, parked
+ * (mounts.ts parkArchivedSandboxMounts). Hourly: the pass reads every open
+ * mount, and such a row costs only a drive's move to a shared volume and the
+ * volume's health view until then.
+ */
+const ARCHIVED_MOUNTS_MS = 60 * 60_000;
+let archivedMountsAt = 0;
+async function parkArchivedSandboxMountsHourly(): Promise<void> {
+  if (Date.now() - archivedMountsAt < ARCHIVED_MOUNTS_MS) return;
+  archivedMountsAt = Date.now();
+  const n = await parkArchivedSandboxMounts();
+  if (n) console.log(`[vol] parked ${n} mount row(s) of archived sandboxes`);
 }
 
 /**
