@@ -427,3 +427,53 @@ func TestCopyFromPgRefusesKvdOnlyLoss(t *testing.T) {
 		t.Fatal("no head for the volume")
 	}
 }
+
+// The verifier only reads: after VerifyStores the source store is byte for
+// byte what it was (every key, every value, the commit version), so the
+// source stays the exact rollback point of a copy. A server it opens over a
+// store must write nothing there, not even a marker of its own.
+func TestVerifyLeavesSourceUntouched(t *testing.T) {
+	src := NewMemKV()
+	cfg := DefaultConfig()
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfs", t.TempDir(), false
+	s, err := New(cfg, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ol, _ := net.Listen("tcp", "127.0.0.1:0")
+	hl, _ := net.Listen("tcp", "127.0.0.1:0")
+	s.Serve(ol, hl)
+	e := &tenv{t: t, s: s, kv: src, prefix: "sfs", ops: ol.Addr().String(), http: hl.Addr().String()}
+	a := e.dial("v", "A", false, "")
+	d := a.ok(mkdir(root, "d")).Inode.Ino
+	for i := range 5 {
+		body := []byte(fmt.Sprintf("content %d", i))
+		r := create(d, fmt.Sprintf("f%d", i))
+		r.Data, r.Size = body, int64(len(body))
+		a.ok(r)
+	}
+	s.Close()
+
+	dst := cloneMem(src)
+	before := cloneMem(src)
+	rep, err := VerifyStores(src, dst, VerifyOptions{NoFork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Differences != 0 || rep.Inodes == 0 {
+		t.Fatalf("verify of a store against its clone: %+v", rep)
+	}
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	if src.version != before.version {
+		t.Fatalf("source commit version %d -> %d: the verifier wrote to it", before.version, src.version)
+	}
+	if len(src.data) != len(before.data) {
+		t.Fatalf("source has %d keys, had %d: the verifier wrote to it", len(src.data), len(before.data))
+	}
+	for k, v := range before.data {
+		if w, ok := src.data[k]; !ok || !bytes.Equal(v, w) {
+			t.Fatalf("source key %x changed by the verifier", k)
+		}
+	}
+}

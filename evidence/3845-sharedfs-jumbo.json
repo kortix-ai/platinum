@@ -351,6 +351,14 @@
       "without_change": "34 pass, 5 skip of 39. The whole suite this way: 192 pass, 13 skip, 14 fail; the same 14 fail on the unchanged base 3246e6f3e (connection exhaustion in multi-metad tests, trash and chunk-list timing on Postgres)"
     },
     {
+      "id": "hosts/sharedfs/internal/metad/kvcopy_test.go: TestVerifyLeavesSourceUntouched (#3824)",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestVerifyLeavesSourceUntouched -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the verifier's server writing one marker row into the store it opens: 'source commit version 9 -> 10: the verifier wrote to it'. Passing, the source is byte for byte unchanged by VerifyStores (keys, values, version)"
+    },
+    {
       "id": "hosts/sharedfs: checker, checker/acked and cmd/sharedfs on the memory store, all five PRs merged",
       "kind": "integration",
       "command": "cd hosts/sharedfs && go test -count=1 ./internal/checker/... ./cmd/sharedfs (one package at a time, TMPDIR on a 4 GB disk image)",
