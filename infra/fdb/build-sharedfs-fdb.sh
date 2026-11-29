@@ -25,8 +25,9 @@ build_inner() {
   local assets=$1 out=$2 work newest
   work=$(mktemp -d)
   dpkg-deb -x "$assets/$FDB_CLIENTS_DEB" "$work"
-  [ -f "$work/usr/include/foundationdb/fdb_c.h" ] && [ -f "$work/usr/lib/libfdb_c.so" ] \
-    || { echo "$FDB_CLIENTS_DEB has no fdb_c.h or libfdb_c.so" >&2; return 1; }
+  if [ ! -f "$work/usr/include/foundationdb/fdb_c.h" ] || [ ! -f "$work/usr/lib/libfdb_c.so" ]; then
+    echo "$FDB_CLIENTS_DEB has no fdb_c.h or libfdb_c.so" >&2; return 1
+  fi
   CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CGO_CFLAGS="-I$work/usr/include" CGO_LDFLAGS="-L$work/usr/lib" \
     go build -buildvcs=false -trimpath -tags fdb \
       -ldflags="-s -w -X main.version=${VERSION}+fdb${FDB_VERSION}" \

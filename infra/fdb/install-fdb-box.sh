@@ -90,7 +90,7 @@ else
   [ "$(id -u)" = 0 ] || fdb_die "run as root"
   # shellcheck source=/dev/null
   . /etc/os-release
-  [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || fdb_die "Ubuntu 24.04 only (this is ${PRETTY_NAME:-unknown})"
+  if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ]; then fdb_die "Ubuntu 24.04 only (this is ${PRETTY_NAME:-unknown})"; fi
   ip -o -4 addr show | grep -q " $PRIVATE_IP/" || fdb_die "no interface has $PRIVATE_IP"
 fi
 
@@ -102,8 +102,9 @@ if [ -z "$RENDER" ]; then
   if [ "${#missing[@]}" -gt 0 ]; then apt-get update -qq; apt-get install -y -qq "${missing[@]}" >/dev/null; fi
 fi
 if [ "${#NTP[@]}" -gt 0 ]; then
-  for s in "${NTP[@]}"; do echo "server $s iburst"; done | put 0644 /etc/chrony/sources.d/platinum.sources \
-    && run chronyc reload sources || true
+  if for s in "${NTP[@]}"; do echo "server $s iburst"; done | put 0644 /etc/chrony/sources.d/platinum.sources; then
+    run chronyc reload sources || true
+  fi
 fi
 run systemctl enable --now chrony
 if [ -z "$RENDER" ] && ! chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal'; then
@@ -227,7 +228,8 @@ $backup_creds
 
 [backup_agent.1]
 EOF
-[ -z "$RENDER" ] && rm -rf /var/lib/foundationdb/data/4500 2>/dev/null || true  # the package's default datadir, never ours
+# The package's default datadir, never ours.
+if [ -z "$RENDER" ]; then rm -rf /var/lib/foundationdb/data/4500; fi
 
 # Never start fdbserver on the root filesystem when the data disk is missing.
 printf '[Unit]\nRequiresMountsFor=%s\n' "$DATA" | put 0644 /etc/systemd/system/foundationdb.service.d/platinum.conf || true

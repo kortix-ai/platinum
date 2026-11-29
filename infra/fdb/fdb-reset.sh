@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 IFS=, read -r -a boxes <<< "$BOXES"
-[ "${#boxes[@]}" -ge 1 ] && [ -n "${boxes[0]}" ] || fdb_die "--boxes user@ip,user@ip,... (every box of the cluster, the first runs configure new)"
+if [ "${#boxes[@]}" -lt 1 ] || [ -z "${boxes[0]}" ]; then fdb_die "--boxes user@ip,user@ip,... (every box of the cluster, the first runs configure new)"; fi
 [ "$YES" = 1 ] || fdb_die "this deletes every key of the cluster; pass --yes-wipe-fdb-cluster"
 
 on() { local box=$1; shift; $SSH "$box" sudo bash -s -- "$@"; }

@@ -11,7 +11,9 @@ set -euo pipefail
 desc=platinum_sfs_eu
 if [ "${1:-}" = --description ]; then desc=$2; shift 2; fi
 [[ "$desc" =~ ^[A-Za-z0-9_]+$ ]] || { echo "description must be letters, digits, underscore" >&2; exit 2; }
-[ "$#" -ge 3 ] && [ $(( $# % 2 )) = 1 ] || { echo "usage: $0 [--description D] ip1 ip2 ip3 [ip4 ip5]  (an odd count, at least 3)" >&2; exit 2; }
+if [ "$#" -lt 3 ] || [ $(( $# % 2 )) != 1 ]; then
+  echo "usage: $0 [--description D] ip1 ip2 ip3 [ip4 ip5]  (an odd count, at least 3)" >&2; exit 2
+fi
 addrs=()
 for ip in "$@"; do
   [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "not an IPv4 address: $ip" >&2; exit 2; }

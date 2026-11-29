@@ -44,7 +44,7 @@ load_env() {
     local mode owner
     mode=$(stat -c %a "$ENV_FILE" 2>/dev/null || stat -f %Lp "$ENV_FILE")
     owner=$(stat -c %U "$ENV_FILE" 2>/dev/null || stat -f %Su "$ENV_FILE")
-    [ "$owner" = root ] && [ "$mode" = 600 ] || fdb_die "$ENV_FILE must be owned by root, mode 0600 (it is $owner, $mode)"
+    if [ "$owner" != root ] || [ "$mode" != 600 ]; then fdb_die "$ENV_FILE must be owned by root, mode 0600 (it is $owner, $mode)"; fi
   fi
   set -a
   # shellcheck source=/dev/null
