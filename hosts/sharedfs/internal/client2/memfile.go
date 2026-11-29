@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
 )
 
 const (
@@ -110,6 +112,18 @@ func (fd *fileData) fhFor(end int64) cacheFile {
 		return df
 	}
 	return f
+}
+
+// writeBehind: a streamed file is written up to end; its cache file's pages
+// more than a window behind are written out and dropped (pagecache), so a
+// copy of many GiB holds a few MiB of page cache. The chunks a write
+// completes are read for the write-behind upload before that (wbQueue).
+func (fd *fileData) writeBehind(end int64) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if df, ok := fd.f.(*os.File); ok && fd.streamed && !fd.dropped {
+		pagecache.WriteBehind(df, end)
+	}
 }
 
 func (fd *fileData) diskFile() *os.File {

@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -109,8 +110,11 @@ type fileData struct {
 	// most InlineMax bytes), so it starts in memory too (fh) and may go at
 	// a close (closeIdle)
 	smallRead bool
-	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
-	path      string
+	// streamed: written front to back by LibWriteFrom (the file API), and
+	// not read here again: its cache file keeps no page cache (dropCached)
+	streamed bool
+	lost     bool // acknowledged ops on it were lost (loss.go): EIO until closed
+	path     string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	appendOnly bool
@@ -1957,6 +1961,7 @@ func (fd *fileData) hashChunks(shas []string, idx []int, snap map[string][]byte)
 					mu.Unlock()
 					return
 				}
+				fd.dropCached(f, int64(i)*cs, int64(len(buf)))
 				shas[i] = shaHexB(buf)
 				if snap != nil {
 					cp := append([]byte(nil), buf...)
@@ -2010,16 +2015,17 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
-	sem := make(chan struct{}, putWidth)
 	for _, i := range idx {
 		if !need[shas[i]] {
 			continue
 		}
 		need[shas[i]] = false
-		sem <- struct{}{}
+		// one slot of the client's putWidth before the chunk is read: every
+		// publish of this client together holds at most putWidth chunks
+		fd.c.st.puts <- struct{}{}
 		wg.Add(1)
 		go func(i int) {
-			defer func() { <-sem; wg.Done() }()
+			defer func() { <-fd.c.st.puts; wg.Done() }()
 			ln := cs
 			if rem := fd.size - int64(i)*cs; rem < ln {
 				ln = rem
@@ -2029,6 +2035,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 			if err == io.EOF {
 				err = nil
 			}
+			fd.dropCached(f, int64(i)*cs, ln)
 			if err == nil {
 				pctx, cancel := context.WithTimeout(ctx, putMax(fd.c))
 				err = fd.c.st.putChunk(pctx, shas[i], b)
@@ -2045,6 +2052,14 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 	}
 	wg.Wait()
 	return first
+}
+
+// dropCached releases the page cache of [off, off+n) of a streamed file's
+// cache file once read (pagecache): its bytes stay on disk for a retry.
+func (fd *fileData) dropCached(f cacheFile, off, n int64) {
+	if df, ok := f.(*os.File); ok && fd.streamed {
+		pagecache.Drop(df, off, n)
+	}
 }
 
 // resolveUnknown resends the unknown-outcome append publish with its own

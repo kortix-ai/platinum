@@ -49,6 +49,11 @@ type store struct {
 	// downSince: unix ns of the first chunk request no metad could take
 	// since one last did (0 = available); see retry
 	downSince atomic.Int64
+	// puts: the chunk PUTs of this client's publishes, each holding its
+	// chunk's bytes (putWidth, as many as the transport sends at once).
+	// Per upload instead, concurrent publishes of big files each held 64
+	// chunks, read and encoded, waiting for one of the same 64 connections.
+	puts chan struct{}
 }
 
 // newStore: addr is a comma list of chunk HTTP addresses, one per metad in
@@ -71,7 +76,8 @@ func newStore(addr, vol, org, id string) *store {
 		bases = append(append([]string{}, bases[i:]...), bases[:i]...)
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}
-	st := &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second}}
+	st := &store{base: bases[0], alt: bases[1:], vol: vol, hc: &http.Client{Transport: tr, Timeout: 120 * time.Second},
+		puts: make(chan struct{}, putWidth)}
 	st.setOrg(org)
 	return st
 }
