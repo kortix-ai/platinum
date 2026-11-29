@@ -24,6 +24,13 @@ async function bulkOrg(): Promise<string> {
 }
 const FP = createHash('sha256').update(`chunks-int-${randomBytes(8).toString('hex')}`).digest('hex');
 const sha = (s: string) => createHash('sha256').update(`${FP}/${s}`).digest('hex');
+/** A sha that is, or is not, a catalog hook (first byte below 04). */
+function shaOf(s: string, hook: boolean): string {
+  for (let i = 0; ; i++) {
+    const h = sha(`${s}#${i}`);
+    if ((h < '04') === hook) return h;
+  }
+}
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -83,7 +90,8 @@ async function reported(orgId_: string, upload: string, refs: ReturnType<typeof 
 dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on this process waits, the first report wins and is inserted stored', async () => {
   const { claimChunks, resetClaimed } = await import('./chunks');
   resetClaimed();
-  const [c1, c2, c3] = ['c1', 'c2', 'c3'].map(sha);
+  // c1 is a hook: the only kind a claim holds for its first claimer.
+  const c1 = shaOf('c1', true), [c2, c3] = ['c2', 'c3'].map(sha);
   const p1 = sha('p1'), p2 = sha('p2');
   const a = await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }, { sha: c2, raw: 1000 }], []);
   expect(new Map(a.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'mine'], [c2, 'mine']]));
@@ -112,6 +120,27 @@ dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on t
   const c9 = sha('c9');
   expect(await reported(orgId, 'vc_up4', [ref(c9, p2)])).toBe(1);
   expect((await claimChunks(orgId, 'vc_up5', [{ sha: c9, raw: 1000 }], []))[0]!.state).toBe('stored');
+});
+
+dbTest('a chunk that is not a hook is never held for another upload: its report need not record it, so nothing would end the wait', async () => {
+  const { claimChunks, resetClaimed } = await import('./chunks');
+  resetClaimed();
+  const anchor = shaOf('nh-anchor', false), inner = shaOf('nh-inner', false), hook = shaOf('nh-hook', true);
+  const pack = sha('nh-pack');
+  const ask = [{ sha: anchor, raw: 1000 }, { sha: inner, raw: 1000 }, { sha: hook, raw: 1000 }];
+  const a = await claimChunks(orgId, 'vc_nh1', ask, []);
+  expect(a.every((x) => x.state === 'mine')).toBe(true);
+  // A second upload before the first reports: only the hook waits.
+  const b = await claimChunks(orgId, 'vc_nh2', ask, []);
+  expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[anchor, 'mine'], [inner, 'mine'], [hook, 'pending']]));
+  // The first upload stores all three in one pack: its report records the
+  // anchor (first in the pack) and the hook, and leaves the inner chunk out.
+  // The inner chunk used to stay held, answered pending to every writer for
+  // PENDING_TAKEOVER_MS, each of which waited out its PendingWait for it.
+  await reported(orgId, 'vc_nh1', [ref(anchor, pack), { ...ref(inner, pack), off: 300 }, { ...ref(hook, pack), off: 600 }]);
+  expect(await refsRows(orgId, [anchor, inner, hook])).toBe(2);
+  const c = await claimChunks(orgId, 'vc_nh3', ask, []);
+  expect(new Map(c.map((x) => [x.sha, x.state]))).toEqual(new Map([[anchor, 'stored'], [inner, 'mine'], [hook, 'stored']]));
 });
 
 dbTest('before the org\'s filter is loaded a claim looks every chunk up; after, only the ones it holds', async () => {
