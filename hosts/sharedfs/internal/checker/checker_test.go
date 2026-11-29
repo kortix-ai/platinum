@@ -12,9 +12,19 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
-// testStore: the in-memory store, or Postgres with SFS_PG=dsn (keys under
-// a fresh prefix).
+// testStore: the in-memory store; Postgres with SFS_PG=dsn; or real
+// FoundationDB with -tags fdb and SFS_FDB=1 (cluster file SFS_FDB_CLUSTER,
+// keys under a fresh prefix, wiped afterwards).
 func testStore(t *testing.T, prefix string) (metad.KV, string) {
+	if os.Getenv("SFS_FDB") != "" {
+		kv, err := metad.OpenKV("fdb", os.Getenv("SFS_FDB_CLUSTER"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+		t.Cleanup(func() { metad.Wipe(kv, p, "v") })
+		return kv, p
+	}
 	dsn := os.Getenv("SFS_PG")
 	if dsn == "" {
 		return metad.NewMemKV(), prefix
