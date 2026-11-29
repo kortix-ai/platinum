@@ -212,8 +212,8 @@ for bin in host-agent cache-agent invm-agent pt-ka pt-volfs; do
 done
 # pt-sharedfs: the shared-volume client (deploy-hosts.sh stages dist/pt-sharedfs onto each host) and metad (the
 # lane CP runs it, remote.sh), both of this commit, so a PR's sharedfs change is what its lane run tests.
-# A tree from before shared volumes has no source for it and ships none.
-if [ -d "$WORK/tree/hosts/sharedfs/cmd/sharedfs" ]; then
+# A tree from before shared volumes (no source, or a deploy-hosts.sh that stages none) ships none.
+if [ -d "$WORK/tree/hosts/sharedfs/cmd/sharedfs" ] && grep -q 'pt-staging/dist/pt-sharedfs' "$WORK/tree/infra/deploy-hosts.sh"; then
   [ -s "$WORK/tree/dist/pt-sharedfs" ] || die "build left no dist/pt-sharedfs"
   cp "$WORK/tree/dist/pt-sharedfs" "$B/dist/pt-sharedfs"
 fi
@@ -423,7 +423,8 @@ echo "cp: invalid indexes: $(echo 'select count(*) from pg_index where not indis
 SFS_ENV=/etc/platinum/sharedfs-metad.env; SFS_UNIT=$STAGE/infra/systemd/platinum-sharedfs-metad.service
 if [ -s "$SFS_ENV" ] && [ -s "$STAGE-dist/pt-sharedfs" ] && [ -s "$SFS_UNIT" ]; then
   # Objects a later migration adds to the schema are the CP role's: re-granted each roll (idempotent).
-  if [ "$(echo "select count(*) from pg_roles where rolname = 'sharedfs_metad'" | /root/lane-roll-q.sh)" = 1 ]; then
+  if [ "$(echo "select count(*) from pg_roles where rolname = 'sharedfs_metad'" | /root/lane-roll-q.sh)" = 1 ] \
+     && [ "$(echo "select count(*) from pg_namespace where nspname = 'sharedfs'" | /root/lane-roll-q.sh)" = 1 ]; then
     printf '%s\n' 'GRANT USAGE ON SCHEMA sharedfs TO sharedfs_metad;' \
       'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA sharedfs TO sharedfs_metad;' \
       'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA sharedfs TO sharedfs_metad;' | /root/lane-roll-q.sh
@@ -519,7 +520,10 @@ want_ka=$(sha256sum "$T/dist/pt-ka" | cut -c1-12)
 want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
 # Shared volumes: the hosts name the lane CP's metad while it runs there (the CP step above), and no metad otherwise.
-SFS_METAD=$(cpsh "[ -s /etc/platinum/sharedfs-metad.env ] && systemctl is-active --quiet platinum-sharedfs-metad && echo ${LANE_CP#*@}:7600" || true)
+# An unreachable CP fails the roll: read as "no metad" it would take the hosts off shared volumes.
+sfs=$(cpsh "if [ -s /etc/platinum/sharedfs-metad.env ] && systemctl is-active --quiet platinum-sharedfs-metad; then echo on; else echo off; fi") \
+  || die "cannot read the lane CP's metad state"
+case "$sfs" in on) SFS_METAD=${LANE_CP#*@}:7600 ;; off) SFS_METAD="" ;; *) die "lane CP metad state '$sfs'" ;; esac
 log "sharedfs: hosts' PT_SHAREDFS_METAD=${SFS_METAD:-<unset>}"
 # Each host's roll, in its own subshell (die ends that subshell; its FAIL line stays in $D/status).
 roll_host() {
@@ -591,7 +595,8 @@ EOS
   [ "$3 $4 $5" = "$want_invm $want_ka $want_vol" ] || die "$ip helper binaries $3 $4 $5 != $want_invm $want_ka $want_vol"
   if [ -s "$T/dist/pt-sharedfs" ]; then
     want_sfs=$(sha256sum "$T/dist/pt-sharedfs" | cut -c1-12)
-    got_sfs=$(ssh "$ip" "sudo -n sha256sum /usr/local/bin/pt-sharedfs 2>/dev/null | cut -c1-12" || true)
+    got_sfs=$(ssh "$ip" 'b=$(sudo -n sed -n "s/^PT_SHAREDFS_BIN=//p" /etc/platinum/host.env | tail -1)
+      sudo -n sha256sum "${b:-/usr/local/bin/pt-sharedfs}" 2>/dev/null | cut -c1-12' || true)
     [ "$got_sfs" = "$want_sfs" ] || die "$ip has pt-sharedfs ${got_sfs:-none}, not $want_sfs"
   fi
   row=""
