@@ -1,0 +1,308 @@
+# sharedfs on FoundationDB: runbook
+
+Shared-volume metadata (`pt-sharedfs metad`) moves from Postgres to a FoundationDB cluster of its own,
+EU first. This is how to build, run, back up, restore and cut over to it. The scripts are in
+`infra/fdb/`, the units in `infra/systemd/`; each script's header has its full usage.
+
+Everything marked **not verified** has not run on a real box yet. The scripts are tested with faked
+FoundationDB tools (`infra/test/fdb-scripts.test.sh`, `infra/test/fdb-watch.test.sh`); the first real
+run is the lab rehearsal below.
+
+## Layout
+
+| | |
+|---|---|
+| Boxes | 3 × Scaleway EM-A116X-SSD (4 cores, 32 GB, 2 × 1 TB SSD), Ubuntu 24.04, one private network |
+| FoundationDB | 7.3.77 (`infra/fdb/versions.env`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
+| Processes per box | `:4500` stateless (and the coordinator), `:4501` transaction (log), `:4502` storage, one `backup_agent` |
+| metad | on boxes A and B (`platinum-sharedfs-metad-fdb`), ports 7600 ops, 7601 chunks, 7602 file API |
+| Data disk | `/var/platinum/data`: RAID1 of both SSDs, ext4, label `pt-fdbdata`. FDB data in `foundationdb/`, metad's chunk cache in `sharedfs/` |
+| Chunks | in S3 (`-durability s3`, as today); the local chunk dir is a bounded cache (`-cache-max`, 200G by default) |
+| Firewall | nft table `inet platinum_fdb`: 4500-4509 and 7600-7602 from the private CIDRs only; SSH from `--ssh-from` if given |
+| Backups | continuous `fdbbackup` to a bucket of its own on Scaleway Object Storage nl-ams |
+
+Why a mirror and not separate data and log disks: with three boxes in `double`, a box that loses its
+storage disk is a box lost for the data on it, and the cluster re-replicates onto the two left with no
+margin until it is back. A RAID1 box rides out a dead SSD, the most common hardware fault, with both
+copies intact. The cost is half the raw capacity (1 TB usable per box) and the log and storage
+processes sharing one mirror's fsyncs. Whether that sharing costs commit latency on these SSDs is
+**not measured**: read `commit_s` in `/run/platinum-fdb/status.json` during the lab bench before
+deciding otherwise. `install-fdb-box.sh` documents the order it picks a disk in.
+
+Why `-peer` is not used: `-durability s3` acknowledges a chunk only once S3 holds it
+(`docs/internal/sharedfs-deploy.md`, "Chunks on more than one disk"), so neither metad's cache holds
+the only copy of anything. `install-metad.sh` drops `-peer` from the copied flags.
+
+Capacity: `double` keeps two copies across three boxes, so the cluster holds about 1.5 TB of logical
+data at 1 TB a box, less the free space FDB needs to move data (`fdb-watch` warns at 20% free).
+Growing means adding boxes (Add a box), not bigger disks.
+
+## Build
+
+`pt-sharedfs` with the FoundationDB store is CGO and links `libfdb_c.so`; hosts keep the static build.
+
+```
+infra/fdb/build-sharedfs-fdb.sh                    # docker, the host build's Go image -> dist/pt-sharedfs-fdb
+infra/fdb/build-sharedfs-fdb.sh --native           # linux/amd64 with Go and gcc (CI's sharedfs Go lane)
+PT_BUILD_SHAREDFS_FDB=1 infra/build-host-binaries.sh   # host binaries and pt-sharedfs-fdb
+```
+
+The headers and `libfdb_c.so` come from the pinned `foundationdb-clients` package (sha256 in
+`versions.env`), the one the boxes install. The build fails if the binary does not link `libfdb_c.so`
+or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.77`.
+Every host roll (`deploy-hosts.yml`) also builds it and keeps it as the run's artifact
+`pt-sharedfs-fdb-<sha>` for 30 days; nothing installs it automatically.
+
+## Bring-up
+
+Before: three boxes rented in the same private network (tell Allen what, where and the monthly cost
+first), and a repo checkout copied to each (`/root/platinum`). Every command runs as root on the box
+unless it says otherwise.
+
+1. Cluster file, once, anywhere:
+   `infra/fdb/make-cluster-file.sh 10.x.x.A 10.x.x.B 10.x.x.C > fdb.cluster`. Copy it to every box.
+   Keep it with the inventory: it names the cluster.
+2. On each box:
+   ```
+   infra/fdb/install-fdb-box.sh --private-ip <this box> --allow-cidr <private CIDR> \
+     --cluster-file /root/fdb.cluster --sentry-dsn-from <a host.env with PT_SENTRY_DSN> [--yes]
+   ```
+   `--yes` only when it reports the two partitions it would mirror (they are wiped). A stock install,
+   whose root is already a RAID1 over both disks, needs no `--yes` and keeps the data on root.
+   `--render /tmp/x` shows every file it would write without touching anything.
+3. On box A, once all three are installed:
+   `infra/fdb/install-fdb-box.sh ... --configure-new` runs `configure new double ssd`.
+   `fdbcli --exec 'status details'` must show 9 processes, `double`, `Healthy`.
+   A cluster configured now is for burn-in and the lab bench only: the cutover wipes it (Cutover, why).
+4. metad on boxes A and B (installed, not started):
+   ```
+   infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip <this box> \
+     --from-env /root/sharedfs-metad.env
+   ```
+   `--from-env` is a copy of the current metad's `/etc/platinum/sharedfs-metad.env`. The new
+   `/etc/platinum/sharedfs-metad-fdb.env` keeps its token, S3 keys and flags and replaces the store,
+   addresses and chunk dirs. It refuses a binary that is not an fdb build or does not resolve
+   `libfdb_c.so`.
+5. Backups (below) and the watch: `systemctl list-timers platinum-fdb-watch.timer` on every box,
+   `jq . /run/platinum-fdb/status.json`. Until the backup runs, set
+   `PT_FDB_WATCH_BACKUP_REQUIRED=0` in `/etc/platinum/fdb-watch.env` or it pages.
+
+Not verified: the server package's first start with our cluster file already in place (the script
+writes the cluster file first so the package does not create a one-node database), fdbmonitor picking
+up the rewritten `foundationdb.conf`, `getrangekeys`/`getversion` output formats the reset and restore
+parse.
+
+## Monitoring
+
+`fdb-watch.sh` runs every minute on each box (`platinum-fdb-watch.timer`), reads `status json`, writes
+the essentials to `/run/platinum-fdb/status.json`, and alerts through
+`infra/scripts/onfailure-alert.sh` (Better Stack via `PT_SENTRY_DSN`, and `PT_ONFAILURE_URL`), the path
+every other box alert uses. An alert repeats every 30 minutes while it holds. Cluster-wide checks run
+only on the box holding the cluster controller, so one condition is one alert. Thresholds are in
+`/etc/platinum/fdb-watch.env` (`PT_FDB_WATCH_*`, see the script); they are starting values, not
+measured limits.
+
+| Key (`platinum-fdb-<key>`) | From | Warn | Page |
+|---|---|---|---|
+| `unreadable`, `unavailable` | every box | | status json fails, or the database is unavailable |
+| `fdbserver_down`, `metad_down` | every box | | the unit is down (metad: only once enabled) |
+| `disk_low_local` | every box | < 20% free | < 10% free |
+| `redundancy_degraded` | leader | data distribution unhealthy | fewer than 2 replicas, or no zone may fail without data loss |
+| `redundancy_mode`, `unconfigured` | leader | | not `double`, or no database |
+| `coordinators` | leader | one unreachable | half or more |
+| `processes_missing` | leader | fewer than 9 | |
+| `commit_latency` | leader | probe > 100 ms | > 500 ms |
+| `read_latency` | leader | read or start probe > 100 ms | |
+| `queues` | leader | storage queue > 0.9 GB or log queue > 1.5 GB | |
+| `storage_lag` | leader | data lag > 10 s or durability lag > 60 s | |
+| `disk_low_cluster` | leader | a process < 20% free | < 10% |
+| `backup` | leader | not restorable yet, or > 15 min behind | no agents, not running, paused, > 1 h behind |
+
+metad's own health is the existing alert-cron check: after the cutover, add both metads to the
+control plane's `PT_ALERT_SHAREDFS_METAD_STATS` (`http://<A>:7601/stats,http://<B>:7601/stats`) for
+`sharedfs_metad_down`, chunk disk, S3 pending and error rate (`apps/api/src/sharedfsHealth.ts`). Not
+before: a metad that is not running yet pages there.
+
+A dead-man check for the whole cluster: if all three boxes die, no watch runs; alert-cron's
+`sharedfs_metad_down` and the hosts' `sharedfs_metad_unreachable` page.
+
+## Backup and restore
+
+Continuous backup: snapshots spread over `FDB_BACKUP_SNAPSHOT_SECONDS` (a day) plus the mutation log
+streamed all the time, so the restorable point trails by seconds to minutes (`backup_lag_s` in
+`status.json`). Expired daily: older than 14 days, never below 7 restorable
+(`platinum-fdb-backup-expire.timer`).
+
+Set up (the bucket is a new billed resource: tell Allen first):
+
+1. A bucket of its own in nl-ams and an IAM key limited to it. Not the chunk bucket.
+2. On every box, `/etc/platinum/fdb-backup.env`, root, mode 0600 (`fdb-backup.sh` refuses anything
+   else): `FDB_BACKUP_ACCESS_KEY`, `FDB_BACKUP_SECRET_KEY`, `FDB_BACKUP_BUCKET` (the header of
+   `fdb-backup.sh` lists the optional ones). Never in the repo.
+3. On every box: `infra/fdb/fdb-backup.sh setup` writes the agents' credentials
+   (`/etc/foundationdb/blob-credentials.json`, 0400, user foundationdb: the agents run as it) and adds
+   it to `[backup_agent]`.
+4. Once, on any box: `infra/fdb/fdb-backup.sh start`, then `status` until it reads
+   "restorable but continuing". Enable expiry on one box:
+   `systemctl enable --now platinum-fdb-backup-expire.timer`.
+
+Not verified: FoundationDB's blob store client against Scaleway Object Storage (AWS v4 signing with
+`region=nl-ams`, path-style requests). The first `start` and the drill prove it.
+
+### Restore drill (monthly, and before the cutover)
+
+Into a scratch cluster, never the live one:
+
+1. Bring up a scratch cluster (one box is enough: `configure new single ssd` by hand) in the same
+   private network, with `fdb-backup.sh setup` on it (the destination's backup agents perform the
+   restore), the fdb `pt-sharedfs` binary, and `systemctl stop platinum-fdb-watch.timer`.
+2. On it:
+   ```
+   infra/fdb/fdb-restore.sh --dest-cluster-file /etc/foundationdb/fdb.cluster \
+     --expect-min-inodes <a count read from the live store> [--timestamp ... --target-unix ...]
+   ```
+   It refuses a destination with keys, without backup agents, or already past the restore version;
+   restores to one resolved version V; runs `advanceversion V+1e8`; then checks the read version is in
+   (V, V+6e8], that the backup canary (`\x01platinum/backup-canary`, written each minute by the live
+   cluster's watch) is at most 15 minutes older than the restore point, and that
+   `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume of the restored store.
+3. Optional, deeper: start a metad on the scratch cluster with `-files` on loopback and no clients,
+   read a few files through the file API, compare with the live volume.
+4. Record the restore time and the canary age. Delete the scratch box.
+
+In a disaster the same script restores into the wiped production cluster (`fdb-reset.sh` first, then
+`fdb-restore.sh`, then metad as in Cutover step 9). Writes after the restore point are lost; clients
+holding acknowledged ops resend them with their ids when they reconnect.
+
+## Cutover from Postgres
+
+A fenced stop-and-copy: no metad serves either store while the copy runs, so the copy is exact and
+nothing is written twice. The copy tool is `pt-sharedfs metad-kvcopy` (PR #3824, not on main as this
+is written: build from it or wait for it to merge).
+
+Why the cluster is wiped at the start of the window. metad on FoundationDB uses commit versions as
+its stamps and as its history clock (GC's "24 h ago" is counted in versions, about 10⁶ a second).
+The copy carries the Postgres stamps, about 10⁹ today. The target must read above the source stamp
+(kvcopy refuses otherwise and prints the `advanceversion` to run) and at most 6×10⁸ above it (600 s),
+or every copied write looks that much older to GC and history is collected early. Versions only move
+forward, and a database counts from its `configure new`: one configured more than about 10 minutes
+before the copy is already too far ahead. So the window starts with `fdb-reset.sh`.
+
+Before the window (each a separate, announced change):
+
+- This PR's control plane deployed, so `PT_SHAREDFS_FILES_URL` may be a list.
+- The FDB cluster healthy for days, the lab rehearsal (below) done, a restore drill passed.
+- **Pre-stage the addresses**, a host roll and a control plane env change (prod config: Allen's go):
+  - every host: `PT_SHAREDFS_METAD=<cp>:7600,<A>:7600,<B>:7600`;
+  - the control plane: `PT_SHAREDFS_FILES_URL=http://<cp>:7602,http://<A>:7602,http://<B>:7602`.
+
+  The host agent reads it at start and passes it to each client (`-metad`,
+  `hosts/host-agent/cmd/host-agent/sharedfs.go:63`, `:414`), so it takes a roll and the clients'
+  handover; check `pgrep -a pt-sharedfs` on a host shows the new list. A client starts on an address
+  picked from its id (`wire.StartIndex`, `hosts/sharedfs/internal/wire/failover.go:22`) and moves to
+  the next when a connect fails (`client2/conn.go:76-82`). While the FDB metads are not running
+  (their unit refuses to start, see step 9), every client ends up on the Postgres metad as today.
+  **The rule this relies on: never have a Postgres metad and an FDB metad running at the same time.**
+
+The window (rehearse it on the lab first and write down each step's time; the budget from step 4 to
+step 6 is 10 minutes):
+
+1. On every FDB box: `systemctl stop platinum-fdb-watch.timer` (it would page the reset, and its
+   canary key is the only non-metad key in the cluster).
+2. Fence. On the control plane box: `systemctl stop platinum-sharedfs-metad` and
+   `systemctl mask platinum-sharedfs-metad` (mask: nothing may start it again). Every mount's
+   operations now wait; acknowledged writes stay in each client's journal and are resent later.
+3. Check nothing else writes the store:
+   `SELECT count(*) FROM pg_stat_activity WHERE application_name = 'sharedfs-metad'` reads 0
+   (metad's connections carry that name, `internal/metad/kv_pg.go:259-260`).
+4. Fresh FDB: from a machine with SSH to all three boxes:
+   `infra/fdb/fdb-reset.sh --boxes ubuntu@A,ubuntu@B,ubuntu@C --yes-wipe-fdb-cluster`. It refuses
+   while any FDB metad runs or the cluster holds sharedfs keys; it removes
+   `/etc/platinum/sharedfs-metad-fdb.copied`, wipes, runs `configure new double ssd`, prints the
+   version.
+5. Dry run, on box A with the source DSN in `SFS_PG_DSN`:
+   `pt-sharedfs metad-kvcopy -from-kv pg -to-kv fdb -to /etc/foundationdb/fdb.cluster`.
+   It prints the source stamp, the target version and the `advanceversion` to run. Run it at once:
+   `fdbcli --exec 'advanceversion <the printed value>'`, and the dry run again: it must now pass.
+6. Copy: the same command with `-apply`. It copies, then compares both stores.
+7. Verify: `pt-sharedfs metad-reach -kv pg -all -count` and
+   `pt-sharedfs metad-reach -kv fdb -cluster /etc/foundationdb/fdb.cluster -all -count` print the same
+   inodes, list blocks and chunks.
+8. Backup: `infra/fdb/fdb-backup.sh start` (the reset ended the old one), and start the watch timers
+   again.
+9. Serve: on boxes A and B, `touch /etc/platinum/sharedfs-metad-fdb.copied`, then
+   `infra/fdb/install-metad.sh ... --start` on A, check `journalctl -u platinum-sharedfs-metad-fdb`
+   and `curl http://<A>:7601/stats`, then B. Clients reconnect to them, resend unanswered ops (the
+   copied idempotency records answer the ones already applied) and resume their streams.
+10. Check: the hosts' `sharedfs_metad_unreachable` clears, a dashboard file read works (the file API
+    list), add both metads to `PT_ALERT_SHAREDFS_METAD_STATS`.
+
+After: drop `<cp>` from both lists in the next host roll and control plane env change. Keep the
+Postgres store, untouched, until the rollback window is over; then follow the provisioning owner's
+decision on the database.
+
+### Rollback rule
+
+Roll back **only before step 9**, while no write has reached FoundationDB: unmask and start
+`platinum-sharedfs-metad` on the control plane box. The Postgres store is exactly as it was at the
+fence, and the FDB metads cannot start (no `.copied` file).
+
+From step 9 on, writes land in FoundationDB only. Starting the Postgres metad then would serve an
+older copy of every volume beside the new one: never do it. A problem after step 9 is fixed forward
+on FoundationDB, or by restoring its backup (Backup and restore).
+
+### Lab rehearsal
+
+On the lab cluster (not in use by anyone else at the time) with a copy of a real store: steps 4-9 end
+to end, timed; the restore drill; one box powered off under load (redundancy degrades, the watch
+pages, mounts keep working); a metad killed (clients and the control plane's file API move to the
+other).
+
+## Add a box
+
+1. Install it (Bring-up step 2) with the current cluster file (`/etc/foundationdb/fdb.cluster` from a
+   live box: FDB keeps it current). It joins with its three processes; data distribution moves shards
+   onto it.
+2. With five boxes, move to five coordinators so two may fail:
+   `fdbcli --exec 'coordinators auto'`. FDB rewrites every box's cluster file.
+3. `PT_FDB_WATCH_PROCESSES` to the new count on every box.
+
+## Replace a box
+
+A box that is gone, or one to retire:
+
+1. Exclude its processes so its data is re-replicated first (a live box: wait until the command
+   returns; it reports when the processes can be removed safely):
+   `fdbcli --exec 'exclude <ip>:4500 <ip>:4501 <ip>:4502'`.
+   For a dead box, `exclude failed <ip>:...` (only once it can never come back: FDB treats its data as
+   lost).
+2. If it was a coordinator: `fdbcli --exec 'coordinators auto'` (or name three healthy boxes).
+3. Install the new box (Add a box), then `fdbcli --exec 'include <old ip>:...'` only if the address is
+   reused.
+4. If it ran metad: install metad on the new box, `touch /etc/platinum/sharedfs-metad-fdb.copied`,
+   `--start`, and replace its address in `PT_SHAREDFS_METAD`, `PT_SHAREDFS_FILES_URL` and
+   `PT_ALERT_SHAREDFS_METAD_STATS`.
+
+A dead SSD in the mirror is not a box replacement: `cat /proc/mdstat`, replace the disk,
+`mdadm --manage /dev/md/ptfdb --add <new partition>`.
+
+## Upgrade FoundationDB
+
+Patch releases of 7.3 (7.3.x to 7.3.y) are protocol-compatible and roll one box at a time:
+
+1. Bump `infra/fdb/versions.env` (version and both sums, from the release page) and run
+   `infra/test/fdb-scripts.test.sh`.
+2. One box at a time: `infra/fdb/install-fdb-box.sh` with the same arguments (it installs the new
+   packages; fdbmonitor restarts the processes), wait for `status details` to read `Healthy` with all
+   processes, then the next box.
+3. Rebuild and ship metad against the new client (below), one metad at a time.
+
+A minor or major version (7.3 to 7.4) is not a rolling upgrade: all servers restart together and the
+clients need the new protocol (the multi-version client). Plan it separately; not covered here.
+
+## Ship a new metad
+
+Take `pt-sharedfs-fdb` from the host roll's artifact (or build it), then on box A:
+`infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip <A> --from-env <env> --start`
+(it installs by rename after running `version`), check it, then box B. Clients fail over to the other
+metad while one restarts. Ship metad before the clients that need it.
