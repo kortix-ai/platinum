@@ -1165,3 +1165,11 @@
   font-size: 36px; line-height: 40px; font-weight: 600; letter-spacing: -0.025em; text-wrap: balance; color: var(--pt-400);
 }
 .landing-root .pt-section-h strong { font-weight: 600; color: var(--pt-100); }
+
+/* The wordmark is always Obel Mono, on every page, whatever the page sets its text in (the owner's call,
+   2026-11-30). Pages that put everything in Inter use !important, so this does too, at a higher specificity. */
+.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark {
+  font-family: var(--font-obel), var(--font-mono), ui-monospace, Menlo, monospace !important;
+  letter-spacing: 0.22em !important;
+  text-transform: none !important;
+}

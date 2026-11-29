@@ -45,6 +45,7 @@ export function PtMark({ size = 12, style }: { size?: number; style?: CSSPropert
 export function PtWordmark({ size = 12, suffix, style }: { size?: number; suffix?: string; style?: CSSProperties }) {
   return (
     <span
+      className="pt-wordmark"
       style={{
         fontFamily: BRAND_FONTS.mono,
         fontSize: size,
