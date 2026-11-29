@@ -755,6 +755,13 @@ jobs:
           fi
           # shellcheck disable=SC2086 # one package path per word
           GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" "${test_args[@]}" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+      # The metad boxes run pt-sharedfs built with -tags fdb (CGO, libfdb_c);
+      # the static build above never compiles kv_fdb.go. Build it the way
+      # deploy-hosts ships it, against the pinned FoundationDB client package,
+      # so a change that breaks the FoundationDB store fails here.
+      - name: build pt-sharedfs -tags fdb (metad boxes)
+        if: matrix.module == 'hosts/sharedfs'
+        run: bash infra/fdb/build-sharedfs-fdb.sh --native
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
