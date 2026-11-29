@@ -43,16 +43,19 @@ import (
 )
 
 type Config struct {
-	Listen   string
-	HTTP     string
-	KV       string // "pg" | "fdb" (built with -tags fdb) | "mem" (tests)
-	KVArg    string // pg DSN, or fdb cluster file
-	Prefix   string // top-level key prefix ("sfs"; tests use their own)
-	Chunks   string // chunk store dir
-	Fsync    bool   // fsync chunk files
-	Peer     string // peer metad HTTP base URL for chunk replication
-	Allow    string
-	SubQueue int64
+	Listen string
+	HTTP   string
+	KV     string // "pg" | "fdb" (built with -tags fdb) | "mem" (tests)
+	KVArg  string // pg DSN, or fdb cluster file
+	Prefix string // top-level key prefix ("sfs"; tests use their own)
+	// ReadOnlyStore: never write the store marker (a server that is never
+	// served, over a store it must not change: the store copy's verifier).
+	ReadOnlyStore bool
+	Chunks        string // chunk store dir
+	Fsync         bool   // fsync chunk files
+	Peer          string // peer metad HTTP base URL for chunk replication
+	Allow         string
+	SubQueue      int64
 	// S3 chunk tier (credentials from env S3_ACCESS_KEY / S3_SECRET_KEY)
 	S3Endpoint, S3Region, S3Bucket, S3Prefix string
 	S3Access, S3Secret                       string
@@ -168,7 +171,15 @@ func New(cfg Config, kv KV) (*Server, error) {
 	s.orgs.openExisting()
 	// Run has refused a blank store already (CheckStore); here (tests) one
 	// is marked as new
-	if s.storeID, _, err = openStore(kv, cfg.Prefix, true); err != nil {
+	if cfg.ReadOnlyStore {
+		r, err := kv.Read(func(tx Tx) (any, error) { return readStoreMark(tx, cfg.Prefix) })
+		if err != nil {
+			return nil, fmt.Errorf("store marker: %w", err)
+		}
+		if m := r.(*storeMark); m != nil {
+			s.storeID = m.ID
+		}
+	} else if s.storeID, _, err = openStore(kv, cfg.Prefix, true); err != nil {
 		return nil, fmt.Errorf("store marker: %w", err)
 	}
 	return s, nil
