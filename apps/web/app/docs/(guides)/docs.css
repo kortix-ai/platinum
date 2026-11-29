@@ -129,6 +129,57 @@
   margin-top: 1px;
   min-height: calc(100dvh - 40px);
 }
+/* the empty columns beside the page on a wide screen are blank cards, as on the landing (they are 0 px wide up to
+   about 1440 px). Pseudo-elements of the grid itself, so the layout's own children are untouched. */
+.pt-docs-root #nd-docs-layout::before, .pt-docs-root #nd-docs-layout::after {
+  content: '';
+  grid-row: 1 / -1;
+  background: var(--pt-docs-cell);
+  border-radius: var(--pt-docs-r) !important;
+  pointer-events: none;
+}
+.pt-docs-root #nd-docs-layout::before { grid-column: 1; margin-inline-end: 1px; }
+.pt-docs-root #nd-docs-layout::after { grid-column: -2; margin-inline-start: 1px; }
+/* the sidebar's own column is a card too, so folding the sidebar away leaves a card, not bare ground */
+.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar) {
+  background: var(--pt-docs-cell);
+  border-radius: var(--pt-docs-r) !important;
+  margin-inline-end: 1px;
+}
+.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar) #nd-sidebar { inset-inline-end: 0; }
+/* The article is taller than the screen, so its own rounded corners scroll away. A sticky strip at its top and
+   one at its foot paint the ground into the four corners of what is on screen, so the card always shows rounded
+   corners against the window's edges. They take no room (negative margins) and catch no clicks. */
+.pt-docs-root :is(#nd-page, .pt-index)::before, .pt-docs-root :is(#nd-page, .pt-index)::after {
+  content: '';
+  position: sticky;
+  z-index: 20;
+  display: block;
+  flex: none;
+  height: var(--pt-docs-r);
+  margin-inline: calc(-1 * var(--pt-page-px, 0px));
+  pointer-events: none;
+}
+/* the strips sit on the card's own edges, outside its padding */
+.pt-docs-root #nd-page::before { margin-top: calc(-1 * var(--pt-page-py)); }
+.pt-docs-root #nd-page::after { margin-bottom: calc(-1 * var(--pt-page-py)); }
+.pt-docs-root :is(#nd-page, .pt-index)::before {
+  top: 0;
+  margin-bottom: calc(-1 * var(--pt-docs-r));
+  background:
+    radial-gradient(circle at 100% 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) left top / var(--pt-docs-r) var(--pt-docs-r) no-repeat,
+    radial-gradient(circle at 0 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) right top / var(--pt-docs-r) var(--pt-docs-r) no-repeat;
+}
+.pt-docs-root :is(#nd-page, .pt-index)::after {
+  bottom: 0;
+  margin-top: calc(-1 * var(--pt-docs-r));
+  background:
+    radial-gradient(circle at 100% 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) left bottom / var(--pt-docs-r) var(--pt-docs-r) no-repeat,
+    radial-gradient(circle at 0 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)) right bottom / var(--pt-docs-r) var(--pt-docs-r) no-repeat;
+}
+.pt-docs-root .pt-index::before { margin-bottom: calc(-1 * var(--pt-docs-r) - 1px); }
+.pt-docs-root .pt-index::after { margin-top: calc(-1 * var(--pt-docs-r) - 1px); }
+
 /* "On this page": a card down the right */
 .pt-docs-root #nd-toc {
   background: var(--pt-docs-cell);
@@ -261,7 +312,11 @@
 .pt-theme-seg button:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 
 /* ── article ── */
-.pt-docs-root #nd-page { padding-inline: clamp(1.25rem, 3.4vw, 3rem); }
+.pt-docs-root #nd-page {
+  --pt-page-px: clamp(1.25rem, 3.4vw, 3rem);
+  --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
+  padding: var(--pt-page-py) var(--pt-page-px);
+}
 /* the page's section, over its title: `// Sandboxes` */
 .pt-docs-eyebrow {
   display: block;
@@ -349,13 +404,21 @@
 @keyframes pt-pop-in { from { opacity: 0; transform: scale(0.97) translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) { .pt-action-pop { animation: none; } }
 .pt-action-pop a {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
   padding: 0.5rem 0.625rem;
   font-size: 0.8125rem;
   color: var(--color-fd-foreground);
   text-decoration: none;
 }
 .pt-action-pop a:hover, .pt-action-pop a:focus-visible { background: var(--pt-docs-cell-2); outline: none; }
+.pt-action-mark { width: 16px; height: 16px; flex-shrink: 0; color: var(--color-fd-muted-foreground); }
+.pt-action-mark-openai {
+  background: var(--color-fd-foreground);
+  -webkit-mask: url('/landing/agents/openai.svg') center / contain no-repeat;
+  mask: url('/landing/agents/openai.svg') center / contain no-repeat;
+}
 
 /* ── prose ── */
 .pt-docs-root .prose {

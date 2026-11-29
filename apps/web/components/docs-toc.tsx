@@ -15,41 +15,42 @@ import { TOCScrollArea, useTOCItems } from 'fumadocs-ui/components/toc';
 /** The rail's x for a heading depth, and the text indent that sits right of it. */
 const railX = (depth: number) => (depth <= 2 ? 6 : depth === 3 ? 18 : 30);
 const indent = (depth: number) => railX(depth) + 14;
-/** How far a bend reaches above and below the gap between two headings of different depth. */
-const BEND = 10;
+/** How far a bend reaches up the line it leaves and down the line it joins. */
+const BEND = 9;
 
 type Rail = { d: string; width: number; height: number; spans: [number, number][] };
 
-/** One path through every heading: straight down beside each, a smooth S-bend where the depth changes. */
+/** One path through every heading: straight down beside each, and where the depth changes a smooth S-bend that
+ *  leaves the last heading's line at its foot and meets the next one's at its head (vertical at both ends, so it
+ *  joins the straight runs without a kink). Each run is drawn once, top to bottom, never retraced. */
 function buildRail(container: HTMLElement, items: { url: string; depth: number }[]): Rail | null {
-  const spans: [number, number][] = [];
-  let d = '';
-  let width = 0;
-  let height = 0;
-  let prev: { x: number; bottom: number } | null = null;
+  const segs: { x: number; top: number; bottom: number }[] = [];
   for (const item of items) {
     const a = container.querySelector<HTMLElement>(`a[href="${CSS.escape(item.url)}"]`);
     if (!a) return null;
-    const top = a.offsetTop + 4;
-    const bottom = a.offsetTop + a.offsetHeight - 4;
-    const x = railX(item.depth) + 0.5;
-    spans.push([top, bottom]);
-    width = Math.max(width, x + 2);
-    height = Math.max(height, bottom);
-    if (!prev) {
-      d = `M${x} ${top} L${x} ${bottom}`;
-    } else if (prev.x === x) {
-      d += ` L${x} ${bottom}`;
-    } else {
-      // leave the last heading's line a little early and join this one a little late, so the bend has room
-      const y0 = Math.max(prev.bottom - BEND, spans[spans.length - 2][0]);
-      const y1 = Math.min(top + BEND, bottom);
-      const mid = (y0 + y1) / 2;
-      d += ` L${prev.x} ${y0} C${prev.x} ${mid} ${x} ${mid} ${x} ${y1} L${x} ${bottom}`;
-    }
-    prev = { x, bottom };
+    segs.push({ x: railX(item.depth) + 0.75, top: a.offsetTop + 6, bottom: a.offsetTop + a.offsetHeight - 6 });
   }
-  return d ? { d, width, height, spans } : null;
+  if (!segs.length) return null;
+  let d = `M${segs[0].x} ${segs[0].top}`;
+  for (let i = 1; i < segs.length; i++) {
+    const p = segs[i - 1];
+    const c = segs[i];
+    if (p.x === c.x) continue;
+    // a long, gentle S: it leaves the last heading's line a little above its foot and meets the next one's a
+    // little below its head, so the bend spans the gap and a bit of each line, never a tight kink
+    const y0 = Math.max(p.top, p.bottom - BEND);
+    const y1 = Math.min(c.bottom, c.top + BEND);
+    const k = (y1 - y0) * 0.5;
+    d += ` L${p.x} ${y0} C${p.x} ${y0 + k} ${c.x} ${y1 - k} ${c.x} ${y1}`;
+  }
+  const last = segs[segs.length - 1];
+  d += ` L${last.x} ${last.bottom}`;
+  return {
+    d,
+    width: Math.max(...segs.map((s) => s.x)) + 2,
+    height: last.bottom + 2,
+    spans: segs.map((s) => [s.top, s.bottom]),
+  };
 }
 
 function FlowRail({ rail }: { rail: Rail }) {

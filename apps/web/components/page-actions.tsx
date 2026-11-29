@@ -4,7 +4,7 @@
 // The markdown is fetched from /md/<slug> on demand so nothing bloats the
 // page payload. Built for a product whose readers are often agents themselves.
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { CaretDown, Check, Copy } from '@phosphor-icons/react';
+import { CaretDown, Check, Copy, MarkdownLogo } from '@phosphor-icons/react';
 
 function useCopy() {
   const [done, setDone] = useState(false);
@@ -68,9 +68,21 @@ export function PageActions({ mdUrl }: { mdUrl: string }) {
         </button>
         {open && (
           <div className="pt-action-pop" role="menu">
-            <a href={claude} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>Claude</a>
-            <a href={chatgpt} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>ChatGPT</a>
-            <a href={mdUrl} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>View as Markdown</a>
+            {/* the marks are the landing's own files (public/landing/agents): Claude in its colour, the OpenAI mark (simple-icons, CC0)
+                drawn in the text colour through a mask so it reads in both themes */}
+            <a href={claude} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/landing/agents/claude.svg" alt="" width={16} height={16} className="pt-action-mark" />
+              Claude
+            </a>
+            <a href={chatgpt} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>
+              <span className="pt-action-mark pt-action-mark-openai" aria-hidden />
+              ChatGPT
+            </a>
+            <a href={mdUrl} target="_blank" rel="noreferrer" role="menuitem" onClick={() => setOpen(false)}>
+              <MarkdownLogo size={16} className="pt-action-mark" aria-hidden />
+              View as Markdown
+            </a>
           </div>
         )}
       </div>
