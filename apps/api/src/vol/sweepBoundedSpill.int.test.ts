@@ -149,10 +149,19 @@ dbTest('walks of a small budget, stopped and resumed, bill and reclaim what one 
   expect(r1.reason).toBeUndefined();
   expect(r1.quarantined).toBeGreaterThan(0);
 
-  // A budget a few shards fit, and a stop part way through its walks.
-  let calls = 0;
-  const stopAt = 300;
-  const r2 = await sweepOrg(many.id, { now, spillBudget: 300, alive: () => { if (++calls === stopAt) throw new Error('stopped for a deploy'); } });
+  // A budget a few shards fit, and a stop part way through its walks: the
+  // first progress check once walk 3 is done (two walks' shards finished).
+  // Counted in walks, not alive() calls: how many calls a walk makes varies
+  // from one machine to another.
+  let stop = false;
+  const log = console.log;
+  console.log = (...a: unknown[]) => { if (typeof a[0] === 'string' && / walk 3 done,/.test(a[0])) stop = true; log(...a); };
+  let r2;
+  try {
+    r2 = await sweepOrg(many.id, { now, spillBudget: 300, alive: () => { if (stop) throw new Error('stopped for a deploy'); } });
+  } finally {
+    console.log = log;
+  }
   expect(r2.reason).toMatch(/^aborted, nothing deleted in this pass: stopped for a deploy/);
   const saved = await many.progress();
   expect(saved!.done.length).toBeGreaterThan(0);
