@@ -1,4 +1,5 @@
 """Local oracle tests for checks_web_site; they do not replace the live check."""
+import re
 import struct
 import unittest
 import zlib
@@ -161,8 +162,10 @@ class WebSiteChrome(unittest.TestCase):
         for needle in ('className="pt-site-top"', 'className="pt-site-foot"', "id={`pt-foot-${col.id}`}", 'className="pt-site-foot-h"'):
             self.assertIn(needle, chrome_src)
         cl = (web_src / "app/changelog/page.tsx").read_text()
-        for needle in ('className="pt-cl-item"', 'className="pt-cl-title"', "id={`week-${week}`}", 'className="pt-cl-week"', "What shipped."):
+        for needle in ('className="pt-cl-item"', 'className="pt-cl-title"', "id={`week-${week}`}", 'className="pt-cl-week"'):
             self.assertIn(needle, cl)
+        # the heading reads "What shipped." once its <strong> is taken out, which is how the check reads it
+        self.assertIn("What shipped.", re.sub(r"<[^>]+>", "", cl))
         nav = (web_src / "lib/site-nav.ts").read_text()
         for cid, label in s.FOOT_COLUMNS:
             self.assertRegex(nav, rf"id: '{cid}',\s+label: '{label}'")
