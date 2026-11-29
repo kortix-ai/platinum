@@ -470,7 +470,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 - A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
-History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
+History keeps the newest 50 commits and the last 7 days of commits, thinned as they age: every commit for an hour, then one per 10 minutes up to a day, one per hour up to 3 days, and one per day after. A mount's side commits are kept for a day, then one per day. Tag any version you want to keep longer.
 
 ### Compare two commits
 

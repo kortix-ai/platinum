@@ -31,9 +31,19 @@ describe('computeRetained', () => {
     { name: 'past 7 days only the last N and pins survive',
       commits: [c('old', 1, 8 * 24 * H), c('h1', 2, 30 * 24 * H), c('h2', 3, 30 * 24 * H), c('h3', 4, 30 * 24 * H)].map((x, i) => ({ ...x, seq: i + 1 })),
       pinned: ['old'], keep: ['old', 'h1', 'h2', 'h3'] },
-    { name: 'side commits live 7 days, then only while pinned',
-      commits: [c('s-new', null, 6 * 24 * H), c('s-old', null, 8 * 24 * H), c('s-pinned', null, 30 * 24 * H), c('h', 1, H)],
-      pinned: ['s-pinned'], keep: ['s-new', 's-pinned', 'h'] },
+    { name: 'side commits: all for a day, then the newest of each day, nothing past 7 days unless pinned',
+      commits: [c('s-new', null, 6 * H), c('s-new2', null, 20 * H),
+        c('d3a', null, 3 * 24 * H + 2 * H), c('d3b', null, 3 * 24 * H + 3 * H), c('d3c', null, 3 * 24 * H + 4 * H),
+        c('s-old', null, 8 * 24 * H), c('s-pinned', null, 30 * 24 * H), c('h', 1, H)],
+      pinned: ['s-pinned'], keep: ['s-new', 's-new2', 'd3a', 's-pinned', 'h'] },
+    { name: 'a day to 3 days old: one head commit per hour',
+      commits: [c('b1', 1, 40 * H + 50 * 60_000), c('b2', 2, 40 * H + 10 * 60_000), c('a1', 3, 30 * H + 50 * 60_000), c('a2', 4, 30 * H + 30 * 60_000),
+        c('a3', 5, 30 * H + 10 * 60_000), c('f1', 90, 3 * 60_000), c('f2', 91, 2 * 60_000), c('f3', 92, 60_000)],
+      keep: ['b2', 'a3', 'f1', 'f2', 'f3'] },
+    { name: '3 days to 2 weeks old: one head commit per day',
+      commits: [c('d2a', 1, 6 * 24 * H + 3 * H), c('d2b', 2, 6 * 24 * H + 2 * H), c('d1a', 3, 5 * 24 * H + 3 * H), c('d1b', 4, 5 * 24 * H + 2 * H),
+        c('d1c', 5, 5 * 24 * H + H), c('f1', 90, 3 * 60_000), c('f2', 91, 2 * 60_000), c('f3', 92, 60_000)],
+      keep: ['d2b', 'd1c', 'f1', 'f2', 'f3'] },
   ];
   for (const t of cases) {
     test(t.name, () => {
@@ -41,6 +51,37 @@ describe('computeRetained', () => {
       expect([...got].sort()).toEqual([...t.keep].sort());
     });
   }
+});
+
+describe('computeRetained over time', () => {
+  // Retention runs hourly on a moving clock. A commit it expired must stay
+  // expired as the clock moves on (else a pass would revive it, and the trash
+  // clock restarts), whatever the tier boundary it crosses.
+  test('a commit expired on one pass is never revived by a later pass', () => {
+    let s = 12345;
+    const rnd = () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const commits: RetentionCommit[] = [];
+    for (let i = 0; i < 1500; i++) commits.push({ id: `c${i}`, seq: i + 1, onHead: true, kind: 'fast', createdAt: NOW - Math.floor(rnd() * rnd() * 9 * 24 * H) });
+    for (let i = 0; i < 300; i++) commits.push({ id: `s${i}`, seq: null, onHead: false, kind: 'side', createdAt: NOW - Math.floor(rnd() * 9 * 24 * H) });
+    commits.sort((a, b) => a.createdAt - b.createdAt).forEach((x, i) => { if (x.onHead) x.seq = i + 1; });
+    const dead = new Set<string>();
+    for (let t = 0; t < 14 * 24; t++) {
+      const now = NOW + t * H;
+      const keep = computeRetained(commits, new Set(), now, { keepLast: 5, days: 7 });
+      for (const x of commits) {
+        if (keep.has(x.id)) expect(dead.has(x.id)).toBe(false);
+        else dead.add(x.id);
+      }
+    }
+  });
+  test('a busy volume settles to a few dozen head commits a day, not 144', () => {
+    const commits: RetentionCommit[] = [];
+    for (let i = 0; i < 7 * 24 * 60; i++) commits.push({ id: `m${i}`, seq: i + 1, onHead: true, kind: 'fast', createdAt: NOW - (7 * 24 * 60 - i) * 60_000 });
+    const keep = computeRetained(commits, new Set(), NOW, { keepLast: 50, days: 7 });
+    // 60 in the last hour, 23 hours of 6, then hourly for 2 days, then daily.
+    expect(keep.size).toBeGreaterThan(200);
+    expect(keep.size).toBeLessThan(290);
+  });
 });
 
 describe('sweepCandidates', () => {

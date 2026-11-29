@@ -69,19 +69,59 @@ export function computeRetained(commits: RetentionCommit[], pinned: Set<string>,
   const horizon = now - opts.days * DAY;
   const head = commits.filter((c) => c.onHead && c.seq !== null).sort((a, b) => Number(b.seq) - Number(a.seq));
   for (const c of head.slice(0, opts.keepLast)) keep.add(c.id);
-  const bucketTaken = new Set<number>();
+  // A head commit's bucket grows with its age (retentionBucketMs). It stays
+  // only as the newest head commit of its whole aligned span, whatever the
+  // ages of the others in it. Each size divides the next, so the newest of a
+  // larger span is the newest of the smaller one it sits in: a commit that
+  // lost at one age never wins at a greater age, and retention never expires
+  // a commit on one pass and revives it on the next.
+  const newest = new Map<string, string>();
+  for (const c of head) {
+    for (const size of BUCKET_SIZES) {
+      const key = `${size}:${Math.floor(c.createdAt / size)}`;
+      if (!newest.has(key)) newest.set(key, c.id);
+    }
+  }
   for (const c of head) {
     if (c.createdAt < horizon) continue;
-    if (now - c.createdAt <= HOUR || NEVER_THINNED.has(c.kind)) { keep.add(c.id); continue; }
-    // Newest per 10-minute bucket: `head` is newest-first, so the first seen wins.
-    const bucket = Math.floor(c.createdAt / BUCKET_MS);
-    if (!bucketTaken.has(bucket)) { bucketTaken.add(bucket); keep.add(c.id); }
+    const size = retentionBucketMs(now - c.createdAt);
+    if (size === 0 || NEVER_THINNED.has(c.kind) || newest.get(`${size}:${Math.floor(c.createdAt / size)}`) === c.id) keep.add(c.id);
+  }
+  // A commit off the head (a mount's side commit, merged or waiting) is kept
+  // whole for a day, then thinned to the newest of each day: a merged side
+  // commit's content is in the merge that took it, and an unmerged one is
+  // pinned by its job. Kept whole for the full window it was the bulk of a
+  // drive volume's bill: 75k of them held about 300 GB over 5.7 GB of live data.
+  const sideNewest = new Map<number, string>();
+  for (const c of commits.filter((x) => !x.onHead).sort((a, b) => b.createdAt - a.createdAt)) {
+    const day = Math.floor(c.createdAt / DAY);
+    if (!sideNewest.has(day)) sideNewest.set(day, c.id);
   }
   for (const c of commits) {
-    if (!c.onHead && c.createdAt >= horizon) keep.add(c.id);
-    if (pinned.has(c.id)) keep.add(c.id);
+    if (c.onHead) continue;
+    if (c.createdAt < horizon) continue;
+    if (now - c.createdAt <= SIDE_WHOLE_MS || NEVER_THINNED.has(c.kind) || sideNewest.get(Math.floor(c.createdAt / DAY)) === c.id) keep.add(c.id);
   }
+  for (const c of commits) if (pinned.has(c.id)) keep.add(c.id);
   return keep;
+}
+
+/** How long a mount's side commits are all kept; after it, one a day. */
+const SIDE_WHOLE_MS = DAY;
+const BUCKET_SIZES = [BUCKET_MS, HOUR, DAY, 7 * DAY];
+
+/**
+ * The span one head commit is thinned to by its age, 0 to keep it whole:
+ * every commit for an hour, the newest of each 10 minutes to a day, of each
+ * hour to 3 days, of each day to 2 weeks, of each week after. Each size
+ * divides the next.
+ */
+export function retentionBucketMs(ageMs: number): number {
+  if (ageMs <= HOUR) return 0;
+  if (ageMs <= DAY) return BUCKET_MS;
+  if (ageMs <= 3 * DAY) return HOUR;
+  if (ageMs <= 14 * DAY) return DAY;
+  return 7 * DAY;
 }
 
 // ── sweep classification (pure) ───────────────────────────────────────────
