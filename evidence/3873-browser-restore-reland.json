@@ -86,15 +86,6 @@
       "fails_without_change": false
     }
   ],
-  "eval": [
-    {
-      "kind": "giga",
-      "commit": "944b274210ba42074ab64b7c16e93717ed2c3355",
-      "result": "pass",
-      "detail": "The #3728 head on the load lane: browsers.lifecycle, browsers.survive and browsers.memory_pressure passed (the guard stopped one renderer, 0 pings unanswered).",
-      "source": "pr-dynamic record in the #3728 report comment, 2026-11-27 00:40 UTC."
-    }
-  ],
   "not_measured": [
     {
       "what": "the three giga checks on this merge's head",
@@ -109,5 +100,14 @@
       "why": "Not run: the export is covered by the unit test only."
     }
   ],
-  "rollback": "Revert the merge. The template name carries the recipe, so the cold-boot template is built and serves creates again; restored browsers keep running until deleted."
+  "rollback": "Revert the merge. The template name carries the recipe, so the cold-boot template is built and serves creates again; restored browsers keep running until deleted.",
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "065b528461f429d67adee6e7be0be5fc62ab161e",
+      "result": "pass",
+      "detail": "#3728 on the load lane: browsers.lifecycle, browsers.survive and browsers.memory_pressure passed (the guard stopped one renderer, 0 pings unanswered). The lane ran the PR head 944b27421, which was squash-merged as this commit.",
+      "source": "pr-dynamic record in the #3728 report comment, 2026-11-27 00:40 UTC."
+    }
+  ]
 }
