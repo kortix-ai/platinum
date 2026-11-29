@@ -352,10 +352,21 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
       && res.body.exposed.some((x: any) => x?.port === BROWSER_PORT);
-    await waitReady(sandboxId, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, exposed ? undefined : async () => {
-      const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
-      if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
-    });
+    // A browser restored from the template's image is up once its sandbox runs: its CDP proxy
+    // was already listening at capture, its Chromium starts as the restore ends, and the proxy
+    // holds a client's upgrade until Chromium answers (image.ts CDP_PROXY_JS). So the create
+    // hands it out without an in-guest probe; the probe still runs, unawaited, which also
+    // releases a guest whose host did not write the create's env (image.ts CAPTURE_HOLD).
+    // A cold boot, or a create that loads a profile into Chromium, waits for Chromium as before.
+    const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed && !input.prepare;
+    if (restored) {
+      void execInvm(sandboxId, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
+    } else {
+      await waitReady(sandboxId, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, exposed ? undefined : async () => {
+        const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
+        if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
+      });
+    }
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
