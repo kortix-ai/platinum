@@ -252,9 +252,9 @@ test('the blog code card reads 4.5:1 for every Shiki token in both themes (the d
 });
 
 test('the site navigation links the blog only once a post is published', () => {
-  // The landing's top bar is the site navigation too (app/_landing/landing-nav.tsx), gated on the same flag.
-  assert.match(src('app/page.tsx'), /<LandingNav blog=\{hasPosts\} \/>/);
-  assert.match(src('app/_landing/landing-nav.tsx'), /headerLinks\(blog\)/);
+  // The landing wears the shared site header (its Blog link follows the same flag) and has no blog section.
+  assert.match(src('app/page.tsx'), /<SiteHeader\b/);
+  assert.doesNotMatch(src('app/page.tsx'), /blog-source/);
   // Every other Site page wears the shared header and footer (app/_site/site-chrome.tsx), whose links come from
   // lib/site-nav.ts: Blog is in the header and the footer only with a published post.
   const ids = (links: { id: string }[]) => links.map((l) => l.id);

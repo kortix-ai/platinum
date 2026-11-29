@@ -12,7 +12,7 @@ const billing = readFileSync(resolve(WEB, '..', '..', 'docs', 'billing.md'), 'ut
 
 test('/pricing redirects to the home page pricing section, which exists', () => {
   assert.match(src('next.config.ts'), /\{ source: "\/pricing", destination: "\/#pricing", permanent: false \}/);
-  assert.match(src('app/page.tsx'), /<section id="pricing"/);
+  assert.match(src('app/page.tsx'), /<Row\b[^>]*\bid="pricing"/);
 });
 
 test('every page that quotes the RAM rate uses the unit docs/billing.md uses', () => {

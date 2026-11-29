@@ -1,19 +1,18 @@
 // /contact: talk to us, inside the site's shared header and footer (app/_site/site-chrome.tsx). Two direct choices
 // first, as on the /cm card page the owner signed off on: book a 20-minute call (the owner's Cal.com page, tagged
-// utm_source=site) or email hello@platinum.dev. The inquiry form (POST /v1/contact) sits beside them in one frame for
-// anyone who would rather write, built from the components/ui fields. Self-serve setup follows. The page is static:
+// utm_source=site) or email hello@platinum.dev. The inquiry form (POST /v1/contact) follows below them on one card for
+// anyone who would rather write, built from the components/ui fields. The page is static:
 // the booking link is built on the server at build time (CM_BOOKING_URL, else the owner's page from cm-links.ts).
 
 import '../_landing/landing.css';
 import '@/components/ui/ui.css';
 import '../cm/[id]/cm.css';
+import '../_landing/grid.css';
 import './contact.css';
 import { SiteShell } from '../_site/site-chrome';
-import InstallCode from '../_landing/install-code';
-import { highlight } from '../_landing/highlight';
-import { SNIPPETS, type Tab } from '../_landing/snippets';
 import { CM_EMAIL, bookingUrl } from '@/lib/cm-links';
 import ContactForm from './contact-form';
+import Row from '../_landing/row';
 
 export const metadata = {
   title: 'Contact',   // layout.tsx template: "Contact — Platinum"
@@ -21,17 +20,15 @@ export const metadata = {
   alternates: { canonical: '/contact' },
 };
 
-export default async function ContactPage() {
+export default function ContactPage() {
   const booking = bookingUrl({ utm_source: 'site', utm_content: 'contact' });
   const mailto = `mailto:${CM_EMAIL}?subject=${encodeURIComponent('Platinum')}`;
-  const codeHtml = Object.fromEntries(
-    await Promise.all((Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)])),
-  ) as Record<Tab, string>;
   return (
-    <SiteShell current="contact" className="pt-ct">
-      <div className="pt-site-wrap">
-        <div className="pt-ct-grid">
-          <div className="pt-ct-main">
+    <SiteShell current="contact" className="pt-ct" grid>
+      {/* the landing's cell grid (grid.css): the choices in one cell, the form in the other */}
+      <Row bare>
+        <div className="pt-ct-cells">
+          <div className="pl-cell pt-ct-main">
             <h1 className="pt-hero-h1 pt-ct-h1">Talk to us.</h1>
             <p className="pt-ct-lead">
               Already on another sandbox provider?{' '}
@@ -51,21 +48,13 @@ export default async function ContactPage() {
               </a>
             </div>
           </div>
-          <section className="pt-ct-write" aria-labelledby="pt-ct-write">
-            <h2 id="pt-ct-write" className="pt-ct-h2">Send a note</h2>
-            <p className="pt-ct-help">We reply within a day, from {CM_EMAIL}.</p>
+          <section className="pl-cell pt-ct-write" aria-labelledby="pt-ct-write">
+            <h2 id="pt-ct-write" className="pt-ct-h2">Talk to our team</h2>
+            <p className="pt-ct-help">Fill out the form and we&apos;ll reply within a day, from {CM_EMAIL}.</p>
             <ContactForm />
           </section>
-          {/* Self-serve: under the choices on desktop, after the form on phones. */}
-          <section className="pt-ct-self" aria-labelledby="pt-ct-self">
-            <p id="pt-ct-self" className="pt-label pt-ct-or">Or start on your own</p>
-            <div className="pt-frame">
-              <InstallCode html={codeHtml} />
-            </div>
-            <a data-ct-choice="self" className="pt-cta-quiet pt-cm-dash hit-area-y-3" href="/dashboard?ref=contact">Open the dashboard →</a>
-          </section>
         </div>
-      </div>
+      </Row>
     </SiteShell>
   );
 }

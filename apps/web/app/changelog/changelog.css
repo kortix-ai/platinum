@@ -55,3 +55,9 @@
 @media (hover: hover) and (pointer: fine) {
   .landing-root .pt-cl-title:hover { text-decoration-color: var(--pt-300); }
 }
+
+/* on the landing's cell grid (SiteShell grid): the head in one cell, each week in its own, text on the header's line */
+.landing-root.pl-root .pt-cl-head { padding: clamp(48px, 7vw, 96px) var(--pl-px) clamp(32px, 4vw, 48px); }
+.landing-root.pl-root .pt-cl-head .pt-cl-lead { margin: 16px 0 0; }
+.landing-root.pl-root .pt-cl-week { border-bottom: 0; padding: 0 var(--pl-px); }
+.landing-root.pl-root .pt-cl-when { top: 61px; }
