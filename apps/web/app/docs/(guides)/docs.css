@@ -610,7 +610,7 @@
 .pt-index-head h2 { margin: 0; font-size: 1rem; font-weight: 500; color: var(--color-fd-muted-foreground); display: flex; gap: 0.5rem; align-items: baseline; }
 .pt-index-head h2::before { content: '//'; color: var(--pt-accent); }
 .pt-api-count { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); font-variant-numeric: tabular-nums; }
-/* a link card: a hairline box with a title, one line, and on the start row an arrow that leans in on hover */
+/* a link card: a hairline box with a title, one line, and on the start row an arrow that brightens on hover (it never moves) */
 .pt-card {
   position: relative;
   display: flex;
@@ -626,7 +626,7 @@
 .pt-card-start { padding-block: 1.375rem; }
 @media (hover: hover) and (pointer: fine) {
   .pt-card:hover { background: var(--pt-docs-cell-2); border-color: color-mix(in oklab, var(--color-fd-foreground) 22%, var(--pt-docs-line)); }
-  .pt-card:hover .pt-card-arrow { color: var(--color-fd-foreground); transform: translateX(2px); }
+  .pt-card:hover .pt-card-arrow { color: var(--color-fd-foreground); }
 }
 .pt-card-title { font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); padding-inline-end: 1.5rem; }
 .pt-card-desc { font-size: 0.875rem; line-height: 1.55; color: var(--color-fd-muted-foreground); }
@@ -635,9 +635,8 @@
   top: 1.375rem;
   right: 1.25rem;
   color: var(--color-fd-muted-foreground);
-  transition: transform 150ms ease, color 150ms ease;
+  transition: color 150ms ease;
 }
-@media (prefers-reduced-motion: reduce) { .pt-card-arrow { transition: color 150ms ease; } .pt-card:hover .pt-card-arrow { transform: none; } }
 
 /* ── API index: a section per resource, a row per operation ── */
 .pt-api-cell { margin-top: 2.75rem; }
