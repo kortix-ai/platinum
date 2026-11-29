@@ -3,8 +3,8 @@
 # shellcheck shell=bash
 
 FDB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=infra/fdb/versions.env
-. "$FDB_DIR/versions.env"
+# shellcheck source=infra/fdb/versions.sh
+. "$FDB_DIR/versions.sh"
 
 fdb_log() { printf '[%s] %s\n' "${FDB_LOG_TAG:-fdb}" "$*"; }
 fdb_die() { printf '[%s] ERROR: %s\n' "${FDB_LOG_TAG:-fdb}" "$*" >&2; exit 1; }
@@ -27,7 +27,7 @@ fdb_fetch() {
   got=$(fdb_sha256 "$dir/$name.part")
   if [ "$got" != "$want" ]; then
     rm -f "$dir/$name.part"
-    fdb_die "$name: sha256 $got, pinned $want (infra/fdb/versions.env); refusing it"
+    fdb_die "$name: sha256 $got, pinned $want (infra/fdb/versions.sh); refusing it"
   fi
   mv -f "$dir/$name.part" "$dir/$name"
 }

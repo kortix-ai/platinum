@@ -13,7 +13,7 @@
 #   2. data disk at /var/platinum/data (ext4, label pt-fdbdata), see "Disk" below
 #   3. the cluster file, before the server package (whose first start would
 #      otherwise make a one-node database of its own)
-#   4. foundationdb-clients + -server, the pinned .debs (infra/fdb/versions.env)
+#   4. foundationdb-clients + -server, the pinned .debs (infra/fdb/versions.sh)
 #   5. /etc/foundationdb/foundationdb.conf: 3 processes (stateless :4500 also
 #      the coordinator, transaction :4501, storage :4502) on the private IP,
 #      data on the data disk, one backup_agent
@@ -181,7 +181,7 @@ if [ -z "$RENDER" ]; then
   chown foundationdb:foundationdb "$CF"
   install -d -o foundationdb -g foundationdb -m 0755 "$FDB_DATA"
 else
-  echo "would install $FDB_CLIENTS_DEB and $FDB_SERVER_DEB (sha256 from versions.env)" >> "$RENDER/commands.log"
+  echo "would install $FDB_CLIENTS_DEB and $FDB_SERVER_DEB (sha256 from versions.sh)" >> "$RENDER/commands.log"
 fi
 
 # --- 5. foundationdb.conf ------------------------------------------------------------
@@ -270,7 +270,7 @@ run systemctl restart platinum-fdb-firewall.service
 if [ -z "$RENDER" ]; then
   # The watch and backup scripts run from /opt/platinum, like every other unit.
   install -d /opt/platinum/infra/fdb /opt/platinum/infra/scripts
-  install -m 0644 "$HERE/lib.sh" "$HERE/versions.env" "$HERE/fdb-watch.jq" /opt/platinum/infra/fdb/
+  install -m 0644 "$HERE/lib.sh" "$HERE/versions.sh" "$HERE/fdb-watch.jq" /opt/platinum/infra/fdb/
   install -m 0755 "$HERE"/*.sh /opt/platinum/infra/fdb/
   install -m 0755 "$HERE/../scripts/onfailure-alert.sh" /opt/platinum/infra/scripts/
   for u in platinum-fdb-watch.service platinum-fdb-watch.timer; do

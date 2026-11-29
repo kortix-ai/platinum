@@ -81,7 +81,7 @@ for binary in host-agent cache-agent invm-agent pt-ka pt-sharedfs pt-volfs; do
 done
 
 # pt-sharedfs-fdb: pt-sharedfs with the FoundationDB store, for the metad
-# boxes only (CGO, libfdb_c pinned in infra/fdb/versions.env). Off unless
+# boxes only (CGO, libfdb_c pinned in infra/fdb/versions.sh). Off unless
 # asked for: hosts never run it, and the build above stays CGO-free.
 if [ "${PT_BUILD_SHAREDFS_FDB:-0}" = 1 ]; then
   VERSION="$VERSION" bash "$REPO_ROOT/infra/fdb/build-sharedfs-fdb.sh"

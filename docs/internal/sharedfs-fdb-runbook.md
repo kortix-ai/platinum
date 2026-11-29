@@ -13,7 +13,7 @@ run is the lab rehearsal below.
 | | |
 |---|---|
 | Boxes | 3 × Scaleway EM-A116X-SSD (4 cores, 32 GB, 2 × 1 TB SSD), Ubuntu 24.04, one private network |
-| FoundationDB | 7.3.79, the lab bench version (`infra/fdb/versions.env`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
+| FoundationDB | 7.3.79, the lab bench version (`infra/fdb/versions.sh`), `double` redundancy, `ssd` engine, 3 coordinators (one per box) |
 | Processes per box | `:4500` stateless (and the coordinator), `:4501` transaction (log), `:4502` storage, one `backup_agent` |
 | metad | on boxes A and B (`platinum-sharedfs-metad-fdb`), ports 7600 ops, 7601 chunks, 7602 file API |
 | Data disk | `/var/platinum/data`: RAID1 of both SSDs, ext4, label `pt-fdbdata`. FDB data in `foundationdb/`, metad's chunk cache in `sharedfs/` |
@@ -48,7 +48,7 @@ PT_BUILD_SHAREDFS_FDB=1 infra/build-host-binaries.sh   # host binaries and pt-sh
 ```
 
 The headers and `libfdb_c.so` come from the pinned `foundationdb-clients` package (sha256 in
-`versions.env`), the one the boxes install. The build fails if the binary does not link `libfdb_c.so`
+`versions.sh`), the one the boxes install. The build fails if the binary does not link `libfdb_c.so`
 or needs a glibc newer than Ubuntu 24.04's 2.39. `pt-sharedfs version` prints `git:<sha>+fdb7.3.79`.
 Every host roll (`deploy-hosts.yml`) also builds it and keeps it as the run's artifact
 `pt-sharedfs-fdb-<sha>` for 30 days; nothing installs it automatically.
@@ -290,7 +290,7 @@ A dead SSD in the mirror is not a box replacement: `cat /proc/mdstat`, replace t
 
 Patch releases of 7.3 (7.3.x to 7.3.y) are protocol-compatible and roll one box at a time:
 
-1. Bump `infra/fdb/versions.env` (version and both sums, from the release page) and run
+1. Bump `infra/fdb/versions.sh` (version and both sums, from the release page) and run
    `infra/test/fdb-scripts.test.sh`.
 2. One box at a time: `infra/fdb/install-fdb-box.sh` with the same arguments (it installs the new
    packages; fdbmonitor restarts the processes), wait for `status details` to read `Healthy` with all

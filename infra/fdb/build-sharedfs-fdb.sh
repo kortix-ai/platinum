@@ -7,7 +7,7 @@
 # Reproducible: the Go image is the one build-host-binaries.sh pins (same
 # toolchain, same image, already pulled for the host build); libfdb_c and its
 # headers come from the foundationdb-clients package pinned in
-# infra/fdb/versions.env (checked by sha256 before use), the package the boxes
+# infra/fdb/versions.sh (checked by sha256 before use), the package the boxes
 # install. The image's glibc is newer than Ubuntu 24.04's (2.39), so
 # the build fails unless every glibc symbol the binary needs is <= 2.39.
 # The binary links libfdb_c.so dynamically: the box's foundationdb-clients

@@ -10,13 +10,13 @@ F="$HERE/fdb"
 mkdir -p "$T/bin"
 
 # --- pins and wiring -----------------------------------------------------------
-# shellcheck source=infra/fdb/versions.env
-. "$F/versions.env"
+# shellcheck source=infra/fdb/versions.sh
+. "$F/versions.sh"
 ok=1
 for v in FDB_CLIENTS_DEB_SHA256 FDB_SERVER_DEB_SHA256; do [[ "${!v}" =~ ^[0-9a-f]{64}$ ]] || ok=0; done
 [[ "$FDB_VERSION" =~ ^7\.3\.[0-9]+$ ]] || ok=0
 case "$FDB_CLIENTS_DEB$FDB_SERVER_DEB$FDB_RELEASE_URL" in *"$FDB_VERSION"*"$FDB_VERSION"*"$FDB_VERSION"*) ;; *) ok=0 ;; esac
-[ "$ok" = 1 ] && pass "versions.env pins one 7.3 release, both packages by sha256" || fail "versions.env pins"
+[ "$ok" = 1 ] && pass "versions.sh pins one 7.3 release, both packages by sha256" || fail "versions.sh pins"
 grep -q 'fdb.APIVersion(730)' "$HERE/../hosts/sharedfs/internal/metad/kv_fdb.go" && pass "metad asks for API 730, which a 7.3 client serves" || fail "API version changed: re-check FDB_VERSION"
 grep -q 'PT_BUILD_SHAREDFS_FDB' "$HERE/build-host-binaries.sh" && grep -q 'infra/fdb/build-sharedfs-fdb.sh' "$HERE/build-host-binaries.sh" \
   && pass "build-host-binaries.sh builds the fdb variant only when asked" || fail "build-host-binaries wiring"
