@@ -43,6 +43,14 @@ const (
 // a client stops reconnecting and fails every call (client2: ENODEV).
 const CodeVolumeDeleted = "volume_deleted"
 
+// CodeStoreMismatch (ErrorMsg.Code, with FError): metad refused the hello
+// because its store is not the one the client has seen: another store
+// (Hello.Store), one whose volume head is below the client's position
+// (Hello.FromStamp), or one without the volume the client has been reading.
+// The client keeps its state, adopts nothing of that store, and keeps
+// retrying (client2: calls fail with EIO meanwhile).
+const CodeStoreMismatch = "store_mismatch"
+
 // AccessHeader carries a client's credential (Hello.Cred, as it is now) on
 // its chunk HTTP requests (:7601), so metad can tell whose they are: a
 // metad that checks it refuses one for another org's store, and with
@@ -72,8 +80,13 @@ type Hello struct {
 	Create    bool   `json:"create"`
 	Subscribe bool   `json:"subscribe"`
 	// FromStamp: resume the stream after this versionstamp (hex, 20 hex chars = 10 bytes).
-	// "" = from now (head at Hello time).
+	// "" = from now (head at Hello time). Above the volume's head, the
+	// hello is refused (CodeStoreMismatch), and the volume is not created
+	// for a hello that has one.
 	FromStamp string `json:"from_stamp,omitempty"`
+	// Store: the store id (HelloOK.Store) this client was given before; a
+	// metad serving another store refuses the hello (CodeStoreMismatch).
+	Store string `json:"store,omitempty"`
 	// Catchup: a short-lived reader of the log from FromStamp (a client
 	// recovering from FResync by diff): it is never resynced for lag; it
 	// closes once it has read through the head it wants.
@@ -114,6 +127,9 @@ type HelloOK struct {
 	// Org: the volume's recorded org (metad volorg.go): a client that was
 	// not told one stores its chunks in that org's store.
 	Org string `json:"org,omitempty"`
+	// Store: the id of the store metad serves (its marker row); "" from a
+	// metad that predates it.
+	Store string `json:"store,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when

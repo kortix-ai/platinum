@@ -602,7 +602,7 @@ const (
 func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uint32) syscall.Errno {
 	h.fd.c.revalOther(ctx, "allocate", h.fd.ino)
 	defer track("fallocate").done()
-	if h.fd.isLost() {
+	if h.fd.isLost() || h.writeLost() {
 		return syscall.EIO
 	}
 	if !h.write {

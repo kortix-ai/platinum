@@ -58,6 +58,12 @@ type tenv struct {
 func newEnv(t *testing.T, mod func(*Config)) *tenv {
 	t.Helper()
 	kv, prefix := testKV(t)
+	return newEnvOn(t, kv, prefix, mod)
+}
+
+// newEnvOn: newEnv on a given store.
+func newEnvOn(t *testing.T, kv KV, prefix string, mod func(*Config)) *tenv {
+	t.Helper()
 	cfg := DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
 	if mod != nil {
@@ -80,6 +86,7 @@ func newEnv(t *testing.T, mod func(*Config)) *tenv {
 			}
 			s.mu.Unlock()
 		}
+		kv.Close() // Postgres: the test's pools
 	})
 	return e
 }

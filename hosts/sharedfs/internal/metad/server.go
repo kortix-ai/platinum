@@ -43,16 +43,19 @@ import (
 )
 
 type Config struct {
-	Listen   string
-	HTTP     string
-	KV       string // "pg" | "fdb" (built with -tags fdb) | "mem" (tests)
-	KVArg    string // pg DSN, or fdb cluster file
-	Prefix   string // top-level key prefix ("sfs"; tests use their own)
-	Chunks   string // chunk store dir
-	Fsync    bool   // fsync chunk files
-	Peer     string // peer metad HTTP base URL for chunk replication
-	Allow    string
-	SubQueue int64
+	Listen string
+	HTTP   string
+	KV     string // "pg" | "fdb" (built with -tags fdb) | "mem" (tests)
+	KVArg  string // pg DSN, or fdb cluster file
+	Prefix string // top-level key prefix ("sfs"; tests use their own)
+	// ReadOnlyStore: never write the store marker (a server that is never
+	// served, over a store it must not change: the store copy's verifier).
+	ReadOnlyStore bool
+	Chunks        string // chunk store dir
+	Fsync         bool   // fsync chunk files
+	Peer          string // peer metad HTTP base URL for chunk replication
+	Allow         string
+	SubQueue      int64
 	// S3 chunk tier (credentials from env S3_ACCESS_KEY / S3_SECRET_KEY)
 	S3Endpoint, S3Region, S3Bucket, S3Prefix string
 	S3Access, S3Secret                       string
@@ -120,6 +123,8 @@ type Server struct {
 	requireCred      bool            // -allow has "cred": a hello must carry one
 	requireChunkCred bool            // -allow has "chunkcred": a chunk request must carry one (access.go chunkAccess)
 
+	storeID string // the store's marker id (storeid.go), HelloOK.Store
+
 	peerMu  sync.Mutex // peerTok, peerAt: this metad's credential on its peer (peerCred)
 	peerTok string
 	peerAt  time.Time
@@ -164,6 +169,19 @@ func New(cfg Config, kv KV) (*Server, error) {
 	}
 	s.orgs = newOrgStores(cs, cfg.VolRoot)
 	s.orgs.openExisting()
+	// Run has refused a blank store already (CheckStore); here (tests) one
+	// is marked as new
+	if cfg.ReadOnlyStore {
+		r, err := kv.Read(func(tx Tx) (any, error) { return readStoreMark(tx, cfg.Prefix) })
+		if err != nil {
+			return nil, fmt.Errorf("store marker: %w", err)
+		}
+		if m := r.(*storeMark); m != nil {
+			s.storeID = m.ID
+		}
+	} else if s.storeID, _, err = openStore(kv, cfg.Prefix, true); err != nil {
+		return nil, fmt.Errorf("store marker: %w", err)
+	}
 	return s, nil
 }
 
@@ -310,6 +328,15 @@ func Run(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	if cfg.KV != "mem" { // the volatile store starts blank every time
+		if cfg.Prefix == "" {
+			cfg.Prefix = "sfs"
+		}
+		if _, err := CheckStore(kv, cfg.Prefix); err != nil {
+			kv.Close()
+			return err
+		}
+	}
 	s, err := New(cfg, kv)
 	if err != nil {
 		return err
@@ -330,8 +357,8 @@ func Run(cfg Config) error {
 			accessMode = "credential required"
 		}
 	}
-	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
-		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
+	log.Printf("metad listening ops=%s http=%s kv=%s prefix=%s store=%s chunks=%s fsync=%v durability=%s peer=%q allow=%q access=%q",
+		opsLn.Addr(), httpLn.Addr(), cfg.KV, cfg.Prefix, s.storeID, cfg.Chunks, cfg.Fsync, s.chunks.Durability(), cfg.Peer, cfg.Allow, accessMode)
 	s.Serve(opsLn, httpLn)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -372,6 +399,8 @@ type srvStats struct {
 	access                                     accessStats
 	// every op answered and those answered EIO/EUNKNOWN: the error rate alerting reads
 	opsTotal, eio atomic.Int64
+	// hellos refused for another store, or a head below the client's (storeid.go)
+	storeRefused atomic.Int64
 }
 
 func (s *srvStats) record(op string, d time.Duration, attempts, errno int) {
@@ -464,6 +493,7 @@ func (s *Server) Stats() map[string]any {
 		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
+		"store_refused": s.stats.storeRefused.Load(),
 	}
 	if _, ok := s.kv.(*pgKV); ok {
 		out["pg"] = PgStats()

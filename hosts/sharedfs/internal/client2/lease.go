@@ -316,8 +316,17 @@ func (c *Client) leaseFor(dir uint64) *lease {
 // lease has acknowledged ops not yet committed, the read waits until they
 // are (or the lease is lost or released): a read never shows this client a
 // state older than an op it acknowledged. A readable lease answers reads of
-// its loaded dirs locally and queues ops only in those, so it needs no wait.
-// ETIMEDOUT after deadline.
+// its loaded dirs locally and queues ops only in those, so a read of a dir
+// it has not loaded needs no wait.
+//
+// Once the wait starts it lasts until those ops have committed, even if the
+// lease turns readable again meanwhile (a late renew lands): the caller has
+// already chosen metad, and metad does not have them yet. A create held for
+// its first publish (createHold) is not in any batch at all: a getattr of
+// it answered ENOENT, failing the create+write that had just succeeded. The
+// same holds for a loaded dir of a readable lease: the caller saw the lease
+// unreadable (or missed the cache) a moment earlier, so it waits too. The
+// wait sends the held creates at once (force) instead of after their hold.
 func (c *Client) readBarrier(dir uint64, deadline time.Time) syscall.Errno {
 	if dir == 0 {
 		return 0
@@ -329,9 +338,14 @@ func (c *Client) readBarrier(dir uint64, deadline time.Time) syscall.Errno {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	target := l.jseq
+	if l.committed >= target || (l.readable() && !l.loaded[dir]) {
+		return 0
+	}
+	l.force = max(l.force, target)
+	l.kickFlush()
 	waited := false
 	mark := l.committed
-	for l.committed < target && !l.lost && !l.finished && !l.readable() {
+	for l.committed < target && !l.lost && !l.finished {
 		if !waited {
 			waited = true
 			c.stats.readBarriers.Add(1)
@@ -1909,14 +1923,16 @@ func (l *lease) syncJournal() error {
 }
 
 func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
+	seq0 := c.lockSeq() // before t0: a lock noted after it may be newer than the renew
 	t0 := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}}, t0.Add(timeout))
+	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}, LockReport: true}, t0.Add(timeout))
 	took := time.Since(t0)
 	if errno != 0 {
 		c.stats.renewFails.Add(1)
 		c.vlogf("renew: %v after %v", errno, took.Round(time.Millisecond))
 		return
 	}
+	c.locksRenewed(seq0, t0, r) // which locks it renewed (locks.go)
 	if us := took.Microseconds(); us > c.stats.renewMaxUs.Load() {
 		c.stats.renewMaxUs.Store(us) // (racy max: a statistic)
 	}
