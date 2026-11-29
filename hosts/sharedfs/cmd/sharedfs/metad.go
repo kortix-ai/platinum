@@ -377,6 +377,7 @@ func runMetadKVCopy(args []string) error {
 	prefixes := fs.String("prefix", "", "metad prefixes to verify, comma-separated (default: those of the copied volumes)")
 	noFork := fs.Bool("no-fork", false, "skip the fork check of the verify")
 	par := fs.Int("parallel", 4, "volumes verified at once")
+	noVerify := fs.Bool("no-verify", false, "with -apply: stop after the copy and its byte read-back (digest), without the semantic verify (it reads every volume through metad: minutes on a large store)")
 	fs.Parse(args)
 	dst, err := metad.OpenKV(*toKV, *to)
 	if err != nil {
@@ -405,6 +406,10 @@ func runMetadKVCopy(args []string) error {
 		}
 		fmt.Printf("%s %d keys, %d bytes, digest %s\n", what, st.Keys, st.Bytes, st.Digest)
 		if !*apply {
+			return nil
+		}
+		if *noVerify {
+			fmt.Println("copied: the target holds exactly the exported keys (digest read back); semantic verify skipped (-no-verify)")
 			return nil
 		}
 		if pf == nil {
