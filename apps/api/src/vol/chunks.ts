@@ -319,11 +319,19 @@ async function assertServed(orgId: string, s: ChunkServes): Promise<void> {
   judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; format: number; served: boolean }>);
 }
 
+const ClaimChunk = z.object({ sha: z.string().regex(HEX), raw: z.number().int().min(1).max(MAX_CHUNK_RAW) });
+
 export const ChunkClaimBody = z.object({
   volumeId: z.string().min(1),
   mountId: z.string().optional(),
   upload: z.string().min(1).max(128),
-  chunks: z.array(z.object({ sha: z.string().regex(HEX), raw: z.number().int().min(1).max(MAX_CHUNK_RAW) })).max(CHUNK_BATCH_MAX),
+  // A chunk the catalog cannot look up (a bad sha, a length of 0 or past a
+  // chunk's) is left out of the claim, and so of its answer: the writer stores
+  // it. Refusing the whole claim for it cost the dedup of every other chunk in
+  // the batch (prod 2026-11-26..28: hosts sent raw 0 for a tied hook, 856
+  // claims and polls refused in 48 h on one host).
+  chunks: z.array(z.unknown()).max(CHUNK_BATCH_MAX)
+    .transform((xs) => xs.flatMap((x) => { const c = ClaimChunk.safeParse(x); return c.success ? [c.data] : []; })),
   gone: z.array(z.string().regex(HEX)).max(1024).default([]),
 });
 

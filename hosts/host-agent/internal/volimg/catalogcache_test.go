@@ -347,3 +347,77 @@ func (l *lockedCatalog) Stored(ctx context.Context, org, v, u string, refs []Chu
 	defer l.mu.Unlock()
 	return l.k.Stored(ctx, org, v, u, refs)
 }
+
+// pendingHookCatalog answers its hook pending and every other chunk mine, and refuses a claim that asks
+// about a chunk of length 0, as the control plane's catalog did.
+type pendingHookCatalog struct {
+	hook  SHA
+	asked []CatalogChunk
+}
+
+func (k *pendingHookCatalog) Claim(_ context.Context, _, _, _ string, chunks []CatalogChunk, _ []SHA) ([]CatalogEntry, error) {
+	k.asked = append(k.asked, chunks...)
+	out := make([]CatalogEntry, 0, len(chunks))
+	for _, ch := range chunks {
+		if ch.Raw == 0 {
+			return nil, errors.New("status=400 raw: Too small")
+		}
+		state := CatalogMine
+		if ch.Sha == k.hook {
+			state = CatalogPending
+		}
+		out = append(out, CatalogEntry{Sha: ch.Sha, State: state})
+	}
+	return out, nil
+}
+
+func (k *pendingHookCatalog) Stored(context.Context, string, string, string, []ChunkRef) error {
+	return nil
+}
+
+type noFooters struct{}
+
+func (noFooters) PackFooter(context.Context, string, SHA) ([]ChunkRef, error) {
+	return nil, ErrNotFound
+}
+
+// A miss tied to a pending hook asks about that hook again on the next claim (a poll), with the hook's
+// own length: a tie kept only the sha, the hook was asked with raw 0, and the catalog refused the whole
+// claim.
+func TestSampledCatalogAsksATiedHookWithItsLength(t *testing.T) {
+	hook := catSha(0x01)
+	if !IsCatalogHook(hook) || IsCatalogHook(catSha(0x50)) {
+		t.Fatal("test shas: 0x01 must be a hook, 0x50 not")
+	}
+	k := &pendingHookCatalog{hook: hook}
+	cat := NewCatalogCache(1000, time.Hour).Wrap(k, noFooters{})
+	ctx := context.Background()
+	first := []CatalogChunk{{Sha: hook, Raw: 100}, {Sha: catSha(0x50), Raw: 200}, {Sha: catSha(0x51), Raw: 300}}
+	got, err := cat.Claim(ctx, "org", "vol", "up", first, nil)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	if st := catStates(got); st[catSha(0x50)] != CatalogPending || st[hook] != CatalogPending {
+		t.Fatalf("first claim: %v, want the hook and its tied miss pending", st)
+	}
+	k.asked = nil
+	got, err = cat.Claim(ctx, "org", "vol", "up", first[1:], nil)
+	if err != nil {
+		t.Fatalf("poll of the tied misses: %v", err)
+	}
+	hookAsked := false
+	for _, ch := range k.asked {
+		if ch.Raw == 0 {
+			t.Fatalf("asked the catalog about %s with raw 0", ch.Sha)
+		}
+		if ch.Sha == hook {
+			hookAsked = ch.Raw == 100
+		}
+	}
+	if !hookAsked {
+		t.Fatalf("the poll did not ask about the tied hook with its length: %+v", k.asked)
+	}
+	if st := catStates(got); st[catSha(0x50)] != CatalogPending {
+		t.Fatalf("poll: %v, want the miss still pending on its hook", st)
+	}
+}
