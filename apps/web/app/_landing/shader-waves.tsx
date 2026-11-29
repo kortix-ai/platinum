@@ -3,6 +3,7 @@
 // Shader waves: the hero's stream with nothing in it. A band of fine filaments rises from the bottom-left corner to
 // the top-right corner of whatever it covers (the CTA row, gutters included). It is brightest at its two ends and
 // thins through the middle, so the copy it passes behind stays easy to read. No shape, no pointer: only the flow.
+// One lane in twenty (5%) is the brand violet, on the right half only (owner's call, 2026-11-30).
 //
 // Same method as the hero (cube-field.tsx): points placed analytically in the vertex shader, and a feedback buffer
 // that fades each frame a little and draws the points on top, so every point leaves a short streak. Reduced motion
@@ -18,6 +19,7 @@ const VERT = /* glsl */ `
   uniform float uAngle;
   uniform float uSize;
   varying float vA;
+  varying float vHot;
 
   void main(){
     float lane = (floor(aSeed.x * 180.) + 0.5) / 180.;
@@ -40,6 +42,11 @@ const VERT = /* glsl */ `
     float ends = mix(0.28, 1., smoothstep(0.12, 0.8, abs(s)));     // thin through the middle, where the copy is
     float tips = smoothstep(1., 0.86, abs(s));
     vA = (0.012 + 0.12 * pow(lg, 4.)) * across * ends * tips;
+    // one lane in twenty (5%) is the brand violet: the same lanes always, evenly spread across the band
+    vHot = step(mod(floor(aSeed.x * 180.), 20.), 0.5);
+    // and only on the right half: a violet lane turns violet as it passes the middle, white before it
+    vHot *= smoothstep(-0.04, 0.12, s);
+    vA *= 1. + 1.6 * vHot;
     gl_PointSize = uSize;
   }
 `;
@@ -47,19 +54,27 @@ const VERT = /* glsl */ `
 const FRAG = /* glsl */ `
   precision highp float;
   varying float vA;
+  varying float vHot;
   void main(){
     vec2 c = gl_PointCoord - .5;
     float r = dot(c, c);
     if (r > .25) discard;
-    gl_FragColor = vec4(vec3(vA * (1. - r * 2.)), 1.);
+    float l = vA * (1. - r * 2.);
+    // red carries the light, green the share of it that is violet
+    gl_FragColor = vec4(l, l * vHot, 0., 1.);
   }
 `;
 
 const QUAD = /* glsl */ `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }`;
 const FADE = /* glsl */ `precision highp float; uniform sampler2D uPrev; varying vec2 vUv;
-  void main(){ gl_FragColor = vec4(vec3(max(texture2D(uPrev, vUv).r * 0.955 - 0.0015, 0.)), 1.); }`;
-const COMP = /* glsl */ `precision highp float; uniform sampler2D uTex; uniform vec3 uInk; varying vec2 vUv;
-  void main(){ float a = 1. - exp(-texture2D(uTex, vUv).r * 2.2); gl_FragColor = vec4(uInk * a, a); }`;
+  void main(){ gl_FragColor = vec4(max(texture2D(uPrev, vUv).rg * 0.955 - 0.0015, 0.), 0., 1.); }`;
+const COMP = /* glsl */ `precision highp float; uniform sampler2D uTex; uniform vec3 uInk; uniform vec3 uAccent; varying vec2 vUv;
+  void main(){
+    vec2 t = texture2D(uTex, vUv).rg;
+    float a = 1. - exp(-t.r * 2.2);
+    float hot = smoothstep(0.3, 0.75, t.g / max(t.r, 1e-4));
+    gl_FragColor = vec4(mix(uInk, uAccent, hot) * a, a);
+  }`;
 
 export default function ShaderWaves({ className }: { className?: string }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -106,7 +121,7 @@ export default function ShaderWaves({ className }: { className?: string }) {
       const pass = (frag: string, u: Record<string, { value: unknown }>) =>
         new THREE.ShaderMaterial({ vertexShader: QUAD, fragmentShader: frag, uniforms: u, blending: THREE.NoBlending, depthTest: false, depthWrite: false });
       const fadeMat = pass(FADE, { uPrev: { value: rtA.texture } });
-      const compMat = pass(COMP, { uTex: { value: rtB.texture }, uInk: { value: new THREE.Color(1, 1, 1) } });
+      const compMat = pass(COMP, { uTex: { value: rtB.texture }, uInk: { value: new THREE.Color(1, 1, 1) }, uAccent: { value: new THREE.Color(0xa78bfa) } });
       const fadeScene = new THREE.Scene(); fadeScene.add(new THREE.Mesh(quad, fadeMat));
       const compScene = new THREE.Scene(); compScene.add(new THREE.Mesh(quad, compMat));
 
@@ -130,6 +145,8 @@ export default function ShaderWaves({ className }: { className?: string }) {
       const applyTheme = () => {
         const light = document.documentElement.getAttribute('data-pt-theme') === 'light';
         (compMat.uniforms.uInk.value as InstanceType<typeof THREE.Color>).setRGB(light ? 0.05 : 0.95, light ? 0.05 : 0.95, light ? 0.06 : 0.97);
+        // the brand violet, each theme's own value (landing.css --pt-accent)
+        (compMat.uniforms.uAccent.value as InstanceType<typeof THREE.Color>).set(light ? 0x6d4fd6 : 0xa78bfa);
         loop?.wake();
       };
       const resize = () => {
