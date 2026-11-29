@@ -154,7 +154,7 @@
 @media (hover: hover) and (pointer: fine) {
   .pt-docs-root [data-sidebar-panel] > button:hover { background: var(--pt-docs-cell-2); color: var(--color-fd-foreground); }
 }
-.pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, #nd-subnav, .pt-index-cell, .pt-api-cell) {
+.pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, #nd-subnav, .pt-index) {
   border-radius: var(--pt-docs-r) !important;
 }
 /* the article: one card, from under the automation note to the foot of the page */
@@ -206,9 +206,8 @@
 }
 /* the article: the strips are its top and bottom padding (less the 1rem gap Fumadocs keeps between its children) */
 .pt-docs-root #nd-page::before, .pt-docs-root #nd-page::after { height: calc(var(--pt-page-py) - 1rem); }
-/* the /docs rows: thin strips that take back their own height and the 1 px gap, so the rows do not move */
-.pt-docs-root .pt-index::before { height: var(--pt-docs-r); margin-bottom: calc(-1 * var(--pt-docs-r) - 1px); }
-.pt-docs-root .pt-index::after { height: var(--pt-docs-r); margin-top: calc(-1 * var(--pt-docs-r) - 1px); }
+/* the /docs and /docs/api card: the strips are its top and bottom padding, as on the article */
+.pt-docs-root .pt-index::before, .pt-docs-root .pt-index::after { height: var(--pt-page-py); max-width: none; }
 
 /* "On this page": a card down the right */
 .pt-docs-root #nd-toc {
@@ -564,20 +563,24 @@
 .pt-toc-link:hover { color: var(--color-fd-foreground); }
 .pt-toc-link[data-active='true'] { color: var(--color-fd-foreground); }
 
-/* ── /docs and /docs/api: designed pages, rows of cards ── */
+/* ── /docs and /docs/api: one card, like a guide page, with plain link cards inside ── */
 /* These two pages (index-page, api-index) are not DocsPage, so they must claim the layout's main cell themselves
    (fumadocs' own container carries [grid-area:main]). Without it the <main> auto-places into the first free cell
    (the sidebar area) and the header gets pushed off-screen on phones, where the sidebar column collapses. */
 .pt-index {
   grid-area: main;
+  --pt-page-px: clamp(1.25rem, 3.4vw, 3rem);
+  --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
   display: flex;
   flex-direction: column;
-  gap: 1px;
   width: 100%;
   min-width: 0;
+  min-height: 100dvh;
+  padding: 0 var(--pt-page-px);
+  background: var(--pt-docs-cell);
 }
-.pt-index-cell { background: var(--pt-docs-cell); padding: clamp(1.5rem, 3.4vw, 3rem); min-width: 0; }
-.pt-index-hero { padding-block: clamp(2.5rem, 5vw, 4.5rem); }
+.pt-index > * { width: 100%; max-width: 68rem; margin-inline: auto; }
+.pt-index-hero { padding-block: 0.75rem 2.5rem; }
 .pt-index-eyebrow { font-size: 1rem; line-height: 1.5rem; color: var(--color-fd-muted-foreground); }
 .pt-index-eyebrow::before { content: '// '; color: var(--pt-accent); }
 .pt-index-title {
@@ -598,46 +601,47 @@
   color: var(--color-fd-muted-foreground);
   text-wrap: pretty;
 }
-/* a row of cards with the ground showing 1 px between them */
-.pt-index-row { display: grid; gap: 1px; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
+/* a plain grid of link cards, 12 px apart */
+.pt-index-row { display: grid; gap: 0.75rem; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
 @media (max-width: 1100px) { .pt-index-row { --cols: 2; } }
 @media (max-width: 640px) { .pt-index-row { --cols: 1; } }
-.pt-index-head { padding-block: 1.75rem 1.5rem; }
+.pt-index-section { margin-top: 2.75rem; }
+.pt-index-head { padding-bottom: 0.875rem; }
 .pt-index-head h2 { margin: 0; font-size: 1rem; font-weight: 500; color: var(--color-fd-muted-foreground); display: flex; gap: 0.5rem; align-items: baseline; }
 .pt-index-head h2::before { content: '//'; color: var(--pt-accent); }
 .pt-api-count { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); font-variant-numeric: tabular-nums; }
-/* a link card: title, one line, and an arrow that leans in on hover */
+/* a link card: a hairline box with a title, one line, and on the start row an arrow that leans in on hover */
 .pt-card {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.375rem;
-  padding: 1.5rem clamp(1.25rem, 2.4vw, 2rem);
-  background: var(--pt-docs-cell);
+  padding: 1.25rem;
+  border: 1px solid var(--pt-docs-line);
+  background: transparent;
   color: inherit;
   text-decoration: none;
-  transition: background-color 150ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
-.pt-card-start { padding-block: 1.75rem; }
+.pt-card-start { padding-block: 1.375rem; }
 @media (hover: hover) and (pointer: fine) {
-  .pt-card:hover { background: var(--pt-docs-cell-2); }
+  .pt-card:hover { background: var(--pt-docs-cell-2); border-color: color-mix(in oklab, var(--color-fd-foreground) 22%, var(--pt-docs-line)); }
   .pt-card:hover .pt-card-arrow { color: var(--color-fd-foreground); transform: translateX(2px); }
 }
-.pt-card-title { font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); }
+.pt-card-title { font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); padding-inline-end: 1.5rem; }
 .pt-card-desc { font-size: 0.875rem; line-height: 1.55; color: var(--color-fd-muted-foreground); }
 .pt-card-arrow {
   position: absolute;
-  top: 1.5rem;
-  right: clamp(1.25rem, 2.4vw, 2rem);
+  top: 1.375rem;
+  right: 1.25rem;
   color: var(--color-fd-muted-foreground);
   transition: transform 150ms ease, color 150ms ease;
 }
 @media (prefers-reduced-motion: reduce) { .pt-card-arrow { transition: color 150ms ease; } .pt-card:hover .pt-card-arrow { transform: none; } }
 
-/* ── API index: one card per resource, a row per operation ── */
-.pt-api-cell { background: var(--pt-docs-cell); padding: 0 0 0.5rem; }
-.pt-api-cell .pt-index-head { padding-inline: clamp(1.5rem, 3.4vw, 3rem); }
-.pt-api-list { display: flex; flex-direction: column; padding-inline: clamp(1rem, 3vw, 2.5rem); }
+/* ── API index: a section per resource, a row per operation ── */
+.pt-api-cell { margin-top: 2.75rem; }
+.pt-api-list { display: flex; flex-direction: column; border-bottom: 1px solid var(--pt-docs-line); }
 .pt-api-row {
   display: flex;
   align-items: center;
@@ -843,8 +847,6 @@
 }
 .pt-xtable.is-open .pt-xtable-chev { transform: translateY(0.1em) rotate(-135deg); /* points up */ }
 /* the blank cards that close a row (index-page.tsx) disappear where the row reflows to fewer columns */
-.pt-index-section { display: flex; flex-direction: column; gap: 1px; }
-@media (max-width: 1100px) { .pt-index-fill { display: none; } }
 
 /* ── keyboard focus, one look everywhere (WCAG 2.4.7) ─────────────────────────────────────────────────────────────
    The dashboard's focus (app/dashboard/shell.css, --ui-focus in components/ui/ui.css): a 1 px accent edge plus a

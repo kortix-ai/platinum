@@ -1,6 +1,6 @@
-// The /docs landing — a designed page, not a rendered markdown file. Rows of cards on the docs ground, like the
-// landing's cell grid: a head card, the three places to start, then one row per sidebar group under a `// group`
-// heading card. Server component, zero JS.
+// The /docs landing — a designed page, not a rendered markdown file. One card, like a guide page: a head, the three
+// places to start, then a section per sidebar group under a `// group` heading, each a plain grid of link cards.
+// Server component, zero JS.
 import Link from 'next/link';
 import { ArrowRight } from '@phosphor-icons/react/dist/ssr';
 
@@ -100,10 +100,6 @@ export function DocsIndex() {
                 <span className="pt-card-title">{c.title}</span>
                 <span className="pt-card-desc">{c.desc}</span>
               </Link>
-            ))}
-            {/* fill the row's empty slots with blank cards, so the ground never shows as a hole */}
-            {Array.from({ length: (3 - (s.items.length % 3)) % 3 }, (_, i) => (
-              <div key={`f${i}`} className="pt-index-cell pt-index-fill" aria-hidden />
             ))}
           </div>
         </section>
