@@ -184,22 +184,22 @@
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
       "kind": "giga",
-      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head, with the head's own metad: files of 1 byte (the file API's create carrying content), 1 MiB and several chunks PUT to a shared volume read back byte for byte",
-      "result": "not run yet",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head, with the head's own metad: files of 1 byte (the file API's create carrying content), 1 MiB and several chunks PUT to a shared volume read back byte for byte. Lane run on 62f34d4c7ced (2026-11-29 12:26 UTC): PASS in 1.9 s; skip on the reference 3246e6f3e485",
+      "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.concurrent_files_tree_hash",
       "kind": "giga",
-      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts each write 250 files into one folder of a shared volume at once; every sandbox then lists 1000 files with one tree hash",
-      "result": "not run yet",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts each write 250 files into one folder of a shared volume at once; every sandbox then lists 1000 files with one tree hash. Lane run on 62f34d4c7ced: PASS, the 1000 concurrent files in 3106 ms; skip on the reference 3246e6f3e485",
+      "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.same_file_race",
       "kind": "giga",
-      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts rewrite one 30000-byte file 30 times at once; every sandbox then reads one writer's version whole",
-      "result": "not run yet",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts rewrite one 30000-byte file 30 times at once; every sandbox then reads one writer's version whole. Lane run on 62f34d4c7ced: PASS, race writes 496 ms; skip on the reference 3246e6f3e485",
+      "result": "pass",
       "fails_without_change": false
     },
     {
@@ -351,6 +351,22 @@
       "without_change": "34 pass, 5 skip of 39. The whole suite this way: 192 pass, 13 skip, 14 fail; the same 14 fail on the unchanged base 3246e6f3e (connection exhaustion in multi-metad tests, trash and chunk-list timing on Postgres)"
     },
     {
+      "id": "hosts/sharedfs: checker, checker/acked and cmd/sharedfs on the memory store, all five PRs merged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 ./internal/checker/... ./cmd/sharedfs (one package at a time, TMPDIR on a 4 GB disk image)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "client2 and fileapi pass too except two Mac-only failures: TestFsyncAcrossMetadRestartNoEIO/failover filled the 4 GB image past metad's chunk reserve (ENOSPC from the disk), and TestRecursiveListingUnderChurn (too little churn: 17) fails on the unchanged tree on this Mac as well; CI go (hosts/sharedfs) runs both on Linux"
+    },
+    {
+      "id": "hosts/sharedfs/internal/checker and checker/acked on PG16, all five PRs merged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG=postgres://127.0.0.1:5432/sfs_jumbo1129 SFS_PG_CREATE=1 SFS_PG_CONNS=4 go test -count=1 ./internal/checker/...",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the history and acked-write checkers on Postgres with #3837's fast commit, beside #3840's shared groups (off on Postgres) and #3839's creates carrying content"
+    },
+    {
       "id": "hosts/sharedfs/internal/metad/kvcopy_test.go: TestCopyFromPgFoldsDeltasAndHeads, TestCopyFromPgRefusesKvdOnlyLoss (#3824)",
       "kind": "integration",
       "command": "cd hosts/sharedfs && SFS_KVCOPY_PG=postgres://127.0.0.1:5432/sfs_jumbo1129 go test ./internal/metad -run TestCopyFromPg -count=1 -v (PG16, on this head: verify 2 volumes, 43 inodes, 1 snapshot, 2 forks, 5 counters, 0 differences)",
@@ -380,6 +396,13 @@
       "result": "pass",
       "detail": "FDB lab 1b one-dir (5,000 writers @1/s, 50 hosts, 300 s): 4,828 files/s of 5,000, 0 errors, every one of the 1,448,493 acknowledged files read back with the right bytes (sfsload verify on another load box); baseline on the same boxes 2,624 files/s, 787,276 of 787,276 read back",
       "source": "load1:/root/runs/sg-group (summary.json, verify-L1..3.json, mstats-*.json); bash /root/verify.sh sg-group v-sg-group"
+    },
+    {
+      "kind": "giga",
+      "commit": "62f34d4c7ced5b9ab97b83853dfdba4ba832dfbe",
+      "result": "pass",
+      "detail": "PR bench lane with this head's own metad serving shared volumes: the three named shared checks pass (format2_files_round_trip, concurrent_files_tree_hash, same_file_race), light 229/229",
+      "source": "Benchmaxxer / dynamic on 62f34d4c7ced, pr-dynamic result 2026-11-29T12:26:07Z, baseline 3246e6f3e485-20261128T215650Z"
     }
   ],
   "not_measured": [
