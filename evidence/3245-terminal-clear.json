@@ -36,11 +36,17 @@
       "kind": "giga",
       "command": "python3 verify/giga/giga.py run --target dev --check terminal.clear_drops_scrollback",
       "result": "pass",
-      "fails_without_change": false,
-      "detail": "dev run 20261128T231928-e50b49: 1 pass (60 output lines and a half-typed command in a tmux pane on a live sandbox; after the exact Clear command no output line is left in the pane history and the half-typed command survives; clear exec 1139 ms). Also run on this head's PR lane (Benchmaxxer / dynamic)."
+      "fails_without_change": false
     }
   ],
   "eval": [
+    {
+      "kind": "giga",
+      "commit": "ffc0311cc8fe22f4b8646ed9cca2af7f8c214ef3",
+      "result": "pass",
+      "detail": "dev run 20261129T062657-481014: 1 pass, built giga-tmux template in 30128 ms; 60 output lines and a half-typed command in a tmux pane, after the exact Clear command 0 output lines left in pane history and the half-typed command survives (clear exec 1112 ms). Rerun 20261129T062746-9962b4 reused the template: 1 pass.",
+      "source": "python3 verify/giga/giga.py run --target dev --check terminal.clear_drops_scrollback"
+    },
     {
       "kind": "ci",
       "commit": "a2c8d868d23b87918d3a7d57151ec6fe75e54491",
