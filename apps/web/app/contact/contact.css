@@ -93,3 +93,14 @@
     radial-gradient(120% 60% at 50% 0%, color-mix(in srgb, var(--pt-100) 3%, transparent) 0%, transparent 70%),
     var(--pl-cell);
 }
+
+/* Inter throughout, as on the landing: the call and email buttons and the submit button included (the owner's call,
+   2026-11-30). Only code keeps its own face. */
+.landing-root.pt-ct, .landing-root.pt-ct :not(pre, code, pre *, code *, svg, svg *, .pt-brand-link *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pt-ct :is(button, .pt-btn-primary, .pt-btn-secondary) { letter-spacing: 0; text-transform: none; }
+/* the call and email buttons read as sentences: normal case, normal tracking, a heavier first line */
+.landing-root.pt-ct :is(.pt-cm-act-t, .pt-cm-act-s) { text-transform: none; letter-spacing: 0; }
+.landing-root.pt-ct .pt-cm-act-t { font-size: 15px; font-weight: 500; }
+.landing-root.pt-ct .pt-cm-act-s { font-size: 13px; }
