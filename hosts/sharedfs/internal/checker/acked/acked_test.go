@@ -116,9 +116,10 @@ func ackedDir(t *testing.T) string {
 
 func runAckedOnce(t *testing.T, seed int64) *AckedReport {
 	cfg := metad.DefaultConfig()
-	cfg.Prefix, cfg.Chunks, cfg.Fsync = "acked", t.TempDir(), false
+	kv, prefix := testStore(t, "acked")
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
 	cfg.LeaseTTL, cfg.Cool = 2*time.Second, time.Second
-	s, err := metad.New(cfg, metad.NewMemKV())
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,4 +270,21 @@ func TestProofLookupsAgree(t *testing.T) {
 	if proofs < 30 { // a loaded box manages ~100 in 12 s
 		t.Fatalf("only %d proofs checked", proofs)
 	}
+}
+
+// testStore: the in-memory store, or Postgres with SFS_PG=dsn (keys under
+// a fresh prefix).
+func testStore(t *testing.T, prefix string) (metad.KV, string) {
+	dsn := os.Getenv("SFS_PG")
+	if dsn == "" {
+		return metad.NewMemKV(), prefix
+	}
+	kv, err := metad.OpenKV("pg", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := kv.(interface{ Close() }); ok {
+		t.Cleanup(c.Close)
+	}
+	return kv, fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }

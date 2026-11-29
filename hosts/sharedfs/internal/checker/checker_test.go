@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,28 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
+// testStore: the in-memory store, or Postgres with SFS_PG=dsn (keys under
+// a fresh prefix).
+func testStore(t *testing.T, prefix string) (metad.KV, string) {
+	dsn := os.Getenv("SFS_PG")
+	if dsn == "" {
+		return metad.NewMemKV(), prefix
+	}
+	kv, err := metad.OpenKV("pg", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := kv.(interface{ Close() }); ok {
+		t.Cleanup(c.Close)
+	}
+	return kv, fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+}
+
 func startMetad(t *testing.T) (string, string) {
 	cfg := metad.DefaultConfig()
-	cfg.Prefix, cfg.Chunks, cfg.Fsync = "chk", t.TempDir(), false
-	s, err := metad.New(cfg, metad.NewMemKV())
+	kv, prefix := testStore(t, "chk")
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}

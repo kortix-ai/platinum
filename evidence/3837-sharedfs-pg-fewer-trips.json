@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-pg-fewer-trips",
+  "pr": 3837,
+  "commit": "6f404006d8679649636966d336413ca62c5ef8ee",
+  "claim": "Postgres metad commits a shared-volume write group in 2 round trips instead of 4 when the head did not move: write p50 at 10 ms RTT 45.4 -> 23.6 ms (1 writer), 96.6 -> 52.6 ms (100 writers).",
+  "metrics": [
+    {
+      "name": "round trips per group, 1 writer, Update reading 2 keys and writing 1",
+      "unit": "round trips",
+      "before": 4.04,
+      "after": 2.02,
+      "n": 200,
+      "where": "local",
+      "source": "cd hosts/sharedfs && SFS_PG_RTT_BENCH=1 SFS_PG_RTT_MS=10 SFS_PG_CREATE=1 SFS_PG_CONNS=8 SFS_PG=postgres://...@127.0.0.1:5432/sfs_trips_ag go test ./internal/metad -run TestPgCommitLatencyRTT -v (PG16, netfault proxy adding 10 ms RTT); before = origin/main 3246e6f3e with the same test, trips = pre + read + lock + commit + its uncounted BEGIN batch; after = 6f404006d867"
+    },
+    {
+      "name": "round trips per group, 100 writers of one volume",
+      "unit": "round trips",
+      "before": 4.05,
+      "after": 2.05,
+      "n": 20,
+      "where": "local",
+      "source": "same run, writers=100 (1000 Updates in 20 groups)"
+    },
+    {
+      "name": "write latency p50 at 10 ms RTT, 1 writer",
+      "unit": "ms",
+      "before": 45.4,
+      "after": 23.6,
+      "n": 200,
+      "where": "local",
+      "source": "same run, writers=1 (p99 48.2 -> 27.9 ms)"
+    },
+    {
+      "name": "write latency p50 at 10 ms RTT, 4 writers",
+      "unit": "ms",
+      "before": 90.3,
+      "after": 47.5,
+      "n": 200,
+      "where": "local",
+      "source": "same run, writers=4 (p99 93.9 -> 49.5 ms)"
+    },
+    {
+      "name": "write latency p50 at 10 ms RTT, 100 writers",
+      "unit": "ms",
+      "before": 96.6,
+      "after": 52.6,
+      "n": 1000,
+      "where": "local",
+      "source": "same run, writers=100 (p99 100.8 -> 65.8 ms; 1033 -> 1851 ops/s)"
+    },
+    {
+      "name": "write latency p50 at 1 ms RTT, 1 writer",
+      "unit": "ms",
+      "before": 6.3,
+      "after": 3.3,
+      "n": 200,
+      "where": "local",
+      "source": "same test with SFS_PG_RTT_MS=1 (100 writers: 16.2 -> 9.9 ms)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitHeadMoved",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/metad -run TestPgFast -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the head check under the lock made always true: counter 1 after a concurrent write of 100 and an increment, want 101 (the fast commit lost the other writer's update)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitLockTimeout",
+      "kind": "integration",
+      "command": "same run",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with lock_timeout left off: update behind a held lock: pg: timeout: context deadline exceeded (errno 1001, outcome unknown), want errTxnTime answered as EIO"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitStamps",
+      "kind": "integration",
+      "command": "same run",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "320 versionstamped writes from 16 writers: every stamp unique, above the head its fn read, head at or above the last"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: whole package on PG16",
+      "kind": "integration",
+      "command": "SFS_PG_CREATE=1 SFS_PG=postgres://... go test -p 1 ./internal/metad -count=1 -skip TestIdempotentRetryAfterUnknownCommit",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "branch 196 pass, origin/main 194 pass; the same 9 tests fail on both (memKV-only counters and hooks, e.g. TestChunkListPatchBigFile, TestLandMemo, TestTrash*); TestOrgStoreSharesBlockWritersChunks failed once on 6f404006d867 (an edit stored 316853 new bytes, limit 300 KiB, random data) and passed 40 of 40 reruns on PG16 and 80 of 80 in memory; the skipped test asserts a memKV store and panics on Postgres on both"
+    },
+    {
+      "id": "hosts/sharedfs/internal/checker and checker/acked on PG16 (history and acked-write checkers)",
+      "kind": "integration",
+      "command": "SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "TestCleanRunHasNoAnomalies, TestAckedUnderLongPartitions and the rest pass against Postgres with the fast commit (13601 groups, 13596 fast, 4 head-moved fallbacks in one checker run); also pass in memory"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad, internal/client2, internal/checker in memory",
+      "kind": "unit",
+      "command": "go test ./internal/metad ./internal/client2 ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the in-memory store does not use the Postgres group path; run to show nothing else moved"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "6f404006d8679649636966d336413ca62c5ef8ee",
+      "result": "pass",
+      "detail": "PG16 behind a netfault proxy adding 10 ms and 1 ms RTT, one volume, 1/4/100 writers: 2.00-2.05 round trips per group on this head vs 4.00-4.05 on origin/main 3246e6f3e; p50 about half at every writer count",
+      "source": "cd hosts/sharedfs && SFS_PG_RTT_BENCH=1 SFS_PG_RTT_MS=10 SFS_PG_CREATE=1 SFS_PG_CONNS=8 SFS_PG=postgres://...@127.0.0.1:5432/sfs_trips_ag go test ./internal/metad -run 'TestPgCommitLatencyRTT|TestPgRoundTrips' -count=1 -v"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "commit p50 on the US and EU metad",
+      "why": "not deployed; prod showed about 4.6 sequential round trips per group (1.62 pre-run trips on average) with 97.8% of groups finding unchanged heads, so about 2.6 per group is the estimate there, not verified"
+    },
+    {
+      "what": "the head-moved rate with several metads writing one volume",
+      "why": "one metad serializes a volume's groups, so misses come only from other processes; group_fast_miss in pgstat counts them once deployed"
+    }
+  ],
+  "rollback": "git revert of the PR; no schema, data or config change (the same tables, sequence and locks are used)"
+}

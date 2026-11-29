@@ -80,6 +80,9 @@ func newEnv(t *testing.T, mod func(*Config)) *tenv {
 			}
 			s.mu.Unlock()
 		}
+		if pk, ok := kv.(*pgKV); ok {
+			pk.Close() // its pools: a package run on Postgres opens hundreds of envs
+		}
 	})
 	return e
 }
