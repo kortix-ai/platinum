@@ -117,7 +117,16 @@
   border: 0;
   box-shadow: none;
   font-size: 0.875rem;
+  /* One width, open or folded (Fumadocs stretches it across the whole left-hand space when open, which pushed its
+     content to the right and made folding change its width and side at once). Open, it sits next to the article
+     and the blank card (the grid's ::before) fills the space to its left, 1 px away. Folding slides it left and out
+     on one curve while that card grows into its place; the hover peek slides it back in at the window's edge. */
+  width: calc(var(--fd-sidebar-width) - 1px);
+  transition-property: left, translate, inset-block, background-color;
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
 }
+.pt-docs-root #nd-sidebar[data-collapsed='false'] { left: calc(100% - var(--fd-sidebar-width)); }
 /* folded away, the sidebar peeks out on hover as a card of its own over the page, with no shadow */
 .pt-docs-root #nd-sidebar[data-collapsed='true'] { border-radius: var(--pt-docs-r) !important; border: 1px solid var(--pt-docs-line); }
 /* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
@@ -125,6 +134,7 @@
 .pt-docs-root [data-sidebar-panel] {
   box-shadow: none;
   border: 0;
+  padding: 0;
   background: transparent;
   gap: 2px;
   color: var(--color-fd-muted-foreground);
@@ -179,13 +189,17 @@
 /* a page with "On this page" gives the right-hand space to it: one card to the window's edge, no blank card */
 .pt-docs-root #nd-docs-layout:has(#nd-toc)::after { display: none; }
 .pt-docs-root #nd-docs-layout #nd-toc { grid-column-end: -1; width: auto; }
-/* the sidebar's own column is a card behind the sidebar. Only while it is open: folded, this layer (z-index 20, no
-   pointer events) would paint over the sidebar and search buttons Fumadocs leaves at the top left, and the blank
-   card on the left (the grid's ::before) takes the space instead. */
-.pt-docs-root #nd-docs-layout > div:has(> #nd-sidebar[data-collapsed='false']) {
-  background: var(--pt-docs-cell);
-  border-radius: var(--pt-docs-r) !important;
-  margin-inline-end: 1px;
+/* the left-hand space (gutter and sidebar columns) is one blank card that ends 1 px before the sidebar, so it grows
+   into the sidebar's place as the sidebar folds away */
+.pt-docs-root #nd-docs-layout::before {
+  grid-column: 1 / 3;
+  margin-inline-end: calc(var(--fd-sidebar-col, 0px) + 1px);
+  transition: margin-inline-end 300ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+/* folding and unfolding move the columns on the same curve as the sidebar's slide */
+.pt-docs-root #nd-docs-layout { transition: grid-template-columns 300ms cubic-bezier(0.32, 0.72, 0, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .pt-docs-root #nd-docs-layout, .pt-docs-root #nd-docs-layout::before, .pt-docs-root #nd-sidebar { transition: none; }
 }
 /* The article is taller than the screen, so its own rounded corners scroll away. Its top and bottom padding are
    two sticky strips instead (no padding on the card itself): each paints the ground into two corners, the top one
@@ -321,12 +335,11 @@
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); }
 
-/* the theme control (components/docs-theme-toggle.tsx), the site footer's own: a "Theme" label, then two icon
-   buttons, the current one filled */
-.pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding-inline: 0.5rem; }
-.pt-theme-row > span { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); }
+/* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
+   32 px icon buttons; the current theme is filled */
+.pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .pt-theme-seg { display: inline-flex; gap: 2px; }
-.pt-theme-seg button {
+.pt-theme-row :is(.pt-theme-seg button, .pt-foot-x) {
   display: inline-grid;
   place-items: center;
   width: 2rem;
@@ -344,7 +357,7 @@
   border-color: var(--pt-docs-line);
 }
 @media (hover: hover) and (pointer: fine) {
-  .pt-theme-seg button[aria-checked='false']:hover { color: var(--color-fd-foreground); }
+  .pt-theme-row :is(.pt-theme-seg button[aria-checked='false'], .pt-foot-x):hover { color: var(--color-fd-foreground); }
 }
 
 /* ── article ── */

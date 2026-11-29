@@ -1,13 +1,13 @@
 'use client';
 
-// The docs theme control, the same one as the site footer (app/_site/footer-bits.tsx ThemeSwitch): a "Theme" label
-// and two icon buttons as a radio group, the current one filled. It sits at the foot of the sidebar (and of the
-// phone's menu drawer). The choice is the site-wide pt-theme preference, kept by the docs RootProvider
+// The foot of the docs sidebar (and of the phone's menu drawer): on the left the theme switch, the site footer's own
+// (app/_site/footer-bits.tsx ThemeSwitch: two icon buttons as a radio group, the current one filled); on the right
+// Platinum's X account. The choice is the site-wide pt-theme preference, kept by the docs RootProvider
 // (next-themes, storageKey pt-theme).
 
 import { useEffect, useState } from 'react';
 import { useTheme } from 'next-themes';
-import { Moon, Sun } from '@phosphor-icons/react';
+import { Moon, Sun, XLogo } from '@phosphor-icons/react';
 
 export function DocsThemeToggle() {
   const { resolvedTheme, setTheme } = useTheme();
@@ -16,8 +16,7 @@ export function DocsThemeToggle() {
   const current = mounted ? resolvedTheme : undefined;
   return (
     <div className="pt-theme-row">
-      <span id="pt-theme-label">Theme</span>
-      <div className="pt-theme-seg" role="radiogroup" aria-labelledby="pt-theme-label">
+      <div className="pt-theme-seg" role="radiogroup" aria-label="Theme">
         {(
           [
             ['light', 'Light', Sun],
@@ -37,6 +36,9 @@ export function DocsThemeToggle() {
           </button>
         ))}
       </div>
+      <a className="pt-foot-x" href="https://x.com/platinumdotdev" target="_blank" rel="noreferrer" aria-label="Platinum on X" title="Platinum on X">
+        <XLogo size={16} aria-hidden />
+      </a>
     </div>
   );
 }
