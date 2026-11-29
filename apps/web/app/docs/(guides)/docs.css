@@ -139,7 +139,6 @@
 @media (hover: hover) and (pointer: fine) {
   .pt-docs-root [data-sidebar-panel] > button:hover { background: var(--pt-docs-cell-2); color: var(--color-fd-foreground); }
 }
-.pt-docs-root [data-sidebar-panel] > button:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 .pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, .pt-docs-automation, #nd-subnav, .pt-index-cell, .pt-api-cell) {
   border-radius: var(--pt-docs-r) !important;
 }
@@ -322,32 +321,31 @@
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); }
 
-/* the theme control (components/docs-theme-toggle.tsx): two tabs, Light and Dark, the current one in full strength
-   over an accent underline, the same tabs as the code blocks */
-.pt-theme-seg {
-  display: flex;
-  width: 100%;
-  border-bottom: 1px solid var(--pt-docs-line);
-}
+/* the theme control (components/docs-theme-toggle.tsx), the site footer's own: a "Theme" label, then two icon
+   buttons, the current one filled */
+.pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding-inline: 0.5rem; }
+.pt-theme-row > span { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); }
+.pt-theme-seg { display: inline-flex; gap: 2px; }
 .pt-theme-seg button {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  height: 2.25rem;
-  border: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--color-fd-muted-foreground);
-  font: 500 0.8125rem/1 var(--pt-docs-sans);
   cursor: pointer;
-  transition: color 120ms ease, box-shadow 160ms ease;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.pt-theme-seg button[aria-checked='true'] {
+  color: var(--color-fd-foreground);
+  background: var(--pt-docs-cell-2);
+  border-color: var(--pt-docs-line);
 }
 @media (hover: hover) and (pointer: fine) {
-  .pt-theme-seg button:not([data-on]):hover { color: var(--color-fd-foreground); }
+  .pt-theme-seg button[aria-checked='false']:hover { color: var(--color-fd-foreground); }
 }
-.pt-theme-seg button[data-on] { color: var(--color-fd-foreground); box-shadow: inset 0 -2px 0 var(--pt-accent); }
-.pt-theme-seg button:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 
 /* ── article ── */
 .pt-docs-root #nd-page {
@@ -422,7 +420,6 @@
 @media (hover: hover) and (pointer: fine) {
   .pt-action-btn:hover { border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--pt-docs-line)); }
 }
-.pt-action-btn:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: 2px; }
 .pt-action-btn[aria-expanded='true'] .pt-action-caret { transform: rotate(180deg); }
 .pt-action-caret { transition: transform 150ms ease; }
 .pt-action-menu { position: relative; }
@@ -450,7 +447,7 @@
   color: var(--color-fd-foreground);
   text-decoration: none;
 }
-.pt-action-pop a:hover, .pt-action-pop a:focus-visible { background: var(--pt-docs-cell-2); outline: none; }
+.pt-action-pop a:hover { background: var(--pt-docs-cell-2); }
 .pt-action-mark { width: 16px; height: 16px; flex-shrink: 0; color: var(--color-fd-muted-foreground); }
 .pt-action-mark-openai {
   background: var(--color-fd-foreground);
@@ -516,17 +513,42 @@
   quotes: none;
 }
 .pt-docs-root .prose blockquote p::before, .pt-docs-root .prose blockquote p::after { content: none; }
-/* previous / next at the foot of a page */
-.pt-docs-root #nd-page > div:last-child > a {
-  border-color: var(--pt-docs-line);
-  background: var(--pt-docs-cell-2);
-  transition: border-color 120ms ease;
+/* previous / next at the foot of a page: two quiet rows split by a hairline, each a small muted "Previous" or "Next"
+   over the page's title. Fumadocs' own blurb under the title (cut off mid-sentence) and its chevrons are hidden. */
+.pt-docs-root #nd-page > div:last-child:has(> a) {
+  gap: 0;
+  margin-top: 2.5rem;
+  border-top: 1px solid var(--pt-docs-line);
 }
+.pt-docs-root #nd-page > div:last-child > a {
+  gap: 0.25rem;
+  padding: 1.25rem 0.25rem;
+  border: 0;
+  background: transparent;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+  transition: color 120ms ease;
+}
+.pt-docs-root #nd-page > div:last-child > a + a { border-inline-start: 1px solid var(--pt-docs-line); }
+.pt-docs-root #nd-page > div:last-child > a > p { display: none; }
+.pt-docs-root #nd-page > div:last-child > a svg { display: none; }
+.pt-docs-root #nd-page > div:last-child > a > div { display: block; }
+.pt-docs-root #nd-page > div:last-child > a > div > p { margin: 0; }
+.pt-docs-root #nd-page > div:last-child > a::before {
+  content: 'Previous';
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--color-fd-muted-foreground);
+}
+.pt-docs-root #nd-page > div:last-child > a.text-end::before { content: 'Next'; }
+.pt-docs-root #nd-page > div:last-child > a + a { padding-inline-start: 1.5rem; }
 @media (hover: hover) and (pointer: fine) {
-  .pt-docs-root #nd-page > div:last-child > a:hover {
-    background: var(--pt-docs-cell-2);
-    border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--pt-docs-line));
-  }
+  .pt-docs-root #nd-page > div:last-child > a:hover { background: transparent; color: var(--pt-accent); }
+}
+/* narrow, Fumadocs stacks the two (its own @max-lg container rule): the hairline runs across between them */
+@container (max-width: 32rem) {
+  .pt-docs-root #nd-page > div:last-child > a + a { border-inline-start: 0; border-top: 1px solid var(--pt-docs-line); padding-inline-start: 0.25rem; }
 }
 
 /* playground: the send button speaks the same face as every other button */
@@ -614,7 +636,6 @@
   .pt-card:hover { background: var(--pt-docs-cell-2); }
   .pt-card:hover .pt-card-arrow { color: var(--color-fd-foreground); transform: translateX(2px); }
 }
-.pt-card:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 .pt-card-title { font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); }
 .pt-card-desc { font-size: 0.875rem; line-height: 1.55; color: var(--color-fd-muted-foreground); }
 .pt-card-arrow {
@@ -642,7 +663,6 @@
   transition: background-color 120ms ease;
 }
 @media (hover: hover) and (pointer: fine) { .pt-api-row:hover { background: var(--pt-docs-cell-2); } }
-.pt-api-row:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 .pt-api-title { font-weight: 500; }
 .pt-method {
   font-size: 0.6875rem;
@@ -787,8 +807,8 @@
 .pt-mermaid { margin: 1.25rem 0; overflow-x: auto; }
 .pt-mermaid svg { max-width: 100%; height: auto; }
 
-/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region; show where focus is. */
-.pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid var(--color-fd-ring); outline-offset: 2px; }
+/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region: it takes the docs' focus
+   ring (the last block of this file). */
 
 /* Expandable long tables (lib/remark-expandable-tables + ExpandableTable). Collapsed by default: clip to a peek
    height so the last row fades + blurs out, with a centered down-chevron to expand. Themed via the fd tokens for
@@ -838,3 +858,33 @@
 /* the blank cards that close a row (index-page.tsx) disappear where the row reflows to fewer columns */
 .pt-index-section { display: flex; flex-direction: column; gap: 1px; }
 @media (max-width: 1100px) { .pt-index-fill { display: none; } }
+
+/* ── keyboard focus, one look everywhere (WCAG 2.4.7) ─────────────────────────────────────────────────────────────
+   The dashboard's focus (app/dashboard/shell.css, --ui-focus in components/ui/ui.css): a 1 px accent edge plus a
+   3 px halo of the accent at 15 %, on every interactive thing in the docs, the sidebar, the article, "On this page",
+   the menus and the search dialog. Keyboard focus only (:focus-visible), so a click never draws it. Placed last so it
+   wins over every rule above. */
+:root { --pt-docs-ring: color-mix(in srgb, var(--pt-accent) 15%, transparent); }
+.dark { --pt-docs-ring: color-mix(in srgb, var(--pt-accent) 22%, transparent); }
+.pt-docs-root :is(a[href], button, summary, input, textarea, select, [role='tab'], [role='button'], [role='menuitem'], [role='option'], [role='radio'], [tabindex]:not([tabindex='-1'])):focus-visible,
+[role='dialog'] :is(a[href], button, input, [role='option'], [tabindex]:not([tabindex='-1'])):focus-visible,
+.pt-action-pop a:focus-visible {
+  outline: none;
+  border-color: var(--pt-accent);
+  box-shadow: 0 0 0 1px var(--pt-accent), 0 0 0 4px var(--pt-docs-ring);
+}
+/* Things that sit edge to edge or inside a clipping, scrolling or masked box (the sidebar list, "On this page", tabs,
+   the menu, list rows, the pager, the cards on /docs, a code block) take the same ring drawn inside, so nothing
+   clips it and no neighbour covers it. */
+.pt-docs-root :is(#nd-sidebar a, #nd-sidebar button, #nd-toc a, [role='tab'], [role='radio'], .pt-api-row, .pt-card, #nd-page > div:last-child > a, pre, figure [tabindex]):focus-visible,
+.pt-action-pop a:focus-visible,
+[role='dialog'] :is([role='option'], a[href]):focus-visible {
+  box-shadow: inset 0 0 0 1px var(--pt-accent), inset 0 0 0 4px var(--pt-docs-ring);
+}
+/* Windows high contrast drops box-shadow: keep a real outline there */
+@media (forced-colors: active) {
+  .pt-docs-root :focus-visible, [role='dialog'] :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+/* A table wider than its column is a focusable region (components/scroll-table.tsx): the ring above, plus a
+   transparent outline that forced-colors mode paints in the system colour. */
+.pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid transparent !important; outline-offset: 2px; }
