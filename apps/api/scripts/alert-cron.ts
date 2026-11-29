@@ -3724,8 +3724,21 @@ async function main() {
 }
 
 // Only run when executed directly (not when imported by the test).
+//
+// Exit explicitly once the run is done. A returned main() is not the end of the
+// process: anything an import leaves on the event loop keeps it alive until systemd's
+// TimeoutStartSec kills it and marks the run failed. Prod us-east from 2026-11-28:
+// inferenceVendorCheck imports src/config, which imports db/client, and with
+// PT_DB_POOL_MIN set (us-east's node.env) the pool floor pings its connections every
+// 15 s, so they never go idle and never close. Every run finished its work in about
+// 3 s, then sat until the 110 s timeout and ended in 'timeout': about 26 failed runs
+// an hour, each one an "entered failed state" page. vol-sweep.ts exits the same way.
 if (import.meta.main) {
-  main().catch(async (e) => {
+  main().then(async () => {
+    // Events captured outside raiseAlerts (which flushes its own) must not be lost to the exit.
+    try { await flushSentry(3000); } catch {}
+    process.exit(0);
+  }, async (e) => {
     console.error('[alert-cron] fatal:', e);
     await reportFatal('crashed', e);
     process.exit(1);

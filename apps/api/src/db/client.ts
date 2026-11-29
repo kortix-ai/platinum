@@ -559,7 +559,18 @@ export async function preflightDB(): Promise<void> {
 // wrong: a trivial SELECT that normally returns in single-digit milliseconds
 // takes as long as the queue is deep. That IS the user-visible symptom — it is
 // the same wait sandboxProxy.lookupRoute was paying when it timed out.
-if (process.env.PT_DB_POOL_MONITOR !== '0') {
+//
+// Started by the API server only (server.ts). It used to start on import, so every
+// script that imports this module ran it too, and a script's pools are idle: prod
+// eu-west 2026-11-28 23:04 UTC, the vol-sweep run (control-plane@vol-sweep) paged
+// db.pool.req.saturated and db.pool.ctl.saturated while walking a large org. Its
+// SELECT 1 and its lease renewal took 1.0-1.3 s together on both pools, the API
+// process's own probes stayed quiet, and nothing in the sweep was queueing for a
+// connection. A slow probe in a batch process says nothing about requests.
+let poolMonitorStarted = false;
+export function startPoolMonitor(): void {
+  if (poolMonitorStarted || process.env.PT_DB_POOL_MONITOR === '0') return;
+  poolMonitorStarted = true;
   const SLOW_MS = 1_000;   // a healthy pool answers SELECT 1 in single digits
   const consecutive: Record<string, number> = { req: 0, ctl: 0 };
 
