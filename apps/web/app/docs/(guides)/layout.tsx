@@ -4,10 +4,10 @@
 // and a showroom finish (see docs.css).
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
-import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { source } from '@/lib/source';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 import { AskAI } from '@/components/ask-ai';
+import { DocsThemeToggle } from '@/components/docs-theme-toggle';
 import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
 import './docs.css';
@@ -24,24 +24,16 @@ export default function Layout({ children }: { children: ReactNode }) {
             title: (
               <PtLogo suffix="DOCS" />
             ),
-            // Mobile subnav slot. The fixed top-right switch (.pt-theme-corner)
-            // lands on top of the subnav's search + menu buttons on phones, so
-            // below md the switch renders here instead — inline, in flow. The
-            // same node also reaches the sidebar header row; docs.css hides it
-            // there (desktop already has the corner switch).
-            children: (
-              <div className="pt-nav-theme">
-                <ThemeSwitch mode="light-dark" />
-              </div>
-            ),
           }}
           sidebar={{
             tabs: [
               { title: 'Guides', description: 'How-to & concepts', url: '/docs/quickstart' },
               { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
             ],
+            // The theme control sits at the foot of the sidebar, on desktop and in the phone's menu drawer alike.
+            footer: <DocsThemeToggle />,
           }}
-          // Default lives in the sidebar footer; we surface our own top-right.
+          // Fumadocs' own round switch is replaced by DocsThemeToggle in the sidebar footer.
           themeSwitch={{ enabled: false }}
         >
           {/* A direct child of the layout's grid: docs.css .pt-docs-automation gives it a cell. Without one it
@@ -53,9 +45,6 @@ export default function Layout({ children }: { children: ReactNode }) {
           </aside>
           {children}
         </DocsLayout>
-        <div className="pt-theme-corner">
-          <ThemeSwitch mode="light-dark" />
-        </div>
         <AskAI />
       </RootProvider>
     </div>
