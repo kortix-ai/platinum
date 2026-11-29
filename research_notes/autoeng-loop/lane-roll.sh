@@ -184,6 +184,9 @@ if [ -n "$BUILD_NATIVE_AS" ]; then
     (cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$VERSION" -o "$D/cache-agent" ./cmd/cache-agent)
     (cd hosts/invm-agent && go build -buildvcs=false -ldflags="-s -w" -o "$D/invm-agent" ./cmd/invm-agent)
     (cd hosts/pt-ka && go build -buildvcs=false -ldflags="-s -w" -o "$D/pt-ka" .)
+    if [ -d hosts/sharedfs/cmd/sharedfs ]; then
+      (cd hosts/sharedfs && go build -buildvcs=false -ldflags="-s -w -X main.version=$VERSION" -o "$D/pt-sharedfs" ./cmd/sharedfs)
+    fi
     if [ "$VOLFS_SKIP" != 1 ]; then
       t=$(mktemp -d); cp hosts/host-agent/cmd/pt-volfs/main.c hosts/host-agent/cmd/pt-volfs/Makefile "$t/"
       make -s -C "$t" OUT="$D/pt-volfs"; rm -rf "$t"
@@ -207,6 +210,13 @@ for bin in host-agent cache-agent invm-agent pt-ka pt-volfs; do
   [ -s "$WORK/tree/dist/$bin" ] || die "build left no dist/$bin"
   cp "$WORK/tree/dist/$bin" "$B/dist/$bin"
 done
+# pt-sharedfs: the shared-volume client (deploy-hosts.sh stages dist/pt-sharedfs onto each host) and metad (the
+# lane CP runs it, remote.sh), both of this commit, so a PR's sharedfs change is what its lane run tests.
+# A tree from before shared volumes has no source for it and ships none.
+if [ -d "$WORK/tree/hosts/sharedfs/cmd/sharedfs" ]; then
+  [ -s "$WORK/tree/dist/pt-sharedfs" ] || die "build left no dist/pt-sharedfs"
+  cp "$WORK/tree/dist/pt-sharedfs" "$B/dist/pt-sharedfs"
+fi
 stamp=$(first_stamp "$B/dist/host-agent" || true)
 [ "$stamp" = "git:$SHA12" ] || die "dist/host-agent is stamped '${stamp:-none}', not git:$SHA12"
 file "$B/dist/host-agent" | grep -q 'ELF.*x86-64' || die "dist/host-agent is not linux/amd64"
@@ -303,6 +313,7 @@ log "lane roll to $WANT as $(id -un); lock: $(cat /run/giga-lane.owner 2>/dev/nu
 zstd -dqf "$D/tree.tar.zst" -o "$D/tree.tar" && rm -f "$D/tree.tar.zst"
 T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
 for b in host-agent cache-agent invm-agent pt-ka pt-volfs; do install -m0755 "$D/dist/$b" "$T/dist/$b"; done
+if [ -s "$D/dist/pt-sharedfs" ]; then install -m0755 "$D/dist/pt-sharedfs" "$T/dist/pt-sharedfs"; fi
 
 # ── 1. control plane ────────────────────────────────────────────────────────
 scp -q -i "$CP_KEY" "${SSHO[@]}" "$D/tree.tar" "$LANE_CP:/tmp/lane-roll-$SHA12.tar"
@@ -349,6 +360,7 @@ echo "cp: Bun $BUNV ($BUN)"
 rsync -a --delete --filter 'protect node_modules' --filter 'protect dist' "$STAGE/" /opt/platinum/
 mkdir -p /opt/platinum/dist
 for b in host-agent cache-agent invm-agent pt-ka pt-volfs; do install -m0755 "$STAGE-dist/$b" "/opt/platinum/dist/$b"; done
+if [ -s "$STAGE-dist/pt-sharedfs" ]; then install -m0755 "$STAGE-dist/pt-sharedfs" /opt/platinum/dist/pt-sharedfs; fi
 cd /opt/platinum/apps/api
 "$BUN" install --frozen-lockfile --force >/dev/null </dev/null
 "$BUN" -e 'await import("better-auth"); await import("@better-auth/oauth-provider");' </dev/null
@@ -402,6 +414,38 @@ for f in /opt/platinum/apps/api/migrations/2026-*.sql; do
 done
 echo "cp: hand-run migrations applied:${applied:- none} (ledger: $(grep -c "^[0-9a-f]" "$LEDGER" || true) files)"
 echo "cp: invalid indexes: $(echo 'select count(*) from pg_index where not indisvalid' | /root/lane-roll-q.sh)"
+# Shared volumes: the lane serves them while /etc/platinum/sharedfs-metad.env exists here (made once by hand: the
+# store DSN of role sharedfs_metad, schema sharedfs made by the migrations above, the file API token equal to
+# PT_SHAREDFS_FILES_TOKEN in $ENVF, the S3 keys and METAD_ARGS; /etc/nftables.conf lets the two lane hosts reach
+# :7600 and :7601, which `ct state new drop` refuses otherwise). metad runs this commit's pt-sharedfs and unit,
+# restarted after the migrations and before the CP; the hosts get PT_SHAREDFS_METAD only while it is up (roll_host).
+# Remove the env file (and stop the unit) to take the lane off shared volumes: the next roll unsets the hosts.
+SFS_ENV=/etc/platinum/sharedfs-metad.env; SFS_UNIT=$STAGE/infra/systemd/platinum-sharedfs-metad.service
+if [ -s "$SFS_ENV" ] && [ -s "$STAGE-dist/pt-sharedfs" ] && [ -s "$SFS_UNIT" ]; then
+  # Objects a later migration adds to the schema are the CP role's: re-granted each roll (idempotent).
+  if [ "$(echo "select count(*) from pg_roles where rolname = 'sharedfs_metad'" | /root/lane-roll-q.sh)" = 1 ]; then
+    printf '%s\n' 'GRANT USAGE ON SCHEMA sharedfs TO sharedfs_metad;' \
+      'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA sharedfs TO sharedfs_metad;' \
+      'GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA sharedfs TO sharedfs_metad;' | /root/lane-roll-q.sh
+  fi
+  install -m0755 "$STAGE-dist/pt-sharedfs" /usr/local/bin/.pt-sharedfs.new && mv -f /usr/local/bin/.pt-sharedfs.new /usr/local/bin/pt-sharedfs
+  install -m0644 "$SFS_UNIT" /etc/systemd/system/platinum-sharedfs-metad.service
+  systemctl daemon-reload; systemctl enable --quiet platinum-sharedfs-metad
+  systemctl restart platinum-sharedfs-metad </dev/null
+  s=""
+  for _ in $(seq 1 30); do
+    s=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:7601/stats || true)
+    [ "$s" = 200 ] && break
+    sleep 1
+  done
+  if [ "$s" != 200 ]; then
+    journalctl -u platinum-sharedfs-metad -n 30 --no-pager -o cat | cut -c1-300
+    echo "cp: metad NOT serving after restart (GET :7601/stats ${s:-none})"; exit 1
+  fi
+  echo "cp: metad $(/usr/local/bin/pt-sharedfs version 2>&1 | head -1) serving (:7600 ops, :7601 chunks, :7602 files)"
+elif [ -s "$SFS_ENV" ]; then
+  echo "cp: metad: this tree has no pt-sharedfs or no metad unit; metad left as it was"
+fi
 sed -i '/^PT_SOURCE_VERSION=/d' "$ENVF"; echo "PT_SOURCE_VERSION=$WANT" >> "$ENVF"
 echo "$WANT" > /root/lane-source-version
 systemctl restart platinum-lane-cp </dev/null
@@ -474,6 +518,9 @@ want_invm=$(sha256sum "$T/dist/invm-agent" | cut -c1-12)
 want_ka=$(sha256sum "$T/dist/pt-ka" | cut -c1-12)
 want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
+# Shared volumes: the hosts name the lane CP's metad while it runs there (the CP step above), and no metad otherwise.
+SFS_METAD=$(cpsh "[ -s /etc/platinum/sharedfs-metad.env ] && systemctl is-active --quiet platinum-sharedfs-metad && echo ${LANE_CP#*@}:7600" || true)
+log "sharedfs: hosts' PT_SHAREDFS_METAD=${SFS_METAD:-<unset>}"
 # Each host's roll, in its own subshell (die ends that subshell; its FAIL line stays in $D/status).
 roll_host() {
   local ip=$1
@@ -509,6 +556,17 @@ rm -f /tmp/pt-boot.env /tmp/pt-vmlinux
 echo "boot path: $(grep -cE '^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=' "$E") keys, vmlinux $(sha256sum "$K/vmlinux" | cut -c1-12)"
 EOS
   fi
+  # Before deploy-hosts.sh restarts the agent, which reads it once at start.
+  ssh "$ip" "sudo -n bash -s -- '$SFS_METAD'" <<'EOS' || die "setting PT_SHAREDFS_METAD on $ip failed"
+set -eu
+E=/etc/platinum/host.env; v=${1:-}
+cur=$(sed -n 's/^PT_SHAREDFS_METAD=//p' "$E" | tail -1)
+[ "$cur" = "$v" ] && exit 0
+grep -v '^PT_SHAREDFS_METAD=' "$E" > "$E.pt-tmp" || true
+[ -z "$v" ] || printf 'PT_SHAREDFS_METAD=%s\n' "$v" >> "$E.pt-tmp"
+cat "$E.pt-tmp" > "$E"; rm -f "$E.pt-tmp"
+echo "sharedfs: PT_SHAREDFS_METAD ${cur:-<unset>} -> ${v:-<unset>}"
+EOS
   if ! bash "$T/infra/deploy-ch.sh" patched "$ip" "$D/cloud-hypervisor" 2>&1 | sed 's/^/    /'; then
     die "deploy-ch.sh patched failed on $ip"
   fi
@@ -531,6 +589,11 @@ EOS
   [ "$1" = "$CH_SHA" ] || die "$ip runs CH ${1:0:12}, not ${CH_SHA:0:12}"
   [ "$2" = "$WANT" ] || die "$ip has host-agent ${2:-none}, not $WANT"
   [ "$3 $4 $5" = "$want_invm $want_ka $want_vol" ] || die "$ip helper binaries $3 $4 $5 != $want_invm $want_ka $want_vol"
+  if [ -s "$T/dist/pt-sharedfs" ]; then
+    want_sfs=$(sha256sum "$T/dist/pt-sharedfs" | cut -c1-12)
+    got_sfs=$(ssh "$ip" "sudo -n sha256sum /usr/local/bin/pt-sharedfs 2>/dev/null | cut -c1-12" || true)
+    [ "$got_sfs" = "$want_sfs" ] || die "$ip has pt-sharedfs ${got_sfs:-none}, not $want_sfs"
+  fi
   row=""
   for _ in $(seq 1 60); do
     row=$(hostrow "$ip")
