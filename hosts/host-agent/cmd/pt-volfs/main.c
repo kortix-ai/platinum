@@ -1290,22 +1290,45 @@ static blk64_t aligned_goal(uint64_t nblk, uint32_t phase, blk64_t hint)
 #define JBD2_SB_V1 3
 #define JBD2_SB_V2 4
 #define JBD2_REVOKE 5
+#define JBD2_COMPAT_CHECKSUM 0x1
+#define JBD2_INCOMPAT_REVOKE 0x1
 #define JBD2_INCOMPAT_64BIT 0x2
+#define JBD2_INCOMPAT_ASYNC_COMMIT 0x4
 #define JBD2_INCOMPAT_CSUM_V2 0x8
 #define JBD2_INCOMPAT_CSUM_V3 0x10
+#define JBD2_INCOMPAT_FAST_COMMIT 0x20
+#define JBD2_KNOWN_INCOMPAT                                                                                 \
+	(JBD2_INCOMPAT_REVOKE | JBD2_INCOMPAT_64BIT | JBD2_INCOMPAT_ASYNC_COMMIT | JBD2_INCOMPAT_CSUM_V2 | \
+	 JBD2_INCOMPAT_CSUM_V3 | JBD2_INCOMPAT_FAST_COMMIT)
+#define JBD2_CSUM_V2V3 (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3)
+#define JBD2_CRC32C_CHKSUM 4
+#define JBD2_MIN_JOURNAL_BLOCKS 1024
+#define JBD2_DEFAULT_FC_BLOCKS 256 /* when s_num_fc_blks is 0 */
 #define JBD2_FLAG_ESCAPE 1
 #define JBD2_FLAG_SAME_UUID 2
 #define JBD2_FLAG_LAST_TAG 8
 #define JBD2_SB_SIZE 1024    /* sizeof(journal_superblock_t) */
 #define JBD2_SB_CSUM_OFF 0xFC /* s_checksum */
+#define JBD2_COMMIT_HDR 64   /* sizeof(struct commit_header) */
+#define EXT4_FC_TAG_HEAD 9
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put_be32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 
+/*
+ * The log occupies journal blocks [first, last) and wraps at last. A
+ * fast-commit journal keeps its last s_num_fc_blks blocks for fast commits:
+ * the kernel sets last = s_maxlen - num_fc_blks and puts the fast-commit area
+ * at [last + 1, s_maxlen] (fs/jbd2/journal.c, journal_load_superblock).
+ */
 struct jrnl {
-	blk64_t *map; /* journal block -> fs block */
-	uint32_t maxlen, first, bs;
+	blk64_t *map;   /* journal block -> fs block */
+	uint32_t total; /* journal blocks that may be read */
+	uint32_t first, last;
+	uint32_t fc_first, fc_last; /* fc_first > fc_last: no fast-commit area */
+	uint32_t bs;
 	uint32_t incompat;
+	uint32_t csum_seed;
 	uint8_t *buf;
 };
 
@@ -1316,28 +1339,91 @@ static int jmap_cb(ext2_filsys f, blk64_t *blocknr, e2_blkcnt_t blockcnt, blk64_
 	(void)f;
 	(void)ref_blk;
 	(void)ref_offset;
-	if (blockcnt >= 0 && (uint64_t)blockcnt < j->maxlen)
+	if (blockcnt >= 0 && (uint64_t)blockcnt < j->total)
 		j->map[blockcnt] = *blocknr;
 	return 0;
 }
 
 static errcode_t jread(struct jrnl *j, uint32_t lblk, uint8_t *buf)
 {
-	if (lblk >= j->maxlen || !j->map[lblk])
+	if (lblk >= j->total || !j->map[lblk])
 		return EXT2_ET_BAD_BLOCK_NUM;
 	return io_channel_read_blk64(fs->io, j->map[lblk], 1, buf);
 }
 
 static uint32_t jwrap(struct jrnl *j, uint32_t b)
 {
-	return b >= j->maxlen ? b - (j->maxlen - j->first) : b;
+	return b >= j->last ? b - (j->last - j->first) : b;
+}
+
+/* The replay cannot be trusted past this point: fail it, journal untouched. */
+static errcode_t jfail(const char *msg)
+{
+	errmsg = msg;
+	return EUCLEAN;
+}
+
+/*
+ * jread for the replay: a block the journal does not have (a hole, past its
+ * end) is the image's fault and fails it by name; a read that failed is the
+ * host's, and its own error goes back to be retried.
+ */
+static errcode_t jget(struct jrnl *j, uint32_t lblk, uint8_t *buf, const char *what)
+{
+	errcode_t err = jread(j, lblk, buf);
+	return err == EXT2_ET_BAD_BLOCK_NUM ? jfail(what) : err;
 }
 
 static size_t tag_size(uint32_t incompat)
 {
 	if (incompat & JBD2_INCOMPAT_CSUM_V3)
 		return 16;
-	return (incompat & JBD2_INCOMPAT_64BIT) ? 12 : 8;
+	size_t sz = 12; /* journal_block_tag_t */
+	if (incompat & JBD2_INCOMPAT_CSUM_V2)
+		sz += 2;
+	return (incompat & JBD2_INCOMPAT_64BIT) ? sz : sz - 4;
+}
+
+/* The block-tail checksum of a descriptor or revoke block. */
+static int jtail_csum_ok(const struct jrnl *j, uint8_t *b)
+{
+	if (!(j->incompat & JBD2_CSUM_V2V3))
+		return 1;
+	uint32_t provided = be32(b + j->bs - 4);
+	put_be32(b + j->bs - 4, 0);
+	uint32_t calc = ext2fs_crc32c_le(j->csum_seed, b, j->bs);
+	put_be32(b + j->bs - 4, provided);
+	return provided == calc;
+}
+
+/* A commit block's checksum, whole or (a torn write) over its header only. */
+static int jcommit_csum_ok(const struct jrnl *j, uint8_t *b, uint8_t *scratch)
+{
+	if (!(j->incompat & JBD2_CSUM_V2V3))
+		return 1;
+	uint32_t provided = be32(b + 16);
+	put_be32(b + 16, 0);
+	uint32_t calc = ext2fs_crc32c_le(j->csum_seed, b, j->bs);
+	put_be32(b + 16, provided);
+	if (provided == calc)
+		return 1;
+	memset(scratch, 0, j->bs);
+	memcpy(scratch, b, JBD2_COMMIT_HDR);
+	put_be32(scratch + 16, 0);
+	return provided == ext2fs_crc32c_le(j->csum_seed, scratch, j->bs);
+}
+
+static int jtag_csum_ok(const struct jrnl *j, const uint8_t *tag, const uint8_t *data, uint32_t seq)
+{
+	if (!(j->incompat & JBD2_CSUM_V2V3))
+		return 1;
+	uint8_t s[4];
+	put_be32(s, seq);
+	uint32_t c = ext2fs_crc32c_le(j->csum_seed, s, 4);
+	c = ext2fs_crc32c_le(c, data, j->bs);
+	if (j->incompat & JBD2_INCOMPAT_CSUM_V3)
+		return be32(tag + 12) == c;
+	return ((uint32_t)tag[4] << 8 | tag[5]) == (c & 0xffff);
 }
 
 /*
@@ -1414,28 +1500,52 @@ static int revoked(struct revoke *r, uint64_t blk, uint32_t seq)
 }
 
 /*
- * One pass over the log starting at (start, seq). pass 0 finds the end,
- * pass 1 collects revokes, pass 2 writes data blocks home. Returns the
- * sequence number after the last complete transaction.
+ * One pass over the log starting at (start, seq), as the kernel's
+ * do_one_pass (fs/jbd2/recovery.c). pass 0 finds the end, pass 1 collects
+ * revokes, pass 2 writes data blocks home.
+ *
+ * The log ends where a block is not the next one expected (no magic, another
+ * sequence, an unknown type) or at a commit block whose checksum fails: a
+ * transaction the crash cut before its commit landed. Anything else (a log
+ * block that cannot be read, a bad checksum inside a committed transaction,
+ * a later pass ending elsewhere) fails the replay: the journal is left
+ * needing recovery rather than marked clean over a partial replay.
  */
-static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, uint32_t end_seq,
-		       struct revoke *rv, uint32_t *next_seq, uint32_t *replayed)
+static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, uint32_t *end_seq,
+		       struct revoke *rv, uint32_t *replayed)
 {
 	uint32_t blk = start;
 	uint8_t *data = j->buf + j->bs;
 	size_t tsz = tag_size(j->incompat);
-	size_t tail = (j->incompat & (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3)) ? 4 : 0;
+	size_t tail = (j->incompat & JBD2_CSUM_V2V3) ? 4 : 0;
+	int check_time = 0; /* a bad metadata checksum in pass 0, judged at the commit */
+	uint64_t last_time = 0;
+	/*
+	 * Blocks this pass has walked. A valid log is shorter than one lap; a
+	 * guest-written one need not be (descriptors without a commit, or a
+	 * logged block that rewrites the log ahead of the replay), and nothing
+	 * else would end the walk.
+	 */
+	uint32_t walked = 0, lap = j->last - j->first;
 
 	for (;;) {
-		if (pass > 0 && seq == end_seq)
+		if (pass > 0 && (int32_t)(seq - *end_seq) >= 0)
 			break;
-		if (jread(j, blk, j->buf))
-			break;
+		if (++walked > lap)
+			return jfail("journal replay: the log is longer than the journal");
+		errcode_t rerr = jget(j, blk, j->buf, "journal replay: a log block is not in the journal");
+		if (rerr)
+			return rerr;
 		if (be32(j->buf) != JBD2_MAGIC || be32(j->buf + 8) != seq)
 			break;
 		uint32_t type = be32(j->buf + 4);
 		blk = jwrap(j, blk + 1);
 		if (type == JBD2_DESCRIPTOR) {
+			if (!jtail_csum_ok(j, j->buf)) {
+				if (pass > 0)
+					return jfail("journal replay: a descriptor block's checksum is bad");
+				check_time = 1;
+			}
 			size_t off = 12;
 			for (;;) {
 				if (off + tsz > j->bs - tail)
@@ -1456,30 +1566,57 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 				if (!(flags & JBD2_FLAG_SAME_UUID))
 					off += 16;
 				if (pass == 2 && !revoked(rv, target, seq)) {
-					errcode_t err = jread(j, blk, data);
-					if (err)
-						return err;
+					errcode_t rerr = jget(j, blk, data, "journal replay: a logged block is not in the journal");
+					if (rerr)
+						return rerr;
+					if (!jtag_csum_ok(j, t, data, seq))
+						return jfail("journal replay: a logged block's checksum is bad");
 					if (flags & JBD2_FLAG_ESCAPE)
 						put_be32(data, JBD2_MAGIC);
 					if (target >= ext2fs_blocks_count(fs->super))
-						return EXT2_ET_BAD_BLOCK_NUM;
-					err = io_channel_write_blk64(fs->io, target, 1, data);
+						return jfail("journal replay: a logged block is past the end of the filesystem");
+					errcode_t err = io_channel_write_blk64(fs->io, target, 1, data);
 					if (err)
 						return err;
 					(*replayed)++;
 				}
 				blk = jwrap(j, blk + 1);
+				if (++walked > lap)
+					return jfail("journal replay: the log is longer than the journal");
 				if (flags & JBD2_FLAG_LAST_TAG)
 					break;
 			}
 		} else if (type == JBD2_COMMIT) {
+			if (pass > 0) {
+				seq++;
+				continue;
+			}
+			uint64_t t = (uint64_t)be32(j->buf + 48) << 32 | be32(j->buf + 52);
+			if (check_time) {
+				/* Not older than the log before it: a damaged transaction. */
+				if (t >= last_time)
+					return jfail("journal replay: a committed transaction has a bad checksum");
+				break; /* a stale block of an older log: the end */
+			}
+			if (!jcommit_csum_ok(j, j->buf, data))
+				break; /* the commit did not land whole: the log ends before it */
+			last_time = t;
 			seq++;
 		} else if (type == JBD2_REVOKE) {
+			if (pass == 2)
+				continue;
+			if (pass == 0 && !jtail_csum_ok(j, j->buf))
+				check_time = 1;
+			/*
+			 * Its count is checked in the revoke pass only, which never
+			 * reaches an uncommitted tail: as v6.8 does (mainline today checks it in
+			 * the scan too, and refuses such a tail).
+			 */
 			if (pass == 1) {
 				uint32_t used = be32(j->buf + 12);
+				if (used > j->bs - tail)
+					return jfail("journal replay: a revoke block is malformed");
 				size_t rsz = (j->incompat & JBD2_INCOMPAT_64BIT) ? 8 : 4;
-				if (used > j->bs)
-					used = j->bs;
 				for (size_t off = 16; off + rsz <= used; off += rsz) {
 					uint64_t b = be32(j->buf + off);
 					if (rsz == 8)
@@ -1491,11 +1628,111 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 			break;
 		}
 	}
-	*next_seq = seq;
+	if (pass == 0)
+		*end_seq = seq;
+	else if (seq != *end_seq)
+		return jfail("journal replay: a later pass ended before the end of the log");
 	return 0;
 }
 
-/* Replay the internal journal into the image and mark it clean. */
+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+#define EXT4_FC_TAG_ADD_RANGE 1
+#define EXT4_FC_TAG_DEL_RANGE 2
+#define EXT4_FC_TAG_CREAT 3
+#define EXT4_FC_TAG_LINK 4
+#define EXT4_FC_TAG_UNLINK 5
+#define EXT4_FC_TAG_INODE 6
+#define EXT4_FC_TAG_PAD 7
+#define EXT4_FC_TAG_TAIL 8
+
+/* ext4_fc_value_len_isvalid */
+static int fc_len_ok(uint16_t tag, int len)
+{
+	int isz = fs->super->s_rev_level ? fs->super->s_inode_size : 128;
+	switch (tag) {
+	case EXT4_FC_TAG_ADD_RANGE: return len == 16;
+	case EXT4_FC_TAG_DEL_RANGE: return len == 12;
+	case EXT4_FC_TAG_CREAT:
+	case EXT4_FC_TAG_LINK:
+	case EXT4_FC_TAG_UNLINK: return len - 8 >= 1 && len - 8 <= 255;
+	case EXT4_FC_TAG_INODE: return len - 4 >= 128 && len - 4 <= isz;
+	case EXT4_FC_TAG_PAD: return 1;
+	case EXT4_FC_TAG_TAIL: return len >= 8;
+	case EXT4_FC_TAG_HEAD: return len == 8;
+	}
+	return 0;
+}
+
+/*
+ * What ext4's fast-commit scan (ext4_fc_replay_scan, run by the kernel after
+ * the log when the journal has the fast-commit feature) finds in the area:
+ * 0 when it holds nothing for end_seq, the transaction after the log; 1 when
+ * it holds fast commits for end_seq that end in a valid tail; -1 when it
+ * holds something for end_seq the kernel refuses (a head with no valid tail
+ * behind it, fast-commit features it does not know, a block it cannot read);
+ * -2 when the host failed a read (*ioerr).
+ */
+static int fc_scan(struct jrnl *j, uint32_t end_seq, errcode_t *ioerr)
+{
+	if (!(j->incompat & JBD2_INCOMPAT_FAST_COMMIT) || j->fc_first > j->fc_last)
+		return 0;
+	int valid = 0;    /* tags covered by a valid tail */
+	uint32_t crc = 0; /* over the tags since the last tail */
+	for (uint32_t b = j->fc_first; b <= j->fc_last; b++) {
+		/*
+		 * fc_last is s_maxlen, one past the journal: an area valid to its
+		 * end fails the kernel's read there, and so the recovery. A read
+		 * that failed is the host's: it goes back as itself (*ioerr).
+		 */
+		errcode_t rerr = jread(j, b, j->buf);
+		if (rerr == EXT2_ET_BAD_BLOCK_NUM)
+			return -1;
+		if (rerr) {
+			*ioerr = rerr;
+			return -2;
+		}
+		const uint8_t *start = j->buf, *end = j->buf + j->bs;
+		if (b == j->fc_first && le16(start) != EXT4_FC_TAG_HEAD)
+			return 0;
+		for (const uint8_t *cur = start; cur + 4 <= end;) {
+			uint16_t tag = le16(cur), len = le16(cur + 2);
+			const uint8_t *val = cur + 4;
+			if (len > end - val || !fc_len_ok(tag, len))
+				return valid ? 1 : -1;
+			switch (tag) {
+			case EXT4_FC_TAG_TAIL:
+				crc = ext2fs_crc32c_le(crc, cur, 4 + 4); /* through fc_tid */
+				if (le32(val) != end_seq || le32(val + 4) != crc)
+					return valid ? 1 : -1;
+				valid = 1;
+				crc = 0;
+				break;
+			case EXT4_FC_TAG_HEAD:
+				if (le32(val))
+					return -1; /* fast-commit features: none are known */
+				if (le32(val + 4) != end_seq)
+					return valid ? 1 : 0;
+				crc = ext2fs_crc32c_le(crc, cur, 4 + len);
+				break;
+			default:
+				crc = ext2fs_crc32c_le(crc, cur, 4 + len);
+				break;
+			}
+			cur = val + len;
+		}
+	}
+	return valid ? 1 : 0;
+}
+
+/*
+ * Replay the internal journal into the image and mark it clean. The log is
+ * replayed as the kernel does. Fast commits are not (that is ext4's own
+ * replay of inode and extent records): a journal whose fast-commit area holds
+ * anything for the transaction after the log fails the replay before it
+ * writes a block, retried, and its journal stays as the guest left it.
+ */
 static errcode_t replay_journal(uint32_t *replayed)
 {
 	struct ext2_inode jinode;
@@ -1503,7 +1740,7 @@ static errcode_t replay_journal(uint32_t *replayed)
 	struct revoke rv = {0};
 	uint8_t *sb;
 	errcode_t err;
-	uint32_t start, seq, end_seq, dummy;
+	uint32_t start, seq, end_seq = 0, dummy = 0, maxlen;
 
 	*replayed = 0;
 	if (!ext2fs_has_feature_journal(fs->super) || !fs->super->s_journal_inum)
@@ -1516,8 +1753,8 @@ static errcode_t replay_journal(uint32_t *replayed)
 	sb = malloc(j.bs);
 	if (!j.buf || !sb)
 		return EXT2_ET_NO_MEMORY;
-	j.maxlen = (uint32_t)(EXT2_I_SIZE(&jinode) / j.bs);
-	j.map = calloc(j.maxlen ? j.maxlen : 1, sizeof(blk64_t));
+	j.total = (uint32_t)(EXT2_I_SIZE(&jinode) / j.bs);
+	j.map = calloc(j.total ? j.total : 1, sizeof(blk64_t));
 	if (!j.map) {
 		err = EXT2_ET_NO_MEMORY;
 		goto out;
@@ -1526,41 +1763,126 @@ static errcode_t replay_journal(uint32_t *replayed)
 				    NULL, jmap_cb, &j);
 	if (err)
 		goto out;
-	err = jread(&j, 0, sb);
+	err = jget(&j, 0, sb, "journal replay: the journal has no superblock");
 	if (err)
 		goto out;
 	if (be32(sb) != JBD2_MAGIC || (be32(sb + 4) != JBD2_SB_V1 && be32(sb + 4) != JBD2_SB_V2)) {
-		err = EXT2_ET_BAD_MAGIC;
+		err = jfail("journal replay: the journal superblock has no journal magic");
 		goto out;
 	}
 	if (be32(sb + 12) != j.bs) {
-		err = EXT2_ET_UNEXPECTED_BLOCK_SIZE;
+		err = jfail("journal replay: the journal's block size is not the filesystem's");
 		goto out;
 	}
-	if (be32(sb + 16) < j.maxlen)
-		j.maxlen = be32(sb + 16);
-	j.first = be32(sb + 20);
 	seq = be32(sb + 24);
 	start = be32(sb + 28);
-	if (be32(sb + 4) == JBD2_SB_V2)
+	if (start == 0)
+		goto clean; /* an empty log */
+	/* The kernel's journal_check_superblock and journal_load_superblock. */
+	maxlen = be32(sb + 16);
+	j.first = be32(sb + 20);
+	if (maxlen > j.total) {
+		err = jfail("journal replay: the journal superblock is longer than the journal");
+		goto out;
+	}
+	j.total = j.last = maxlen;
+	j.fc_first = 1;
+	j.fc_last = 0;
+	if (j.first == 0 || j.first >= j.total) {
+		err = jfail("journal replay: the journal's first log block is out of range");
+		goto out;
+	}
+	if (be32(sb + 4) == JBD2_SB_V2) {
+		uint32_t compat = be32(sb + 36);
 		j.incompat = be32(sb + 40);
-	if (start == 0 || j.first == 0 || j.first >= j.maxlen)
-		goto clean;
-	err = jpass(&j, 0, start, seq, 0, &rv, &end_seq, &dummy);
-	if (!err)
-		err = jpass(&j, 1, start, seq, end_seq, &rv, &dummy, &dummy);
-	if (!err)
-		err = jpass(&j, 2, start, seq, end_seq, &rv, &dummy, replayed);
+		if (be32(sb + 44) || (j.incompat & ~JBD2_KNOWN_INCOMPAT)) {
+			/*
+			 * What this helper can do, not what the journal is: a newer
+			 * one may replay it, so it is not a named (final) refusal.
+			 */
+			errmsg = "journal replay: the journal has features this replay does not know";
+			err = EOPNOTSUPP;
+			goto out;
+		}
+		uint32_t num_fc = 0;
+		if (j.incompat & JBD2_INCOMPAT_FAST_COMMIT)
+			num_fc = be32(sb + 0x54) ? be32(sb + 0x54) : JBD2_DEFAULT_FC_BLOCKS;
+		if (maxlen < JBD2_MIN_JOURNAL_BLOCKS || maxlen - JBD2_MIN_JOURNAL_BLOCKS < num_fc) {
+			err = jfail("journal replay: the journal is too short");
+			goto out;
+		}
+		if ((j.incompat & JBD2_CSUM_V2V3) == JBD2_CSUM_V2V3 ||
+		    ((j.incompat & JBD2_CSUM_V2V3) && (compat & JBD2_COMPAT_CHECKSUM))) {
+			err = jfail("journal replay: the journal has conflicting checksum features");
+			goto out;
+		}
+		if (j.incompat & JBD2_CSUM_V2V3) {
+			uint32_t provided = be32(sb + JBD2_SB_CSUM_OFF);
+			put_be32(sb + JBD2_SB_CSUM_OFF, 0);
+			uint32_t calc = ext2fs_crc32c_le(~0U, sb, JBD2_SB_SIZE);
+			put_be32(sb + JBD2_SB_CSUM_OFF, provided);
+			if (sb[0x50] != JBD2_CRC32C_CHKSUM || provided != calc) {
+				err = jfail("journal replay: the journal superblock's checksum is bad");
+				goto out;
+			}
+			j.csum_seed = ext2fs_crc32c_le(~0U, sb + 48, 16);
+		}
+		if (num_fc) {
+			j.fc_last = maxlen;
+			j.last = maxlen - num_fc;
+			j.fc_first = j.last + 1;
+		}
+	}
+	if (start < j.first || start >= j.last) {
+		err = jfail("journal replay: the log start is out of range");
+		goto out;
+	}
+	err = jpass(&j, 0, start, seq, &end_seq, &rv, &dummy);
 	if (err)
 		goto out;
-	/* Mark the log empty: s_sequence = next, s_start = 0. */
-	put_be32(sb + 24, end_seq);
+	/*
+	 * Fast commits for end_seq are what the guest fsynced after its last
+	 * full commit: acknowledged writes the log does not carry. Marking the
+	 * journal clean without them would save an image missing them, so the
+	 * replay fails here, before pass 2 writes anything, with the journal
+	 * untouched. Not a named (final) refusal: the epoch is kept and its
+	 * commit retried, never set aside or dropped. A damaged area for
+	 * end_seq (fc < 0) fails the same way: the kernel refuses the whole
+	 * recovery over it, and what it held cannot be told from what it lost.
+	 */
+	errcode_t fcerr = 0;
+	int fc = fc_scan(&j, end_seq, &fcerr);
+	if (fc == -2) {
+		err = fcerr;
+		goto out;
+	}
+	if (fc != 0) {
+		errmsg = fc > 0 ? "journal replay: the journal holds fast commits, which this replay does not apply"
+				: "journal replay: the journal's fast-commit area is damaged";
+		err = EOPNOTSUPP;
+		goto out;
+	}
+	err = jpass(&j, 1, start, seq, &end_seq, &rv, &dummy);
+	if (!err)
+		err = jpass(&j, 2, start, seq, &end_seq, &rv, replayed);
+	if (err)
+		goto out;
+	/*
+	 * Mark the log empty as the kernel leaves it after recovery and a clean
+	 * unmount (jbd2_journal_recover, journal_reset, jbd2_mark_journal_empty):
+	 * the next transaction is end_seq + 1, s_start = 0, and the fast-commit
+	 * feature cleared (ext4 sets it again at mount). Whatever the area still
+	 * holds names an older transaction, which no later recovery expects.
+	 */
+	put_be32(sb + 24, end_seq + 1);
 	put_be32(sb + 28, 0);
+	if (be32(sb + 4) == JBD2_SB_V2)
+		put_be32(sb + 40, j.incompat & ~JBD2_INCOMPAT_FAST_COMMIT);
 	/*
 	 * A checksummed journal's superblock carries a crc32c of itself: left
 	 * stale, the kernel refuses the journal and the mount fails EBADMSG.
 	 */
-	if (j.incompat & (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3)) {
+	if (j.incompat & JBD2_CSUM_V2V3) {
 		put_be32(sb + JBD2_SB_CSUM_OFF, 0);
 		put_be32(sb + JBD2_SB_CSUM_OFF, ext2fs_crc32c_le(~0U, sb, JBD2_SB_SIZE));
 	}
