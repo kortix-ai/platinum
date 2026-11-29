@@ -117,16 +117,17 @@
   border: 0;
   box-shadow: none;
   font-size: 0.875rem;
-  /* One width, open or folded (Fumadocs stretches it across the whole left-hand space when open, which pushed its
-     content to the right and made folding change its width and side at once). Open, it sits next to the article
-     and the blank card (the grid's ::before) fills the space to its left, 1 px away. Folding slides it left and out
-     on one curve while that card grows into its place; the hover peek slides it back in at the window's edge. */
+  /* One width, open or folded, 1 px short of the article (Fumadocs stretches it with w-full). */
   width: calc(var(--fd-sidebar-width) - 1px);
-  transition-property: left, translate, inset-block, background-color;
-  transition-duration: 300ms;
-  transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
+  /* Opening and folding are instant: the article reflows in one step, with no columns sliding and text rewrapping
+     on the way. Only the folded sidebar's hover peek moves: it slides in from the window's edge on a quick
+     ease-out and back out on the same, a drawer over the page. */
+  transition: none;
 }
-.pt-docs-root #nd-sidebar[data-collapsed='false'] { left: calc(100% - var(--fd-sidebar-width)); }
+.pt-docs-root #nd-sidebar[data-collapsed='true'] { transition: translate 200ms cubic-bezier(0.23, 1, 0.32, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .pt-docs-root #nd-sidebar[data-collapsed='true'] { transition: none; }
+}
 /* folded away, the sidebar peeks out on hover as a card of its own over the page, with no shadow */
 .pt-docs-root #nd-sidebar[data-collapsed='true'] { border-radius: var(--pt-docs-r) !important; border: 1px solid var(--pt-docs-line); }
 /* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
@@ -159,47 +160,15 @@
   margin-top: 1px;
   min-height: calc(100dvh - 40px);
 }
-/* the empty columns beside the page on a wide screen are blank cards, as on the landing (they are 0 px wide up to
-   about 1440 px). Pseudo-elements of the grid itself, so the layout's own children are untouched. */
-.pt-docs-root #nd-docs-layout::before, .pt-docs-root #nd-docs-layout::after {
-  content: '';
-  grid-row: 1 / -1;
-  /* window-tall and stuck to the top, like the sidebar, so all four rounded corners are always on screen */
-  position: sticky;
-  top: 0;
-  align-self: start;
-  height: 100dvh;
-  background: var(--pt-docs-cell);
-  border-radius: var(--pt-docs-r) !important;
-  pointer-events: none;
-}
-.pt-docs-root #nd-docs-layout::before { grid-column: 1; margin-inline-end: 1px; }
-.pt-docs-root #nd-docs-layout::after { grid-column: -2; margin-inline-start: 1px; }
-/* With the sidebar folded the article is centred on the window, on its own: the space left of it and the space
-   right of it are equal, and "On this page" takes its share of the right. (Fumadocs centres the article and "On
-   this page" together, which put the article off-centre.) */
-.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] {
-  grid-template-columns:
-    minmax(0, 1fr) 0px
-    minmax(0, calc(var(--fd-layout-width, 97rem) - var(--fd-sidebar-width) - var(--fd-toc-width)))
-    minmax(var(--fd-toc-width), 1fr) 0px !important;
-}
-/* without "On this page" the blank right card covers both right-hand columns */
-.pt-docs-root #nd-docs-layout::after { grid-column: 4 / -1; }
-/* a page with "On this page" gives the right-hand space to it: one card to the window's edge, no blank card */
-.pt-docs-root #nd-docs-layout:has(#nd-toc)::after { display: none; }
-.pt-docs-root #nd-docs-layout #nd-toc { grid-column-end: -1; width: auto; }
-/* the left-hand space (gutter and sidebar columns) is one blank card that ends 1 px before the sidebar, so it grows
-   into the sidebar's place as the sidebar folds away */
-.pt-docs-root #nd-docs-layout::before {
-  grid-column: 1 / 3;
-  margin-inline-end: calc(var(--fd-sidebar-col, 0px) + 1px);
-  transition: margin-inline-end 300ms cubic-bezier(0.32, 0.72, 0, 1);
-}
-/* folding and unfolding move the columns on the same curve as the sidebar's slide */
-.pt-docs-root #nd-docs-layout { transition: grid-template-columns 300ms cubic-bezier(0.32, 0.72, 0, 1); }
-@media (prefers-reduced-motion: reduce) {
-  .pt-docs-root #nd-docs-layout, .pt-docs-root #nd-docs-layout::before, .pt-docs-root #nd-sidebar { transition: none; }
+/* Three cards and nothing else: the sidebar on the left, the article in the middle, "On this page" on the right.
+   Fumadocs centres a fixed-width page between two empty columns, which left blank space beside the sidebar; here
+   those outer columns are 0 and the article's card takes every pixel between the sidebar and "On this page". Its
+   text keeps a reading width (--pt-content-w) and sits centred in the card. Below md the sidebar and "On this page"
+   columns are 0 already, so this is the phone layout too. No transition: folding the sidebar reflows in one step. */
+.pt-docs-root #nd-docs-layout {
+  --pt-content-w: 52rem;
+  grid-template-columns: 0px var(--fd-sidebar-col) minmax(0, 1fr) var(--fd-toc-width) 0px !important;
+  transition: none !important;
 }
 /* The article is taller than the screen, so its own rounded corners scroll away. Its top and bottom padding are
    two sticky strips instead (no padding on the card itself): each paints the ground into two corners, the top one
@@ -242,6 +211,7 @@
 .pt-docs-root #nd-toc {
   background: var(--pt-docs-cell);
   margin-inline-start: 1px;
+  width: calc(var(--fd-toc-width) - 1px);
   padding: 3.25rem 1.25rem 1rem 1.25rem;
 }
 /* phones and tablets: the bar on top and the "On this page" strip are cards too */
@@ -366,6 +336,23 @@
   --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
   padding: 0 var(--pt-page-px);
 }
+/* the reading column: --pt-content-w wide, centred in the card */
+.pt-docs-root #nd-page > :not(script) { width: 100%; max-width: var(--pt-content-w); margin-inline: auto; }
+/* sidebar folded: the reading column is centred on the window, not on the card, so it does not drift left when
+   "On this page" takes the right-hand side (folded, the card starts at the window's left edge) */
+.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] #nd-page > :not(script) {
+  /* never so far right that the column runs past the card */
+  margin-inline: max(0px, min(calc(50vw - var(--pt-content-w) / 2 - var(--pt-page-px)), calc(100% - var(--pt-content-w)))) auto;
+}
+/* API reference pages (no "On this page") lay the playground and the code sample side by side: a wider column */
+.pt-docs-root #nd-docs-layout:not(:has(#nd-toc)) { --pt-content-w: 76rem; }
+/* the automation note's text starts on the same line as the article's */
+.pt-docs-root .pt-docs-automation { padding-inline: max(1.5rem, calc((100% - var(--pt-content-w)) / 2)); }
+.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] .pt-docs-automation {
+  padding-inline-start: max(1.5rem, min(calc(50vw - var(--pt-content-w) / 2), calc(100% - var(--pt-content-w) - 1.5rem)));
+}
+/* on /docs and /docs/api (rows of cards, no article) it starts on the cards' own text line */
+.pt-docs-root #nd-docs-layout:has(.pt-index) .pt-docs-automation { padding-inline: clamp(1.5rem, 3.4vw, 3rem); }
 /* the page's section, over its title: `// Sandboxes` */
 .pt-docs-eyebrow {
   display: block;
