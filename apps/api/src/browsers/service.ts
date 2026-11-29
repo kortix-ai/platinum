@@ -27,7 +27,8 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type FingerprintInput } from './fingerprint';
+import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
+import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -377,10 +378,15 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // of Chromium on it. Its refusal (a bad password, an unreachable proxy) fails the create
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
-// so the proxy step leaves them alone; without one they follow the exit (geo.ts).
-async function setUpProxy(auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean): Promise<void> {
+// so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
+// that named no place, on a proxy whose country was not known before the check, is drawn again
+// for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
+async function setUpProxy(
+  auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
+  follow?: (geo: Geo) => Fingerprint | null,
+): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -399,16 +405,24 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
-    const drawn = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null
-      : fingerprintFor(input.profileId ?? id, fpIn);
     // Headful: the screen is the virtual display's and the window is maximized on it, so the
     // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
-    const fp = drawn && kind === 'headful' ? {
-      ...drawn,
-      screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-      workArea: { top: 0, bottom: 0 },
-      window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-    } : drawn;
+    const draw = (fin: FingerprintInput): Fingerprint => {
+      const drawn = fingerprintFor(input.profileId ?? id, fin);
+      return kind === 'headful' ? {
+        ...drawn,
+        screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+        workArea: { top: 0, bottom: 0 },
+        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+      } : drawn;
+    };
+    const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
+    // No place named by the caller or known from the proxy: the exit's, once the check finds it.
+    const follow = fp && !fpIn.country && !fpIn.timezone && !fpIn.locale
+      ? (geo: Geo) => geo.country && SUPPORTED_COUNTRIES.includes(geo.country)
+        ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
+        : null
+      : undefined;
     const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
@@ -458,7 +472,7 @@ async function initialize(
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow);
       });
     }
     if (input.prepare) {

@@ -35,6 +35,7 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import type { Fingerprint } from './fingerprint';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
@@ -227,17 +228,37 @@ export function launchEnv(geo: Geo): string[] {
 
 const PLAIN_FLAG = /^--[a-z0-9-]+(=[^\s'"`$\\;&|<>()]*)?$/;
 const PLAIN_ENV = /^(TZ|LANG)=[A-Za-z0-9_+\/.-]+$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+/** The fingerprint a launch replaces the create's with (guest/cdp-proxy.cjs reads it first). */
+export const LAUNCH_FP_FILE = `${LAUNCH_DIR}/fp`;
+
+/** A fingerprint's timezone and languages as launch settings, so Chromium's own switches and
+ *  env say what the fingerprint says: they come after the create's in the supervisor, so they win. */
+export function fingerprintLaunch(fp: Fingerprint): { flags: string[]; env: string[]; fp: string } {
+  const locale = fp.languages[0];
+  return {
+    flags: [
+      ...(LANG_TOKEN.test(locale) ? [`--lang=${locale}`] : []),
+      ...(fp.languages.every((l) => LANG_TOKEN.test(l)) ? [`--accept-lang=${fp.acceptLanguage}`] : []),
+    ],
+    env: [`TZ=${fp.timezone}`, ...(LANG_TOKEN.test(locale) ? [`LANG=${locale.replace('-', '_')}.UTF-8`] : [])],
+    fp: Buffer.from(JSON.stringify(fp)).toString('base64'),
+  };
+}
 
 /**
  * Write the launch settings a Chromium start reads (image.ts LAUNCH_DIR) and restart Chromium
  * on them. The hook for anything that shapes how the browser starts: each flag and each env
  * entry must be one plain word, since the supervisor splits the files on whitespace.
  */
-export async function applyLaunch(sandboxId: string, launch: { flags: string[]; env: string[] }): Promise<void> {
+export async function applyLaunch(sandboxId: string, launch: { flags: string[]; env: string[]; fp?: string }): Promise<void> {
   if (launch.flags.some((f) => !PLAIN_FLAG.test(f))) throw new Error('a launch flag is not one plain word');
   if (launch.env.some((e) => !PLAIN_ENV.test(e))) throw new Error('a launch env entry is not TZ= or LANG= with a plain value');
+  if (launch.fp !== undefined && !BASE64.test(launch.fp)) throw new Error('a launch fingerprint is not base64');
   await writeFile(sandboxId, `${LAUNCH_DIR}/flags`, Buffer.from(launch.flags.join(' ') + '\n'), 0o644, 15_000);
   await writeFile(sandboxId, `${LAUNCH_DIR}/env`, Buffer.from(launch.env.join(' ') + '\n'), 0o644, 15_000);
+  // The CDP proxy reads it when its session on Chromium opens again, after the restart below.
+  if (launch.fp !== undefined) await writeFile(sandboxId, LAUNCH_FP_FILE, Buffer.from(launch.fp + '\n'), 0o644, 15_000);
   await sh(sandboxId, RESTART_CHROMIUM);
 }
 
@@ -245,8 +266,15 @@ export async function applyLaunch(sandboxId: string, launch: { flags: string[]; 
 const probeCmd = (conf: string) => ['sh', '-c',
   `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${GEO_LOOKUP_URL}'`];
 
-/** Put the proxy in place in a running browser's guest, check it, and restart Chromium on it. */
-export async function applyProxy(sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean } = {}): Promise<{ exitIp: string | null; geo: Geo }> {
+/**
+ * Put the proxy in place in a running browser's guest, check it, and restart Chromium on it.
+ * opts.geo false: something else (the fingerprint) owns the timezone and languages. opts.follow:
+ * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
+ * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
+ */
+export async function applyProxy(
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null } = {},
+): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
   let answer: any;
@@ -273,7 +301,12 @@ export async function applyProxy(sandboxId: string, p: ResolvedProxy, opts: { ge
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
-  // geo: false when something else (the fingerprint) owns the timezone and languages.
+  const followed = opts.follow?.(geo) ?? null;
+  if (followed) {
+    const id = fingerprintLaunch(followed);
+    await applyLaunch(sandboxId, { flags: [...launchFlags(null, p.type), ...id.flags], env: id.env, fp: id.fp });
+    return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
+  }
   const withGeo = opts.geo !== false;
   await applyLaunch(sandboxId, {
     flags: launchFlags(withGeo ? geo : null, p.type),

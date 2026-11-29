@@ -181,7 +181,7 @@ dbTest('off: every /v1/browsers route is a 404 before any handler runs', async (
   }
 });
 
-dbTest('a fingerprint follows the caller\'s country, false sends none, and a bad one is a 400 before any sandbox', async () => {
+dbTest('a fingerprint follows the caller\'s country, false sends none of it, and a bad one is a 400 before any sandbox', async () => {
   await setFlag(true);
   bootState = 'running';
   calls.length = 0;
@@ -192,7 +192,8 @@ dbTest('a fingerprint follows the caller\'s country, false sends none, and a bad
   calls.length = 0;
   const none = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-none', fingerprint: false });
   expect(none.status).toBe(201);
-  expect(calls[0].body.envVars).toBeUndefined();
+  // Only the env that releases a browser restored from the template's image.
+  expect(calls[0].body.envVars).toEqual({ PT_BROWSER_START: '1' });
   calls.length = 0;
   for (const fingerprint of [{ country: 'XX' }, { timezone: 'Mars/Base' }, { platform: 'beos' }, { extra: 1 }, true]) {
     const bad = await call(orgA, 'POST', '/v1/browsers', { fingerprint });
@@ -424,10 +425,32 @@ dbTest('a custom proxy: the browser starts on it, and no read, list or row shows
   // The guest got the forwarder config (credentials only there), the flags and the env.
   const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
   expect(JSON.parse(wrote('/upstream.json.new')!.body!)).toMatchObject({ s: 'socks5', h: 'p.example', p: 1080, u: 'alice', w: PROXY_PASS });
-  expect(wrote('/flags')!.body).toContain('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --lang=de-DE');
+  // The fingerprint named no place and the proxy no country: the whole identity follows the exit
+  // the check found (DE), Chromium's switches and env and the CDP proxy's fingerprint alike.
+  expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --lang=de-DE --accept-lang=de-DE,de,en-US,en');
   expect(wrote('/env')!.body!.trim()).toBe('TZ=Europe/Berlin LANG=de_DE.UTF-8');
+  const created = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  const followed = JSON.parse(Buffer.from(wrote('/pt-browser-launch/fp')!.body!.trim(), 'base64').toString());
+  expect(followed).toEqual(fingerprintFor(r.body.id, { country: 'DE', timezone: 'Europe/Berlin' }));
+  // The same machine, now in Germany: the drawn identity apart from its place is unchanged.
+  expect(followed.userAgent).toBe(JSON.parse(Buffer.from(created.PT_BROWSER_FP, 'base64').toString()).userAgent);
+  expect(created.PT_BROWSER_TZ).not.toBe('Europe/Berlin');
   // Nothing the guest was asked to run carries the password: it is in the file alone.
   expect(JSON.stringify(guestCalls.filter((g) => g.op !== 'write'))).not.toContain(PROXY_PASS);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
+dbTest('a fingerprint that names its place keeps it behind a proxy that exits elsewhere', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { fingerprint: { country: 'FR' }, proxy: { server: 'http://p.example:3128' } });
+  expect(r.status).toBe(201);
+  const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+  expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+  expect(wrote('/env')!.body!.trim()).toBe('');
+  expect(wrote('/pt-browser-launch/fp')).toBeUndefined();
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_TZ).toBe('Europe/Paris');
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 

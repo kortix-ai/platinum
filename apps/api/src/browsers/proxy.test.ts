@@ -10,8 +10,9 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { checkProxy, forwarderConfig, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { checkProxy, fingerprintLaunch, forwarderConfig, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
+import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -240,3 +241,67 @@ test('a wrong password answers 407 to Chromium, and the check says proxy_auth_fa
   writeFileSync(good, forwarderConfig({ scheme: 'http', host: '127.0.0.1', port: httpUp, username: 'alice', password: SECRET }));
   expect(JSON.parse((await probe(good, `https://127.0.0.1:${sitePort}/`)).out)).toEqual({ ok: true, status: 0, body: null });
 }, 30_000);
+
+// ── the identity follows the exit ──────────────────────────────────────────
+
+test('a fingerprint drawn again for the exit becomes plain launch settings', () => {
+  const fp = fingerprintFor('br_follow', { country: 'DE', timezone: 'Europe/Berlin' });
+  const id = fingerprintLaunch(fp);
+  expect(id.flags).toEqual(['--lang=de-DE', '--accept-lang=de-DE,de,en-US,en']);
+  expect(id.env).toEqual(['TZ=Europe/Berlin', 'LANG=de_DE.UTF-8']);
+  expect(JSON.parse(Buffer.from(id.fp, 'base64').toString())).toEqual(fp);
+  // The guest's CDP proxy reads the same path the launch writes.
+  expect(LAUNCH_FP_FILE).toBe('/var/lib/pt-browser-launch/fp');
+  expect(guestFiles(BROWSER_SUPERVISOR)['cdp-proxy.js']).toContain('/var/lib/pt-browser-launch/fp');
+});
+
+test('the CDP proxy applies a launch fingerprint over the create one, read again when its session reopens', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'cdp-fp-'));
+  const files = guestFiles(BROWSER_SUPERVISOR);
+  writeFileSync(join(d, 'cdp-proxy.js'), files['cdp-proxy.js']);
+  writeFileSync(join(d, 'stealth.cjs'), files['stealth.cjs']);
+  const fpFile = join(d, 'fp');
+  const us = fingerprintFor('br_follow', { country: 'US' });
+  const de = fingerprintFor('br_follow', { country: 'DE', timezone: 'Europe/Berlin' });
+  const b64 = (f: object) => Buffer.from(JSON.stringify(f)).toString('base64');
+  // A stand-in Chromium: its version over HTTP, and on the browser target a page to prepare.
+  const locales: string[] = [];
+  const sockets: { close: () => void }[] = [];
+  const chrome = Bun.serve({
+    port: 0,
+    fetch(req, srv) {
+      const u = new URL(req.url);
+      if (u.pathname === '/json/version') {
+        return Response.json({ Browser: `Chrome/${us.uaMetadata.fullVersion}`, webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+      }
+      return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+    },
+    websocket: {
+      open(ws) { sockets.push(ws); },
+      message(ws, m) {
+        const msg = JSON.parse(String(m));
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        if (msg.method === 'Target.setAutoAttach' && !msg.sessionId) {
+          ws.send(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 's1', targetInfo: { type: 'page' }, waitingForDebugger: true } }));
+        }
+        if (msg.method === 'Emulation.setLocaleOverride') locales.push(msg.params.locale);
+      },
+    },
+  });
+  const port = 39900 + Math.floor(Math.random() * 90);
+  const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'ignore',
+    env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: b64(us), PT_BROWSER_FP_FILE: fpFile },
+  });
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await Bun.sleep(50); };
+  try {
+    // No launch fingerprint yet: the create's.
+    await until(() => locales.length > 0);
+    expect(locales).toEqual([us.languages[0]]);
+    // The launch writes one and restarts Chromium: the session reopens on the new one.
+    writeFileSync(fpFile, b64(de) + '\n');
+    for (const s of sockets.splice(0)) s.close();
+    await until(() => locales.length > 1);
+    expect(locales.at(-1)).toBe('de-DE');
+  } finally { proxy.kill(); chrome.stop(true); }
+}, 20_000);

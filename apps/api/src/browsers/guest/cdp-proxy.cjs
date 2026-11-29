@@ -63,9 +63,21 @@ const browserPath = async () => (await browserVersion())?.path ?? null;
 
 // ── the fingerprint ─────────────────────────────────────────────────────────
 
-let fp = null;
-try { if (process.env.PT_BROWSER_FP) fp = JSON.parse(Buffer.from(process.env.PT_BROWSER_FP, 'base64').toString('utf8')); }
-catch (e) { log('PT_BROWSER_FP is not base64 JSON; running without a fingerprint:', e.message); }
+// The create's (PT_BROWSER_FP), unless a launch replaced it (browsers/proxy.ts applyLaunch: a
+// fingerprint drawn again for the proxy's exit), which is read again each time the session opens:
+// the launch restarts Chromium, and the session opens again on the new one.
+const FP_FILE = process.env.PT_BROWSER_FP_FILE || '/var/lib/pt-browser-launch/fp';
+const decode = (b64, from) => {
+  try { return JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); }
+  catch (e) { log(`${from} is not base64 JSON; running without it:`, e.message); return null; }
+};
+const loadFp = () => {
+  let f = '';
+  try { f = require('fs').readFileSync(FP_FILE, 'utf8').trim(); } catch { /* none written */ }
+  if (f) { const v = decode(f, FP_FILE); if (v) return v; }
+  return process.env.PT_BROWSER_FP ? decode(process.env.PT_BROWSER_FP, 'PT_BROWSER_FP') : null;
+};
+let fp = loadFp();
 
 // Beside this file, found from the path node was given (the guest ships this file minified, and
 // a minified module has no directory name of its own).
@@ -118,6 +130,7 @@ const resetReady = () => { injector.ok = false; injector.ready = new Promise((r)
 resetReady();
 
 function startInjector() {
+  fp = loadFp();
   if (!fp) { markReady(); return; }
   let id = 0;
   const pending = new Map();
