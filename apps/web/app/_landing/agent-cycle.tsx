@@ -3,8 +3,8 @@
 import { useEffect, useState } from 'react';
 
 // The coding agents named in the hero line, one at a time. Marks: CompanyOS
-// packages/ui/src/internal/icons (Claude, Codex, Cursor); OpenCode and Pi from
-// their own brand files. All live in public/landing/agents.
+// packages/ui/src/internal/icons (Claude, Codex, Cursor); OpenCode from its own brand file, Pi is the pi.dev press-kit white mark (pi-mark-white.svg).
+// All live in public/landing/agents.
 const AGENTS = [
   { name: 'Claude', src: '/landing/agents/claude.svg' },
   { name: 'Codex', src: '/landing/agents/codex.svg' },
