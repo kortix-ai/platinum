@@ -24,9 +24,16 @@
   background: var(--pl-gap);
 }
 
-/* the header sits on the cell tone; the grid starts 1 px under it */
-/* sticky: its bottom edge is a seam of the ground colour, so it stays separate from the cells that scroll under it */
-.landing-root.pl-root .pt-site-top { background: var(--pl-cell); border-bottom: 1px solid var(--pl-gap); }
+/* the header is a cell too: a rounded card 1px inside the ground on every side, so a 1px seam of the ground runs
+   between it and the hero (the owner's call, 2026-11-30). Sticky, and opaque, so what scrolls under it never shows
+   through the seam. Its Products sheet hangs as a cell of its own. */
+.landing-root.pl-root .pt-site-top { background: var(--pl-gap); border-bottom: 0; isolation: isolate; }
+.landing-root.pl-root .pt-site-top::before {
+  content: ''; position: absolute; inset: 1px; z-index: -1; background: var(--pl-cell); border-radius: var(--pl-r);
+}
+.landing-root.pl-root .pt-site-panel { left: 1px; right: 1px; border: 0; border-radius: var(--pl-r); overflow: clip; }
+/* the current page's violet bar sits inside the header's cell, just above the seam */
+.landing-root.pl-root :is(.pt-site-link[aria-current='page'], .pt-site-link[data-current])::after { bottom: 1px; }
 
 /* ── grid ─────────────────────────────────────────────────────────────── */
 .pl-root .pl-grid { display: flex; flex-direction: column; gap: 1px; padding: 0 0 1px; background: var(--pl-gap); }
@@ -48,8 +55,8 @@
 .pl-root .pl-gut > .pl-cell { flex: 1; }
 /* a cell clips to its own rounded edge, so nothing inside it squares off a corner */
 .landing-root.pl-root .pl-cell { background: var(--pl-cell); min-width: 0; border-radius: var(--pl-r) !important; overflow: clip; }
-/* a full-bleed row: one square cell edge to edge (the hero) */
-.pl-root .pl-row-full { background: var(--pl-cell); }
+/* a full-bleed row (the hero): one cell edge to edge, rounded and 1px inside the ground like the header above it */
+.pl-root .pl-row-full { background: var(--pl-cell); margin: 0 1px; border-radius: var(--pl-r); overflow: clip; }
 .pl-root :is(.pl-ucs, .pl-afs, .pl-feat-big, .pl-feat-small, .pl-price) { display: grid; gap: 1px; }
 @media (max-width: 640px) { .landing-root.pl-root { --pl-r: 6px; } }
 
