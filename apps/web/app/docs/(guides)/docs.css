@@ -133,10 +133,9 @@
 /* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
    them (no fill, border or shadow); a button shows a quiet fill only under the pointer */
 .pt-docs-root [data-sidebar-panel] {
-  /* centred in the automation note's row (41 px tall) at the top left, on the article's own left inset, so it
-     reads as part of that row instead of straddling the note and the article */
-  top: calc(var(--fd-docs-row-3, 0px) + 4.5px);
-  inset-inline-start: 0.5rem;
+  /* in the article card's top-left corner, clear of its rounded edge and of the page's text */
+  top: calc(var(--fd-docs-row-3, 0px) + 0.75rem);
+  inset-inline-start: 0.75rem;
   box-shadow: none;
   border: 0;
   padding: 0;
@@ -154,15 +153,14 @@
 @media (hover: hover) and (pointer: fine) {
   .pt-docs-root [data-sidebar-panel] > button:hover { background: var(--pt-docs-cell-2); color: var(--color-fd-foreground); }
 }
-.pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, .pt-docs-automation, #nd-subnav, .pt-index-cell, .pt-api-cell) {
+.pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, #nd-subnav, .pt-index-cell, .pt-api-cell) {
   border-radius: var(--pt-docs-r) !important;
 }
 /* the article: one card, from under the automation note to the foot of the page */
 .pt-docs-root #nd-page {
   background: var(--pt-docs-cell);
   max-width: none;
-  margin-top: 1px;
-  min-height: calc(100dvh - 40px);
+  min-height: 100dvh;
 }
 /* Three cards and nothing else: the sidebar on the left, the article in the middle, "On this page" on the right.
    Fumadocs centres a fixed-width page between two empty columns, which left blank space beside the sidebar; here
@@ -222,22 +220,10 @@
 .pt-docs-root #nd-subnav { background: var(--pt-docs-cell); border: 0; margin-bottom: 1px; }
 .pt-docs-root [class*='[grid-area:toc-popover]'] > header { background: var(--pt-docs-cell); border: 0; }
 
-/* The automation note (layout.tsx) is a direct child of #nd-docs-layout. From md up fumadocs hides its header
-   (md:hidden), and the note sits in that empty header cell, a card above the article. Below md the header holds
-   that cell, so the note auto-placed into the zero-width sidebar column, which grew to fit it: on every phone up to
-   393 px (prod 2026-11-15) the header's search and menu buttons ended past the screen edge, so the docs menu could
-   not be opened. Below md it takes a row of its own under the page. */
-.pt-docs-root .pt-docs-automation {
-  grid-area: header;
-  background: var(--pt-docs-cell);
-  font-size: 0.8125rem;
-  line-height: 1.5;
-}
 @media (max-width: 47.99rem) {
-  .pt-docs-root .pt-docs-automation { grid-area: auto; grid-column: main; grid-row: 4; margin-top: 1px; }
   .pt-docs-root #nd-page { min-height: 0; }
   /* a 6 px gutter of ground on each side of every card, as on the landing */
-  .pt-docs-root :is(#nd-page, .pt-index, #nd-subnav, .pt-docs-automation) { margin-inline: 6px; width: auto; }
+  .pt-docs-root :is(#nd-page, .pt-index, #nd-subnav) { margin-inline: 6px; width: auto; }
   .pt-docs-root [class*='[grid-area:toc-popover]'] > header { margin-inline: 6px; margin-top: 1px; }
 }
 
@@ -307,7 +293,11 @@
 }
 .pt-docs-root #nd-sidebar a[data-active='true'] svg { color: var(--pt-accent); }
 /* the foot: a hairline, then the theme control */
-.pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; }
+.pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; gap: 0.25rem; }
+/* the automation policy, one quiet line at the foot of the sidebar */
+.pt-foot-note { margin: 0.25rem 0 0; font-size: 0.75rem; line-height: 1.5; color: var(--color-fd-muted-foreground); text-wrap: pretty; }
+.pt-foot-note a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .pt-foot-note a:hover { color: var(--color-fd-foreground); } }
 
 /* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
    32 px icon buttons; the current theme is filled */
@@ -350,13 +340,6 @@
 }
 /* API reference pages (no "On this page") lay the playground and the code sample side by side: a wider column */
 .pt-docs-root #nd-docs-layout:not(:has(#nd-toc)) { --pt-content-w: 76rem; }
-/* the automation note's text starts on the same line as the article's */
-.pt-docs-root .pt-docs-automation { padding-inline: max(1.5rem, calc((100% - var(--pt-content-w)) / 2)); }
-.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] .pt-docs-automation {
-  padding-inline-start: max(1.5rem, min(calc(50vw - var(--pt-content-w) / 2), calc(100% - var(--pt-content-w) - 1.5rem)));
-}
-/* on /docs and /docs/api (rows of cards, no article) it starts on the cards' own text line */
-.pt-docs-root #nd-docs-layout:has(.pt-index) .pt-docs-automation { padding-inline: clamp(1.5rem, 3.4vw, 3rem); }
 /* the page's section, over its title: `// Sandboxes` */
 .pt-docs-eyebrow {
   display: block;
@@ -590,7 +573,6 @@
   flex-direction: column;
   gap: 1px;
   width: 100%;
-  margin-top: 1px;
   min-width: 0;
 }
 .pt-index-cell { background: var(--pt-docs-cell); padding: clamp(1.5rem, 3.4vw, 3rem); min-width: 0; }

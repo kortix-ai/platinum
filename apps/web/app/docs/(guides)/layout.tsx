@@ -31,19 +31,21 @@ export default function Layout({ children }: { children: ReactNode }) {
               { title: 'Guides', description: 'How-to & concepts', url: '/docs/quickstart' },
               { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
             ],
-            // The theme control sits at the foot of the sidebar, on desktop and in the phone's menu drawer alike.
-            footer: <DocsThemeToggle />,
+            // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the automation policy as one
+            // quiet line (it used to be a strip above every page), then the theme buttons and the X link.
+            footer: (
+              <>
+                <p className="pt-foot-note" aria-label="Automation guidance">
+                  {AUTOMATION_POLICY}{' '}
+                  <a href="/automation.md">Automation guidance</a>.
+                </p>
+                <DocsThemeToggle />
+              </>
+            ),
           }}
           // Fumadocs' own round switch is replaced by DocsThemeToggle in the sidebar footer.
           themeSwitch={{ enabled: false }}
         >
-          {/* A direct child of the layout's grid: docs.css .pt-docs-automation gives it a cell. Without one it
-              auto-placed into the phone's zero-width sidebar column and pushed the search and menu buttons off
-              screen (test/docs-mobile-header.test.ts). */}
-          <aside className="pt-docs-automation px-6 py-3 text-xs text-fd-muted-foreground" aria-label="Automation guidance">
-            {AUTOMATION_POLICY}{' '}
-            <a href="/automation.md" className="underline">Automation guidance</a>.
-          </aside>
           {children}
         </DocsLayout>
         {/* ⌘B / Ctrl+B folds and opens the sidebar; outside the layout grid, it renders nothing */}
