@@ -2,11 +2,14 @@ package client2
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -201,5 +204,88 @@ func TestLeasedCreateFileUnchanged(t *testing.T) {
 	}
 	if n := a.stats.createData.Load(); n != 0 {
 		t.Fatalf("a leased create went shared with content (%d)", n)
+	}
+}
+
+// Creates that carry their content, from two mounts at once, committed by
+// metad's shared group commit (metad/sgroup.go): many creates share one
+// store transaction, yet each keeps its own answer. Every file reads back
+// whole from the other mount, and of several O_EXCL creates of one name
+// exactly one wins (in a group or not) and its bytes are the file's.
+func TestSharedCreateContentInGroups(t *testing.T) {
+	metad.SetTestSharedWindow(20 * time.Millisecond) // hold ops so they group
+	t.Cleanup(func() { metad.SetTestSharedWindow(0) })
+	a, b := sharedPair(t)
+	clients := []*Client{a, b}
+	d, e := a.LibMkdir(wire2.RootIno, "d")
+	if e != 0 {
+		t.Fatal(e)
+	}
+	g0, o0 := metad.SharedGroupStats()
+	const per = 40
+	content := func(c, i int) []byte {
+		return []byte(fmt.Sprintf("client %d file %d %s", c, i, strings.Repeat("x", i*97)))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2*per+4)
+	for ci, c := range clients {
+		for i := range per {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, e := c.LibCreateFile(d, fmt.Sprintf("f%d-%d", ci, i), content(ci, i)); e != 0 {
+					errs <- fmt.Errorf("create f%d-%d: %v", ci, i, e)
+				}
+			}()
+		}
+	}
+	// one name, four O_EXCL creates, two per mount
+	wins := make(chan int, 4)
+	for k := range 4 {
+		c := clients[k%2]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch _, e := c.LibCreateFile(d, "race", []byte(fmt.Sprintf("winner %d", k))); e {
+			case 0:
+				wins <- k
+			case syscall.EEXIST:
+			default:
+				errs <- fmt.Errorf("race %d: %v", k, e)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(wins)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	var won []int
+	for k := range wins {
+		won = append(won, k)
+	}
+	if len(won) != 1 {
+		t.Fatalf("O_EXCL race: %d winners %v, want 1", len(won), won)
+	}
+	g1, o1 := metad.SharedGroupStats()
+	if ops, groups := o1-o0, g1-g0; ops < 2*per+4 || groups >= ops {
+		t.Fatalf("%d shared ops in %d group transactions: the creates were not grouped", ops, groups)
+	}
+	if n := a.stats.createData.Load() + b.stats.createData.Load(); n != 2*per+1 {
+		t.Fatalf("create_data %d, want %d (content went with every committed create)", n, 2*per+1)
+	}
+	for ci := range clients {
+		other := clients[1-ci]
+		for i := range per {
+			if got := readAll2(t, other, d, fmt.Sprintf("f%d-%d", ci, i)); !bytes.Equal(got, content(ci, i)) {
+				t.Fatalf("f%d-%d: %q", ci, i, got)
+			}
+		}
+	}
+	for _, c := range clients {
+		if got := readAll2(t, c, d, "race"); string(got) != fmt.Sprintf("winner %d", won[0]) {
+			t.Fatalf("race = %q, want winner %d", got, won[0])
+		}
 	}
 }
