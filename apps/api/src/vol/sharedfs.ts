@@ -20,8 +20,9 @@
 // it grants the share. A running sandbox attaches and detaches one with
 // volume.share.attach / volume.share.detach (onShareCommandComplete).
 //
-// Admission: at most SHAREDFS_WRITERS_PER_VOLUME (100; a stored
-// vol.sharedfs_writers_per_volume row still wins) read/write mounts
+// Admission: at most sharedfsWriterCap() (PT_SHAREDFS_WRITERS_PER_VOLUME on
+// this control plane, else a stored vol.sharedfs_writers_per_volume row, else
+// SHAREDFS_WRITERS_PER_VOLUME, 10,000) read/write mounts
 // of one volume are live at once, counted here across the fleet under an
 // advisory lock of the volume. Past it a mount is refused at once with 409
 // sharedfs_writers_full, never queued into a timeout.
@@ -163,9 +164,26 @@ export const SHAREDFS_LIVE_WRITER_STATES = ['pending', 'mounted', 'pulling', 'un
  */
 export const SHAREDFS_WRITERS_PER_VOLUME = 10_000;
 
+/**
+ * The writer cap this control plane enforces. PT_SHAREDFS_WRITERS_PER_VOLUME
+ * (this CP's environment, a positive integer up to 100,000) wins: the
+ * app_config row is global and replicates to every region, but what metad
+ * holds depends on the region's metadata store, so a region whose metad can
+ * take more raises the cap for itself alone. Unset or invalid, a stored
+ * vol.sharedfs_writers_per_volume row, else SHAREDFS_WRITERS_PER_VOLUME.
+ */
 export function sharedfsWriterCap(): number {
+  const env = sharedfsWriterCapFromEnv();
+  if (env !== undefined) return env;
   const n = retiredNumber(K.VOL_SHAREDFS_WRITERS, SHAREDFS_WRITERS_PER_VOLUME);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : SHAREDFS_WRITERS_PER_VOLUME;
+}
+
+function sharedfsWriterCapFromEnv(): number | undefined {
+  const raw = process.env.PT_SHAREDFS_WRITERS_PER_VOLUME?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return n >= 1 && n <= 100_000 ? n : undefined;
 }
 
 /** A shared-volume attachment as a boot op lists it in volMounts. */
