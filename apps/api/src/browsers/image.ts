@@ -292,6 +292,61 @@ for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRI
 // Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
 for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
 
+/** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
+const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
+/** Written once the builder is ready to be captured: the template's capture condition. */
+const CAPTURE_READY = `${RUN_DIR}/warm`;
+/** Passed by every browser create (envFor). On a restore the host writes the create's env into
+ *  PT_ENV_FILE after it has reseeded the guest's kernel random pool, so seeing it there is the
+ *  captured guest's signal that it is a browser of its own now. The builder never has it. */
+const START_ENV = 'PT_BROWSER_START';
+const PT_ENV_FILE = '/etc/pt-env';
+/** The FIFO a captured guest also waits on; any probe (cdpProbeCmd, proxyListeningCmd) writes
+ *  to it, so a host that did not write the env (an older agent) still starts the browser on the
+ *  first probe. */
+const CAPTURE_GO = `${RUN_DIR}/go`;
+const RELEASE_HOLD = `[ -p ${CAPTURE_GO} ] && timeout 1 sh -c 'echo >${CAPTURE_GO}'; `;
+/** A throwaway Chromium's profile in the builder, never the customer's (the later switch wins). */
+const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
+
+/**
+ * The capture builder never hands out its Chromium. A memory image is restored into every
+ * browser made from it, and whatever ran at capture resumes with the same in-process random
+ * state in each copy: the kernel's pool is reseeded on restore (host clone hygiene), Chromium's
+ * own generators are not. On the rig, 3 browsers restored from one image that still held
+ * Chromium returned the same crypto.getRandomValues() bytes and Math.random() values in a new
+ * tab (2026-11-24).
+ *
+ * So the builder runs Chromium once with a throwaway profile, only to fault its files into the
+ * page cache the image keeps, kills it, says it is ready, and waits, before the CDP proxy or
+ * Chromium starts. The image is taken there. A restored browser goes on as soon as the host has
+ * written the create's START_ENV into PT_ENV_FILE (the last step of the restore, after the
+ * reseed), or a probe writes CAPTURE_GO, whichever is first. The builder's environment has none
+ * of the create's, and the fingerprint is in the create's (fingerprint.ts fingerprintEnv, read by
+ * Chromium's switches and by the CDP proxy at its start), so the PT_BROWSER_ lines of
+ * PT_ENV_FILE are exported first, each as a literal value; the proxy and Chromium then start as
+ * on a cold boot. A cold boot (no image on the host, or a failed restore) has no CAPTURE_ENV and
+ * starts both at once.
+ */
+const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
+  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
+  ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+  c=$! i=0
+  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+  kill -9 $c
+  for d in /proc/[0-9]*; do
+    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
+  done
+  rm -rf ${WARM_PROFILE}
+  mkfifo ${CAPTURE_GO}
+  : >${CAPTURE_READY}
+  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+  rm -f ${CAPTURE_GO}
+  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
+  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+fi
+`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -332,7 +387,7 @@ for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS]) if (/[\s*?[\]'"$`\\]/.tes
  * the fingerprint's switches and TZ, so they win; a browser with a fingerprint gets none for its
  * languages or timezone (service.ts setUpProxy), only the proxy's own.
  */
-function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean): string {
+function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
   return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
@@ -350,7 +405,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${display ? HEADFUL_DISPLAY : ''}(while :; do
+${capture ? CAPTURE_HOLD : ''}${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -381,9 +436,9 @@ ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROW
 done`;
 }
 
-export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false);
+export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false, true);
 /** The headful browser's: the same, plus its display, and Chromium drawing on it. */
-export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true);
+export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true, false);
 
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
@@ -397,6 +452,12 @@ const BROWSER_RECIPE = {
   default_ram_mb: BROWSER_SANDBOX.ram_mb,
   default_disk_gb: BROWSER_SANDBOX.disk_gb,
   size_mb: 4096,
+  // Stateful: each host boots the template once and keeps that VM's memory once it is held
+  // before the CDP proxy and Chromium (CAPTURE_HOLD); a create restores it instead of booting.
+  // The headful template stays a cold boot.
+  capture: 'stateful',
+  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 
 /** Every browser template's name starts with one of these, whatever its recipe: the current
@@ -404,12 +465,13 @@ const BROWSER_RECIPE = {
  *  is built (service.ts readyTemplateId). */
 export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const;
 
-/** The per-sandbox env a create passes for a template of this name. The current image takes
- *  none: everything is in its recipe. The previous image, whose ready template serves creates
+/** The per-sandbox env a create passes for a template of this name, besides the fingerprint's.
+ *  The current images take only START_ENV, which releases a browser restored from the template's
+ *  image (CAPTURE_HOLD); everything else is in the recipe. The previous image, whose ready template serves creates
  *  while the current one builds, read its profile path, extra flags and dropped flags from env;
  *  without them its profile would live in /tmp and its session recorder would load. */
 export function envFor(templateName: string): Record<string, string> | undefined {
-  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return undefined;
+  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return { [START_ENV]: '1' };
   const recorder = '/app/api/extensions/recorder';
   return {
     CHROME_USER_DATA_DIR: PROFILE_DIR,
@@ -483,7 +545,7 @@ export const CDP_PROBE_INTERVAL_MS = 250;
 export function cdpProbeCmd(waitS: number): string[] {
   const s = Math.max(1, Math.ceil(waitS));
   return ['sh', '-c',
-    `exec node -e "const end=Date.now()+${s * 1000};`
+    RELEASE_HOLD + `exec node -e "const end=Date.now()+${s * 1000};`
     + 'const f=()=>{let done=0;'
     + `const w=new WebSocket('ws://127.0.0.1:${BROWSER_PORT}/');`
     + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
@@ -492,6 +554,16 @@ export function cdpProbeCmd(waitS: number): string[] {
     + "w.onopen=()=>w.send(JSON.stringify({id:1,method:'Browser.getVersion'}));"
     + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&JSON.stringify(r.result))};'
     + 'w.onerror=w.onclose=()=>fin()};f()"'];
+}
+
+/** A browser restored from the template's image: releases the hold, then waits until the CDP
+ *  proxy listens on BROWSER_PORT (its LISTEN row in /proc/net/tcp), up to `waitS`; exits 1 if it
+ *  does not. Chromium may still be starting then: the proxy holds an upgrade until it answers. */
+export function proxyListeningCmd(waitS: number): string[] {
+  const n = Math.max(1, Math.ceil(waitS * 50));
+  const port = BROWSER_PORT.toString(16).toUpperCase().padStart(4, '0');
+  return ['sh', '-c', RELEASE_HOLD
+    + `i=0; while [ $i -lt ${n} ]; do grep -q ':${port} 00000000:0000 0A ' /proc/net/tcp && exit 0; i=$((i + 1)); sleep 0.02; done; exit 1`];
 }
 
 /** A probe answered when it exited 0 and printed the browser's version object. */

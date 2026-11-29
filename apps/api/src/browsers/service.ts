@@ -24,7 +24,7 @@ import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
-  cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
+  cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type FingerprintInput } from './fingerprint';
@@ -221,6 +221,17 @@ async function waitRunning(sandboxId: string, deadline: number): Promise<void> {
     if (Date.now() > deadline) throw new Error(`the browser sandbox did not reach running (state ${s.state})`);
     await Bun.sleep(SANDBOX_RUNNING_POLL_MS);
   }
+}
+
+/** How long a restored create waits for its CDP proxy to listen before it waits for Chromium instead. */
+const PROXY_LISTEN_WAIT_S = 5;
+
+/** A restored guest's CDP proxy listens (image.ts proxyListeningCmd); no on any failure. */
+async function proxyListening(sandboxId: string): Promise<boolean> {
+  try {
+    const r = await execInvm(sandboxId, proxyListeningCmd(PROXY_LISTEN_WAIT_S), PROXY_LISTEN_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+    return (r?.exit_code ?? 1) === 0;
+  } catch { return false; }
 }
 
 // Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
@@ -429,14 +440,27 @@ async function initialize(
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
       && res.body.exposed.some((x: any) => x?.port === BROWSER_PORT);
+    // A browser restored from the template's image (headless, no proxy to set up, no profile to
+    // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
+    // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
+    // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
+    // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
+    // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
+    // waits for Chromium as before.
     const sid = sandboxId;
-    await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
-      if (!exposed) {
-        const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
-        if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
-      }
-      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null);
-    });
+    const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
+      && !input.prepare && !proxy && await proxyListening(sid);
+    if (restored) {
+      void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
+    } else {
+      await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
+        if (!exposed) {
+          const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+          if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
+        }
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null);
+      });
+    }
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }

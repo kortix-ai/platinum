@@ -22,6 +22,8 @@ const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any; service?: any };
 const calls: Call[] = [];
 let bootState = 'running';
+// How the faked create says the box came up: 'cold-boot', or 'restore' from the template's image.
+let via = 'cold-boot';
 // Runs inside the faked sandbox create, before it answers: a DELETE that lands
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
@@ -29,9 +31,12 @@ let lastSandbox = '';
 let templateId = '';
 // Templates a test made besides templateId, removed once their sandboxes are.
 const moreTemplates: string[] = [];
-// What the in-guest CDP probe answers, and how often it was asked.
+// What the in-guest CDP probe answers, and how often it was asked; whether a restored guest's
+// CDP proxy listens, and how often that was asked.
 let cdpUp = true;
 let probes = 0;
+let listening = true;
+let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
 const builds: { body: any; id: string }[] = [];
@@ -54,7 +59,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
-      return { status: 201, body: { id, state: bootState, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
+      return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -95,6 +100,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
+      listens++;
+      return { ok: true, exit_code: listening ? 0 : 1, stdout: '' };
     }
     probes++;
     return cdpUp
@@ -202,9 +212,11 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
   // The create exposed the port while running: no second round trip for it.
   expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
-  // The current image takes only the fingerprint as sandbox env, drawn from the browser (no profile).
+  // The current image takes the fingerprint, drawn from the browser (no profile), and the env
+  // that releases a browser restored from its image.
   const env = calls[0].body.envVars;
-  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
+  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
+  expect(env.PT_BROWSER_START).toBe('1');
   expect(env.PT_BROWSER_UA).not.toContain('Headless');
   expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString())).toEqual(fingerprintFor(created.body.id));
   const id = created.body.id;
@@ -222,6 +234,36 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(mine.status).toBe(200);
   expect(mine.body.status).toBe('running');
 }, 20_000);
+
+dbTest('a browser restored from the template image is handed out without waiting for Chromium; a cold boot waits', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    // Restored: once its proxy listens, which holds a client until Chromium answers, the create
+    // does not wait on the probe. The probe still runs, unawaited.
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0;
+    const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm' });
+    expect(warm.status).toBe(201);
+    expect(warm.body.status).toBe('running');
+    expect(warm.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    expect(listens).toBe(1);
+    await Bun.sleep(50);
+    expect(probes).toBe(1);
+    // Restored, but its proxy does not listen: the create waits for Chromium as a cold one does.
+    via = 'restore'; cdpUp = true; probes = 0; listens = 0; listening = false;
+    const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'slow' });
+    expect(slow.status).toBe(201);
+    expect(listens).toBe(1);
+    expect(probes).toBeGreaterThanOrEqual(1);
+    // Cold: the create answers only once Chromium does, and never asks for the listener.
+    via = 'cold-boot'; cdpUp = true; probes = 0; listens = 0; listening = true;
+    const cold = await call(orgA, 'POST', '/v1/browsers', { name: 'cold' });
+    expect(cold.status).toBe(201);
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(listens).toBe(0);
+    for (const b of [warm, slow, cold]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
+});
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);

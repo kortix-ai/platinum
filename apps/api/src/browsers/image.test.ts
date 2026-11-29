@@ -13,8 +13,9 @@ import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
-  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate,
+  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate, proxyListeningCmd,
 } from './image';
+import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
@@ -216,6 +217,47 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
   expect(await upgrade('/json/version', {})).toStartWith('HTTP/1.1 404');
 });
 
+test('an upgrade waits for a Chromium that is still starting instead of answering 503', async () => {
+  // A restored browser is handed out once the proxy listens, with its Chromium still starting.
+  const port = PROXY + 1, chrome = CHROME + 1;
+  writeFileSync(join(dir, 'cdp-proxy.js'), proxyJs());
+  writeFileSync(join(dir, 'stealth.cjs'), guestJs('stealth.cjs'));
+  const late = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome), PT_BROWSER_FP: '' },
+  });
+  let stand: net.Server | null = null;
+  try {
+    for (let i = 0; i < 100; i++) {
+      const up = await new Promise<boolean>((ok) => {
+        const s = net.connect(port, '127.0.0.1').on('connect', () => { s.destroy(); ok(true); }).on('error', () => ok(false));
+      });
+      if (up) break;
+      await Bun.sleep(50);
+    }
+    const answer = new Promise<string>((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1', () => {
+        s.write(`GET / HTTP/1.1\r\nHost: 3000-x.example\r\n` + Object.entries(ws).map(([k, v]) => `${k}: ${v}\r\n`).join('') + '\r\n');
+      });
+      let got = '';
+      s.on('data', (d) => { got += d; if (got.includes('\r\n\r\n')) { s.destroy(); resolve(got); } });
+      s.on('error', reject);
+      s.on('close', () => resolve(got));
+    });
+    await Bun.sleep(700);
+    const version = JSON.stringify({ Browser: 'Chrome/155.0.8059.84', webSocketDebuggerUrl: `ws://127.0.0.1:${chrome}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
+    stand = net.createServer((s) => {
+      let head = '';
+      s.on('data', (d) => {
+        head += d;
+        if (!head.includes('\r\n\r\n')) return;
+        if (head.startsWith('GET /json/version ')) return void s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${version.length}\r\nConnection: close\r\n\r\n${version}`);
+        s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+      });
+    }).listen(chrome, '127.0.0.1');
+    expect(await answer).toStartWith('HTTP/1.1 101');
+  } finally { late.kill(); stand?.close(); }
+}, 20_000);
+
 // ── headful ─────────────────────────────────────────────────────────────────
 
 test('the headful supervisor reaches the guest unchanged and starts its display before Chromium', () => {
@@ -258,4 +300,108 @@ test('a headful template never serves a headless create, nor the other way round
   expect(kindOfTemplate(null)).toBe('headless');
   for (const p of BROWSER_TEMPLATE_PREFIXES) expect(HEADFUL_TEMPLATE.startsWith(p)).toBe(false);
   for (const p of HEADFUL_TEMPLATE_PREFIXES) expect(BROWSER_TEMPLATE.startsWith(p)).toBe(false);
+});
+
+/** The wait a captured guest holds in, as the supervisor runs it, on paths under a temp dir. */
+function holdWait(d: string): string[] {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes("bash -c 'exec 4<>"))!;
+  const cmd = /bash -c '([^']*)'/.exec(line)![1];
+  return ['bash', '-c', cmd.replaceAll('/run/pt-browser/go', join(d, 'go')).replaceAll('/etc/pt-env', join(d, 'pt-env'))];
+}
+const exited = (p: ReturnType<typeof Bun.spawn>, ms: number) =>
+  Promise.race([p.exited.then(() => true), Bun.sleep(ms).then(() => false)]);
+
+test('the template is captured held before Chromium, with the builder env, never with a running Chromium', () => {
+  expect(BROWSER_TEMPLATE_BUILD.capture).toBe('stateful');
+  expect(BROWSER_TEMPLATE_BUILD.capture_env).toEqual({ PT_BROWSER_CAPTURE: '1' });
+  expect(BROWSER_TEMPLATE_BUILD.captureCondition.cmd).toBe('test -f /run/pt-browser/warm');
+  const hold = BROWSER_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const ready = BROWSER_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
+  const killAll = BROWSER_SUPERVISOR.indexOf('kill -9', hold);
+  const loop = BROWSER_SUPERVISOR.indexOf('while :; do\n  for d in /proc');
+  const proxy = BROWSER_SUPERVISOR.indexOf('node $R/cdp-proxy.js');
+  const exported = BROWSER_SUPERVISOR.indexOf('export "$l"');
+  // The builder's Chromium is killed before the capture condition can pass, and the CDP proxy
+  // and the customer-facing Chromium loop start only after the hold, with the create's env.
+  expect(hold).toBeGreaterThan(0);
+  expect(killAll).toBeGreaterThan(hold);
+  expect(ready).toBeGreaterThan(killAll);
+  expect(exported).toBeGreaterThan(ready);
+  expect(proxy).toBeGreaterThan(exported);
+  expect(loop).toBeGreaterThan(proxy);
+  // The warm-up never touches the customer's profile.
+  const warm = BROWSER_SUPERVISOR.slice(hold, ready);
+  expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  // The headful template is not captured: its supervisor has no hold.
+  expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('capture');
+  expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
+  // Both still fit the template entrypoint cap.
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
+});
+
+test('a released guest takes its fingerprint from the create env, each value literal', () => {
+  // The builder's env has no fingerprint; the proxy and Chromium read it from their env.
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('export "$l"'))!;
+  const d = mkdtempSync(join(tmpdir(), 'browser-env-'));
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  writeFileSync(join(d, 'pt-env'), [
+    'PT_BROWSER_START=1', `PT_BROWSER_UA=${ua}`, 'PT_BROWSER_FP=eyJhIjoxfQ==', 'PT_BROWSER_LANG=$(touch pwned)',
+    'PT_BROWSER_SCREEN={0,0 1920x1080 workAreaTop=0 workAreaBottom=40}', 'OTHER=no', '',
+  ].join('\n'));
+  const r = Bun.spawnSync(['sh', '-c', `${line.replaceAll('/etc/pt-env', join(d, 'pt-env'))}
+printf '%s\n' "$PT_BROWSER_UA" "$PT_BROWSER_FP" "$PT_BROWSER_LANG" "$PT_BROWSER_SCREEN" "\${OTHER-unset}"`], { cwd: d });
+  expect(r.exitCode).toBe(0);
+  expect(r.stdout.toString().split('\n').slice(0, 5)).toEqual([
+    ua, 'eyJhIjoxfQ==', '$(touch pwned)', '{0,0 1920x1080 workAreaTop=0 workAreaBottom=40}', 'unset',
+  ]);
+  expect(Bun.spawnSync(['test', '-e', join(d, 'pwned')]).exitCode).toBe(1);
+});
+
+test('the listener check releases a held guest and answers once the CDP proxy listens', () => {
+  const d = mkdtempSync(join(tmpdir(), 'browser-listen-'));
+  const tcp = join(d, 'tcp');
+  const cmd = proxyListeningCmd(0.1)[2].replaceAll('/run/pt-browser/go', join(d, 'go')).replaceAll('/proc/net/tcp', tcp);
+  const head = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n';
+  // Only Chromium's own port (9222, 240E) listens, and port 3000 as a client's connection: no.
+  writeFileSync(tcp, head
+    + '   0: 0100007F:240E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0 100 0 0 10 0\n'
+    + '   1: 0100007F:9C40 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000     0        0 2 1 0 20 4 30 10 -1\n');
+  expect(Bun.spawnSync(['sh', '-c', cmd]).exitCode).toBe(1);
+  writeFileSync(tcp, head + '   0: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3 1 0 100 0 0 10 0\n');
+  expect(Bun.spawnSync(['sh', '-c', cmd]).exitCode).toBe(0);
+  // It writes the release FIFO first, as the CDP probe does.
+  expect(proxyListeningCmd(1)[2]).toStartWith(cdpProbeCmd(1)[2].split('exec node')[0]);
+});
+
+// The guest's bash is 5.x; the wait's fractional `read -t` needs bash 4 or later (macOS ships 3.2).
+const bashMajor = Number(/version (\d+)/.exec(Bun.spawnSync(['bash', '--version']).stdout.toString())?.[1] ?? 0);
+
+test.skipIf(bashMajor < 4)('a held guest waits through the builder env and starts on the create env or a probe', async () => {
+  // One waiter per FIFO, as in the guest: two bash readers on one FIFO race for its line, and
+  // the one that loses blocks in read() for good (bash 5.2 polls, then reads blocking).
+  const held = () => {
+    const d = mkdtempSync(join(tmpdir(), 'browser-hold-'));
+    writeFileSync(join(d, 'pt-env'), 'PT_BROWSER_CAPTURE=1\n');
+    expect(Bun.spawnSync(['mkfifo', join(d, 'go')]).exitCode).toBe(0);
+    return { d, p: Bun.spawn(holdWait(d), { stdout: 'ignore', stderr: 'ignore' }) };
+  };
+  const a = held();
+  const b = held();
+  try {
+    // Neither the builder's env nor time alone starts it.
+    expect(await exited(a.p, 300)).toBe(false);
+    expect(await exited(b.p, 1)).toBe(false);
+    // Started by a CDP probe when no env arrives.
+    const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(a.d, 'go'));
+    expect(Bun.spawnSync(['sh', '-c', probe]).exitCode).toBe(0);
+    expect(await exited(a.p, 2000)).toBe(true);
+    // Started by the create's env, which the host writes after it reseeds the guest.
+    expect(await exited(b.p, 1)).toBe(false);
+    writeFileSync(join(b.d, 'pt-env'), 'PT_BROWSER_START=1\n');
+    expect(await exited(b.p, 2000)).toBe(true);
+  } finally { a.p.kill(9); b.p.kill(9); }
+  const d = a.d;
+  // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
+  const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
+  expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
 });

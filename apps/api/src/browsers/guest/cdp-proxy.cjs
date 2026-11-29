@@ -27,6 +27,11 @@
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
 //    (a browser without its fingerprint beats no browser), and it is opened again.
+//
+// The proxy may start before Chromium answers (a browser restored from the template's image
+// starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
+// Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
+// for Chromium up to UPGRADE_WAIT_MS before it answers 503.
 
 'use strict';
 const http = require('http'), net = require('net'), path = require('path');
@@ -34,6 +39,8 @@ const http = require('http'), net = require('net'), path = require('path');
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
+const UPGRADE_WAIT_MS = 15000;
+const CHROMIUM_POLL_MS = 50;
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
@@ -103,9 +110,11 @@ function matchVersion(f, product) {
 
 // ── the injector session ────────────────────────────────────────────────────
 
-const injector = { ws: null, ready: null };
+// `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
+// (a new `ready`) while the upgrade waits still lets it through.
+const injector = { ws: null, ready: null, ok: false };
 let markReady = () => {};
-const resetReady = () => { injector.ready = new Promise((r) => { markReady = r; }); };
+const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
 
 function startInjector() {
@@ -118,11 +127,11 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = () => { injector.ws = null; resetReady(); setTimeout(startInjector, 1000); };
+  const retry = (ms = 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
 
   (async () => {
     const v = await browserVersion();
-    if (!v) return retry();
+    if (!v) return retry(CHROMIUM_POLL_MS);
     const f = matchVersion(fp, v.product);
     const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
     ws.onerror = () => {};
@@ -180,8 +189,13 @@ srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  await Promise.race([injector.ready, new Promise((r) => setTimeout(r, INJECTOR_WAIT_MS))]);
-  const path = await browserPath();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (const end = Date.now() + INJECTOR_WAIT_MS; !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+  let path = await browserPath();
+  for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
+    await sleep(CHROMIUM_POLL_MS);
+    path = await browserPath();
+  }
   if (!path) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) if (keep.has(q.rawHeaders[i].toLowerCase())) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
