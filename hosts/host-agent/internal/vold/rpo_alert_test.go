@@ -97,3 +97,93 @@ func TestRpoWhyNamesTheCommitInFlight(t *testing.T) {
 		t.Fatalf("in flight after an error: %q", s)
 	}
 }
+
+// The at-risk and backpressure states are the brake working on a guest that
+// writes faster than its saves drain (prod EU 2026-11-26..28: ~180 error
+// reports from ~120 CI-cache and workspace volumes filling GBs at once,
+// nearly all saved inside the target). They are warnings, raised once per
+// backpressure episode however long it lasts; only the breach is an alert.
+func TestRpoBrakeWarnsOncePerEpisodeAndOnlyTheBreachAlerts(t *testing.T) {
+	m, _ := rpoMount(t, &fakeGuest{caps: []string{GuestCap}}, GuestCap)
+	var mu sync.Mutex
+	alerts, warns := map[string]int{}, map[string]int{}
+	m.d.cfg.Alert = func(err error, tags map[string]string) { mu.Lock(); alerts[tags["where"]]++; mu.Unlock() }
+	m.d.cfg.Warn = func(err error, tags map[string]string) { mu.Lock(); warns[tags["where"]]++; mu.Unlock() }
+	counts := func() (a, w map[string]int) {
+		mu.Lock()
+		defer mu.Unlock()
+		a, w = map[string]int{}, map[string]int{}
+		for k, v := range alerts {
+			a[k] = v
+		}
+		for k, v := range warns {
+			w[k] = v
+		}
+		return a, w
+	}
+	// An hour since the last warning of each kind.
+	anHourOn := func() {
+		past := monoclock.Now() - int64(2*time.Hour)
+		m.rpoRiskAlert.Store(past)
+		m.bpAlert.Store(past)
+	}
+	rpoWrite(t, m, 2*unitsPerBlock, "x")
+	// A store that drains slower than the guest writes: the projection is
+	// past the target while the oldest write is still inside it.
+	m.drainBps.Store(100)
+	// One episode, looked at again and again, hours apart: braking hard,
+	// the writes unsaved the whole time but inside the target.
+	for i := 0; i < 4; i++ {
+		age(m, 50*time.Second)
+		m.rpoCheck(time.Now())
+		anHourOn()
+	}
+	if !m.bp.Load() {
+		t.Fatal("no backpressure past three quarters of the target")
+	}
+	a, w := counts()
+	if len(a) != 0 {
+		t.Fatalf("alerts %v inside the target, want none", a)
+	}
+	if w["vold.rpo_at_risk"] != 1 || w["vold.rpo_backpressure"] != 1 {
+		t.Fatalf("warnings %v over one long episode, want one at-risk and one backpressure", w)
+	}
+	// The breach is still an alert.
+	age(m, 70*time.Second)
+	m.rpoCheck(time.Now())
+	if a, _ := counts(); a["vold.rpo_breach"] != 1 || len(a) != 1 {
+		t.Fatalf("alerts %v past the target, want the breach alone", a)
+	}
+	// The episode ends (everything saved) and a new one starts an hour
+	// after the last warning: it warns again.
+	m.setRate(0, 0)
+	m.bpZeroAt.Store(monoclock.Now() - int64(2*bpLiftAfter))
+	m.setRate(0, 0)
+	if m.bp.Load() || m.riskWarned.Load() || m.bpWarned.Load() {
+		t.Fatalf("lifted: backpressure %v, warned %v/%v", m.bp.Load(), m.riskWarned.Load(), m.bpWarned.Load())
+	}
+	anHourOn()
+	age(m, 50*time.Second)
+	m.rpoCheck(time.Now())
+	if _, w := counts(); w["vold.rpo_at_risk"] != 2 {
+		t.Fatalf("warnings %v in the next episode, want a second at-risk", w)
+	}
+}
+
+// With no Warn hook the warnings still reach Alert: a caller that does not
+// tell them apart loses nothing.
+func TestRpoWarningsFallBackToAlert(t *testing.T) {
+	m, _ := rpoMount(t, &fakeGuest{caps: []string{GuestCap}}, GuestCap)
+	var mu sync.Mutex
+	var got []string
+	m.d.cfg.Alert = func(err error, tags map[string]string) { mu.Lock(); got = append(got, tags["where"]); mu.Unlock() }
+	m.d.cfg.Warn = nil
+	rpoWrite(t, m, 2*unitsPerBlock, "x")
+	age(m, 50*time.Second)
+	m.rpoCheck(time.Now())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0] != "vold.rpo_at_risk" {
+		t.Fatalf("alerts %q, want the at-risk warning", got)
+	}
+}
