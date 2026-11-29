@@ -49,9 +49,11 @@ type quota struct {
 
 	rmu sync.Mutex // one OQuota in flight
 	mu  sync.Mutex
-	// used: the growth this mount consumed, in total (never lowered);
+	// used: the growth this mount consumed, in total (never lowered once
+	// a renewal reported it: consumeUndo);
 	// limit: what used may reach under the current grant, until exp
 	used, limit int64
+	gen         uint64 // +1 each time a renewal reads used (consumeUndo)
 	exp         time.Time
 	lastUsed    int64       // used at the last grant (growth rate)
 	max, vused  int64       // the volume's quota and logical bytes, as of the last grant
@@ -107,6 +109,32 @@ func (c *Client) consume(n int64) error {
 	}
 }
 
+// consumeUndo is consume, plus undo: give the n bytes back to the budget
+// when the growth was not applied after all (a create with its content
+// that metad refused: EEXIST). The bytes go back only if no renewal has
+// reported the counter since (metad's view of it never goes down); else
+// they stay counted, as for any write whose publish fails.
+func (c *Client) consumeUndo(n int64) (undo func(), err error) {
+	q := &c.q
+	q.mu.Lock()
+	g0 := q.gen
+	q.mu.Unlock()
+	counted := n > 0 && !q.off.Load()
+	if err := c.consume(n); err != nil {
+		return func() {}, err
+	}
+	return func() {
+		if !counted {
+			return
+		}
+		q.mu.Lock()
+		if q.gen == g0 && q.used >= n {
+			q.used -= n
+		}
+		q.mu.Unlock()
+	}, nil
+}
+
 // take consumes n from the current grant if it covers it; at three
 // quarters spent the next grant is asked for now, off the write path, so a
 // steady writer never waits for one.
@@ -145,6 +173,7 @@ func (c *Client) renew(need int64, handBack bool) (got bool, granted, held int64
 	defer q.rmu.Unlock()
 	q.mu.Lock()
 	used, rate := q.used, q.used-q.lastUsed
+	q.gen++
 	if need > 0 && q.used+need <= q.limit && time.Now().Before(q.exp) {
 		q.used += need // another write renewed meanwhile
 		q.mu.Unlock()

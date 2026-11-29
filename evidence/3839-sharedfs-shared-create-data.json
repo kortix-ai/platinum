@@ -1,0 +1,111 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-shared-create-data",
+  "pr": 3839,
+  "commit": "c0d7c4dc3986fe2d83bd15418a41a3112404823d",
+  "claim": "A small file written in one piece on a shared (non-leased) dir is one metad transaction instead of two: one-dir throughput 1,075 -> 4,297 files/s on local PG16.",
+  "metrics": [
+    {
+      "name": "metad read-write transactions per created 1 KiB file, 1,700 writers in one dir",
+      "unit": "txn per file",
+      "before": 2.014,
+      "after": 1.017,
+      "n_before": 98588,
+      "n_after": 102016,
+      "where": "local",
+      "source": "metad -kv pg (scratch PG16 127.0.0.1:5432, SFS_PG_CREATE=1, SFS_PG_CONNS=8); sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 1 -size 1024 -dur 60s; delta of /stats txn.updates divided by acked files; before = the same tree with client2/fileapi at origin/lab/fdb-5k"
+    },
+    {
+      "name": "acknowledged files per second, one dir, 5,100 offered per second",
+      "unit": "files/s",
+      "before": 1075.5,
+      "after": 4297.4,
+      "n_before": 64535,
+      "n_after": 257873,
+      "where": "local",
+      "source": "same setup, sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 3 -size 1024 -dur 60s (acks_per_s of the total line)"
+    },
+    {
+      "name": "p50 create+write+fsync latency, one dir, 5,100 offered per second",
+      "unit": "ms",
+      "before": 1103.0,
+      "after": 210.7,
+      "n_before": 64535,
+      "n_after": 257873,
+      "where": "local",
+      "source": "same run, ops.create_write_fsync.p50_ms of the total line"
+    },
+    {
+      "name": "acknowledged files per second, one dir, memory store, 1,700 offered per second",
+      "unit": "files/s",
+      "before": 629.2,
+      "after": 788.6,
+      "n_before": 37753,
+      "n_after": 47326,
+      "where": "local",
+      "source": "metad -kv mem; sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 1 -size 1024 -dur 60s; publishes per file 1.106 -> 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/createdata_test.go: TestSharedCreateCarriesContent",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestSharedCreateCarriesContent -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "small file: ops map[create:1 publish:1], want one create"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/createdata_test.go: TestSharedCreateContentEEXIST, TestSharedCreateContentOldMetad, TestLeasedCreateFileUnchanged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run 'SharedCreate|LeasedCreateFileUnchanged' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs: client2, fileapi, checker (history), checker/acked, memory store",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 ./internal/fileapi ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs: checker (history), checker/acked, fileapi against PostgreSQL",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://...@127.0.0.1:5432/sfs_createdata_scratch go test ./internal/checker/... ./internal/fileapi -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "sfsload verify of every acknowledged file",
+      "kind": "e2e",
+      "command": "sfsload hostwriters -layout one (1,700 writers x 1 KiB for 20 s; 200 writers x 20,000 B for 15 s) -acks ..., then sfsload verify -acks ...",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "c0d7c4dc3986fe2d83bd15418a41a3112404823d",
+      "result": "pass",
+      "detail": "local PG16: 34,007 inline files and 6,000 chunked files (20,000 B) written by hostwriters -layout one and read back by sfsload verify through fresh sessions: 0 missing, 0 wrong content, 0 read errors",
+      "source": "metad -kv pg; sfsload hostwriters ... -acks a; sfsload verify -acks a -size 1024 (and -size 20000)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the FoundationDB lab (5,000 writers in one dir)",
+      "why": "measured on local PostgreSQL and the memory store only; the lab rerun is for the lab box"
+    },
+    {
+      "what": "dynamic test on the bench lane",
+      "why": "the lane's hosts serve no shared volumes, so no giga check reaches this path"
+    },
+    {
+      "what": "FUSE creates",
+      "why": "unchanged by design: the kernel sends CREATE before the data, and acking a create before metad commits it would break O_EXCL and create-then-lookup across mounts"
+    }
+  ],
+  "rollback": "git revert of the commit; no wire, schema or data change (metad already took content on a create)"
+}

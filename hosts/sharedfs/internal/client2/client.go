@@ -252,6 +252,7 @@ type Client struct {
 	noAppendOp      atomic.Bool                       // metad answered OAppend "unknown op": publish O_APPEND data instead
 	noChunkAppend   atomic.Bool                       // metad places appends only in inline files: publish O_APPEND data to a file with chunks
 	noMerge         atomic.Bool                       // metad refused a merge publish (EINVAL): classic publishes only (merge.go)
+	noCreateData    atomic.Bool                       // metad took no content on a create: create, then publish (ops.go createEntryWith)
 	testDropPublish atomic.Bool                       // tests: the next publish commits but its response is dropped
 	testAfterBatch  atomic.Pointer[func([]wire2.Req)] // tests: called by the flusher after a lease batch committed
 	testNoUpload    atomic.Bool                       // tests: background chunk uploads never finish (the process dies first)
@@ -303,6 +304,7 @@ type stats struct {
 	events         atomic.Int64
 	eventsLate     atomic.Int64 // out-of-order events skipped (hostd late events)
 	publishes      atomic.Int64
+	createData     atomic.Int64 // shared creates that carried the file's content (one transaction, no publish)
 	patches        atomic.Int64 // publishes sent as a patch on the base list
 	patchStale     atomic.Int64 // patches refused (another writer's version): rebased and resent
 	merges         atomic.Int64 // merge publishes (merge.go)

@@ -334,27 +334,19 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if mode == 0 {
 		mode = 0o644
 	}
-	ino, e := c.LibCreate(dir, tmp, mode)
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
+	// a small body goes with the create and its mtime: one transaction
+	ino, n, e := c.LibCreateFrom(dir, tmp, mode, max(o.MtimeMs, 0)*1e6, body)
 	ok := false
 	defer func() {
-		if !ok {
+		if !ok && ino != 0 {
 			c.LibUnlink(dir, tmp)
 		}
 	}()
-	n, e := c.LibWriteFrom(ino, body)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
-	}
-	if o.MtimeMs > 0 {
-		if _, e := c.LibSetMtime(ino, o.MtimeMs*1e6); e != 0 {
-			return Entry{}, errnoError(e, path)
-		}
 	}
 	var flags uint32
 	if o.If == "absent" {
