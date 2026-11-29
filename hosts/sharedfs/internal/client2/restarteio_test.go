@@ -28,10 +28,15 @@ type metadSet struct {
 }
 
 func newMetadSet(t *testing.T, n int) *metadSet {
-	m := &metadSet{t: t, kv: metad.NewMemKV()}
+	return newMetadSetOn(t, n, metad.NewMemKV(), "sfstest")
+}
+
+// newMetadSetOn: the set on kv, under prefix.
+func newMetadSetOn(t *testing.T, n int, kv metad.KV, prefix string) *metadSet {
+	m := &metadSet{t: t, kv: kv}
 	for i := 0; i < n; i++ {
 		cfg := metad.DefaultConfig()
-		cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
+		cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
 		cfg.LeaseTTL, cfg.Cool = 2*time.Second, 500*time.Millisecond
 		ol, _ := net.Listen("tcp", "127.0.0.1:0")
 		hl, _ := net.Listen("tcp", "127.0.0.1:0")

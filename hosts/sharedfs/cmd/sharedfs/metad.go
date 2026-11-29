@@ -26,6 +26,30 @@ func init() {
 	register("metad-gc", runMetadGC)
 	register("metad-reach", runMetadReach)
 	register("metad-stamp", runMetadStamp)
+	register("metad-init", runMetadInit)
+}
+
+// runMetadInit marks a blank store as a new deployment's, once: metad
+// refuses to start on a store that holds no volume and no marker (a wrong
+// DSN or cluster file, a wiped store). A store that holds anything is
+// refused here; metad marks one with volumes itself.
+func runMetadInit(args []string) error {
+	fs := flag.NewFlagSet("metad-init", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	fs.Parse(args)
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	id, err := metad.InitStore(kv, *prefix)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("initialized a new store: prefix %q is store %s\n", *prefix, id)
+	return nil
 }
 
 // runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'

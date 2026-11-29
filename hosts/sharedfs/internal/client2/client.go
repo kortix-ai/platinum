@@ -315,6 +315,7 @@ type stats struct {
 	chunkFetch     atomic.Int64
 	overwrites     atomic.Int64
 	reconnects     atomic.Int64
+	storeRefused   atomic.Int64 // hellos refused: another store, or one behind this client (conn.go refusedStore)
 	resyncs        atomic.Int64
 	catchups       atomic.Int64 // resyncs recovered by reading the log (catchup.go)
 	catchupFails   atomic.Int64

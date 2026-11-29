@@ -285,7 +285,7 @@ func (c *Client) Stats() map[string]any {
 		"apply_lag_us_p50": l50, "apply_lag_us_p99": l99, "events_remote": ln,
 		"events": c.stats.events.Load(), "events_late_skipped": c.stats.eventsLate.Load(), "chunk_fetches": c.stats.chunkFetch.Load(),
 		"bytes_fetched": c.st.bytesFetched.Load(), "bytes_sent": c.st.bytesSent.Load(),
-		"overwrites": c.stats.overwrites.Load(), "reconnects": c.stats.reconnects.Load(),
+		"overwrites": c.stats.overwrites.Load(), "reconnects": c.stats.reconnects.Load(), "store_refused": c.stats.storeRefused.Load(),
 		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(),
 		"open_getattrs":  c.stats.openGetattr.Load(),
 		"replaced_attrs": c.stats.replacedAttr.Load(),

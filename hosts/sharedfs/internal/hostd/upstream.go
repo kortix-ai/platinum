@@ -108,7 +108,7 @@ func (u *upstream) dial(create bool) error {
 	bw := bufio.NewWriterSize(nc, 1<<20)
 	br := bufio.NewReaderSize(nc, 1<<20)
 	h := wire2.Hello{Volume: u.v.name, ClientID: u.cid, Epoch: u.v.s.epoch, Create: create,
-		NoHistory: create && u.v.noHist, Subscribe: u.sub, Mux: true}
+		NoHistory: create && u.v.noHist, Subscribe: u.sub, Mux: true, Store: u.v.storeID()}
 	if u.sub {
 		h.FromStamp = u.v.ring.resumeStamp()
 	}
@@ -135,7 +135,11 @@ func (u *upstream) dial(create bool) error {
 		var em wire.ErrorMsg
 		json.Unmarshal(js, &em)
 		nc.Close()
-		return &helloErr{em.Error}
+		if em.Code == wire2.CodeStoreMismatch {
+			u.ai++ // another metad of the set may serve the right store
+			return &helloErr{"REFUSED STORE (not adopted; retrying): " + em.Error, em.Code}
+		}
+		return &helloErr{em.Error, em.Code}
 	}
 	if typ != wire2.FHelloOK {
 		nc.Close()
@@ -145,6 +149,15 @@ func (u *upstream) dial(create bool) error {
 	if err := json.Unmarshal(js, &ok); err != nil {
 		nc.Close()
 		return err
+	}
+	if ok.Store != "" {
+		if vs := u.v.storeID(); vs != "" && vs != ok.Store {
+			nc.Close()
+			u.ai++
+			return &helloErr{fmt.Sprintf("REFUSED STORE (not adopted; retrying): metad %s serves store %s, this host was served store %s", addr, ok.Store, vs), wire2.CodeStoreMismatch}
+		}
+		st := ok.Store
+		u.v.store.CompareAndSwap(nil, &st)
 	}
 	u.v.setRoot(&ok.Root)
 	u.v.batchMark.Store(ok.BatchMark)

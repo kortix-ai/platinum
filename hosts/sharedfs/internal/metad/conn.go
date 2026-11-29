@@ -222,6 +222,10 @@ func (s *Server) serveConn(nc net.Conn) {
 		if errors.Is(err, errVolumeDropped) {
 			em.Code = wire2.CodeVolumeDeleted
 		}
+		if errors.Is(err, errStoreMismatch) {
+			em.Code = wire2.CodeStoreMismatch
+			c.srv.stats.storeRefused.Add(1)
+		}
 		wire.WriteFrame(nc, wire2.FError, em)
 		c.close() // releases a writer admission and a subscription taken before the error
 		return
@@ -261,7 +265,15 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err := c.checkHello(&c.hello); err != nil {
 		return nil, err
 	}
-	v, root, err := c.srv.volumeOpt(c.hello.Volume, c.hello.Create, c.hello.NoHistory)
+	if c.hello.Store != "" && c.hello.Store != c.srv.storeID {
+		return nil, fmt.Errorf("%w: the client was served store %s, this metad serves store %s", errStoreMismatch, c.hello.Store, c.srv.storeID)
+	}
+	// a client resuming from a position has read this volume: it is never
+	// created for it (a store without it is not the one the client read)
+	v, root, err := c.srv.volumeOpt(c.hello.Volume, c.hello.Create && c.hello.FromStamp == "", c.hello.NoHistory)
+	if errors.Is(err, errNoVolume) && c.hello.FromStamp != "" {
+		return nil, fmt.Errorf("%w: the client resumes volume %s from %s, this store (%s) has no such volume", errStoreMismatch, c.hello.Volume, c.hello.FromStamp, c.srv.storeID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +304,7 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 			return nil, err
 		}
 		org, _ := v.org()
-		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r, Org: org}, nil
+		return &wire2.HelloOK{Head: stampHex(c.at), Root: *r, Org: org, Store: c.srv.storeID}, nil
 	}
 	if c.hello.Subscribe && !c.hello.Catchup && !c.hello.Mux {
 		if err := c.srv.writers.admit(c.hello.Volume, c.hello.ClientID); err != nil {
@@ -307,8 +319,33 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkResume(c.hello.FromStamp, h); err != nil {
+		return nil, fmt.Errorf("volume %s (store %s): %w", v.name, c.srv.storeID, err)
+	}
 	org, _ = v.org()
-	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org}, nil
+	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID}, nil
+}
+
+// errStoreMismatch: a hello refused because this store is not the one the
+// client has read (storeid.go).
+var errStoreMismatch = errors.New("store mismatch")
+
+// checkResume refuses a resume position above the volume's head: every
+// stamp a client holds came from a head or an event of this store at or
+// below its head then, and a store's heads only grow (FoundationDB: commit
+// versionstamps; Postgres: the group sequence, or the snapshot's xmin in
+// xid mode; a store copy writes heads at or above every stamp it copied).
+// A head below it is another store, or this one gone back in time.
+// Unparseable positions are left to the stream (it starts at the head).
+func checkResume(from string, head []byte) error {
+	fs, err := parseStamp(from)
+	if err != nil || fs == nil {
+		return nil
+	}
+	if compareStamp(fs, head) > 0 {
+		return fmt.Errorf("%w: the client has applied the volume up to %s, the store's head is %s: the store is behind what this client read (a wrong, wiped or partly copied store); refusing it", errStoreMismatch, from, stampHex(head))
+	}
+	return nil
 }
 
 func (c *conn) close() {
