@@ -453,6 +453,12 @@ func TestVerifyLeavesSourceUntouched(t *testing.T) {
 		a.ok(r)
 	}
 	s.Close()
+	// a store from before store markers (what a copy's source can be): the
+	// verifier's server must not mark it
+	src.mu.Lock()
+	delete(src.data, string(storeKey("sfs")))
+	src.dirty = true
+	src.mu.Unlock()
 
 	dst := cloneMem(src)
 	before := cloneMem(src)

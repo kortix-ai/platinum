@@ -105,6 +105,7 @@ func newVside(name string, kv KV, prefix string) (*vside, error) {
 	}
 	cfg := DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, dir, false
+	cfg.ReadOnlyStore = true // a verify never writes into either store (the source is the rollback point)
 	s, err := New(cfg, kv)
 	if err != nil {
 		os.RemoveAll(dir)

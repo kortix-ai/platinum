@@ -356,7 +356,7 @@
       "command": "cd hosts/sharedfs && go test ./internal/metad -run TestVerifyLeavesSourceUntouched -count=1 -v",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the verifier's server writing one marker row into the store it opens: 'source commit version 9 -> 10: the verifier wrote to it'. Passing, the source is byte for byte unchanged by VerifyStores (keys, values, version)"
+      "without_change": "without cfg.ReadOnlyStore in the verifier's server (newVside), over a source with no store marker: 'source commit version 10 -> 11: the verifier wrote to it' (the server marked the source). With it, the source is byte for byte unchanged by VerifyStores (keys, values, version)"
     },
     {
       "id": "hosts/sharedfs: checker, checker/acked and cmd/sharedfs on the memory store, all five PRs merged",
