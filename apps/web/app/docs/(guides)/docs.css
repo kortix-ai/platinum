@@ -133,6 +133,10 @@
 /* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
    them (no fill, border or shadow); a button shows a quiet fill only under the pointer */
 .pt-docs-root [data-sidebar-panel] {
+  /* centred in the automation note's row (41 px tall) at the top left, on the article's own left inset, so it
+     reads as part of that row instead of straddling the note and the article */
+  top: calc(var(--fd-docs-row-3, 0px) + 4.5px);
+  inset-inline-start: 0.5rem;
   box-shadow: none;
   border: 0;
   padding: 0;
@@ -303,7 +307,7 @@
 }
 .pt-docs-root #nd-sidebar a[data-active='true'] svg { color: var(--pt-accent); }
 /* the foot: a hairline, then the theme control */
-.pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); }
+.pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; }
 
 /* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
    32 px icon buttons; the current theme is filled */

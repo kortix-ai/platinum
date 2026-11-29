@@ -8,6 +8,7 @@ import { source } from '@/lib/source';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 import { AskAI } from '@/components/ask-ai';
 import { DocsThemeToggle } from '@/components/docs-theme-toggle';
+import { DocsSidebarShortcut } from '@/components/docs-sidebar-shortcut';
 import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
 import './docs.css';
@@ -45,6 +46,8 @@ export default function Layout({ children }: { children: ReactNode }) {
           </aside>
           {children}
         </DocsLayout>
+        {/* ⌘B / Ctrl+B folds and opens the sidebar; outside the layout grid, it renders nothing */}
+        <DocsSidebarShortcut />
         <AskAI />
       </RootProvider>
     </div>
