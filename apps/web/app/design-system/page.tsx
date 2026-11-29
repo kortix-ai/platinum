@@ -15,6 +15,7 @@ import '../cm/[id]/cm.css';
 import '../contact/contact.css';
 import './design-system.css';
 import { SiteShell } from '../_site/site-chrome';
+import Row from '../_landing/row';
 import PtLogo from '@/components/pt-logo';
 import InstallCode from '../_landing/install-code';
 import { highlight } from '../_landing/highlight';
@@ -60,9 +61,9 @@ const SHORT = 'Platinum is the sandbox cloud for AI agents: small, powerful comp
 
 function Section({ id, label, title, lead, children }: { id: string; label: string; title: string; lead?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section id={id} className="pt-ds-sec" aria-labelledby={`${id}-h`}>
+    <section id={id} className="pl-cell pt-ds-sec" aria-labelledby={`${id}-h`}>
       <div className="pt-band"><span className="pt-label">{label}</span></div>
-      <h2 id={`${id}-h`} className="pt-ds-h2">{title}</h2>
+      <h2 id={`${id}-h`} className="pt-ds-h2" data-label={label}>{title}</h2>
       {lead ? <p className="pt-ds-p">{lead}</p> : null}
       {children}
     </section>
@@ -111,9 +112,12 @@ export default async function DesignSystemPage() {
   const fmt = (n: number | undefined) => (n === undefined ? '' : (Math.floor(n * 10) / 10).toFixed(1));   // floor: never round a 4.46 up to a pass
 
   return (
-    <SiteShell className="pt-ds" mainClassName="pt-ds-wrap">
-        <Toc items={SECTIONS} />
+    <SiteShell grid className="pt-ds">
+      <Row bare>
+      <div className="pt-ds-wrap">
+        <div className="pl-cell pt-ds-toc-cell"><Toc items={SECTIONS} /></div>
         <div className="pt-ds-main">
+          <div className="pl-cell pt-ds-intro">
           <h1 className="pt-hero-h1">Brand and design system.</h1>
           <p className="pt-ds-lead">
             The logo, colors, type and components platinum.dev is built from. Download the files, copy the values, and
@@ -138,6 +142,7 @@ export default async function DesignSystemPage() {
             <div><b>Files</b><code>apps/web/scripts/build-brand-*.mjs</code></div>
           </div>
           <p className="pt-ds-tip">Right-click the logo in the header of any page on this site to copy it as SVG or download the kit.</p>
+          </div>
 
           {/* ── LOGO ── */}
           <Section id="logo" label="Logo" title="One mark: a flat square."
@@ -557,6 +562,8 @@ export default async function DesignSystemPage() {
             </ul>
           </Section>
         </div>
+      </div>
+      </Row>
     </SiteShell>
   );
 }
