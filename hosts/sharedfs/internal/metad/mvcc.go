@@ -478,39 +478,43 @@ func (v *Volume) loadChain() error {
 	if v.chain != nil {
 		return nil
 	}
-	r, err := v.srv.kv.Read(func(tx Tx) (any, error) {
-		ch := []chainLink{{name: v.name, k: v.k}}
-		rec, err := readVolRec(tx, v.k)
-		if err != nil || rec == nil {
-			return nil, fmt.Errorf("vol record: %v", err)
-		}
-		v.mvcc, v.hb, v.famIno = rec.MVCC, rec.HistBase, rec.FamIno
-		ch[0].hb = rec.HistBase
-		for rec.Parent != "" {
-			if len(ch) > maxForkDepth {
-				return nil, errors.New("fork chain too deep")
-			}
-			fs, err := parseStamp(rec.ForkStamp)
-			if err != nil {
-				return nil, err
-			}
-			pk, err := volKeysTx(tx, v.srv.cfg.Prefix, rec.Parent, false)
-			if err != nil {
-				return nil, fmt.Errorf("parent vol %s: %v", rec.Parent, err)
-			}
-			ch = append(ch, chainLink{name: rec.Parent, k: pk, fork: fs})
-			if rec, err = readVolRec(tx, pk); err != nil || rec == nil {
-				return nil, fmt.Errorf("parent vol %s missing", ch[len(ch)-1].name)
-			}
-			ch[len(ch)-1].hb = rec.HistBase
-		}
-		return ch, nil
-	})
+	r, err := v.srv.kv.Read(func(tx Tx) (any, error) { return v.chainTx(tx) })
 	if err != nil {
 		return err
 	}
 	v.chain = r.([]chainLink)
 	return nil
+}
+
+// chainTx reads the vol records up the fork chain in tx (and sets mvcc, hb
+// and famIno from the volume's own).
+func (v *Volume) chainTx(tx Tx) (any, error) {
+	ch := []chainLink{{name: v.name, k: v.k}}
+	rec, err := readVolRec(tx, v.k)
+	if err != nil || rec == nil {
+		return nil, fmt.Errorf("vol record: %v", err)
+	}
+	v.mvcc, v.hb, v.famIno = rec.MVCC, rec.HistBase, rec.FamIno
+	ch[0].hb = rec.HistBase
+	for rec.Parent != "" {
+		if len(ch) > maxForkDepth {
+			return nil, errors.New("fork chain too deep")
+		}
+		fs, err := parseStamp(rec.ForkStamp)
+		if err != nil {
+			return nil, err
+		}
+		pk, err := volKeysTx(tx, v.srv.cfg.Prefix, rec.Parent, false)
+		if err != nil {
+			return nil, fmt.Errorf("parent vol %s: %v", rec.Parent, err)
+		}
+		ch = append(ch, chainLink{name: rec.Parent, k: pk, fork: fs})
+		if rec, err = readVolRec(tx, pk); err != nil || rec == nil {
+			return nil, fmt.Errorf("parent vol %s missing", ch[len(ch)-1].name)
+		}
+		ch[len(ch)-1].hb = rec.HistBase
+	}
+	return ch, nil
 }
 
 // ---------------- fork / snapshots ----------------
@@ -534,74 +538,77 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	if err != nil {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}, 0
 	}
-	res, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
-		// a source being dropped takes no new fork (drop.go): read here, so a
-		// fork either commits before the drop's mark (and the drop sees its
-		// pin) or is refused
-		if must(tx.Get(dropKey(v.srv.cfg.Prefix, v.name))) != nil {
-			return nil, fail(wire2.ENOENT, "volume %s deleted", v.name)
-		}
-		if _, err := volKeysTx(tx, v.srv.cfg.Prefix, child, false); err == nil {
-			return nil, fail(wire2.EEXIST, "volume %s exists", child)
-		}
-		ck, err := volKeysTx(tx, v.srv.cfg.Prefix, child, true)
-		if errors.Is(err, errVolumeDropped) {
-			return nil, fail(wire2.EEXIST, "volume %s was deleted; its name is not reused", child)
-		}
-		if err != nil {
-			return nil, err
-		}
-		// snapshot reads: a fork never conflicts with ongoing parent writes;
-		// every parent txn ≤ head is committed and visible.
-		head := must(tx.SnapGet(v.k.head()))
-		stamp := head
-		if at != nil {
-			if bytes.Compare(at, head) > 0 {
-				return nil, fail(wire2.EINVAL, "fork stamp is in the future")
-			}
-			// the child reads the parent as of at: refused below its
-			// history floor (unless at is a pin), like a time-travel session
-			if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
-				return nil, err
-			}
-			stamp = at
-		}
-		ialloc := leInt(must(tx.SnapGet(v.k.ialloc())))
-		files := leInt(must(tx.SnapGet(v.k.stat("files"))))
-		bytesN := leInt(must(tx.SnapGet(v.k.stat("bytes"))))
-		rec, _ := json.Marshal(volRec{Root: wire2.RootIno, Created: time.Now().UnixNano(), MVCC: true, HistBase: true,
-			Parent: v.name, ForkStamp: stampHex(stamp), BaseFiles: files, BaseBytes: bytesN, FamIno: true})
-		tx.Set(ck.vol(), rec)
-		// the child allocates from the family counter (allocInos), as its
-		// parent does from now on: no sibling, parent or ancestor can be
-		// handed a number it gets. A parent made before family allocation
-		// has its own counter ahead of the family's: lift the family's to it.
-		if testLegacyFork {
-			// a fork as made before family allocation (tests of old volumes)
-			var r volRec
-			json.Unmarshal(rec, &r)
-			r.FamIno = false
-			rec, _ = json.Marshal(r)
-			tx.Set(ck.vol(), rec)
-			tx.Set(ck.ialloc(), leBytes(ialloc+1<<24))
-		} else if fk := v.famKey(); !bytes.Equal(fk, v.k.ialloc()) {
-			tx.Max(fk, ialloc)
-		}
-		tx.Set(ck.stat("files"), leBytes(files))
-		tx.Set(ck.stat("bytes"), leBytes(bytesN))
-		tx.SetVersionstampedValue(ck.head(), make([]byte, stampLen), 0)
-		tx.Set(v.k.child(child), stamp) // GC pin in the parent
-		// the child starts with the parent's tree as of stamp, global trash
-		// included: let a reclaimer look once (the keyspace scan finds it)
-		tx.Add(trashPendKey(v.srv.cfg.Prefix, child), 1)
-		return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}}, nil
-	})
+	res, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) { return v.forkTx(tx, child, at) })
 	var ee *errnoErr
 	if err != nil && !errors.As(err, &ee) {
 		// a store error: the fork may or may not exist; EUNKNOWN tells the client to re-run (EEXIST = it did)
 		return &wire2.RespL{Resp: wire2.Resp{Errno: kvErrno(err), Detail: err.Error()}}, n
 	}
 	return resultL(res, err), n
+}
+
+// forkTx writes, in tx, the fork of v named child as of at (nil: v's head).
+func (v *Volume) forkTx(tx Tx, child string, at []byte) (any, error) {
+	// a source being dropped takes no new fork (drop.go): read here, so a
+	// fork either commits before the drop's mark (and the drop sees its
+	// pin) or is refused
+	if must(tx.Get(dropKey(v.srv.cfg.Prefix, v.name))) != nil {
+		return nil, fail(wire2.ENOENT, "volume %s deleted", v.name)
+	}
+	if _, err := volKeysTx(tx, v.srv.cfg.Prefix, child, false); err == nil {
+		return nil, fail(wire2.EEXIST, "volume %s exists", child)
+	}
+	ck, err := volKeysTx(tx, v.srv.cfg.Prefix, child, true)
+	if errors.Is(err, errVolumeDropped) {
+		return nil, fail(wire2.EEXIST, "volume %s was deleted; its name is not reused", child)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// snapshot reads: a fork never conflicts with ongoing parent writes;
+	// every parent txn ≤ head is committed and visible.
+	head := must(tx.SnapGet(v.k.head()))
+	stamp := head
+	if at != nil {
+		if bytes.Compare(at, head) > 0 {
+			return nil, fail(wire2.EINVAL, "fork stamp is in the future")
+		}
+		// the child reads the parent as of at: refused below its
+		// history floor (unless at is a pin), like a time-travel session
+		if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
+			return nil, err
+		}
+		stamp = at
+	}
+	ialloc := leInt(must(tx.SnapGet(v.k.ialloc())))
+	files := leInt(must(tx.SnapGet(v.k.stat("files"))))
+	bytesN := leInt(must(tx.SnapGet(v.k.stat("bytes"))))
+	rec, _ := json.Marshal(volRec{Root: wire2.RootIno, Created: time.Now().UnixNano(), MVCC: true, HistBase: true,
+		Parent: v.name, ForkStamp: stampHex(stamp), BaseFiles: files, BaseBytes: bytesN, FamIno: true})
+	tx.Set(ck.vol(), rec)
+	// the child allocates from the family counter (allocInos), as its
+	// parent does from now on: no sibling, parent or ancestor can be
+	// handed a number it gets. A parent made before family allocation
+	// has its own counter ahead of the family's: lift the family's to it.
+	if testLegacyFork {
+		// a fork as made before family allocation (tests of old volumes)
+		var r volRec
+		json.Unmarshal(rec, &r)
+		r.FamIno = false
+		rec, _ = json.Marshal(r)
+		tx.Set(ck.vol(), rec)
+		tx.Set(ck.ialloc(), leBytes(ialloc+1<<24))
+	} else if fk := v.famKey(); !bytes.Equal(fk, v.k.ialloc()) {
+		tx.Max(fk, ialloc)
+	}
+	tx.Set(ck.stat("files"), leBytes(files))
+	tx.Set(ck.stat("bytes"), leBytes(bytesN))
+	tx.SetVersionstampedValue(ck.head(), make([]byte, stampLen), 0)
+	tx.Set(v.k.child(child), stamp) // GC pin in the parent
+	// the child starts with the parent's tree as of stamp, global trash
+	// included: let a reclaimer look once (the keyspace scan finds it)
+	tx.Add(trashPendKey(v.srv.cfg.Prefix, child), 1)
+	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}}, nil
 }
 
 func (v *Volume) snapshot(name string) (*wire2.RespL, int) {
