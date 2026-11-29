@@ -142,7 +142,11 @@ parse.
 `fdb-watch.sh` runs every minute on each box (`platinum-fdb-watch.timer`), reads `status json`, writes
 the essentials to `/run/platinum-fdb/status.json`, and alerts through
 `infra/scripts/onfailure-alert.sh` (Better Stack via `PT_SENTRY_DSN`, and `PT_ONFAILURE_URL`), the path
-every other box alert uses. An alert repeats every 30 minutes while it holds. Cluster-wide checks run
+every other box alert uses. The destinations are the hosts': `PT_SENTRY_DSN`, `PT_SENTRY_ENV` and
+`PT_ONFAILURE_URL` as `infra/scripts/host-install.sh` writes them into a host's
+`/etc/platinum/host.env`. `install-fdb-box.sh --sentry-dsn-from <a copy of that file>` copies those
+three keys (nothing else) into `/etc/platinum/fdb-box.env`, which the watch unit loads, and warns when
+neither destination is set. An alert repeats every 30 minutes while it holds. Cluster-wide checks run
 only on the box holding the cluster controller, so one condition is one alert. Thresholds are in
 `/etc/platinum/fdb-watch.env` (`PT_FDB_WATCH_*`, see the script); they are starting values, not
 measured limits.
@@ -180,19 +184,28 @@ streamed all the time, so the restorable point trails by seconds to minutes (`ba
 
 Set up (the bucket is a new billed resource: tell Allen first):
 
-1. A bucket of its own in nl-ams and an IAM key limited to it. Not the chunk bucket.
+1. A bucket of its own in nl-ams and an IAM key limited to it. Not the chunk bucket, and not a prefix
+   of another bucket: a backup URL names a bucket and a backup name but no key prefix, and FDB writes
+   `data/<name>/...` and `backups/<name>...` at the bucket's root.
 2. On every box, `/etc/platinum/fdb-backup.env`, root, mode 0600 (`fdb-backup.sh` refuses anything
    else): `FDB_BACKUP_ACCESS_KEY`, `FDB_BACKUP_SECRET_KEY`, `FDB_BACKUP_BUCKET` (the header of
    `fdb-backup.sh` lists the optional ones). Never in the repo.
 3. On every box: `infra/fdb/fdb-backup.sh setup` writes the agents' credentials
    (`/etc/foundationdb/blob-credentials.json`, 0400, user foundationdb: the agents run as it) and adds
    it to `[backup_agent]`.
-4. Once, on any box: `infra/fdb/fdb-backup.sh start`, then `status` until it reads
-   "restorable but continuing". Enable expiry on one box:
+4. Once, on any box: `infra/fdb/fdb-backup.sh start`. A backup is restorable only after its first
+   full snapshot, which fdbbackup spreads over the snapshot interval, so `start` takes the first one over
+   `FDB_BACKUP_FIRST_SNAPSHOT_SECONDS` (an hour), waits up to twice that for "restorable but
+   continuing", then widens the snapshots to daily (`fdb-backup.sh daily`: `fdbbackup modify -s` and
+   `--active-snapshot-interval`). If the wait runs out, run `daily` once `status` reads restorable;
+   the daily expire timer runs it as well. Enable expiry on one box:
    `systemctl enable --now platinum-fdb-backup-expire.timer`.
 
-Not verified: FoundationDB's blob store client against Scaleway Object Storage (AWS v4 signing with
-`region=nl-ams`, path-style requests). The first `start` and the drill prove it.
+TLS: FDB sets no CA bundle of its own, and without one every HTTPS connection to the bucket fails
+certificate verification (the first production cluster, 2026-11-29). The agents get
+`tls-ca-file = /etc/ssl/certs/ca-certificates.crt` in `[backup_agent]` (`install-fdb-box.sh`, and
+`fdb-backup.sh setup` for a box installed before), `fdbbackup`/`fdbrestore` get `FDB_TLS_CA_FILE` from
+the scripts (`fdb_s3_tls`, `infra/fdb/lib.sh`). Run by hand, export it first.
 
 ### Restore drill (monthly, and before the cutover)
 

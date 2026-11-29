@@ -6,7 +6,7 @@
 #   infra/fdb/install-fdb-box.sh --private-ip 10.0.0.1 --allow-cidr 10.0.0.0/22 \
 #       --cluster-file /root/fdb.cluster [--configure-new] [--yes] \
 #       [--log-dev /dev/nvme0n1p3 --data-dev /dev/nvme1n1p3] [--fdb-cpus "0-11 16-27"] \
-#       [--ntp ntp.example] [--ssh-from 203.0.113.0/24] [--sentry-dsn-from /etc/platinum/host.env]
+#       [--ntp ntp.example] [--ssh-from 203.0.113.0/24] [--sentry-dsn-from <a host's host.env copy>]
 #   infra/fdb/install-fdb-box.sh ... --render DIR   # write every file under DIR, touch nothing
 #
 # The box: Scaleway EM-I220E-NVMe (AMD EPYC 8124P, 16 cores / 32 threads, one
@@ -84,6 +84,7 @@ cidr_ok() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; }
 [ "${#ALLOW[@]}" -gt 0 ] || fdb_die "--allow-cidr is required (the private network the other boxes, hosts and control plane use)"
 for c in "${ALLOW[@]}"; do cidr_ok "$c" || fdb_die "--allow-cidr $c is not an IPv4 CIDR"; done
 [ -z "$SSH_FROM" ] || cidr_ok "$SSH_FROM" || fdb_die "--ssh-from $SSH_FROM is not an IPv4 CIDR"
+[ -z "$ENV_FROM" ] || [ -f "$ENV_FROM" ] || fdb_die "--sentry-dsn-from $ENV_FROM: no such file"
 [ -f "$CLUSTER_SRC" ] || fdb_die "--cluster-file must name the cluster file (infra/fdb/make-cluster-file.sh)"
 CLUSTER_LINE=$(head -1 "$CLUSTER_SRC" | tr -d '[:space:]')
 fdb_valid_cluster_line "$CLUSTER_LINE" || fdb_die "$CLUSTER_SRC is not a cluster file line (description:ID@ip:port,...)"
@@ -283,6 +284,9 @@ class = storage
 [backup_agent]
 command = /usr/lib/foundationdb/backup_agent/backup_agent
 logdir = /var/log/foundationdb
+# The object storage endpoint's certificate is verified against this bundle
+# (lib.sh, FDB_S3_CA_FILE); without it every backup upload fails.
+tls-ca-file = $FDB_S3_CA_FILE
 $backup_creds
 
 [backup_agent.1]
@@ -328,8 +332,14 @@ run systemctl restart platinum-fdb-firewall.service
 {
   echo "# Rendered by infra/fdb/install-fdb-box.sh"
   echo "PT_FDB_PRIVATE_IP=$PRIVATE_IP"
-  if [ -n "$ENV_FROM" ] && [ -f "$ENV_FROM" ]; then grep -E '^(PT_SENTRY_DSN|PT_SENTRY_ENV|PT_ONFAILURE_URL)=' "$ENV_FROM" || true; fi
+  # The alert destinations, from the same place the hosts keep them: a host's
+  # /etc/platinum/host.env (written by infra/scripts/host-install.sh, PT_SENTRY_DSN
+  # for Better Stack, PT_SENTRY_ENV, PT_ONFAILURE_URL). onfailure-alert.sh reads them.
+  if [ -n "$ENV_FROM" ] && [ -f "$ENV_FROM" ]; then grep -E '^(PT_SENTRY_DSN|PT_SENTRY_ENV|PT_ONFAILURE_URL)=.' "$ENV_FROM" || true; fi
 } | put 0600 /etc/platinum/fdb-box.env || true
+if ! grep -qE '^(PT_SENTRY_DSN|PT_ONFAILURE_URL)=.' "$ROOT/etc/platinum/fdb-box.env"; then
+  fdb_log "WARNING: no PT_SENTRY_DSN or PT_ONFAILURE_URL in /etc/platinum/fdb-box.env: the watch's alerts reach nobody. Pass --sentry-dsn-from with a copy of a host's /etc/platinum/host.env"
+fi
 if [ -z "$RENDER" ]; then
   # The watch and backup scripts run from /opt/platinum, like every other unit.
   install -d /opt/platinum/infra/fdb /opt/platinum/infra/scripts

@@ -58,6 +58,7 @@ done
 [ -z "$TS" ] || [ -z "$VER" ] || fdb_die "--timestamp or --version, not both"
 [ -z "$VER" ] || [[ "$VER" =~ ^[0-9]+$ ]] || fdb_die "--version must be a number"
 [ -f "$CREDS" ] || fdb_die "$CREDS is missing: run fdb-backup.sh setup on this box"
+fdb_s3_tls
 URL=$(bash "$HERE/fdb-backup.sh" url) || fdb_die "could not read the backup URL (fdb-backup.sh url)"
 
 cli() { "$FDBCLI" -C "$DEST" --timeout 30 --exec "$1"; }

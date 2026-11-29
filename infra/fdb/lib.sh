@@ -55,6 +55,15 @@ fdb_cluster_id() { sed -n '1{s/@.*//;p;}' "$1" 2>/dev/null; }
 # shellcheck disable=SC2034 # read by the scripts that source this file
 FDB_CONFIGURE_NEW="double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1"
 
+# The CA bundle FDB's blob store client verifies the object storage endpoint
+# against. FDB sets none by default, and without one every HTTPS connection to
+# the backup bucket fails certificate verification (first production cluster,
+# 2026-11-29). The backup agents take it as `tls-ca-file` in [backup_agent]
+# (install-fdb-box.sh, fdb-backup.sh setup); fdbbackup and fdbrestore from the
+# environment (fdb_s3_tls).
+FDB_S3_CA_FILE=/etc/ssl/certs/ca-certificates.crt
+fdb_s3_tls() { export FDB_TLS_CA_FILE="${FDB_TLS_CA_FILE:-$FDB_S3_CA_FILE}"; }
+
 # A systemd CPUAffinity list: CPU numbers and ranges, space or comma separated.
 fdb_valid_cpus() { [[ "$1" =~ ^[0-9]+(-[0-9]+)?([ ,][0-9]+(-[0-9]+)?)*$ ]]; }
 # The highest CPU a valid list names.

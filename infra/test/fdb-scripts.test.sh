@@ -54,6 +54,7 @@ grep -q '^public-address = 10.0.0.2:\$ID$' "$C" && grep -q '^datadir = /var/plat
 [ "$(grep -A2 '^\[fdbserver.4502\]' "$C" | sed -n 's/^datadir = //p')" = '/var/platinum/fdblog/foundationdb/$ID' ] \
   && [ "$(grep -c '^datadir = ' "$C")" = 2 ] \
   && pass "the transaction log is on the log disk, every other process on the data disk" || fail "datadirs: $(grep '^datadir' "$C")"
+awk '/^\[/{s=$0} s=="[backup_agent]"' "$C" | grep -q '^tls-ca-file = /etc/ssl/certs/ca-certificates.crt$' && pass "the backup agents verify object storage TLS against the system CA bundle" || fail "agent tls-ca-file"
 grep -q '^locality-zoneid = ' "$C" && pass "each box is its own zone (double keeps copies on two boxes)" || fail "zoneid"
 [ "$(cat "$R/etc/foundationdb/fdb.cluster")" = "$line" ] && pass "the cluster file is installed as given" || fail "cluster file"
 N="$R/etc/platinum/fdb-firewall.nft"
@@ -165,28 +166,39 @@ printf '[backup_agent]\ncommand = /usr/lib/foundationdb/backup_agent/backup_agen
 cat > "$T/bin/fdbbackup" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/fdbbackup.calls"
+printf '%s\n' "\${FDB_TLS_CA_FILE:-unset}" > "$T/fdbbackup.ca"
 [ "\$1" = status ] && cat "$T/bstatus" 2>/dev/null
+# A started backup reads restorable when $T/restorable_after_start exists.
+[ "\$1" = start ] && [ -f "$T/restorable_after_start" ] && echo "The backup on tag \\\`default' is restorable but continuing to blobstore://..." > "$T/bstatus"
 exit 0
 EOF
 chmod +x "$T/bin/fdbbackup"
-bk() { PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
+bk() { PT_FDB_BACKUP_WAIT_S=0 PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
        PT_FDB_BACKUP_SKIP_MODE_CHECK=1 PT_FDB_BACKUP_SKIP_CHOWN=1 bash "$F/fdb-backup.sh" "$@" 2>&1; }
 [ "$(bk url)" = 'blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams' ] \
   && pass "the backup URL: key@nl-ams endpoint, container, bucket, region; no secret" || fail "url: $(bk url)"
 out=$(bk setup)
 jq -e '.accounts["SCWKEY123@s3.nl-ams.scw.cloud"].secret == "very-secret"' "$T/creds.json" >/dev/null && [ "$(stat -c %a "$T/creds.json" 2>/dev/null || stat -f %Lp "$T/creds.json")" = 400 ] \
   && pass "setup writes the agents' credentials file (key@host account, 0400)" || fail "creds"
-grep -A1 '^\[backup_agent\]$' "$T/fdb.conf" | grep -q "^blob-credentials = $T/creds.json$" && pass "setup points [backup_agent] at it" || fail "conf: $(cat "$T/fdb.conf")"
-bk setup >/dev/null; [ "$(grep -c '^blob-credentials' "$T/fdb.conf")" = 1 ] && pass "setup twice adds it once" || fail "setup idempotent"
+sect=$(awk '/^\[/{s=$0} s=="[backup_agent]"' "$T/fdb.conf")
+echo "$sect" | grep -q "^blob-credentials = $T/creds.json$" && echo "$sect" | grep -q '^tls-ca-file = /etc/ssl/certs/ca-certificates.crt$' \
+  && pass "setup points [backup_agent] at it and at the CA bundle the object storage TLS is verified against" || fail "conf: $(cat "$T/fdb.conf")"
+bk setup >/dev/null; [ "$(grep -c '^blob-credentials' "$T/fdb.conf")" = 1 ] && [ "$(grep -c '^tls-ca-file' "$T/fdb.conf")" = 1 ] && pass "setup twice adds them once" || fail "setup idempotent"
 echo "$out" | grep -q very-secret && fail "setup printed the secret" || pass "setup prints no secret"
 rm -f "$T/fdbbackup.calls"; echo "No previous backups found." > "$T/bstatus"; bk start >/dev/null
-grep -q -- "^start -C .* -t default -d blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams -s 86400 -z --blob-credentials $T/creds.json$" "$T/fdbbackup.calls" \
-  && pass "start: continuous (-z), daily snapshot, the agents' credentials" || fail "start: $(cat "$T/fdbbackup.calls")"
+grep -q -- "^start -C .* -t default -d blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams -s 3600 -z --blob-credentials $T/creds.json$" "$T/fdbbackup.calls" \
+  && ! grep -q '^modify' "$T/fdbbackup.calls" \
+  && pass "start: continuous (-z), the first snapshot over an hour, the agents' credentials; not widened before restorable" || fail "start: $(cat "$T/fdbbackup.calls")"
+[ "$(cat "$T/fdbbackup.ca")" = /etc/ssl/certs/ca-certificates.crt ] && pass "fdbbackup runs with FDB_TLS_CA_FILE set to the system CA bundle" || fail "ca: $(cat "$T/fdbbackup.ca")"
+bk daily >/dev/null 2>&1 && fail "daily widened a backup that is not restorable" || pass "daily refuses until the backup is restorable"
+rm -f "$T/fdbbackup.calls"; echo "No previous backups found." > "$T/bstatus"; touch "$T/restorable_after_start"; bk start >/dev/null; rm -f "$T/restorable_after_start"
+grep -q -- '^modify -C .* -t default -s 86400 --active-snapshot-interval 86400$' "$T/fdbbackup.calls" \
+  && pass "once restorable, start widens the snapshots to daily, the running one included" || fail "widen: $(cat "$T/fdbbackup.calls")"
 rm -f "$T/fdbbackup.calls"; echo "The backup on tag \`default' is restorable but continuing to blobstore://..." > "$T/bstatus"; bk start >/dev/null
 ! grep -q '^start' "$T/fdbbackup.calls" && pass "start leaves a running backup alone" || fail "start twice"
 rm -f "$T/fdbbackup.calls"; bk expire >/dev/null
-grep -q -- '--delete-before-days 14 --min-restorable-days 7$' "$T/fdbbackup.calls" && ! grep -q -- ' -f\b\|--force' "$T/fdbbackup.calls" \
-  && pass "expire keeps 14 days and never forces below 7 restorable" || fail "expire: $(cat "$T/fdbbackup.calls")"
+grep -q '^modify .* -s 86400 ' "$T/fdbbackup.calls" && grep -q -- '--delete-before-days 14 --min-restorable-days 7$' "$T/fdbbackup.calls" && ! grep -q -- ' -f\b\|--force' "$T/fdbbackup.calls" \
+  && pass "expire (daily) keeps snapshots daily, keeps 14 days and never forces below 7 restorable" || fail "expire: $(cat "$T/fdbbackup.calls")"
 chmod 644 "$T/backup.env"
 PT_FDB_BACKUP_ENV="$T/backup.env" bash "$F/fdb-backup.sh" url >/dev/null 2>&1 && fail "a world-readable env file was accepted" || pass "an env file that is not root 0600 is refused"
 chmod 600 "$T/backup.env"
