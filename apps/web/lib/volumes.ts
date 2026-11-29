@@ -153,6 +153,7 @@ export function mountErrorText(e: any): string {
     case 'volume_busy': return 'Files under the mount are still open in the sandbox. Close them and try again' + (holdersText(body) || '.');
     case 'read_only_mount': return 'This mount is read-only, so there is nothing to commit.';
     case 'template_lacks_volume_support': return "This sandbox's template was built before volumes were available. Build a new template from any image, then create the sandbox from it.";
+    case 'template_lacks_shared_volume_support': return "This sandbox's template is too old for shared volumes. Build a new template from any image, then create the sandbox from it.";
     case 'sandbox_not_running': return 'The sandbox is not running. Start it, then try again.';
     case 'path_exists': return `${body.path ?? 'That path'} already has a volume mounted. Pick another mount path.`;
     case 'volume_not_found': return 'That volume no longer exists.';

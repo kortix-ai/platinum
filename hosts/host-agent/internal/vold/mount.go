@@ -434,10 +434,18 @@ type Mount struct {
 	// stamp; 0: none). Set and cleared by commitEpochFinish, under commitMu.
 	commitSince atomic.Int64
 	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
-	// vold.rpo_at_risk one and bpAlert vold.rpo_backpressure (unix nanos).
+	// vold.rpo_at_risk warning and bpAlert vold.rpo_backpressure (unix nanos).
 	rpoAlert     atomic.Int64
 	rpoRiskAlert atomic.Int64
 	bpAlert      atomic.Int64
+	// The backpressure episode (bp set until it lifts, setRate): whether
+	// its at-risk and backpressure warnings were raised (once an episode),
+	// when it began (monoclock; 0: none) and the most it held unsaved, for
+	// the line that says it lifted.
+	riskWarned, bpWarned atomic.Bool
+	bpSince              atomic.Int64
+	bpPeakAge            atomic.Int64
+	bpPeakDirty          atomic.Int64
 	// rpoCuts counts the cadence commits taken crash-consistently because
 	// the RPO's cut deadline passed (or the guest's sync timed out).
 	rpoCuts atomic.Int64

@@ -672,6 +672,11 @@ func volEnsureNode(d vold.Device) error {
 // agent (baked into its template) has no volume verbs.
 const volTemplateLacksSupport = "template_lacks_volume_support"
 
+// volTemplateLacksShare is the code of a share attach refused because the
+// guest's agent predates shared volumes (no vol_share_mount). The control
+// plane refuses the next attach up front (vol/sharedfs.ts GUEST_LACKS_SHARE).
+const volTemplateLacksShare = "template_lacks_shared_volume_support"
+
 // volGuestSupport reports whether the guest can mount volumes: its agent
 // answers with the vol1 capability. An agent that cannot answer the caps
 // probe at all is no evidence either way (err != nil); the mount is tried.

@@ -299,6 +299,24 @@ To ship a new metad: install the binary (`install` to a temp name, then `mv -f`)
 unanswered ops with their ids, which metad deduplicates. Ship metad before the clients that need
 it.
 
+### Silencing a planned metad restart
+
+A metad restart or store cutover pages `sharedfs_metad_unreachable`, `sharedfs_metad_down:<addr>`
+and `sharedfs_mount_down:<host>` while clients reconnect. To hold those three back, write a window
+to the region's database before the restart:
+
+```sql
+INSERT INTO region_state (key, value, updated_by)
+VALUES ('alert.sharedfs_maintenance', jsonb_build_object('until', (now() + interval '20 minutes')::text, 'reason', 'metad cutover'), '<you>')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by;
+```
+
+alert-cron logs each held alert. Every other shared-volume alert (lost ops, chunk disk, S3,
+error rates) still pages. The window ends at `until`, and never more than 2
+hours after the row was written, so a forgotten row cannot hide an outage. End it early with
+`DELETE FROM region_state WHERE key = 'alert.sharedfs_maintenance';`. Code:
+`apps/api/src/sharedfsHealth.ts` (`MAINTENANCE_STATE_KEY`).
+
 ## History GC
 
 metad collects history itself (`hosts/sharedfs/internal/metad/gcsched.go`):

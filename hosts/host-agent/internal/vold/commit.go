@@ -4234,6 +4234,19 @@ func (d *Daemon) alert(where string, err error, tags map[string]string) {
 	log.Printf("[vold] ALERT %s: %v %v", where, err, tags)
 }
 
+// warn reports a condition worth a line, not a page (Config.Warn).
+func (d *Daemon) warn(where string, err error, tags map[string]string) {
+	if d.cfg.Warn == nil {
+		d.alert(where, err, tags)
+		return
+	}
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	tags["where"] = where
+	d.cfg.Warn(err, tags)
+}
+
 // reportLost tells the control plane that a host restart took a mount's
 // uncommitted data (the volume is its last commit), retrying for a while:
 // the daemon recovers before the network or the control plane may be up.

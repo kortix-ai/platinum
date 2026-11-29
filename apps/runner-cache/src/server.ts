@@ -92,6 +92,14 @@ const KEY_MAX = 512;
 // Results calls are small Twirp JSON; artifact and log bytes go to signed
 // storage URLs, never through here.
 export const PASSTHROUGH_MAX = 16 * 1024 * 1024;
+/** Under run-job.sh's 2 s /healthz timeout, so a cold probe still answers in time. */
+const RESULTS_PROBE_MS = 1500;
+/**
+ * /healthz's body when healthy. run-job.sh takes the results URL here only on
+ * exactly this, so another service on the port (which may not pass artifact
+ * calls on) is never mistaken for this one.
+ */
+export const HEALTHY = 'platinum-runner-cache ok\n';
 /** A CacheService request is a key, up to ten restore keys and a version. */
 export const TWIRP_MAX = 64 * 1024;
 /**
@@ -196,6 +204,29 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   };
   const addressOf = cfg.clientAddress ?? ((req: Request, server: Server<unknown>) => server.requestIP(req)?.address ?? null);
   const tenantKey = (t: Tenant) => `${t.orgId}:${t.repoId}`;
+
+  // /healthz is what run-job.sh points a job's results URL here on, and that
+  // URL carries the job's artifacts and step summaries too: healthy means
+  // those reach GitHub through here, not only that the cache is up. Without
+  // an upstream, or with it unreachable, the job goes to GitHub directly.
+  let results: { ok: boolean; at: number; probe: Promise<boolean> | null } = { ok: false, at: 0, probe: null };
+  async function probeResults(): Promise<boolean> {
+    if (!o.upstream) return false;
+    try {
+      const r = await fetch(`${o.upstream}/`, { redirect: 'manual', signal: AbortSignal.timeout(RESULTS_PROBE_MS) });
+      await r.arrayBuffer().catch(() => {});
+      return r.status < 500;
+    } catch { return false; }
+  }
+  function resultsReachable(): Promise<boolean> | boolean {
+    if (results.at && Date.now() - results.at < (results.ok ? 30_000 : 5_000)) return results.ok;
+    results.probe ??= probeResults().then((ok) => {
+      if (ok !== results.ok) log(ok ? 'results service reachable' : 'results service unreachable: jobs on this host bypass the cache', { upstream: o.upstream || null });
+      results = { ok, at: Date.now(), probe: null };
+      return ok;
+    });
+    return results.probe;
+  }
 
   // Free space under the store, read at most once a second.
   let disk = { at: 0, low: false };
@@ -656,6 +687,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
       return new Response(answer, { status: up.status, statusText: up.statusText, headers: out });
     } catch (e) {
       metrics.inc('passthrough_failed_total');
+      if (!results.probe) results = { ok: false, at: Date.now(), probe: null };
       log('passthrough failed', { path: url.pathname, err: String(e).slice(0, 200) });
       return new Response('upstream unreachable\n', { status: 502 });
     } finally {
@@ -679,7 +711,10 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     if (p.startsWith('/actions/v1/')) return actions(req, server, url);
     if (p.startsWith('/releases/v1/')) return releases(req, server, url);
     if (p.startsWith('/eslint/v1/')) return eslintCache(req, server, url);
-    if (p === '/healthz') return new Response('ok\n');
+    if (p === '/healthz') {
+      if (!o.upstream) return new Response('no results upstream: artifacts would not reach GitHub\n', { status: 503 });
+      return (await resultsReachable()) ? new Response(HEALTHY) : new Response('results service unreachable\n', { status: 503 });
+    }
     if (p === '/metrics') {
       // Operators only: the listener is on the bridge, and a guest has no use for it.
       const ip = addressOf(req, server);

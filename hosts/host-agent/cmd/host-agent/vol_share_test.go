@@ -255,11 +255,14 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 	volShareTestEnv(t)
 	var mu sync.Mutex
 	var calls []volGuestReq
-	fail := false
+	fail, oldAgent := false, false
 	volShareGuestFn = func(_ context.Context, sid string, r volGuestReq, _ time.Duration) (volGuestResp, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls = append(calls, r)
+		if oldAgent {
+			return volGuestResp{OK: false, Error: "unknown op: " + r.Op}, nil
+		}
 		if fail {
 			return volGuestResp{OK: false, Error: "mount_failed", Stderr: "nope"}, nil
 		}
@@ -305,6 +308,14 @@ func TestVolShareAttachAndDetachCommands(t *testing.T) {
 	if len(volSharesOf("sbx_A")) != 0 {
 		t.Fatal("a failed attach stayed registered")
 	}
+	// A guest agent from before shared volumes: a coded refusal that does not page.
+	fail, oldAgent = false, true
+	_, err = volCmdShareAttach(context.Background(), json.RawMessage(payload))
+	var ce *vold.CodedError
+	if !errors.As(err, &ce) || ce.Code != volTemplateLacksShare || !isTemplateVolumeRefusal(map[string]any{"code": ce.Code}) {
+		t.Fatalf("old guest agent: %v", err)
+	}
+	oldAgent = false
 	// A shared volume whose client never mounts on this host fails the attach too.
 	fail = false
 	volShareSharedfsReadyFn = func(context.Context, string) error { return errors.New("sharedfs_not_mounted") }

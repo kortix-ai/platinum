@@ -9,8 +9,12 @@ History (commit, tag, restore, fork) and the refusals (a mount pull and the uplo
 answer 422 sharedfs_unsupported) are volume.deep.shared_volume_default_live_files_and_mounts.
 
 Cross-host placement: create has no host pin for a tenant, so a sandbox that lands on a host
-that already has its share is deleted and made again (PLACE_TRIES per host). meta.host_templates
-({host_id: template}) makes it deterministic on a rig with a template kept on one host each.
+that already has its share is deleted and made again. The scheduler ranks a host by the depth of
+its command queue before the RAM lottery (apps/api/src/scheduler.ts hostInFlightDepth), so while
+a host runs a backup or two every create goes to its peer: the retries are spread over
+PLACE_WAIT_S (a backup runs for minutes), at most PLACE_TRIES per wanted sandbox.
+meta.host_templates ({host_id: template}) makes it deterministic on a rig with a template kept
+on one host each.
 The checks run over every host that serves shared volumes, up to meta.shared_hosts_max (4):
 on a fleet of 3+ hosts they cover 3+ hosts with no change.
 """
@@ -25,7 +29,8 @@ from checks_load_cp import _host_of, admin_req
 from core import Fail, Skip, check, clock
 
 MNT = "/mnt/s"
-PLACE_TRIES = 4
+PLACE_TRIES = 6
+PLACE_WAIT_S = 240
 FILES_PER_SANDBOX = 250
 RACE_ROUNDS = 30
 SEQ_MIB = 256
@@ -81,10 +86,11 @@ def _place(ctx, hosts, per_host, **create):
     pins = ctx.t.meta.get("host_templates") or {}
     landed = []
     for h in hosts:
-        tries = 0
+        tries, end, pause = 0, time.monotonic() + PLACE_WAIT_S, 5.0
         while want[h] > 0:
-            if tries >= PLACE_TRIES * per_host:
-                raise Fail(f"could not place {per_host} sandbox(es) on {h} in {tries} tries; they landed on {landed[-8:]}")
+            if tries >= PLACE_TRIES * per_host or (tries and time.monotonic() >= end):
+                raise Fail(f"could not place {per_host} sandbox(es) on {h} in {tries} tries over "
+                           f"{PLACE_WAIT_S - max(0, round(end - time.monotonic()))} s; they landed on {landed[-8:]}")
             tries += 1
             sid, _ = ctx.create(template=pins.get(h), **create)
             on = _host_of(ctx, sid)
@@ -92,8 +98,12 @@ def _place(ctx, hosts, per_host, **create):
             if on in want and want[on] > 0:
                 got[on].append(sid)
                 want[on] -= 1
-            else:
-                ctx.delete(sid)
+                continue
+            ctx.delete(sid)
+            if want[h] > 0:
+                # h is ranked behind its peer (a deeper command queue): give it time to drain
+                time.sleep(max(0.0, min(pause, end - time.monotonic())))
+                pause = min(pause * 2, 60.0)
     return got
 
 

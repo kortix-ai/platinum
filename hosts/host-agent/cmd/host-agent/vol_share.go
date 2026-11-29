@@ -600,6 +600,11 @@ func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) er
 		if ce := volMountPathErr(r); ce != nil {
 			return ce
 		}
+		if isUnknownOp(r) {
+			// The guest's agent, baked into its template, predates shared
+			// volumes: no retry changes that.
+			return &vold.CodedError{Code: volTemplateLacksShare, Msg: "the guest agent has no vol_share_mount (its template was built before shared volumes)"}
+		}
 		return volGuestErr("vol_share_mount", r)
 	}
 	return nil

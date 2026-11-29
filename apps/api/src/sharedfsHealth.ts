@@ -21,6 +21,9 @@
 //   sharedfs_client_restart_loop:<host> a client keeps exiting and being started (warning; critical >= 10/h)
 //   sharedfs_mount_down:<host>        a volume an attachment names is not mounted (critical)
 //
+// A planned metad restart holds back the metad-is-away alerts for a bounded
+// window (MAINTENANCE_STATE_KEY below).
+//
 // The rates (s3_pending, EIO) are measured against a baseline sample kept in
 // region_state ('alert.sharedfs_metad'), re-based once it is WINDOW_MS old,
 // so a slope covers 10-20 minutes, not one tick. Never throws.
@@ -168,8 +171,54 @@ export interface SharedfsCheckDeps {
   now?: () => number;
 }
 
-/** Every shared-volume alert for this tick. Never throws. */
+/**
+ * A planned metad restart or cutover (region_state 'alert.sharedfs_maintenance',
+ * value {"until": "<ISO time>", "reason": "..."}): until then the alerts that
+ * only say metad is away (MAINTENANCE_KEYS) are logged, not raised. A window
+ * ends at most MAINTENANCE_MAX_MS after the row was written (updated_at), so a
+ * row with a far `until` cannot hide an outage for long; past its end the row
+ * is inert. Everything else
+ * (lost ops, chunk disk, S3, error rates) still pages. Runbook:
+ * docs/internal/sharedfs-deploy.md "Silencing a planned metad restart".
+ */
+export const MAINTENANCE_STATE_KEY = 'alert.sharedfs_maintenance';
+export const MAINTENANCE_MAX_MS = 2 * 60 * 60_000;
+const MAINTENANCE_KEYS = /^(sharedfs_metad_unreachable|sharedfs_metad_down:|sharedfs_mount_down:)/;
+
+/** The end of the maintenance window a region_state row names (written at `setAt`, ms), if it is open at `now`; else null. */
+export function maintenanceUntil(value: unknown, setAt: number, now: number): number | null {
+  const until = Math.min(Date.parse(String((value as any)?.until ?? '')), setAt + MAINTENANCE_MAX_MS);
+  return Number.isFinite(until) && until > now ? until : null;
+}
+
+/** The alerts a maintenance window holds back, and the rest. */
+export function splitMaintenance(alerts: SharedfsAlert[]): { held: SharedfsAlert[]; raised: SharedfsAlert[] } {
+  return { held: alerts.filter((a) => MAINTENANCE_KEYS.test(a.key)), raised: alerts.filter((a) => !MAINTENANCE_KEYS.test(a.key)) };
+}
+
+/** Every shared-volume alert for this tick, less those a maintenance window holds. Never throws. */
 export async function sharedfsHealthCheck(sql: postgres.Sql, deps: SharedfsCheckDeps = {}): Promise<SharedfsAlert[]> {
+  const out = await sharedfsChecks(sql, deps);
+  const now = (deps.now ?? Date.now)();
+  let until: number | null = null;
+  let reason = '';
+  try {
+    const rows = await sql`SELECT value, updated_at FROM region_state WHERE key = ${MAINTENANCE_STATE_KEY}`;
+    const v = (rows as any)?.[0]?.value;
+    until = maintenanceUntil(v, new Date((rows as any)?.[0]?.updated_at ?? NaN).getTime(), now);
+    reason = String(v?.reason ?? '').slice(0, 200);
+  } catch (e) {
+    console.error('[alert-cron] sharedfs maintenance window unreadable:', (e as Error)?.message ?? e);
+  }
+  if (until === null) return out;
+  const { held, raised } = splitMaintenance(out);
+  if (held.length) {
+    console.log(`[alert-cron] sharedfs maintenance until ${new Date(until).toISOString()} (${reason || 'no reason given'}): held ${held.map((a) => a.key).join(', ')}`);
+  }
+  return raised;
+}
+
+async function sharedfsChecks(sql: postgres.Sql, deps: SharedfsCheckDeps): Promise<SharedfsAlert[]> {
   const now = (deps.now ?? Date.now)();
   const urls = deps.urls ?? metadStatsUrls();
   const get = deps.fetchStats ?? ((u: string) => fetchStats(u, 5000));

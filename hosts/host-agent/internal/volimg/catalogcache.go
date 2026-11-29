@@ -275,9 +275,14 @@ func (cc *cachedCatalog) claimSampled(ctx context.Context, org, volumeID, upload
 		}
 		return out
 	}
+	// rawOf: the length of each chunk asked, which a miss tied to it is asked again with. A tie that
+	// carried only the sha was asked with raw 0, which the catalog refuses, and the refusal took the
+	// whole claim with it (prod 2026-11-26..28: 856 claims and polls refused in 48 h on one host).
+	rawOf := map[SHA]uint32{}
 	round := func(ask []CatalogChunk, gone []SHA) error {
 		for _, a := range ask {
 			asked[a.Sha] = true
+			rawOf[a.Sha] = a.Raw
 		}
 		got, err := cc.ask(ctx, org, volumeID, upload, ask, gone)
 		if err != nil {
@@ -311,7 +316,7 @@ func (cc *cachedCatalog) claimSampled(ctx context.Context, org, volumeID, upload
 		ask = append(ask, breaks(breaksMax)...)
 		cc.mu.Lock()
 		for i, ch := range chunks {
-			if t, ok := cc.ties[ch.Sha]; ok && !known[i] && !t.Sha.IsZero() && !asked[t.Sha] {
+			if t, ok := cc.ties[ch.Sha]; ok && !known[i] && !t.Sha.IsZero() && t.Raw > 0 && !asked[t.Sha] {
 				ask = append(ask, t)
 				asked[t.Sha] = true
 			}
@@ -328,8 +333,8 @@ func (cc *cachedCatalog) claimSampled(ctx context.Context, org, volumeID, upload
 	}
 	var pending *CatalogChunk
 	for _, e := range answers {
-		if e.State == CatalogPending {
-			pending = &CatalogChunk{Sha: e.Sha}
+		if e.State == CatalogPending && rawOf[e.Sha] > 0 {
+			pending = &CatalogChunk{Sha: e.Sha, Raw: rawOf[e.Sha]}
 			break
 		}
 	}
