@@ -14,6 +14,31 @@ import (
 
 // createEntry: create (file), mkdir, symlink, mknod (kind = wire2.O*).
 func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid, gid uint32, excl bool, target string, rdev uint32) (*wire2.Inode, bool, syscall.Errno) {
+	in, existed, _, errno := c.createEntryWith(kind, parent, name, mode, uid, gid, excl, target, rdev, nil)
+	return in, existed, errno
+}
+
+// newContent: the whole content of a file being created, known before its
+// create is sent (a caller that writes the file in one piece: LibCreateFile,
+// the file API). mtime 0 = metad's commit time.
+type newContent struct {
+	data  []byte
+	mtime int64
+}
+
+// createEntryWith is createEntry; nc (files only) is the new file's whole
+// content. In shared mode content of at most InlineMax bytes goes in the
+// create request itself: metad commits name, inode and bytes in one
+// transaction (metad/ops.go create), so the file is never visible empty
+// and costs one transaction instead of a create and a publish. Same
+// semantics as create then write then close: O_EXCL is checked by that
+// transaction, the reply comes after the commit (fsync has nothing left to
+// wait for), and a refused create (EEXIST) wrote nothing. wrote reports
+// whether the content went with the create; when it did not (a leased dir:
+// the lease folds the publish into its queued create itself; content over
+// InlineMax; a metad that does not take content on a create) the caller
+// writes and publishes it as before.
+func (c *Client) createEntryWith(kind string, parent uint64, name string, mode, uid, gid uint32, excl bool, target string, rdev uint32, nc *newContent) (in *wire2.Inode, existed, wrote bool, errno syscall.Errno) {
 	// an O_EXCL create of a lock file (name *.lock: git, lockfile and
 	// most lock idioms) means mutual exclusion: it is never acknowledged
 	// from the lease, only after metad committed it, so "I hold the lock"
@@ -26,26 +51,78 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 		}
 		in, existed, handled, errno := c.leasedNew(kind, parent, name, mode, uid, gid, excl, target)
 		if handled {
-			return in, existed, errno
+			return in, existed, false, errno
+		}
+	}
+	// content with the create: its growth is taken from the quota budget
+	// first, as the write would (before the hold below: consume may wait
+	// for budget). A budget refusal leaves it to the write, which answers
+	// ENOSPC after the empty create, as before.
+	var undo func()
+	withData := nc != nil && kind == wire2.OCreate && len(nc.data) <= wire2.InlineMax && !c.noCreateData.Load()
+	if withData {
+		var err error
+		if undo, err = c.consumeUndo(int64(len(nc.data))); err != nil {
+			withData = false
 		}
 	}
 	ino, errno := c.allocIno()
 	if errno != 0 {
-		return nil, false, errno
+		if withData {
+			undo()
+		}
+		return nil, false, false, errno
 	}
 	done, errno := c.shared(parent)
 	if errno != 0 {
-		return nil, false, errno
+		if withData {
+			undo()
+		}
+		return nil, false, false, errno
 	}
 	req := wire2.Req{Op: kind, Parent: parent, Name: name, Mode: mode & 0o7777, NewIno: ino, Uid: uid, Gid: gid, Excl: excl, Target: target}
 	if kind == wire2.OMknod {
 		req.Mode, req.Flags = mode, rdev // file type bits travel in Mode
 	}
+	if withData {
+		req.Data, req.Size, req.Mtime = nc.data, int64(len(nc.data)), nc.mtime
+	}
 	r, errno := c.call(req)
+	if errno == syscall.EINVAL && withData && r != nil {
+		// refused, nothing done: by a metad that takes no content on a
+		// create, or for the request itself (a bad name). Once more
+		// without it; if that one is taken, two requests from now on
+		undo()
+		withData = false
+		req.Data, req.Size, req.Mtime = nil, 0, 0
+		if r, errno = c.call(req); errno != syscall.EINVAL {
+			c.noCreateData.Store(true)
+		}
+	}
 	if errno != 0 {
+		if withData && r != nil {
+			undo() // refused: nothing was written
+		}
 		c.learnFailed(kind, parent, name, 0, "", 0, r, errno)
 		done()
-		return nil, false, errno
+		return nil, false, false, errno
+	}
+	if withData {
+		// the content is in the committed version unless the name existed
+		// (a create without O_EXCL of an existing file is a no-op) or the
+		// metad does not apply content on a create (it answers version 1,
+		// empty): then the caller writes it as before
+		ri := r.Inode
+		wrote = !r.Existed && ri != nil && ri.Size == req.Size && (req.Size == 0 || ri.Ver >= 2) &&
+			(req.Mtime == 0 || ri.Mtime == req.Mtime)
+		if !r.Existed && !wrote {
+			c.noCreateData.Store(true)
+		}
+		if wrote {
+			c.stats.createData.Add(1)
+		} else {
+			undo()
+		}
 	}
 	if r.Existed || !c.settle(r.Stamp) {
 		st := r.Stamp
@@ -65,7 +142,7 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	if r.Existed { // an existing file's record, newer than the stream
 		c.pinRead(parent, name, r.Inode.Ino, r.At)
 	}
-	if kind == wire2.OCreate && !r.Existed && !(excl && c.lockOp(parent, name)) {
+	if kind == wire2.OCreate && !r.Existed && !wrote && !(excl && c.lockOp(parent, name)) {
 		// committed with no content, visible to every mount (publish).
 		// A lock file is left out: shared by choice even under a lease,
 		// its content follows the lease and its rename into place is
@@ -82,7 +159,7 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	if kind == wire2.OMkdir {
 		c.requestLease(r.Inode.Ino, "mkdir")
 	}
-	return r.Inode, r.Existed, 0
+	return r.Inode, r.Existed, wrote, 0
 }
 
 func (c *Client) linkEntry(ino, parent uint64, name string) (*wire2.Inode, syscall.Errno) {

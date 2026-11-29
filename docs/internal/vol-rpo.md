@@ -232,7 +232,8 @@ agent start (the baseline exec):
 | API | `root_disk`, `work_disk` and (new) `home_disk` on `GET /v1/sandboxes/:id` (lists carry all three): `unsaved_age_s`, `unsaved_bytes`, `backpressure`, `rpo_target_s`, and `warning.code = unsaved_age` past the warn point (3/4 of `vol.rpo_target_s`, 45 s; `vol/policy.ts`) |
 | `ptxp status` | reads `root_disk.unsaved_age_s` and its warning (`ptxp-api/src/root_disk.rs`) |
 | Metrics (`/metrics`) | `aec_vol_rpo_target_s`, `aec_vol_rpo_unsaved_age_max_s`, `aec_vol_rpo_mounts_at_risk` (> 3/4 T), `aec_vol_rpo_mounts_breached` (> T), `aec_vol_rpo_mounts_backpressure`, `aec_vol_rpo_unsaved_bytes`; per mount for the 50 oldest unsaved: `aec_vol_rpo_mount_unsaved_age_s`, `aec_vol_rpo_mount_unsaved_bytes`, `aec_vol_rpo_mount_backpressure` (labels `mount_id`, `volume_id`, `path`) |
-| Host alerts (Sentry) | `vold.rpo_at_risk` (projected > 3/4 T), `vold.rpo_backpressure` (braking at the target's rate or harder), `vold.rpo_breach` (> T); each at most once an hour per mount |
+| Host alerts (Sentry) | `vold.rpo_breach` (> T), at most once an hour per mount |
+| Host warnings (journal `[host-agent] WARN`) | `vold.rpo_at_risk` (projected > 3/4 T), `vold.rpo_backpressure` (braking at the target's rate or harder); once per backpressure episode and at most once an hour per mount; the episode's end is the `RPO backpressure lifted` line (how long, peak unsaved age and dirty bytes) |
 | Pages (alert-cron) | `vol_rpo_breach` (warning, any live writable mount past T), `vol_rpo_breach_sustained` (critical, past 5 T: the commit path is down) |
 | Host stats (vold `stats`) | per mount: `unsavedSince`, `dirtyBytes`, `throttleBps`, `drainBps`, `rpoTargetS`, `rpoCuts` |
 

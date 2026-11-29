@@ -1,0 +1,442 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-jumbo",
+  "pr": 3845,
+  "commit": "14f983c442ee3116caa3a1e0ca02184b36752ba7",
+  "claim": "Shared-volume metadata writes take fewer store trips: PG group commit 4 -> 2 round trips, small files 2 -> 1 txn, FDB groups ~30 ops per txn (2,624 -> 4,828 files/s in one dir).",
+  "metrics": [
+    {
+      "name": "[#3837] round trips per group, 1 writer, Update reading 2 keys and writing 1",
+      "unit": "round trips",
+      "before": 4.04,
+      "after": 2.02,
+      "n": 200,
+      "where": "local",
+      "source": "cd hosts/sharedfs && SFS_PG_RTT_BENCH=1 SFS_PG_RTT_MS=10 SFS_PG_CREATE=1 SFS_PG_CONNS=8 SFS_PG=postgres://...@127.0.0.1:5432/sfs_trips_ag go test ./internal/metad -run TestPgCommitLatencyRTT -v (PG16, netfault proxy adding 10 ms RTT); before = origin/main 3246e6f3e with the same test, trips = pre + read + lock + commit + its uncounted BEGIN batch; after = 6f404006d867"
+    },
+    {
+      "name": "[#3837] round trips per group, 100 writers of one volume",
+      "unit": "round trips",
+      "before": 4.05,
+      "after": 2.05,
+      "n": 20,
+      "where": "local",
+      "source": "same run, writers=100 (1000 Updates in 20 groups)"
+    },
+    {
+      "name": "[#3837] write latency p50 at 10 ms RTT, 1 writer",
+      "unit": "ms",
+      "before": 45.4,
+      "after": 23.6,
+      "n": 200,
+      "where": "local",
+      "source": "same run, writers=1 (p99 48.2 -> 27.9 ms)"
+    },
+    {
+      "name": "[#3837] write latency p50 at 10 ms RTT, 4 writers",
+      "unit": "ms",
+      "before": 90.3,
+      "after": 47.5,
+      "n": 200,
+      "where": "local",
+      "source": "same run, writers=4 (p99 93.9 -> 49.5 ms)"
+    },
+    {
+      "name": "[#3837] write latency p50 at 10 ms RTT, 100 writers",
+      "unit": "ms",
+      "before": 96.6,
+      "after": 52.6,
+      "n": 1000,
+      "where": "local",
+      "source": "same run, writers=100 (p99 100.8 -> 65.8 ms; 1033 -> 1851 ops/s)"
+    },
+    {
+      "name": "[#3837] write latency p50 at 1 ms RTT, 1 writer",
+      "unit": "ms",
+      "before": 6.3,
+      "after": 3.3,
+      "n": 200,
+      "where": "local",
+      "source": "same test with SFS_PG_RTT_MS=1 (100 writers: 16.2 -> 9.9 ms)"
+    },
+    {
+      "name": "[#3839] metad read-write transactions per created 1 KiB file, 1,700 writers in one dir",
+      "unit": "txn per file",
+      "before": 2.014,
+      "after": 1.017,
+      "n_before": 98588,
+      "n_after": 102016,
+      "where": "local",
+      "source": "metad -kv pg (scratch PG16 127.0.0.1:5432, SFS_PG_CREATE=1, SFS_PG_CONNS=8); sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 1 -size 1024 -dur 60s; delta of /stats txn.updates divided by acked files; before = the same tree with client2/fileapi at origin/lab/fdb-5k"
+    },
+    {
+      "name": "[#3839] acknowledged files per second, one dir, 5,100 offered per second",
+      "unit": "files/s",
+      "before": 1075.5,
+      "after": 4297.4,
+      "n_before": 64535,
+      "n_after": 257873,
+      "where": "local",
+      "source": "same setup, sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 3 -size 1024 -dur 60s (acks_per_s of the total line)"
+    },
+    {
+      "name": "[#3839] p50 create+write+fsync latency, one dir, 5,100 offered per second",
+      "unit": "ms",
+      "before": 1103.0,
+      "after": 210.7,
+      "n_before": 64535,
+      "n_after": 257873,
+      "where": "local",
+      "source": "same run, ops.create_write_fsync.p50_ms of the total line"
+    },
+    {
+      "name": "[#3839] acknowledged files per second, one dir, memory store, 1,700 offered per second",
+      "unit": "files/s",
+      "before": 629.2,
+      "after": 788.6,
+      "n_before": 37753,
+      "n_after": 47326,
+      "where": "local",
+      "source": "metad -kv mem; sfsload hostwriters -layout one -hosts 17 -writers 1700 -wrate 1 -size 1024 -dur 60s; publishes per file 1.106 -> 0"
+    },
+    {
+      "name": "[#3840] files acknowledged per second, 5,000 writers @1/s all in one dir (create + write + fsync of a 64 B file), 300 s",
+      "unit": "files/s",
+      "before": 2624,
+      "after": 4828,
+      "n_before": 787276,
+      "n_after": 1448493,
+      "where": "bench",
+      "source": "FDB lab (3 x EM-A116X-SSD FDB 7.3 + 2 metads, 3 load boxes), load1: bash /root/run.sh sg-base v-sg-base one 1 300s 5000 50 120 and the same for sg-group; before = sg-base on metad git:f45ee2d8f (origin/main 3246e6f3e + sfsload harness), after = sg-group on this commit's metad, same boxes back to back (scratchpad fdblab/sgchain.sh, sgchain2.sh, results-group.md)"
+    },
+    {
+      "name": "[#3840] create+write+fsync latency p99, same runs",
+      "unit": "ms",
+      "before": 4167.4,
+      "after": 1578.3,
+      "n_before": 787276,
+      "n_after": 1448493,
+      "where": "bench",
+      "source": "same runs, summ.py over the 3 load processes (max of their p99s); p50 1,817 -> 950 ms, p999 5,685 -> 2,332 ms"
+    },
+    {
+      "name": "[#3840] FDB read-write transactions per mutation (create/publish), metad A, 10 s mid-run",
+      "unit": "txns per op",
+      "before": 1.018,
+      "after": 0.032,
+      "n_before": 26830,
+      "n_after": 49340,
+      "where": "bench",
+      "source": "curl metad :7601/stats twice 10 s apart ~120 s into each run; (txn.updates delta) / (ops create+publish n delta) (sgstats.py); metad B 1.016 -> 0.039; after: 155-182 shared groups/s carrying 27.3-32.7 ops each"
+    },
+    {
+      "name": "[#3840] store transactions per mutation, memory store, 2,000 writers @5/s in one dir, 60 s, one Mac",
+      "unit": "txns per op",
+      "before": 0.866,
+      "after": 0.07,
+      "n_before": 93929,
+      "n_after": 110744,
+      "where": "local",
+      "source": "scratchpad sg/bench.sh mem-base mem 1 2000 5 60s 20 vs bench.sh mem-group2 mem 128 2000 5 60s 20 (pt-sharedfs metad -kv mem + sfsload hostwriters -layout one); files/s 675 -> 922, 94 -> 0 timed-out ops"
+    },
+    {
+      "name": "[#3840] store transactions per mutation on Postgres (grouping off there), 1,000 writers @2/s in one dir, 60 s",
+      "unit": "txns per op",
+      "before": 1.01,
+      "after": 1.009,
+      "n_before": 174415,
+      "n_after": 118628,
+      "where": "local",
+      "source": "bench.sh pg-base pg 1 1000 2 60s 10 vs bench.sh pg-group pg 128 1000 2 60s 10 against a scratch PG16 database on 127.0.0.1:5432 (fresh sharedfs schema per run, 16+4 connections); shared_groups 0 in both"
+    },
+    {
+      "name": "[#3842] acknowledged files per second, one metad, 5,000 writers in one dir",
+      "unit": "files/s",
+      "before": 2026,
+      "after": 3678,
+      "n_before": 364693,
+      "n_after": 662079,
+      "where": "bench",
+      "source": "FDB lab (FDB 7.3.79, 3 x 4-core SSD FDB boxes), one metad on a 16 vCPU box, 5,000 writers @1/s, 64 B files, 180 s, one dir; SFS_FDB_CLIENTS=1 vs 4, metad from perf/metad-fdb-multi-client 65f20e10fe63"
+    },
+    {
+      "name": "[#3842] op p99, same runs",
+      "unit": "ms",
+      "before": 7676,
+      "after": 3119,
+      "n_before": 364693,
+      "n_after": 662079,
+      "where": "bench",
+      "source": "FDB lab (FDB 7.3.79, 3 x 4-core SSD FDB boxes), one metad on a 16 vCPU box, 5,000 writers @1/s, 64 B files, 180 s, one dir; SFS_FDB_CLIENTS=1 vs 4, metad from perf/metad-fdb-multi-client 65f20e10fe63 (p50 2,220 -> 1,224 ms)"
+    },
+    {
+      "name": "[#3842] metad GRV wait p99, same runs",
+      "unit": "ms",
+      "before": 146.9,
+      "after": 12.2,
+      "n_before": 364693,
+      "n_after": 662079,
+      "where": "bench",
+      "source": "FDB lab (FDB 7.3.79, 3 x 4-core SSD FDB boxes), one metad on a 16 vCPU box, 5,000 writers @1/s, 64 B files, 180 s, one dir; SFS_FDB_CLIENTS=1 vs 4, metad from perf/metad-fdb-multi-client 65f20e10fe63 (metad GRV p50 17.4 -> 2.0 ms; busiest client thread 99.3% -> 4 x 81%)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.format2_files_round_trip",
+      "kind": "giga",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head, with the head's own metad: files of 1 byte (the file API's create carrying content), 1 MiB and several chunks PUT to a shared volume read back byte for byte. Lane run on 62f34d4c7ced (2026-11-29 12:26 UTC): PASS in 1.9 s; skip on the reference 3246e6f3e485",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.concurrent_files_tree_hash",
+      "kind": "giga",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts each write 250 files into one folder of a shared volume at once; every sandbox then lists 1000 files with one tree hash. Lane run on 62f34d4c7ced: PASS, the 1000 concurrent files in 3106 ms; skip on the reference 3246e6f3e485",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.same_file_race",
+      "kind": "giga",
+      "command": "the PR bench lane (Benchmaxxer / dynamic) on this PR's head: four sandboxes over two hosts rewrite one 30000-byte file 30 times at once; every sandbox then reads one writer's version whole. Lane run on 62f34d4c7ced: PASS, race writes 496 ms; skip on the reference 3246e6f3e485",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/createdata_test.go: TestSharedCreateContentInGroups",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestSharedCreateContentInGroups -count=3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with SFS_SHARED_GROUP_OPS=1 (no shared group commit, #3840 off): '0 shared ops in 0 group transactions: the creates were not grouped'. With grouping on, 80 creates carrying content from two mounts plus a 4-way O_EXCL race share group transactions, each create carries its content (create_data 81), every file reads back from the other mount, and exactly one O_EXCL create wins"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: whole package, memory store, all five PRs merged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go vet ./... && go test -count=1 ./internal/metad",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "run on the merged tree to show the PG fast commit (#3837), the shared groups (#3840), the FDB client threads (#3842) and the kvcopy split of fork/loadChain (#3824) compose"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitHeadMoved",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/metad -run TestPgFast -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the head check under the lock made always true: counter 1 after a concurrent write of 100 and an increment, want 101 (the fast commit lost the other writer's update)"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitLockTimeout",
+      "kind": "integration",
+      "command": "same run",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with lock_timeout left off: update behind a held lock: pg: timeout: context deadline exceeded (errno 1001, outcome unknown), want errTxnTime answered as EIO"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/metad/pgfast_test.go: TestPgFastCommitStamps",
+      "kind": "integration",
+      "command": "same run",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "320 versionstamped writes from 16 writers: every stamp unique, above the head its fn read, head at or above the last"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/metad: whole package on PG16",
+      "kind": "integration",
+      "command": "SFS_PG_CREATE=1 SFS_PG=postgres://... go test -p 1 ./internal/metad -count=1 -skip TestIdempotentRetryAfterUnknownCommit",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "branch 196 pass, origin/main 194 pass; the same 9 tests fail on both (memKV-only counters and hooks, e.g. TestChunkListPatchBigFile, TestLandMemo, TestTrash*); TestOrgStoreSharesBlockWritersChunks failed once on 6f404006d867 (an edit stored 316853 new bytes, limit 300 KiB, random data) and passed 40 of 40 reruns on PG16 and 80 of 80 in memory; the skipped test asserts a memKV store and panics on Postgres on both"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/checker and checker/acked on PG16 (history and acked-write checkers)",
+      "kind": "integration",
+      "command": "SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "TestCleanRunHasNoAnomalies, TestAckedUnderLongPartitions and the rest pass against Postgres with the fast commit (13601 groups, 13596 fast, 4 head-moved fallbacks in one checker run); also pass in memory"
+    },
+    {
+      "id": "[#3837] hosts/sharedfs/internal/metad, internal/client2, internal/checker in memory",
+      "kind": "unit",
+      "command": "go test ./internal/metad ./internal/client2 ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the in-memory store does not use the Postgres group path; run to show nothing else moved"
+    },
+    {
+      "id": "[#3839] hosts/sharedfs/internal/client2/createdata_test.go: TestSharedCreateCarriesContent",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestSharedCreateCarriesContent -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "small file: ops map[create:1 publish:1], want one create"
+    },
+    {
+      "id": "[#3839] hosts/sharedfs/internal/client2/createdata_test.go: TestSharedCreateContentEEXIST, TestSharedCreateContentOldMetad, TestLeasedCreateFileUnchanged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run 'SharedCreate|LeasedCreateFileUnchanged' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "[#3839] hosts/sharedfs: client2, fileapi, checker (history), checker/acked, memory store",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 ./internal/fileapi ./internal/checker/... -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "[#3839] hosts/sharedfs: checker (history), checker/acked, fileapi against PostgreSQL",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://...@127.0.0.1:5432/sfs_createdata_scratch go test ./internal/checker/... ./internal/fileapi -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "[#3839] sfsload verify of every acknowledged file",
+      "kind": "e2e",
+      "command": "sfsload hostwriters -layout one (1,700 writers x 1 KiB for 20 s; 200 writers x 20,000 B for 15 s) -acks ..., then sfsload verify -acks ...",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "[#3840] hosts/sharedfs/internal/metad/sgroup_test.go: TestSharedGroupFewerTransactions",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestSharedGroupFewerTransactions -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with SFS_SHARED_GROUP_OPS=1 (every op its own transaction, the old path): 96 ops in 96 store transactions; with the change: 96 ops in 2"
+    },
+    {
+      "id": "[#3840] hosts/sharedfs/internal/metad/sgroup_test.go: TestSharedGroupOneTransaction, TestSharedGroupUnknownCommit, TestSharedGroupLeasedOpLeaves, TestCasSoloPublishInGroup, TestWlayerMatchesTx",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run 'TestSharedGroup|TestCasSolo|TestWlayer' -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "new tests of the group transaction: per-op errno (EEXIST, no-op create) without failing the others, At of a failed op after a committed one, one log entry in group order, re-run after an unknown commit answering from the op records, a lease-fenced op leaving the group, the write layer against a plain transaction over 300 random op sequences"
+    },
+    {
+      "id": "[#3840] hosts/sharedfs/internal/checker/checker_test.go: TestCleanRunSharedGroups",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/checker -count=3 -run TestCleanRunSharedGroups -v",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "history and linearizability checker with every shared mutation held 3 ms for company: 0 anomalies in 3 runs, 2,562-2,894 shared groups carrying 4,156-4,811 ops"
+    },
+    {
+      "id": "[#3840] hosts/sharedfs: go test ./internal/metad ./internal/checker ./internal/client2 ./internal/fileapi",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 ./internal/metad ./internal/checker ./internal/client2 ./internal/fileapi",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "fileapi TestRecursiveListingUnderChurn fails on the test Mac with and without the change (too little churn during the walk: 16, also on the unchanged tree f45ee2d8f); every other test passes"
+    },
+    {
+      "id": "[#3840] hosts/sharedfs/internal/checker: history checker on Postgres",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG=postgres://127.0.0.1:5432/sg_group_test SFS_PG_CREATE=1 SFS_PG_CONNS=4 go test -count=1 -v ./internal/checker",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the checker ran on the memory store only before this PR; on Postgres TestCleanRunHasNoAnomalies passes with 0 anomalies and the shared-group run skips (no grouping there)"
+    },
+    {
+      "id": "[#3840] hosts/sharedfs/internal/metad: mutation tests on Postgres",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs/internal/metad && SFS_PG=postgres://127.0.0.1:5432/sg_group_test SFS_PG_CONNS=2 metad.test -test.run for each test matching TestSharedGroup|TestCas|TestHot|TestPg|TestWlayer|TestUnknown|TestIdem|TestBatch|TestCreate|TestRename|TestUnlink|TestPublish, one process per test",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "34 pass, 5 skip of 39. The whole suite this way: 192 pass, 13 skip, 14 fail; the same 14 fail on the unchanged base 3246e6f3e (connection exhaustion in multi-metad tests, trash and chunk-list timing on Postgres)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/kvcopy_test.go: TestVerifyLeavesSourceUntouched (#3824)",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestVerifyLeavesSourceUntouched -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without cfg.ReadOnlyStore in the verifier's server (newVside), over a source with no store marker: 'source commit version 10 -> 11: the verifier wrote to it' (the server marked the source). With it, the source is byte for byte unchanged by VerifyStores (keys, values, version)"
+    },
+    {
+      "id": "hosts/sharedfs: checker, checker/acked and cmd/sharedfs on the memory store, all five PRs merged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 ./internal/checker/... ./cmd/sharedfs (one package at a time, TMPDIR on a 4 GB disk image)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "client2 and fileapi pass too except two Mac-only failures: TestFsyncAcrossMetadRestartNoEIO/failover filled the 4 GB image past metad's chunk reserve (ENOSPC from the disk), and TestRecursiveListingUnderChurn (too little churn: 17) fails on the unchanged tree on this Mac as well; CI go (hosts/sharedfs) runs both on Linux"
+    },
+    {
+      "id": "hosts/sharedfs/internal/checker and checker/acked on PG16, all five PRs merged",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG=postgres://127.0.0.1:5432/sfs_jumbo1129 SFS_PG_CREATE=1 SFS_PG_CONNS=4 go test -count=1 ./internal/checker/...",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the history and acked-write checkers on Postgres with #3837's fast commit, beside #3840's shared groups (off on Postgres) and #3839's creates carrying content"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/kvcopy_test.go: TestCopyFromPgFoldsDeltasAndHeads, TestCopyFromPgRefusesKvdOnlyLoss (#3824)",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_KVCOPY_PG=postgres://127.0.0.1:5432/sfs_jumbo1129 go test ./internal/metad -run TestCopyFromPg -count=1 -v (PG16, on this head: verify 2 volumes, 43 inodes, 1 snapshot, 2 forks, 5 counters, 0 differences)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the old range copy, kept in the test, loses a counter of 7 held only in kvd and the volume head while its own comparison passes; the verifier rejects it, and six corrupted targets (files counter, head, small-file blob, xattr, lock row, a history row seen only at a snapshot) are each caught"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "6f404006d8679649636966d336413ca62c5ef8ee",
+      "result": "pass",
+      "detail": "PG16 behind a netfault proxy adding 10 ms and 1 ms RTT, one volume, 1/4/100 writers: 2.00-2.05 round trips per group on this head vs 4.00-4.05 on origin/main 3246e6f3e; p50 about half at every writer count",
+      "source": "cd hosts/sharedfs && SFS_PG_RTT_BENCH=1 SFS_PG_RTT_MS=10 SFS_PG_CREATE=1 SFS_PG_CONNS=8 SFS_PG=postgres://...@127.0.0.1:5432/sfs_trips_ag go test ./internal/metad -run 'TestPgCommitLatencyRTT|TestPgRoundTrips' -count=1 -v"
+    },
+    {
+      "kind": "load",
+      "commit": "c0d7c4dc3986fe2d83bd15418a41a3112404823d",
+      "result": "pass",
+      "detail": "local PG16: 34,007 inline files and 6,000 chunked files (20,000 B) written by hostwriters -layout one and read back by sfsload verify through fresh sessions: 0 missing, 0 wrong content, 0 read errors",
+      "source": "metad -kv pg; sfsload hostwriters ... -acks a; sfsload verify -acks a -size 1024 (and -size 20000)"
+    },
+    {
+      "kind": "load",
+      "commit": "acefc33606ebed09687c9dfb13d46ce809308b55",
+      "result": "pass",
+      "detail": "FDB lab 1b one-dir (5,000 writers @1/s, 50 hosts, 300 s): 4,828 files/s of 5,000, 0 errors, every one of the 1,448,493 acknowledged files read back with the right bytes (sfsload verify on another load box); baseline on the same boxes 2,624 files/s, 787,276 of 787,276 read back",
+      "source": "load1:/root/runs/sg-group (summary.json, verify-L1..3.json, mstats-*.json); bash /root/verify.sh sg-group v-sg-group"
+    },
+    {
+      "kind": "giga",
+      "commit": "62f34d4c7ced5b9ab97b83853dfdba4ba832dfbe",
+      "result": "pass",
+      "detail": "PR bench lane with this head's own metad serving shared volumes: the three named shared checks pass (format2_files_round_trip, concurrent_files_tree_hash, same_file_race), light 229/229",
+      "source": "Benchmaxxer / dynamic on 62f34d4c7ced, pr-dynamic result 2026-11-29T12:26:07Z, baseline 3246e6f3e485-20261128T215650Z"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "commit p50 on the US and EU metad (#3837)",
+      "why": "not deployed; prod showed about 4.6 sequential round trips per group with 97.8% of groups finding unchanged heads, so about 2.6 per group there is an estimate, not verified"
+    },
+    {
+      "what": "the FDB-tagged code (#3842 client threads, #3824 FDB target) built on this head",
+      "why": "the build Mac has no FDB client library; #3842's TestFDBClientThreads and lab runs ran on its own branch, and #3824 has not run against an FDB cluster yet"
+    },
+    {
+      "what": "#3839 on the FDB lab and #3840 with #3839 together on FDB",
+      "why": "#3839 was measured on local PostgreSQL and the memory store, #3840 on the FDB lab without #3839; together they are covered by the client2 group test on the memory store"
+    },
+    {
+      "what": "FUSE creates carrying content (#3839)",
+      "why": "unchanged by design: the kernel sends CREATE before the data, and acking a create before metad commits it would break O_EXCL and create-then-lookup across mounts"
+    }
+  ],
+  "rollback": "git revert of the squash commit; no schema, wire or data change. Knobs: SFS_SHARED_GROUP_OPS=1 (no shared grouping), SFS_FDB_CLIENTS=1 (one FDB client thread); metad-kvcopy is a separate command run by hand",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3824",
+    "https://github.com/kortix-ai/platinum/pull/3837",
+    "https://github.com/kortix-ai/platinum/pull/3839",
+    "https://github.com/kortix-ai/platinum/pull/3840",
+    "https://github.com/kortix-ai/platinum/pull/3842"
+  ]
+}

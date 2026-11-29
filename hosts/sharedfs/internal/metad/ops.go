@@ -37,6 +37,7 @@ type Volume struct {
 
 	combMu sync.Mutex
 	comb   *combiner // group commit of lease batches (group.go)
+	scomb  *sgComb   // group commit of shared-mode mutations (sgroup.go)
 
 	rmu   sync.Mutex
 	rwait map[[2]uint64]chan struct{} // recalls in flight on this metad (lease.go)
@@ -57,6 +58,7 @@ type Volume struct {
 
 	hmu       sync.Mutex
 	hot       map[uint64]*hotQ // per-inode queues of hot-file ops (hotfile.go)
+	casPend   map[uint64]int   // conditional publishes in a shared group, per inode (sgroup.go casSolo)
 	hotPruned time.Time
 
 	q      quotaState // quota.go
@@ -118,6 +120,7 @@ type txc struct {
 
 	// delegations
 	batch      bool           // inside an OBatch: events are buffered
+	grouped    bool           // a shared op in a group transaction (sgroup.go): events and counters buffered as in a batch, fencing as a single op
 	batchLease uint64         // the batch's leased dir (fencing walks stop there)
 	events     []*wire2.Event // buffered batch events
 	nlRead     bool
@@ -185,7 +188,7 @@ func (c *txc) putInode(in *wire2.Inode) { c.vset(kI, encInode(in), in.Ino) }
 // txn versionstamp.
 func (c *txc) logEvent(ev *wire2.Event) {
 	ev.By, ev.Epoch, ev.WallNs, ev.Batch = c.cid, c.ep, c.req.WallNs, c.batchLease != 0 // land runs batch txcs without a lease: not marked
-	if c.batch {
+	if c.batch || c.grouped {
 		cp := *ev
 		if ev.Inode != nil {
 			in := *ev.Inode
@@ -206,7 +209,7 @@ func (c *txc) statAdd(name string, d int64) {
 	if name == "bytes" {
 		c.addGrow(c.cid, d)
 	}
-	if c.batch {
+	if c.batch || c.grouped {
 		if name == "files" {
 			c.dFiles += d
 		} else {
@@ -275,7 +278,13 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 		defer func() { v.merges.Delete(req); release() }()
 	}
 	if at == nil && hotEligible(req) {
-		resp, attempts, ok = v.hotDo(cid, ep, req)
+		if v.casSolo(req) {
+			// no other writer on the inode: one op of a shared group
+			// (sgroup.go) instead of a hot-file transaction of its own
+			defer v.casSoloDone(req.Ino)
+		} else {
+			resp, attempts, ok = v.hotDo(cid, ep, req)
+		}
 	}
 	if !ok {
 		resp, attempts = v.do(cid, ep, at, req)
@@ -310,7 +319,7 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 		var le *leasedErr
 		h := ShedHook.Load()
 		shed := h != nil && (*h)(round)
-		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) {
+		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
 			if kvRetries > 0 {
 				// an earlier attempt failed in the store and may have
 				// committed: "shed, nothing done" would be a lie; the client
@@ -362,7 +371,8 @@ func SetShedHook(f func(round int) bool) {
 // client's lease and nothing was committed.
 type kvResp struct {
 	wire2.Resp
-	KV bool // EIO came from the KV layer (retryable), not from the op's logic
+	KV   bool // EIO came from the KV layer (retryable), not from the op's logic
+	shed bool // a shared group got no slot in time: nothing done (sgroup.go)
 }
 
 func kvr(r *wire2.Resp, err error) *kvResp {
@@ -450,6 +460,9 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 		req.NewIno = ino
 	}
 	opKey := v.k.op(cid, ep, req.ID)
+	if v.sharedGroupOn() {
+		return v.sharedGroupDo(cid, ep, req, opKey)
+	}
 	r, stamp, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		// Idempotency: a retry after an unknown commit returns the stored result.
 		if prev := must(tx.Get(opKey)); prev != nil {

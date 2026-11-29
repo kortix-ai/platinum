@@ -85,12 +85,22 @@ ci_runner_cache() {
     url="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}/"
   fi
   url="${url%/}/"
+  # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
+  # passes artifact calls on to GitHub. Anything else on the port, an older
+  # cache that does not, must not become the job's results URL.
+  local body=
   for _ in 1 2 3; do
-    if curl -fsS --max-time 2 -o /dev/null "${url}healthz" 2>/dev/null; then ok=1; break; fi
+    body="$(curl -fsS --max-time 2 "${url}healthz" 2>/dev/null)" || body=
+    if [ "$body" = "platinum-runner-cache ok" ]; then ok=1; break; fi
+    [ -n "$body" ] && break
     sleep 0.3
   done
   if [ "$ok" != 1 ]; then
-    echo "run-job: no runner cache at $url; actions/cache goes to GitHub" >&2
+    if [ -n "$body" ]; then
+      echo "run-job: $url is not the runner cache (healthz: ${body:0:60}); results go to GitHub" >&2
+    else
+      echo "run-job: no runner cache at $url; actions/cache goes to GitHub" >&2
+    fi
     return 0
   fi
   printf '%s\n' "CUSTOM_ACTIONS_RESULTS_URL=$url" "ACTIONS_RESULTS_URL=$url" >> .env

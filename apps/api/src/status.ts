@@ -830,6 +830,30 @@ export async function sampleOnce(deps: SampleDeps = sampleDeps): Promise<'stored
   return 'stored';
 }
 
+/** One sample may take this long before the loop stops waiting for it and moves on.
+ *  Prod us-east 2026-11-29 05:22-05:38 UTC: a sample's statement went out on a
+ *  database connection whose peer had gone silent. Nothing answers or resets such a
+ *  socket, so the read waited for the kernel's TCP retransmission limit (about 15.5 min
+ *  at tcp_retries2=15) and failed ETIMEDOUT at 05:38:27. The process served requests
+ *  all along, but no status sample was written for 16 min and alert-cron paged
+ *  cp_sampler_stale ("the CP process itself is wedged or dead"). The abandoned sample
+ *  settles on its own later; its insert is ON CONFLICT DO NOTHING. */
+export const SAMPLE_DEADLINE_MS = 45_000;
+
+/** Resolves with the sample's result, or 'timeout' once `ms` has passed. A failure
+ *  before the deadline rejects as before; one after it is only logged. */
+export async function sampleWithDeadline<T>(sample: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<'timeout'>((resolve) => { timer = setTimeout(() => resolve('timeout'), ms); });
+  try {
+    const r = await Promise.race([sample, deadline]);
+    if (r === 'timeout') sample.catch((e: any) => console.warn(`[status] abandoned sample failed late: ${e?.message ?? e}`));
+    return r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function startStatusSampler(): void {
   if (started) return;
   started = true;
@@ -837,7 +861,9 @@ export function startStatusSampler(): void {
   (async () => {
     while (!stopping) {
       try {
-        if (await sampleOnce() === 'stopping') break;
+        const r = await sampleWithDeadline(sampleOnce(), SAMPLE_DEADLINE_MS);
+        if (r === 'stopping') break;
+        if (r === 'timeout') console.warn(`[status] sample err: no answer in ${SAMPLE_DEADLINE_MS / 1000} s; moving on (a database socket may be dead)`);
         if (++tick % 60 === 0) await db.execute(sql`DELETE FROM status_samples WHERE ts < now() - interval '95 days'`);
       } catch (e: any) { console.warn(`[status] sample err: ${e?.message ?? e}`); }
       await Bun.sleep(60_000);

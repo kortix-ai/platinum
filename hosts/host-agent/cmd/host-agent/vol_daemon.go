@@ -391,6 +391,12 @@ func runVoldChild() {
 			}
 			captureErr(err, where, tags)
 		},
+		// The RPO's at-risk and backpressure states: the brake working on
+		// a guest that writes faster than its saves drain. A journal line
+		// (and the control plane's aec_vol_rpo_* metrics), not a report.
+		Warn: func(err error, tags map[string]string) {
+			logWarn(err, tags["where"], tags)
+		},
 		Lane: volimg.WithLane,
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
 		Format: volimg.WithFormat,

@@ -290,7 +290,15 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((ok.body.chunks as any[])[0].state).toBe('mine');
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
   expect((await hostClaimChunks(hostA, body(v1))).status).toBe(409);
-  expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: [{ sha: 'nothex', raw: 1 }] })).status).toBe(400);
+  // A chunk it cannot look up is left out of the answer (the writer stores
+  // it); the rest of the claim is answered. A claim of a hook with raw 0 was
+  // refused whole (prod 2026-11-26..28).
+  const good = sha(`route-good-${v2}`);
+  const mixed = await hostClaimChunks(hostA, { volumeId: v2, upload: newCommitId(),
+    chunks: [{ sha: 'nothex', raw: 1 }, { sha: sha('raw-zero'), raw: 0 }, { sha: good, raw: 4096 }] });
+  expect(mixed.status).toBe(200);
+  expect((mixed.body.chunks as any[]).map((c) => [c.sha, c.state])).toEqual([[good, 'mine']]);
+  expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: 'nope' })).status).toBe(400);
   // A mount on another host makes that host an authority too.
   const sbxMount = `vm_${randomBytes(8).toString('hex')}`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state)

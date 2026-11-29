@@ -347,14 +347,18 @@ func (v *Volume) admitShared(cid, ep string, req *wire2.Req, fn func()) bool {
 		}
 	}
 	// key queues first, then a slot: waiters for a hot key do not hold
-	// commit-path slots
-	ok := l.shared.acquire(sharedMaxWait)
+	// commit-path slots. A grouped mutation takes no slot of its own: its
+	// group transaction holds one (sgroup.go)
+	ok := true
+	if !isMutation(req.Op) || !v.sharedGroupOn() {
+		ok = l.shared.acquire(sharedMaxWait)
+	}
 	l.sharedWaitUs.Add(time.Since(t0).Microseconds())
 	defer func() {
 		for i := len(keys) - 1; i >= 0; i-- {
 			l.kq.unlock(keys[i])
 		}
-		if ok {
+		if ok && (!isMutation(req.Op) || !v.sharedGroupOn()) {
 			l.shared.release()
 		}
 	}()

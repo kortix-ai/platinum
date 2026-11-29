@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,38 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
+// testStore: the in-memory store; Postgres with SFS_PG=dsn; or real
+// FoundationDB with -tags fdb and SFS_FDB=1 (cluster file SFS_FDB_CLUSTER,
+// keys under a fresh prefix, wiped afterwards).
+func testStore(t *testing.T, prefix string) (metad.KV, string) {
+	if os.Getenv("SFS_FDB") != "" {
+		kv, err := metad.OpenKV("fdb", os.Getenv("SFS_FDB_CLUSTER"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+		t.Cleanup(func() { metad.Wipe(kv, p, "v") })
+		return kv, p
+	}
+	dsn := os.Getenv("SFS_PG")
+	if dsn == "" {
+		return metad.NewMemKV(), prefix
+	}
+	kv, err := metad.OpenKV("pg", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := kv.(interface{ Close() }); ok {
+		t.Cleanup(c.Close)
+	}
+	return kv, fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+}
+
 func startMetad(t *testing.T) (string, string) {
 	cfg := metad.DefaultConfig()
-	cfg.Prefix, cfg.Chunks, cfg.Fsync = "chk", t.TempDir(), false
-	s, err := metad.New(cfg, metad.NewMemKV())
+	kv, prefix := testStore(t, "chk")
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +129,27 @@ func TestCleanRunHasNoAnomalies(t *testing.T) {
 	a.Resp.Stamp, b.Resp.Stamp = b.Resp.Stamp, a.Resp.Stamp
 	if r := Check(ops, subs, nil); len(r.Anomalies) == 0 {
 		t.Error("checker missed a real-time order violation")
+	}
+}
+
+// The same workload with every shared mutation held for company, so most
+// of them commit in group transactions of several ops (sgroup.go).
+func TestCleanRunSharedGroups(t *testing.T) {
+	if os.Getenv("SFS_PG") != "" {
+		t.Skip("no shared groups on Postgres: it groups every update itself")
+	}
+	metad.SetTestSharedWindow(3 * time.Millisecond)
+	defer metad.SetTestSharedWindow(0)
+	g0, o0 := metad.SharedGroupStats()
+	ops, subs, final := runShort(t)
+	rep := Check(ops, subs, final)
+	g, o := metad.SharedGroupStats()
+	t.Logf("ops=%d committed=%d failed=%d errnos=%v; shared groups %d carrying %d ops", rep.Ops, rep.Committed, rep.FailedChecked, rep.Errnos, g-g0, o-o0)
+	if g-g0 == 0 || o-o0 < (g-g0)*5/4 {
+		t.Fatalf("shared ops did not group: %d groups, %d ops", g-g0, o-o0)
+	}
+	for _, a := range rep.Anomalies {
+		t.Error(a)
 	}
 }
 

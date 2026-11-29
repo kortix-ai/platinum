@@ -471,6 +471,10 @@ func (kv *memKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, er
 	for attempts := 1; ; attempts++ {
 		res, stamp, err, retry := kv.attempt(fn, hi)
 		if !retry {
+			txStats.updates.Add(1) // /stats "txn": transactions per op on this store too
+			if attempts > 1 {
+				txStats.retries.Add(int64(attempts - 1))
+			}
 			return res, stamp, attempts, err
 		}
 	}

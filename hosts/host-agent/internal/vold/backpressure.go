@@ -467,7 +467,7 @@ func (m *Mount) rpoCheck(now time.Time) {
 			alertS = p.rpoTarget()
 		}
 		if proj > target*3/4 && age <= target {
-			m.alertOnce(&m.rpoRiskAlert, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
+			m.warnOnce(&m.rpoRiskAlert, &m.riskWarned, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
 				target, proj.Round(time.Second), dirty, m.drain(), throttleText(rate), why()), age)
 		}
 	} else {
@@ -481,10 +481,14 @@ func (m *Mount) rpoCheck(now time.Time) {
 		rate = 0 // nothing writes a closed device
 	}
 	m.setRate(rate, age)
+	if rate > 0 {
+		m.bpPeakAge.Store(max(m.bpPeakAge.Load(), int64(age)))
+		m.bpPeakDirty.Store(max(m.bpPeakDirty.Load(), dirty))
+	}
 	// Said when writes are really held (the target's brake or harder, or
 	// the old cliff's rate), not for the light touch at half the target.
 	if rate > 0 && rate <= max(bpLegacyRate, rpoLo(m.drain(), usable)) {
-		m.alertOnce(&m.bpAlert, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
+		m.warnOnce(&m.bpAlert, &m.bpWarned, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
 			age.Round(time.Second), dirty, throttleText(rate), why()), age)
 	}
 	// The breach is judged by the worst the age could be.
@@ -526,7 +530,9 @@ func (m *Mount) setRate(rate int64, age time.Duration) {
 	now := monoclock.Now()
 	if rate > 0 {
 		m.bpZeroAt.Store(0)
-		m.bp.Store(true)
+		if !m.bp.Swap(true) {
+			m.bpSince.Store(now)
+		}
 		return
 	}
 	if !m.bp.Load() {
@@ -539,7 +545,16 @@ func (m *Mount) setRate(rate int64, age time.Duration) {
 	}
 	if now-z >= int64(bpLiftAfter) && m.bp.CompareAndSwap(true, false) {
 		m.bpZeroAt.Store(0)
-		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s)", m.key(), age.Round(time.Second))
+		var lasted time.Duration
+		if s := m.bpSince.Swap(0); s > 0 {
+			lasted = time.Duration(now - s)
+		}
+		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s; held %s, at most %s unsaved and %d dirty bytes)", m.key(),
+			age.Round(time.Second), lasted.Round(time.Second), time.Duration(m.bpPeakAge.Swap(0)).Round(time.Second), m.bpPeakDirty.Swap(0))
+		// The next episode is a new one: its warnings are raised again
+		// (still at most once an hour, warnOnce).
+		m.riskWarned.Store(false)
+		m.bpWarned.Store(false)
 	}
 }
 
@@ -552,6 +567,25 @@ func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err e
 	n := monoclock.FromTime(now)
 	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
 		m.d.alert(where, err, m.rpoTags(age))
+	}
+}
+
+// warnOnce raises a warning (Daemon.warn) once per backpressure episode
+// (warned, cleared when the throttle lifts) and at most once an hour per
+// mount (last). The at-risk and backpressure states are the brake doing its
+// job on a guest that writes faster than its saves drain (prod EU
+// 2026-11-26..28: ~180 such events from ~120 volumes, CI caches and
+// workspaces filling GBs at once, nearly all saved inside the target): the
+// metrics (aec_vol_rpo_mounts_at_risk, _backpressure) count them, and only
+// the breach (rpoCheck) is an alert.
+func (m *Mount) warnOnce(last *atomic.Int64, warned *atomic.Bool, now time.Time, where string, err error, age time.Duration) {
+	if warned.Load() {
+		return
+	}
+	n := monoclock.FromTime(now)
+	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
+		warned.Store(true)
+		m.d.warn(where, err, m.rpoTags(age))
 	}
 }
 

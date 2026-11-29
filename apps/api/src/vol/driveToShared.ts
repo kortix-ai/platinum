@@ -65,7 +65,7 @@ import { hostVolV } from './fastack';
 import { prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
-import { admitSharedfsWriter, hostSharedfsV, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
+import { admitSharedfsWriter, GUEST_SHARE_CAP, hostSharedfsV, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
@@ -500,8 +500,7 @@ async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
   return v && !v.deletedAt ? v : undefined;
 }
 
-/** The guest agent cap for a node share mount (invm-agent volshare.go volShareCap). */
-export const GUEST_SHARE_CAP = 'vol1.nodefs';
+export { GUEST_SHARE_CAP };
 
 /**
  * The sandboxes holding a mount row of the volume (running, stopped, archived)

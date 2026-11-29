@@ -80,5 +80,12 @@ for binary in host-agent cache-agent invm-agent pt-ka pt-sharedfs pt-volfs; do
   mv "$BUILD_OUT/$binary" "dist/$binary"
 done
 
+# pt-sharedfs-fdb: pt-sharedfs with the FoundationDB store, for the metad
+# boxes only (CGO, libfdb_c pinned in infra/fdb/versions.sh). Off unless
+# asked for: hosts never run it, and the build above stays CGO-free.
+if [ "${PT_BUILD_SHAREDFS_FDB:-0}" = 1 ]; then
+  VERSION="$VERSION" bash "$REPO_ROOT/infra/fdb/build-sharedfs-fdb.sh"
+fi
+
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
 echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-sharedfs ($(sz dist/pt-sharedfs) bytes), pt-volfs ($(sz dist/pt-volfs) bytes)"
