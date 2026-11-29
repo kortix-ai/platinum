@@ -1,8 +1,8 @@
 'use client';
 
 // "On this page" for the docs: a list of the page's headings beside one continuous rail. The rail follows the
-// headings' depth, so it curves in under a sub-heading and back out after it, and the curves are smooth (cubic
-// bends, not the straight jogs Fumadocs draws). The part of the rail beside the headings in view is drawn in the
+// headings' depth: it steps in under a sub-heading and back out after it, on a short slant with rounded corners
+// that sits in the gap between two headings, so the line beside each heading stays straight. The part of the rail beside the headings in view is drawn in the
 // accent, and that highlight slides along the rail as the page scrolls.
 //
 // It replaces Fumadocs' TOC slot (DocsPage tableOfContent.component) and keeps its container: the same #nd-toc id,
@@ -15,14 +15,14 @@ import { TOCScrollArea, useTOCItems } from 'fumadocs-ui/components/toc';
 /** The rail's x for a heading depth, and the text indent that sits right of it. */
 const railX = (depth: number) => (depth <= 2 ? 6 : depth === 3 ? 18 : 30);
 const indent = (depth: number) => railX(depth) + 14;
-/** How far a bend reaches up the line it leaves and down the line it joins. */
-const BEND = 9;
+/** The radius that softens each corner where the rail turns. */
+const R = 4;
 
 type Rail = { d: string; width: number; height: number; spans: [number, number][] };
 
-/** One path through every heading: straight down beside each, and where the depth changes a smooth S-bend that
- *  leaves the last heading's line at its foot and meets the next one's at its head (vertical at both ends, so it
- *  joins the straight runs without a kink). Each run is drawn once, top to bottom, never retraced. */
+/** One path through every heading: straight down beside each, and where the depth changes, a straight slant across
+ *  the gap between the two headings with both of its corners rounded. The bends stay inside the gaps, so the line
+ *  beside every heading is straight, and each run is drawn once. */
 function buildRail(container: HTMLElement, items: { url: string; depth: number }[]): Rail | null {
   const segs: { x: number; top: number; bottom: number }[] = [];
   for (const item of items) {
@@ -36,12 +36,17 @@ function buildRail(container: HTMLElement, items: { url: string; depth: number }
     const p = segs[i - 1];
     const c = segs[i];
     if (p.x === c.x) continue;
-    // a long, gentle S: it leaves the last heading's line a little above its foot and meets the next one's a
-    // little below its head, so the bend spans the gap and a bit of each line, never a tight kink
-    const y0 = Math.max(p.top, p.bottom - BEND);
-    const y1 = Math.min(c.bottom, c.top + BEND);
-    const k = (y1 - y0) * 0.5;
-    d += ` L${p.x} ${y0} C${p.x} ${y0 + k} ${c.x} ${y1 - k} ${c.x} ${y1}`;
+    const vx = c.x - p.x;
+    const vy = c.top - p.bottom;
+    const len = Math.hypot(vx, vy);
+    const r = Math.min(R, len / 2, (p.bottom - p.top) / 2, (c.bottom - c.top) / 2);
+    const ux = vx / len;
+    const uy = vy / len;
+    d +=
+      ` L${p.x} ${p.bottom - r}` +
+      ` Q${p.x} ${p.bottom} ${p.x + ux * r} ${p.bottom + uy * r}` +
+      ` L${c.x - ux * r} ${c.top - uy * r}` +
+      ` Q${c.x} ${c.top} ${c.x} ${c.top + r}`;
   }
   const last = segs[segs.length - 1];
   d += ` L${last.x} ${last.bottom}`;

@@ -120,13 +120,26 @@
 }
 /* folded away, the sidebar peeks out on hover as a card of its own over the page, with no shadow */
 .pt-docs-root #nd-sidebar[data-collapsed='true'] { border-radius: var(--pt-docs-r) !important; border: 1px solid var(--pt-docs-line); }
-/* the sidebar and search buttons left on screen while the sidebar is folded: square, flat, no shadow */
+/* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
+   them (no fill, border or shadow); a button shows a quiet fill only under the pointer */
 .pt-docs-root [data-sidebar-panel] {
   box-shadow: none;
-  border: 1px solid var(--pt-docs-line);
-  background: var(--pt-docs-cell-2);
+  border: 0;
+  background: transparent;
+  gap: 2px;
   color: var(--color-fd-muted-foreground);
 }
+.pt-docs-root [data-sidebar-panel] > button {
+  width: 2rem;
+  height: 2rem;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .pt-docs-root [data-sidebar-panel] > button:hover { background: var(--pt-docs-cell-2); color: var(--color-fd-foreground); }
+}
+.pt-docs-root [data-sidebar-panel] > button:focus-visible { outline: 2px solid var(--pt-accent); outline-offset: -2px; }
 .pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, .pt-docs-automation, #nd-subnav, .pt-index-cell, .pt-api-cell) {
   border-radius: var(--pt-docs-r) !important;
 }
@@ -142,12 +155,28 @@
 .pt-docs-root #nd-docs-layout::before, .pt-docs-root #nd-docs-layout::after {
   content: '';
   grid-row: 1 / -1;
+  /* window-tall and stuck to the top, like the sidebar, so all four rounded corners are always on screen */
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
   background: var(--pt-docs-cell);
   border-radius: var(--pt-docs-r) !important;
   pointer-events: none;
 }
 .pt-docs-root #nd-docs-layout::before { grid-column: 1; margin-inline-end: 1px; }
 .pt-docs-root #nd-docs-layout::after { grid-column: -2; margin-inline-start: 1px; }
+/* With the sidebar folded the article is centred on the window, on its own: the space left of it and the space
+   right of it are equal, and "On this page" takes its share of the right. (Fumadocs centres the article and "On
+   this page" together, which put the article off-centre.) */
+.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] {
+  grid-template-columns:
+    minmax(0, 1fr) 0px
+    minmax(0, calc(var(--fd-layout-width, 97rem) - var(--fd-sidebar-width) - var(--fd-toc-width)))
+    minmax(var(--fd-toc-width), 1fr) 0px !important;
+}
+/* without "On this page" the blank right card covers both right-hand columns */
+.pt-docs-root #nd-docs-layout::after { grid-column: 4 / -1; }
 /* a page with "On this page" gives the right-hand space to it: one card to the window's edge, no blank card */
 .pt-docs-root #nd-docs-layout:has(#nd-toc)::after { display: none; }
 .pt-docs-root #nd-docs-layout #nd-toc { grid-column-end: -1; width: auto; }
