@@ -16,8 +16,10 @@
 #
 # An alert is sent when it starts and again every PT_FDB_WATCH_ALERT_EVERY_S
 # (30 min) while it holds; a cleared alert is logged. The cluster controller's
-# box also writes the backup canary, key `platinum/backup-canary` = unix
-# seconds, which fdb-restore.sh reads back to prove a restore is recent.
+# box also writes the backup canary, key \x01platinum/backup-canary = unix
+# seconds, which fdb-restore.sh reads back to prove a restore is recent. It
+# sits below \x02, outside every metad key (tuple strings, \x02...) and the
+# range metad-kvcopy copies and compares.
 #
 # Thresholds (/etc/platinum/fdb-watch.env, all optional) are starting values,
 # not measured limits: tune them from the lab bench and the first weeks.
@@ -39,7 +41,7 @@ NOW=${PT_FDB_WATCH_NOW:-$(date +%s)}
 ALERT_EVERY_S=${PT_FDB_WATCH_ALERT_EVERY_S:-1800}
 MYIP=${PT_FDB_PRIVATE_IP:-}
 METAD_UNIT=${PT_FDB_WATCH_METAD_UNIT:-platinum-sharedfs-metad-fdb}
-CANARY_KEY=platinum/backup-canary
+CANARY_KEY='\x01platinum/backup-canary'
 
 log() {
   if [ -n "${INVOCATION_ID:-}" ]; then printf '<%s>[fdb-watch] %s\n' "$1" "$2"
@@ -105,7 +107,7 @@ printf '%s\n' "$result" | "$JQ" --argjson at "$NOW" '.essentials + {at: $at, lea
 
 # --- the backup canary (cluster controller's box only) ----------------------------
 if [ "$(printf '%s' "$result" | "$JQ" -r '.leader')" = true ] && [ "${PT_FDB_WATCH_CANARY:-1}" != 0 ]; then
-  "$FDBCLI" -C "$CLUSTER_FILE" --exec "writemode on; set $CANARY_KEY $NOW" --timeout 10 >/dev/null 2>&1 \
+  "$FDBCLI" -C "$CLUSTER_FILE" --exec "writemode on; set \"$CANARY_KEY\" $NOW" --timeout 10 >/dev/null 2>&1 \
     || log 4 "could not write the backup canary"
 fi
 

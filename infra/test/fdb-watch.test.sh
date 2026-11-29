@@ -52,7 +52,7 @@ reset; OUT=$(run); RC=$?
 [ $RC -eq 0 ] && [ -z "$OUT" ] && [ "$(alerts)" = 0 ] && pass "a healthy cluster: exit 0, silent, no alert" || fail "healthy: rc=$RC out=$OUT alerts=$(alerts)"
 jq -e '.available and .configured and .redundancy == "double" and .processes == 9 and .leader and .backup_lag_s == 42.7 and .commit_s == 0.004 and .min_disk_free_pct == 80 and .alerts == []' "$T/state/status.json" >/dev/null \
   && pass "the essentials land in status.json (availability, redundancy, latency, backup lag, disk)" || fail "essentials: $(cat "$T/state/status.json")"
-grep -q "writemode on; set platinum/backup-canary $NOW" "$T/fdbcli.calls" 2>/dev/null && pass "the cluster controller's box writes the backup canary" || fail "canary: $(cat "$T/fdbcli.calls" 2>/dev/null)"
+grep -qF "writemode on; set \"\\x01platinum/backup-canary\" $NOW" "$T/fdbcli.calls" 2>/dev/null && pass "the cluster controller's box writes the backup canary" || fail "canary: $(cat "$T/fdbcli.calls" 2>/dev/null)"
 reset; run 10.0.0.2 >/dev/null; [ ! -f "$T/fdbcli.calls" ] && jq -e '.leader == false' "$T/state/status.json" >/dev/null && pass "another box writes no canary" || fail "non-leader canary"
 
 # 2. Degraded redundancy pages from the leader, not from the other boxes.

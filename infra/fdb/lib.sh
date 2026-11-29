@@ -35,7 +35,8 @@ fdb_fetch() {
 # A cluster file line: description:ID@addr[,addr...]
 # (description and ID alphanumeric or underscore).
 fdb_valid_cluster_line() {
-  [[ "$1" =~ ^[A-Za-z0-9_]+:[A-Za-z0-9]+@[0-9A-Za-z.:\[\]]+:[0-9]+(,[0-9A-Za-z.:\[\]]+:[0-9]+)*(:tls)?$ ]]
+  local re='^[A-Za-z0-9_]+:[A-Za-z0-9]+@[^,@[:space:]]+:[0-9]+(:tls)?(,[^,@[:space:]]+:[0-9]+(:tls)?)*$'
+  [[ "$1" =~ $re ]]
 }
 
 # The description:ID part of a cluster file: what identifies the database.
