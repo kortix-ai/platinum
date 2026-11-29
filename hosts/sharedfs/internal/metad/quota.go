@@ -122,7 +122,7 @@ func (c *txc) addGrow(cid string, d int64) {
 	if d <= 0 {
 		return
 	}
-	if c.batch {
+	if c.batch || c.grouped {
 		if c.grow == nil {
 			c.grow = map[string]int64{}
 		}

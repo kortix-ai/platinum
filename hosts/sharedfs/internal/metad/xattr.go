@@ -131,7 +131,7 @@ func (c *txc) addXattrBytes(d int64) {
 	if d == 0 {
 		return
 	}
-	if c.batch {
+	if c.batch || c.grouped {
 		c.dBytes += d
 		return
 	}

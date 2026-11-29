@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-shared-group-commit",
+  "pr": 3840,
+  "commit": "acefc33606ebed09687c9dfb13d46ce809308b55",
+  "claim": "Shared-mode creates and publishes commit ~30 per FDB transaction: 5,000 writers in one dir went 2,624 -> 4,828 files/s, op p99 4,167 -> 1,578 ms, 1.02 -> 0.03-0.04 txns per op.",
+  "metrics": [
+    {
+      "name": "files acknowledged per second, 5,000 writers @1/s all in one dir (create + write + fsync of a 64 B file), 300 s",
+      "unit": "files/s",
+      "before": 2624,
+      "after": 4828,
+      "n_before": 787276,
+      "n_after": 1448493,
+      "where": "bench",
+      "source": "FDB lab (3 x EM-A116X-SSD FDB 7.3 + 2 metads, 3 load boxes), load1: bash /root/run.sh sg-base v-sg-base one 1 300s 5000 50 120 and the same for sg-group; before = sg-base on metad git:f45ee2d8f (origin/main 3246e6f3e + sfsload harness), after = sg-group on this commit's metad, same boxes back to back (scratchpad fdblab/sgchain.sh, sgchain2.sh, results-group.md)"
+    },
+    {
+      "name": "create+write+fsync latency p99, same runs",
+      "unit": "ms",
+      "before": 4167.4,
+      "after": 1578.3,
+      "n_before": 787276,
+      "n_after": 1448493,
+      "where": "bench",
+      "source": "same runs, summ.py over the 3 load processes (max of their p99s); p50 1,817 -> 950 ms, p999 5,685 -> 2,332 ms"
+    },
+    {
+      "name": "FDB read-write transactions per mutation (create/publish), metad A, 10 s mid-run",
+      "unit": "txns per op",
+      "before": 1.018,
+      "after": 0.032,
+      "n_before": 26830,
+      "n_after": 49340,
+      "where": "bench",
+      "source": "curl metad :7601/stats twice 10 s apart ~120 s into each run; (txn.updates delta) / (ops create+publish n delta) (sgstats.py); metad B 1.016 -> 0.039; after: 155-182 shared groups/s carrying 27.3-32.7 ops each"
+    },
+    {
+      "name": "store transactions per mutation, memory store, 2,000 writers @5/s in one dir, 60 s, one Mac",
+      "unit": "txns per op",
+      "before": 0.866,
+      "after": 0.07,
+      "n_before": 93929,
+      "n_after": 110744,
+      "where": "local",
+      "source": "scratchpad sg/bench.sh mem-base mem 1 2000 5 60s 20 vs bench.sh mem-group2 mem 128 2000 5 60s 20 (pt-sharedfs metad -kv mem + sfsload hostwriters -layout one); files/s 675 -> 922, 94 -> 0 timed-out ops"
+    },
+    {
+      "name": "store transactions per mutation on Postgres (grouping off there), 1,000 writers @2/s in one dir, 60 s",
+      "unit": "txns per op",
+      "before": 1.01,
+      "after": 1.009,
+      "n_before": 174415,
+      "n_after": 118628,
+      "where": "local",
+      "source": "bench.sh pg-base pg 1 1000 2 60s 10 vs bench.sh pg-group pg 128 1000 2 60s 10 against a scratch PG16 database on 127.0.0.1:5432 (fresh sharedfs schema per run, 16+4 connections); shared_groups 0 in both"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/sgroup_test.go: TestSharedGroupFewerTransactions",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestSharedGroupFewerTransactions -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with SFS_SHARED_GROUP_OPS=1 (every op its own transaction, the old path): 96 ops in 96 store transactions; with the change: 96 ops in 2"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/sgroup_test.go: TestSharedGroupOneTransaction, TestSharedGroupUnknownCommit, TestSharedGroupLeasedOpLeaves, TestCasSoloPublishInGroup, TestWlayerMatchesTx",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run 'TestSharedGroup|TestCasSolo|TestWlayer' -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "new tests of the group transaction: per-op errno (EEXIST, no-op create) without failing the others, At of a failed op after a committed one, one log entry in group order, re-run after an unknown commit answering from the op records, a lease-fenced op leaving the group, the write layer against a plain transaction over 300 random op sequences"
+    },
+    {
+      "id": "hosts/sharedfs/internal/checker/checker_test.go: TestCleanRunSharedGroups",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/checker -count=3 -run TestCleanRunSharedGroups -v",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "history and linearizability checker with every shared mutation held 3 ms for company: 0 anomalies in 3 runs, 2,562-2,894 shared groups carrying 4,156-4,811 ops"
+    },
+    {
+      "id": "hosts/sharedfs: go test ./internal/metad ./internal/checker ./internal/client2 ./internal/fileapi",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -count=1 ./internal/metad ./internal/checker ./internal/client2 ./internal/fileapi",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "fileapi TestRecursiveListingUnderChurn fails on the test Mac with and without the change (too little churn during the walk: 16, also on the unchanged tree f45ee2d8f); every other test passes"
+    },
+    {
+      "id": "hosts/sharedfs/internal/checker: history checker on Postgres",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG=postgres://127.0.0.1:5432/sg_group_test SFS_PG_CREATE=1 SFS_PG_CONNS=4 go test -count=1 -v ./internal/checker",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "the checker ran on the memory store only before this PR; on Postgres TestCleanRunHasNoAnomalies passes with 0 anomalies and the shared-group run skips (no grouping there)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: mutation tests on Postgres",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs/internal/metad && SFS_PG=postgres://127.0.0.1:5432/sg_group_test SFS_PG_CONNS=2 metad.test -test.run for each test matching TestSharedGroup|TestCas|TestHot|TestPg|TestWlayer|TestUnknown|TestIdem|TestBatch|TestCreate|TestRename|TestUnlink|TestPublish, one process per test",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "34 pass, 5 skip of 39. The whole suite this way: 192 pass, 13 skip, 14 fail; the same 14 fail on the unchanged base 3246e6f3e (connection exhaustion in multi-metad tests, trash and chunk-list timing on Postgres)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "acefc33606ebed09687c9dfb13d46ce809308b55",
+      "result": "pass",
+      "detail": "FDB lab 1b one-dir (5,000 writers @1/s, 50 hosts, 300 s): 4,828 files/s of 5,000, 0 errors, every one of the 1,448,493 acknowledged files read back with the right bytes (sfsload verify on another load box); baseline on the same boxes 2,624 files/s, 787,276 of 787,276 read back",
+      "source": "load1:/root/runs/sg-group (summary.json, verify-L1..3.json, mstats-*.json); bash /root/verify.sh sg-group v-sg-group"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "volume.shared.concurrent_files_tree_hash on a fleet that serves shared volumes",
+      "why": "the PR bench lane's hosts serve no shared volumes yet and no rig with shared-volume hosts is up; the lab run (1.45 M files read back by another box) and the history checker cover the grouped path until then"
+    },
+    {
+      "what": "the PR bench lane and pre-prod gate on this path",
+      "why": "the lane's hosts serve no shared volumes, so its giga checks do not reach shared-mode metad; the lab run above is the measurement"
+    },
+    {
+      "what": "the lab baseline with this binary at SFS_SHARED_GROUP_OPS=1",
+      "why": "the install copy hit text-file-busy and the unchanged f45ee2d8f binary ran the baseline instead (sgchain.log); the local tests compare the knob directly (96 vs 2 transactions)"
+    }
+  ],
+  "rollback": "git revert of the commits, or SFS_SHARED_GROUP_OPS=1 in metad's environment (every shared op its own transaction again); no schema or data change, the log and op-record formats are the ones lease batches already write"
+}

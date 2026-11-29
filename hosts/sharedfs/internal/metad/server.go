@@ -460,6 +460,7 @@ func (s *Server) Stats() map[string]any {
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": s.chunks.Durability(),
 		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
+		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
 		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),

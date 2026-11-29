@@ -122,6 +122,27 @@ func TestCleanRunHasNoAnomalies(t *testing.T) {
 	}
 }
 
+// The same workload with every shared mutation held for company, so most
+// of them commit in group transactions of several ops (sgroup.go).
+func TestCleanRunSharedGroups(t *testing.T) {
+	if os.Getenv("SFS_PG") != "" {
+		t.Skip("no shared groups on Postgres: it groups every update itself")
+	}
+	metad.SetTestSharedWindow(3 * time.Millisecond)
+	defer metad.SetTestSharedWindow(0)
+	g0, o0 := metad.SharedGroupStats()
+	ops, subs, final := runShort(t)
+	rep := Check(ops, subs, final)
+	g, o := metad.SharedGroupStats()
+	t.Logf("ops=%d committed=%d failed=%d errnos=%v; shared groups %d carrying %d ops", rep.Ops, rep.Committed, rep.FailedChecked, rep.Errnos, g-g0, o-o0)
+	if g-g0 == 0 || o-o0 < (g-g0)*5/4 {
+		t.Fatalf("shared ops did not group: %d groups, %d ops", g-g0, o-o0)
+	}
+	for _, a := range rep.Anomalies {
+		t.Error(a)
+	}
+}
+
 // History GC (collapse, log and op trim) as a recurring fault while a
 // time-travel reader walks checkpoints of a fork child: every session shows
 // exactly its checkpoint or is refused; the live checks stay clean.
