@@ -133,10 +133,10 @@
 /* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
    them (no fill, border or shadow); a button shows a quiet fill only under the pointer */
 .pt-docs-root [data-sidebar-panel] {
-  /* on the same line as the open sidebar's top row: the buttons' centre is the logo row's centre (32.8 px down),
-     and the first icon starts where the logo's mark does (14 px in), so folding and opening never move the line */
+  /* on the same line as the open sidebar's top row (the buttons' centre is the logo row's centre, 32.8 px down),
+     with the same gap to the window's left edge as to its top */
   top: calc(var(--fd-docs-row-3, 0px) + 17.8px);
-  inset-inline-start: 7.5px;
+  inset-inline-start: 17.8px;
   box-shadow: none;
   border: 0;
   padding: 0;
