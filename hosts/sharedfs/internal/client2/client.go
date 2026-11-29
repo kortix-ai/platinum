@@ -270,7 +270,7 @@ type Client struct {
 	at      atimes       // per-mount atime (posix.go)
 	xc      xattrCache   // user.* xattrs (posix.go)
 	names   nameMap      // last seen names (notify.go)
-	lockTTL atomic.Int64 // metad's lock lease (ns), from lock replies
+	lockTTL atomic.Int64 // metad's lock lease (ns): RespL.LockTTL, else measured from Expires
 	locks   lockTable    // advisory locks held through metad (locks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
 
@@ -349,6 +349,7 @@ type stats struct {
 	coalesced      atomic.Int64
 	salvaged       atomic.Int64 // ops before a rejected one in a batch, committed again as their own batch
 	leaseFences    atomic.Int64 // leases that self-fenced (no renew confirmed in time)
+	locksLost      atomic.Int64 // locks marked lost (locks.go): EIO until closed
 	fenceShared    atomic.Int64 // ops sent in shared mode because their lease was self-fenced
 	renewSlow      atomic.Int64 // renews answered after more than renewSlowAfter
 	renewLate      atomic.Int64 // of those, answered after the old TTL/4 renew deadline (dropped before)

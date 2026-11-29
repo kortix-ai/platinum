@@ -344,7 +344,7 @@ func (k *pgKV) Close() { k.w.close(); k.pool.Close(); k.hi.Close() }
 
 // ---------------- key classes ----------------
 
-var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true} // qa: quota.go; opdone: TrimOps
+var deltaTags = map[string]bool{"stat": true, "nleases": true, "lexp": true, "rqbell": true, "ialloc": true, "qa": true, "opdone": true, "lkn": true} // qa: quota.go; opdone: TrimOps; lkn: locks.go
 
 // bell: a recall doorbell (lease.go rqbell), the key every client session's
 // recall watcher watches; a commit that writes one notifies the watchers.

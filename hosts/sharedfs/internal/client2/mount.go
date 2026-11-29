@@ -296,7 +296,7 @@ func (c *Client) Stats() map[string]any {
 		"cachedir_opens": c.stats.cacheDirOpens.Load(), "listcache_hits": c.stats.listCacheHits.Load(), "listcache_miss": c.stats.listCacheMiss.Load(), "catchups": c.stats.catchups.Load(), "catchup_fails": c.stats.catchupFails.Load(), "catchup_events": c.stats.catchupEvents.Load(), "forgets": c.stats.forgets.Load(), "kern_drops": c.stats.kernDrops.Load(), "catchup_bytes": c.stats.catchupBytes.Load(), "evict": ev, "cfr_clones": c.stats.cfrClones.Load(), "coalesced_ops": c.stats.coalesced.Load(), "batch_us_p50": b50, "batch_us_p99": b99,
 		"recall_answer_us_p50": rc50, "recall_answer_us_p99": rc99,
 		"cached_inodes": ni, "cached_dirs": nd, "cached_files": nf,
-		"lease_fences": c.stats.leaseFences.Load(), "fence_shared_ops": c.stats.fenceShared.Load(),
+		"lease_fences": c.stats.leaseFences.Load(), "locks_lost": c.stats.locksLost.Load(), "fence_shared_ops": c.stats.fenceShared.Load(),
 		"renew_slow": c.stats.renewSlow.Load(), "renew_late": c.stats.renewLate.Load(), "renew_fails": c.stats.renewFails.Load(), "renew_max_us": c.stats.renewMaxUs.Load(),
 		"tree_deletes": c.stats.treeDeletes.Load(), "tree_dropped_ops": c.stats.treeDropped.Load(), "tree_retired": c.stats.treeRetired.Load(),
 		"replayed_ops": c.stats.replayedOps.Load(), "reclaims": c.stats.reclaims.Load(), "lease_losses": c.stats.leaseLosses.Load(),

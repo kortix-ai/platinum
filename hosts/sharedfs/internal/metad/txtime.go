@@ -28,17 +28,15 @@ func (r *tring) add(d time.Duration) {
 
 func (r *tring) pcts() map[string]int64 {
 	r.mu.Lock()
-	n := r.i
-	if n > len(r.ring) {
-		n = len(r.ring)
-	}
+	total := r.i
+	n := min(total, len(r.ring))
 	xs := append([]int64(nil), r.ring[:n]...)
 	r.mu.Unlock()
 	if n == 0 {
 		return map[string]int64{}
 	}
 	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
-	return map[string]int64{"p50_us": xs[n/2], "p99_us": xs[n*99/100], "n": int64(r.i)}
+	return map[string]int64{"p50_us": xs[n/2], "p99_us": xs[n*99/100], "n": int64(total)}
 }
 
 type txTimes struct {

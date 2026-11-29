@@ -1909,14 +1909,16 @@ func (l *lease) syncJournal() error {
 }
 
 func (c *Client) renewOnce(ls []*lease, timeout time.Duration) {
+	seq0 := c.lockSeq() // before t0: a lock noted after it may be newer than the renew
 	t0 := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}}, t0.Add(timeout))
+	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: c.doneBelow()}, LockReport: true}, t0.Add(timeout))
 	took := time.Since(t0)
 	if errno != 0 {
 		c.stats.renewFails.Add(1)
 		c.vlogf("renew: %v after %v", errno, took.Round(time.Millisecond))
 		return
 	}
+	c.locksRenewed(seq0, t0, r) // which locks it renewed (locks.go)
 	if us := took.Microseconds(); us > c.stats.renewMaxUs.Load() {
 		c.stats.renewMaxUs.Store(us) // (racy max: a statistic)
 	}
