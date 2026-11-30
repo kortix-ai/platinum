@@ -14,6 +14,7 @@ import base64
 import json
 import os
 
+import gutil as g
 from core import Fail, check
 from checks_browsers import browsers_on, failure_metric
 
@@ -129,8 +130,16 @@ def _proxy(ctx):
 
     # The upstream: a helper sandbox's CONNECT proxy on a raw TCP exposure.
     helper, _ = ctx.create(template=ctx.t.meta.get("net_template") or ctx.t.template)
-    ctx.exec(helper, f"{_put('/tmp/px.py', _UPSTREAM_PY)} && (nohup python3 /tmp/px.py {PROXY_PORT} alice:{secret} >/tmp/px.out 2>&1 &)",
-             timeout_ms=20000)
+    # setsid: the proxy outlives the exec session that starts it. Then wait until it listens, so a
+    # create below never reaches an exposure with nothing behind it.
+    ctx.exec(helper, f"{_put('/tmp/px.py', _UPSTREAM_PY)} && "
+                     f"setsid python3 /tmp/px.py {PROXY_PORT} alice:{secret} </dev/null >/tmp/px.out 2>&1 &\n"
+                     + g.sh_wait_port(PROXY_PORT), timeout_ms=20000)
+    up, _, _ = ctx.exec(helper, "python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); "
+                        f"sys.exit(s.connect_ex((\"127.0.0.1\",{PROXY_PORT})))' && echo up || (echo down; tail -c 400 /tmp/px.out)",
+                        timeout_ms=10000, check_rc=False)
+    if "up" not in str(up).split():
+        raise Fail(f"the helper's proxy is not listening on {PROXY_PORT}: {str(up)[:300]}")
     code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{helper}/expose", {"port": PROXY_PORT, "protocol": "tcp"})
     if code != 200 or not ex.get("host") or not ex.get("public_port"):
         raise Fail(f"expose tcp {PROXY_PORT} -> {code}: {str(ex)[:200]}")
