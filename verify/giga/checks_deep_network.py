@@ -1305,7 +1305,8 @@ def policy_hostnames(ctx):
     items = [["tls", "example.com", 443], ["tls", "api.github.com", 443], ["tls", "github.com", 443],
              ["tls", "www.cloudflare.com", 443], ["tls", V4_A, 443]]
     _until_reach(ctx, sid, items, [True, True, False, False, False], 25, "hostname allow-list")
-    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", "http://example.org/"], ["dns", "example.org"], ["dns", "example.com"]])
+    # The blocked request goes to an address: example.org does not resolve under this policy.
+    r = _probe(ctx, sid, [["http", "http://example.com/"], ["http", f"http://{V4_A}/"], ["dns", "example.org"], ["dns", "example.com"]])
     if r[0].get("status") != 200:
         raise Fail(f"allowed host on port 80 -> {r[0]}")
     if r[1].get("status") != 403 or (r[1].get("egress") or "").lower() != "blocked":
