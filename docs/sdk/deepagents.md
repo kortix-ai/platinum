@@ -1,12 +1,61 @@
 ---
 title: LangChain Deep Agents
 icon: Bot
-description: Run a LangChain Deep Agents (deepagents) agent with its file and shell tools in a Platinum microVM, through a sandbox backend in the Python SDK.
+description: Run a LangChain Deep Agents (deepagents) agent with its file and shell tools in a Platinum microVM, through Python and JavaScript sandbox backends.
 ---
 
 Give a LangChain Deep Agents agent a Platinum sandbox as its backend. Its `execute`, `ls`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` tools then run in a microVM of their own. The model and the agent loop stay in your process.
 
 ![A Deep Agents agent created with create_deep_agent runs in your process with your model. Its tool calls go to the PlatinumSandbox backend, which runs the file and shell tools in a Platinum microVM.](/docs-media/deepagents/flow.svg)
+
+## JavaScript / TypeScript
+
+Install the opt-in backend (Node.js 22.13+ or Bun):
+
+```bash
+npm install @platinum-dev/deepagents deepagents
+```
+
+Tested with `deepagents@1.17.1`, with peer range `>=1.17.1 <1.18.0`.
+Set `PT_TOKEN` in your application environment; `PT_API_URL` optionally selects
+another control plane, such as `https://api-dev.platinum.dev`.
+
+```ts
+import { createDeepAgent } from "deepagents";
+import { PlatinumSandbox } from "@platinum-dev/deepagents";
+
+const sandbox = await PlatinumSandbox.create({ template: "pt-base", cpu: 1, ramMb: 512 });
+try {
+  const agent = createDeepAgent({ backend: sandbox });
+  await agent.invoke({ messages: [{ role: "user", content: "Write hello.py and run it." }] });
+} finally {
+  await sandbox.close();
+}
+```
+
+Configure the model and its credentials in your application. `create` also
+accepts `name`, `env`, SDK client options (`token`, `apiUrl`, `fetch`, `timeoutMs`,
+`retries`), and `commandTimeoutMs` (default 30,000; integer 100–80,000 ms).
+Commands run with `sh -c`. Results contain `{ output, exitCode, truncated }`:
+stdout followed by stderr, nonzero exits preserved, no local output truncation.
+Transport failures reject. API output limits still apply.
+
+`uploadFiles([[path, Uint8Array]])` and `downloadFiles([path])` preserve input
+order and partial success. Errors are `file_not_found`, `permission_denied`,
+`is_directory`, or `invalid_path`. The inherited POSIX file tools work on
+`pt-base`; use a custom template if the agent needs Node or git.
+
+For one sandbox per thread, create once and persist its `id` in your thread
+state. Reattach with `PlatinumSandbox.connect(id)`. It does not restart a stopped
+sandbox. **`close()` deletes the sandbox, including one attached by id.** Close
+only after the thread finishes.
+
+`createPlatinumSandboxFactory(options)` creates a new backend per async call;
+it is not a thread cache. `createPlatinumSandboxFactoryFromSandbox(sandbox)`
+returns a synchronous factory that reuses a caller-owned backend. Manage its
+lifecycle yourself, as with Daytona's factories.
+
+## Python
 
 ## Install
 

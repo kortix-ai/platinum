@@ -56,7 +56,7 @@ SUITES = {
             # Of apps/api the packages read only the spec (mcp's fragment test, sdk-ts's
             # generator); cli reads skills/ and ptxp/, compat-matrix.json names verify/ and docs/.
             # mastra reads only packages/ (sdk-ts and its own).
-            "sdk": {"jobs": ["sdk", "mcp", "cli", "mastra"],
+            "sdk": {"jobs": ["sdk", "mcp", "cli", "mastra", "deepagents"],
                     "include": ["packages/", "apps/api/openapi.codegen.json", "ptxp/", "skills/", "docs/", "verify/"]},
             # apps/web imports nothing outside itself; its tests read ptxp/ and docs/.
             "web": {"jobs": ["web-unit"],

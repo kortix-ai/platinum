@@ -397,3 +397,11 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+
+## LangChain Deep Agents
+
+Use [`@platinum-dev/deepagents`](deepagents.md#javascript--typescript) to pass a
+Platinum microVM as the `backend` to JavaScript `createDeepAgent`. The opt-in
+package supplies shell execution and BaseSandbox file tools, with create,
+connect and delete lifecycle methods. See the [Deep Agents guide](deepagents.md)
+for installation, thread ownership and timeout limits.

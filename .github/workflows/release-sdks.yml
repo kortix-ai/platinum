@@ -44,6 +44,7 @@ on:
       - 'platinum-cli-v*'
       - 'platinum-mcp-v*'
       - 'platinum-mastra-v*'
+      - 'platinum-deepagents-v*'
       - 'platinum-sdk-py-v*'
   workflow_dispatch:
     inputs:
@@ -51,7 +52,7 @@ on:
         description: Which package to build/publish
         required: true
         type: choice
-        options: [sdk-ts, cli, mcp, mastra, sdk-py]
+        options: [sdk-ts, cli, mcp, mastra, deepagents, sdk-py]
       version:
         description: Version to publish (must match the manifest)
         required: true
@@ -104,6 +105,7 @@ jobs:
               platinum-sdk-v*)    pkg=sdk-ts; ver="${tag#platinum-sdk-v}" ;;
               platinum-cli-v*)    pkg=cli;    ver="${tag#platinum-cli-v}" ;;
               platinum-mcp-v*)    pkg=mcp;    ver="${tag#platinum-mcp-v}" ;;
+              platinum-deepagents-v*) pkg=deepagents; ver="${tag#platinum-deepagents-v}" ;;
               platinum-mastra-v*) pkg=mastra; ver="${tag#platinum-mastra-v}" ;;
               *) echo "::error::unrecognized tag: $tag"; exit 1 ;;
             esac
@@ -113,6 +115,7 @@ jobs:
             sdk-ts) dir=packages/sdk-ts; registry=npm;  name=@platinum-dev/sdk ;;
             cli)    dir=packages/cli;    registry=npm;  name=@platinum-dev/cli ;;
             mcp)    dir=packages/mcp;    registry=npm;  name=@platinum-dev/mcp ;;
+            deepagents) dir=packages/deepagents; registry=npm; name=@platinum-dev/deepagents ;;
             mastra) dir=packages/mastra; registry=npm;  name=@platinum-dev/mastra ;;
             sdk-py) dir=packages/sdk-py; registry=pypi; name=platinum-sdk ;;
             *) echo "::error::unknown package"; exit 1 ;;

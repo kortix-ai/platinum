@@ -155,6 +155,16 @@ class Verdict(unittest.TestCase):
             n[j.replace("_", "-")] = {"result": r}
         return n
 
+    def test_deepagents_skips_with_unchanged_or_proven_sdk_lane(self):
+        for reason in ('unchanged', 'reused proof'):
+            n = self.needs()
+            lanes = {**self.LANES, 'sdk': tl.SUITES['tests']['lanes']['sdk']['jobs']}
+            n['changes']['outputs'].update(lanes=json.dumps(lanes), sdk='false')
+            for job in lanes['sdk']:
+                n[job] = {'result': 'skipped'}
+            self.assertIn('deepagents', lanes['sdk'])
+            self.assertTrue(tl.verdict(n)[0], reason)
+
     def test_a_lane_skipped_on_its_proof_passes(self):
         self.assertEqual(tl.verdict(self.needs()), (True, [], ["api"]))
 

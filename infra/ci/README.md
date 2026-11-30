@@ -72,7 +72,7 @@ most 2 CPUs / 4 GiB (`runSize`): it only drives the Platinum API.
 
 The controller polls the repository's tags. A new or moved tag runs only the
 workflows whose `on.push` names tags (`release-sdks.yml`: `platinum-cli-v*`,
-`platinum-sdk-v*`, `platinum-mcp-v*`, `platinum-mastra-v*`, `platinum-sdk-py-v*`), on the tagged
+`platinum-sdk-v*`, `platinum-mcp-v*`, `platinum-mastra-v*`, `platinum-deepagents-v*`, `platinum-sdk-py-v*`), on the tagged
 commit, with the `Release` environment: `Release.vars.env` and
 `Release.secrets.env`. Put `NPM_TOKEN` (an npm granular token that can publish
 `@platinum-dev/*`) there and nowhere else, so no branch, PR or deploy run ever

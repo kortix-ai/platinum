@@ -1,0 +1,67 @@
+{
+  "name": "@platinum-dev/deepagents",
+  "publishConfig": {
+    "access": "public"
+  },
+  "version": "0.1.0",
+  "description": "Platinum sandbox backend for LangChain Deep Agents JavaScript.",
+  "homepage": "https://www.platinum.dev/docs/sdk/deepagents",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "keywords": [
+    "deepagents",
+    "langchain",
+    "sandbox",
+    "platinum"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kortix-ai/platinum.git",
+    "directory": "packages/deepagents"
+  },
+  "scripts": {
+    "build": "bun run build:esm && bun run build:cjs && bun run build:types",
+    "build:esm": "bun build src/index.ts --outdir dist --target node --format esm --external 'deepagents' --external '@platinum-dev/sdk'",
+    "build:cjs": "bun build src/index.ts --outfile dist/index.cjs --target node --format cjs --external 'deepagents' --external '@platinum-dev/sdk'",
+    "build:types": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test",
+    "prepublishOnly": "bun run build"
+  },
+  "dependencies": {
+    "@platinum-dev/sdk": "^0.10.1"
+  },
+  "peerDependencies": {
+    "deepagents": ">=1.17.1 <1.18.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22",
+    "typescript": "^5.7.2",
+    "deepagents": "1.17.1"
+  }
+}
