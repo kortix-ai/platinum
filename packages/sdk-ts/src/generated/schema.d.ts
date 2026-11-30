@@ -564,6 +564,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/network/blocked": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdNetworkBlocked"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes": {
         parameters: {
             query?: never;
@@ -1576,6 +1592,46 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @enum {string} */
+        BlockedProtocol: "tcp" | "udp" | "icmp" | "icmpv6" | "dns" | "other";
+        /**
+         * @description proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.
+         * @enum {string}
+         */
+        BlockedVia: "proxy" | "firewall" | "dns";
+        /**
+         * @description Why live is false.
+         * @enum {string}
+         */
+        BlockedReason: "sandbox_not_running" | "host_unsupported";
+        /** @description One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string. */
+        BlockedConnection: {
+            /** @description The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped. */
+            destination: string;
+            /** @description 0 for a protocol without ports (ICMP). */
+            port: number;
+            protocol: components["schemas"]["BlockedProtocol"];
+            via: components["schemas"]["BlockedVia"];
+            count: number;
+            /** Format: date-time */
+            first_seen: string;
+            /** Format: date-time */
+            last_seen: string;
+        };
+        /** @description The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts. */
+        BlockedConnections: {
+            sandbox_id: string;
+            /** @description true when the running sandbox's host answered. false: see reason. */
+            live: boolean;
+            state: string;
+            reason?: components["schemas"]["BlockedReason"];
+            capacity: number;
+            /** @description Entries evicted since the buffer was created. */
+            evicted: number;
+            /** @description false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way. */
+            firewall_recording: boolean;
+            entries: components["schemas"]["BlockedConnection"][];
+        };
         /**
          * @description ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
          * @enum {string}
@@ -5120,6 +5176,62 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdNetworkBlocked: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockedConnections"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

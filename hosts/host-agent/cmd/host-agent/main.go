@@ -4698,6 +4698,18 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "sandbox.egress_blocked":
+		// Read-only: this sandbox's blocked-connection log (egressblocked.go).
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if r, err := blockedReport(p.SandboxID); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
 	case "sandbox.grow_disk":
 		var p struct {
 			SandboxID string `json:"sandboxId"`

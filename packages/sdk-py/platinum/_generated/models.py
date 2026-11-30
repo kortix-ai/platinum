@@ -6,7 +6,60 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
+from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint, constr
+
+
+class BlockedProtocol(Enum):
+    tcp = 'tcp'
+    udp = 'udp'
+    icmp = 'icmp'
+    icmpv6 = 'icmpv6'
+    dns = 'dns'
+    other = 'other'
+
+
+class BlockedVia(Enum):
+    """
+    proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.
+    """
+    proxy = 'proxy'
+    firewall = 'firewall'
+    dns = 'dns'
+
+
+class BlockedReason(Enum):
+    """
+    Why live is false.
+    """
+    sandbox_not_running = 'sandbox_not_running'
+    host_unsupported = 'host_unsupported'
+
+
+class BlockedConnection(BaseModel):
+    """
+    One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.
+    """
+    destination: constr(max_length=253) = Field(..., description='The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.')
+    port: conint(ge=0, le=65535) = Field(..., description='0 for a protocol without ports (ICMP).')
+    protocol: BlockedProtocol
+    via: BlockedVia
+    count: conint(ge=1)
+    first_seen: AwareDatetime
+    last_seen: AwareDatetime
+
+
+class BlockedConnections(BaseModel):
+    """
+    The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.
+    """
+    sandbox_id: str
+    live: bool = Field(..., description="true when the running sandbox's host answered. false: see reason.")
+    state: str
+    reason: BlockedReason | None = None
+    capacity: int
+    evicted: int = Field(..., description='Entries evicted since the buffer was created.')
+    firewall_recording: bool = Field(..., description='false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.')
+    entries: list[BlockedConnection]
 
 
 class SandboxScheduleRunStatus(Enum):

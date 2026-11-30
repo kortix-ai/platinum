@@ -38,6 +38,41 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  BlockedProtocol: { type: 'string', enum: ['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other'] },
+  BlockedVia: {
+    type: 'string', enum: ['proxy', 'firewall', 'dns'],
+    description: 'proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.',
+  },
+  BlockedReason: { type: 'string', enum: ['sandbox_not_running', 'host_unsupported'], description: 'Why live is false.' },
+  BlockedConnection: {
+    type: 'object',
+    description: 'One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.',
+    properties: {
+      destination: { type: 'string', maxLength: 253, description: 'The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.' },
+      port: { type: 'integer', minimum: 0, maximum: 65535, description: '0 for a protocol without ports (ICMP).' },
+      protocol: { $ref: '#/components/schemas/BlockedProtocol' },
+      via: { $ref: '#/components/schemas/BlockedVia' },
+      count: { type: 'integer', minimum: 1 },
+      first_seen: { type: 'string', format: 'date-time' },
+      last_seen: { type: 'string', format: 'date-time' },
+    },
+    required: ['destination', 'port', 'protocol', 'via', 'count', 'first_seen', 'last_seen'],
+  },
+  BlockedConnections: {
+    type: 'object',
+    description: 'The egress this sandbox\'s network policy denied, newest first. Held in the host-agent\'s memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox\'s network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.',
+    properties: {
+      sandbox_id: { type: 'string' },
+      live: { type: 'boolean', description: 'true when the running sandbox\'s host answered. false: see reason.' },
+      state: { type: 'string' },
+      reason: { $ref: '#/components/schemas/BlockedReason' },
+      capacity: { type: 'integer' },
+      evicted: { type: 'integer', description: 'Entries evicted since the buffer was created.' },
+      firewall_recording: { type: 'boolean', description: 'false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.' },
+      entries: { type: 'array', items: { $ref: '#/components/schemas/BlockedConnection' } },
+    },
+    required: ['sandbox_id', 'live', 'state', 'capacity', 'evicted', 'firewall_recording', 'entries'],
+  },
   SandboxScheduleRunStatus: {
     type: 'string',
     enum: ['ok', 'failed', 'timed_out', 'error'],
@@ -1456,7 +1491,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/network': {
     ...NetworkSpec,
-    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too.',
+    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too. On a running sandbox the host applies it before the response. On a stopped, archived or failed-start sandbox it is stored and answered with pending: true and applied_at: null; the next start applies it before the guest\'s first packet. Any other state answers 409 sandbox_not_running with retryable: true.',
     properties: { ...(NetworkSpec.properties as Record<string, JSON>), allow_internet_access: allowInternetAccess },
   },
   'POST /v1/sandboxes/{id}/clone': {
@@ -1847,6 +1882,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
   'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
+  'GET /v1/sandboxes/{id}/network/blocked': { '200': ref('BlockedConnections'), '404': ref('ApiError'), '502': ref('ApiError'), '504': ref('ApiError') },
   'GET /v1/sandboxes/{id}/events': { '200': ref('SandboxEvents'), '404': ref('ApiError') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {

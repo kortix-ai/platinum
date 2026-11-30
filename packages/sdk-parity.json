@@ -89,6 +89,7 @@
     { "op": "set_egress_policy",   "ts": "setEgressPolicy",   "py": "set_egress_policy" },
     { "op": "update_network",      "ts": "updateNetwork",     "py": "update_network" },
     { "op": "get_network",         "ts": "getNetwork",        "py": "get_network" },
+    { "op": "get_blocked_connections", "ts": "getBlockedConnections", "py": "get_blocked_connections" },
     { "op": "add_ssh_keys",        "ts": "addSshKeys",        "py": "add_ssh_keys" },
     { "op": "secrets.list",        "ts": "secrets.list",      "py": "secrets.list" },
     { "op": "secrets.set",         "ts": "secrets.set",       "py": "secrets.set" },

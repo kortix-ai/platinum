@@ -1817,8 +1817,18 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
 
     def get_network(self) -> dict[str, Any]:
-        """GET /:id/network — the policy currently in force."""
+        """GET /:id/network — the policy currently in force. ``pending: True``
+        means it was stored while the sandbox was not running and the next start
+        applies it before the guest's first packet."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
+
+    def get_blocked_connections(self) -> dict[str, Any]:
+        """GET /:id/network/blocked — the egress this sandbox's policy denied
+        (proxy refusals by name, firewall drops by address, DNS refusals by
+        name), newest first. Each entry: destination, port, protocol, via,
+        count, first_seen, last_seen. Held in the host's memory: a sandbox that
+        is not running answers ``live: False`` with no entries."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network/blocked"))
 
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
