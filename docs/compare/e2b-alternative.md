@@ -30,7 +30,7 @@ Separate returning to the same agent from branching its workspace:
 | Fork | Takes a disk snapshot and clones it in one call. The parent keeps running. |
 | Clone or fork with volumes mounted | Fails with `volume_busy`; detach volumes first, then attach them to the child. |
 
-A Platinum fork cold-boots from disk. It does not copy running processes or memory. See [snapshots](/docs/snapshots) and [what a stop saved](/docs/sandboxes#what-a-stop-saved). Do not treat a disk fork as a copy of an in-memory interpreter session.
+A Platinum fork cold-boots from disk. It does not copy running processes or memory. See [snapshots](/docs/snapshots) and [what a stop saved](/docs/sandboxes#check-what-came-back). Do not treat a disk fork as a copy of an in-memory interpreter session.
 
 ## Plan the E2B migration
 

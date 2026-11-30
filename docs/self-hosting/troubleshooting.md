@@ -72,7 +72,7 @@ Check `sudo journalctl -u platinum-host-agent -b | grep 'rootless build'` if the
 
 ## Fix memory that is not kept across stop
 
-A start that returns `restore: disk_only` booted the kept disk: files are back and every process is gone. See [What a stop saved](../sandboxes.md#what-a-stop-saved) for the common causes.
+A start that returns `restore: disk_only` booted the kept disk: files are back and every process is gone. See [What a stop saved](../sandboxes.md#check-what-came-back) for the common causes.
 
 One cause is specific to self-hosting. If the installer logged `patched CH build failed and no cached patched binary — using OFFICIAL cloud-hypervisor`, the host runs the official binary, and a sandbox that was already resumed once always stops disk-only. Its first stop keeps memory.
 

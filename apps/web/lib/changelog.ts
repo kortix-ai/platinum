@@ -57,12 +57,12 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-22', kind: 'Fixed', area: 'Browsers', title: 'A browser that stops answering restarts itself.',
     body: 'Chromium that exits is back within a few seconds; one that stops answering is restarted within about a minute. It reads unresponsive until then, and its profile is kept.',
-    prs: [3569, 3667], link: { href: '/docs/browsers#when-a-browser-runs-out-of-memory', label: 'Browser statuses' },
+    prs: [3569, 3667], link: { href: '/docs/browsers#browser-statuses', label: 'Browser statuses' },
   },
   {
     date: '2026-11-19', kind: 'Fixed', area: 'Webhooks', title: '`snapshot.created` and `snapshot.removed` fire.',
     body: 'Both events now arrive once per snapshot, including the snapshot a fork takes.',
-    prs: [3553], link: { href: '/docs/webhooks#choose-events', label: 'Webhook events' },
+    prs: [3553], link: { href: '/docs/webhooks#events', label: 'Webhook events' },
   },
   {
     date: '2026-11-19', kind: 'Fixed', area: 'Templates', title: 'An image that cannot build says why.',
@@ -82,7 +82,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-16', kind: 'Fixed', area: 'Sandboxes', title: 'A fork keeps its source\'s timers and network policy.',
     body: 'A fork or clone now starts with the same lifecycle timers and network policy as the sandbox it came from.',
-    prs: [3448], link: { href: '/docs/sandboxes#snapshot-and-fork', label: 'Snapshot and fork' },
+    prs: [3448], link: { href: '/docs/snapshots', label: 'Snapshot and fork' },
   },
   {
     date: '2026-11-15', kind: 'New', area: 'Browsers', title: 'Platinum Browsers.',
@@ -97,7 +97,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-09', kind: 'New', area: 'Sandboxes', title: 'A timeline of what happened to a sandbox.',
     body: '`GET /v1/sandboxes/:id/events` lists failed starts and retries, memory that was not restored, disk pressure and resizes, newest first. Events are kept for about a week.',
-    prs: [3164], link: { href: '/docs/sandboxes#events', label: 'Events' },
+    prs: [3164], link: { href: '/docs/sandboxes#see-what-happened', label: 'Events' },
   },
   {
     date: '2026-11-09', kind: 'New', area: 'Self-hosting', title: 'Install Platinum with one command.',
@@ -122,7 +122,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-10-29', kind: 'Improved', area: 'Sandboxes', title: 'A stop says whether it saved memory.',
     body: 'Every stop answers `memory_saved`, as do the sandbox and its webhook, so you know whether the next start resumes the running processes.',
-    prs: [2157], link: { href: '/docs/sandboxes#what-a-stop-saved', label: 'What a stop saved' },
+    prs: [2157], link: { href: '/docs/sandboxes#check-what-came-back', label: 'What a stop saved' },
   },
   {
     date: '2026-10-22', kind: 'New', area: 'Inference', title: 'Inference for every organization.',

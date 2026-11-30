@@ -9099,7 +9099,7 @@ const TAB_DOCS = {
   sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
   apps: '/docs/cli#deploy-apps',
   inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
-  audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
+  audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#spend-limits', referrals: '/docs/referrals',
 };
 const docsFor = (tab) => TAB_DOCS[tab] || '/docs';
 // Tabs that read as a document rather than a list: their body sits in one centred column.

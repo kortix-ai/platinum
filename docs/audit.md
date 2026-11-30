@@ -1,92 +1,77 @@
 ---
 icon: ScrollText
 title: Audit log
-description: The record of actions in your org — who did what, and when.
+description: See who did what in your organization, and when.
 ---
 
-The audit log records account and sandbox management actions in your org. Each event stores the actor, the action, the target, and the time. Read it in the dashboard [Audit tab](https://www.platinum.dev/dashboard#audit) or over REST.
+The audit log records management actions in your organization: who acted, what they did, to what, and when. Read it in the dashboard [Audit tab](https://www.platinum.dev/dashboard#audit), with `pt audit`, or over the API.
 
 ## Query the log
 
-Only org owners and admins can read the log. Other members get `403`.
-
-The SDKs have no typed wrapper for audit. Use the generic request method.
-
 ```ts
-const events = await client.request(
-  "GET",
-  "/v1/audit?action=sandbox.&status=denied&limit=100",
-);
+const page = await client.request("GET", "/v1/audit?action=sandbox.&status=denied&limit=100");
 ```
-
 ```python
-events = client.request(
-    "GET",
-    "/v1/audit?action=sandbox.&status=denied&limit=100",
-)
+page = client.request("GET", "/v1/audit", query={"action": "sandbox.", "status": "denied", "limit": 100})
 ```
-
 ```bash
-pt api /v1/audit --query "action=sandbox.&status=denied&limit=100"
+pt audit list --action sandbox. --status denied --limit 100
 ```
-
 ```curl
-curl -s "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" \
-  -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-### Filters
+Only org owners and admins can read the log. Others get `403`, and so does a key with no user behind it. A key needs the `*` scope.
 
-| Param | Meaning |
+| Filter | Meaning |
 |---|---|
-| `q` | Substring match on action or resource id |
-| `action` | Action **prefix** match (`sandbox.`, `org.member`) |
-| `actor` | Exact `actorUserId` |
-| `status` | `ok` \| `denied` \| `error` |
-| `since` / `until` | Timestamp bounds (ISO-8601) |
-| `limit` / `offset` | Pagination — `limit` 1–200, default 50 |
+| `action` | Action prefix, such as `sandbox.` or `org.member` |
+| `q` | Text in the action or resource id, up to 100 characters |
+| `actor` | A user id |
+| `status` | `ok`, `denied` or `error` |
+| `since` · `until` | ISO 8601 time bounds |
+| `limit` · `offset` | Page size 1 to 200, default 50 |
 
-### Event fields
+The answer is `{ rows, total, offset, limit, has_more }`, newest first.
+
+## Read an event
 
 | Field | Meaning |
 |---|---|
-| `action` | Dot-namespaced event name (prefix-filterable) |
-| `resourceType` / `resourceId` | The target (`sandbox`, `org`, `apikey`, …) |
-| `actorUserId` / `actorEmail` / `actorName` | The actor (`null` for non-user actors) |
-| `actorType` | `user` \| `api_key` \| `admin_token` \| `system` |
-| `status` | `ok` \| `denied` \| `error` |
-| `source` | `web` \| `sdk` \| `cli` (`null` when unknown) |
-| `apiKeyId` | The API key that authenticated the request, if any |
+| `action` | What happened, such as `sandbox.create` |
+| `resourceType` · `resourceId` | What it happened to |
+| `actorUserId` · `actorEmail` · `actorName` | Who did it (`null` when it wasn't a user) |
+| `actorType` | `user`, `api_key`, `admin_token` or `system` |
+| `apiKeyId` | The key that made the call, if any |
+| `status` | `ok`, `denied` or `error` |
+| `source` | `web`, `sdk`, `cli` or `mcp`, when known |
 | `ip` | Client IP |
-| `metadata` | Action-specific detail (JSON) |
-| `createdAt` | Event time |
+| `metadata` | Details for that action |
+| `createdAt` | When it happened |
 
-Some system rows have `null` `actorType` / `status` / `source`. The `status=ok` filter still matches them.
+## What gets recorded
 
-## Recorded events
-
-The log covers account and sandbox management. It records code execution as an event. It does not record file operations or network traffic inside a sandbox.
-
-| Prefix | Events |
+| Prefix | Examples |
 |---|---|
-| `auth.*` | `sign_up`, `sign_in`, `sign_in_failed`, `sign_out`, `password_changed`, `session_revoked`, `admin_token_used` |
-| `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`, `internal_set`, `postpaid_set` |
-| `apikey.*` | `created`, `revoked` |
-| `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `delete` |
-| `snapshot.*` | `delete` |
-| `volume.*` | `create`, `open`, `rename`, `delete`, `tag`, `untag`, `restore`, `fork`, `file.write`, `file.copy`, `file.move`, `file.remove`, `upload.plan`, `upload.commit` |
-| `sandbox.volume.*` | `attach`, `detach`, `commit`, `pull` |
-| `app.*` | `create`, `update`, `delete`, `deploy`, `rollback`, `stop`, `start`, `restart` |
-| `git_connection.*` | `create`, `delete` |
-| `user.*` | `account_deleted` |
-| `billing.*` | `credits_exhausted_stop` — the platform stopped a sandbox on exhausted credits |
-| `admin.*` | Platform-staff actions on your org. Actions by an admin who impersonates a member land here, tagged `metadata.impersonated_by`. |
-| `unaudited_mutation` | Any other mutating call (for example, template or webhook changes), with its method, path, and status |
+| `auth.` | `sign_in`, `sign_in_failed`, `sign_out` |
+| `org.` | `member_invited`, `member_removed`, `member_role_updated` |
+| `apikey.` | `created`, `revoked` |
+| `secret.` | `create`, `rotate`, `update`, `delete`, `bind`, `unbind` |
+| `sandbox.` | `create`, `exec`, `run_code`, `stop`, `start`, `fork`, `expose`, `delete` |
+| `volume.` | `create`, `delete`, `restore`, `fork`, `file.write` |
+| `template.` | `create`, `build`, `delete` |
+| `app.` · `browser.` · `webhook.` · `billing.` | Lifecycle and settings changes |
+| `admin.` | Platform staff acting on your org |
+
+Any other call that changes something lands as `unaudited_mutation`, with its method, path and status.
+
+File reads and writes inside a sandbox, process output and network traffic are not recorded. For those, use [exec](exec.md), the [filesystem](filesystem.md) watch API or [webhooks](webhooks.md).
 
 ## Retention
 
-Each org keeps its most recent **10,000** rows for up to **90 days**. The platform removes older or excess rows automatically.
+By default each org keeps its most recent 10,000 events, for up to 90 days. Older and excess events are removed automatically.
 
-## Logs inside a sandbox
+## See also
 
-The audit log does not stream process output. Capture `stdout` / `stderr` with [exec](exec.md). Watch file changes with the [filesystem](filesystem.md) watch API. Receive lifecycle events with [webhooks](webhooks.md). Or attach an interactive [terminal](terminal.md).
+- **[API keys](api-keys.md)**: what `apiKeyId` points to.
+- **[Webhooks](webhooks.md)**: get sandbox events pushed to you as they happen.

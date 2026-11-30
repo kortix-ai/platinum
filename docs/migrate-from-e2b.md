@@ -49,11 +49,11 @@ E2B creates a sandbox with a static call: `Sandbox.create()`. Platinum creates i
 
 | E2B | Platinum TypeScript | Platinum Python | Page |
 |---|---|---|---|
-| [`Sandbox.create()`](https://docs.e2b.dev/sandbox) | `client.sandboxes.create({}, { waitForRunning: true })` | `client.sandboxes.create(wait_for_running=True)` | [Create](sandboxes.md#create) |
-| [`Sandbox.create("my-tpl")`](https://docs.e2b.dev/template/quickstart) | `client.sandboxes.create({ template: "my-tpl" })` | `client.sandboxes.create(template="my-tpl")` | [Create](sandboxes.md#create) |
-| [`Sandbox.connect(id)`](https://docs.e2b.dev/sandbox/connect) | `client.sandboxes.connect(id)` | `client.sandboxes.connect(id)` | [Get](sandboxes.md#get) |
-| [`getInfo()` / `get_info()`](https://docs.e2b.dev/sandbox) | `client.sandboxes.get(id)` | `client.sandboxes.get(id)` | [Get](sandboxes.md#get) |
-| [`Sandbox.list()`](https://docs.e2b.dev/sandbox/list) | `client.sandboxes.list({ state: "running" })` | `client.sandboxes.list(state="running")` | [List](sandboxes.md#list) |
+| [`Sandbox.create()`](https://docs.e2b.dev/sandbox) | `client.sandboxes.create({}, { waitForRunning: true })` | `client.sandboxes.create(wait_for_running=True)` | [Create](sandboxes.md#create-a-sandbox) |
+| [`Sandbox.create("my-tpl")`](https://docs.e2b.dev/template/quickstart) | `client.sandboxes.create({ template: "my-tpl" })` | `client.sandboxes.create(template="my-tpl")` | [Create](sandboxes.md#create-a-sandbox) |
+| [`Sandbox.connect(id)`](https://docs.e2b.dev/sandbox/connect) | `client.sandboxes.connect(id)` | `client.sandboxes.connect(id)` | [Get](sandboxes.md#list-get-and-rename) |
+| [`getInfo()` / `get_info()`](https://docs.e2b.dev/sandbox) | `client.sandboxes.get(id)` | `client.sandboxes.get(id)` | [Get](sandboxes.md#list-get-and-rename) |
+| [`Sandbox.list()`](https://docs.e2b.dev/sandbox/list) | `client.sandboxes.list({ state: "running" })` | `client.sandboxes.list(state="running")` | [List](sandboxes.md#list-get-and-rename) |
 | [`commands.run(cmd)`](https://docs.e2b.dev/commands) | `sbx.exec(cmd)` | `sbx.exec(cmd)` | [Run a command](exec.md#run-a-command) |
 | [`commands.run(cmd, { background: true })`](https://docs.e2b.dev/commands/background) | `sbx.process.start({ cmd })` | `sbx.process.start(cmd)` | [Managed processes](processes.md) |
 | [`command.wait()` / `command.kill()`](https://docs.e2b.dev/commands/background) | `p.wait()` / `p.kill()` | `p.wait()` / `p.kill()` | [Managed processes](processes.md) |
@@ -69,12 +69,12 @@ E2B creates a sandbox with a static call: `Sandbox.create()`. Platinum creates i
 | [`setTimeout()` / `set_timeout()`](https://docs.e2b.dev/sandbox) | No equivalent. See [Differences](#differences). | No equivalent. See [Differences](#differences). | [Retention](sandboxes.md#retention) |
 | [`pause()`](https://docs.e2b.dev/sandbox/persistence) | `sbx.pause()` | `sbx.pause()` | [Stop and start](sandboxes.md#stop-and-start) |
 | [`Sandbox.connect(id)` on a paused sandbox](https://docs.e2b.dev/sandbox/persistence) | `sbx.start({ waitForRunning: true })` or `sbx.resume()` | `sbx.start(wait_for_running=True)` or `sbx.resume()` | [Stop and start](sandboxes.md#stop-and-start) |
-| [`kill()`](https://docs.e2b.dev/sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#delete) |
+| [`kill()`](https://docs.e2b.dev/sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#archive-and-delete) |
 | [`Template().fromImage(ref)`](https://docs.e2b.dev/template/base-image) with [`Template.build()`](https://docs.e2b.dev/template/quickstart) | `Template.fromImage(ref).build(client, { name })` | `Template.from_image(ref).build(client, name)` | [Templates](#templates) |
 | [`e2b.Dockerfile`](https://docs.e2b.dev/migration/template-v2) | A template from an image, or a step chain | A template from an image, or a step chain | [Templates](#templates) |
-| [`envs` at create](https://docs.e2b.dev/sandbox/environment-variables) | `client.sandboxes.create({ env })` | `client.sandboxes.create(env={...})` | [Create](sandboxes.md#create) |
+| [`envs` at create](https://docs.e2b.dev/sandbox/environment-variables) | `client.sandboxes.create({ env })` | `client.sandboxes.create(env={...})` | [Create](sandboxes.md#create-a-sandbox) |
 | [`commands.run(cmd, { envs })`](https://docs.e2b.dev/sandbox/environment-variables) | `sbx.process.start({ cmd, env })` | `sbx.process.start(cmd, env={...})` | [Managed processes](processes.md) |
-| [`metadata` at create](https://docs.e2b.dev/sandbox/metadata) | `client.sandboxes.create({ metadata })` | `client.sandboxes.create(metadata={...})` | [Create](sandboxes.md#create) |
+| [`metadata` at create](https://docs.e2b.dev/sandbox/metadata) | `client.sandboxes.create({ metadata })` | `client.sandboxes.create(metadata={...})` | [Create](sandboxes.md#create-a-sandbox) |
 | [`allowInternetAccess: false`](https://docs.e2b.dev/network/internet-access) | `client.sandboxes.create({ allowInternetAccess: false })` | `client.sandboxes.create(allow_internet_access=False)` | [Block internet access](networking.md#block-internet-access) |
 | [`network: { allowOut, denyOut }`](https://docs.e2b.dev/network/internet-access) | `client.sandboxes.create({ network: { allowOut, denyOut } })` | `client.sandboxes.create(network={"allow_out": ..., "deny_out": ...})` | [Allow only some destinations](networking.md#allow-only-some-destinations) |
 
@@ -218,7 +218,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resume?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Pause keeps memory and processes where it can. When it cannot, files survive and processes do not. A start that reaches `running` reports `restore`: `memory` or `disk_only`. See [What a start restored](sandboxes.md#what-a-start-restored).
+Pause keeps memory and processes where it can. When it cannot, files survive and processes do not. A start that reaches `running` reports `restore`: `memory` or `disk_only`. See [What a start restored](sandboxes.md#check-what-came-back).
 
 ## Templates
 
@@ -346,7 +346,7 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. This
 |---|---|---|
 | Lifetime | `timeoutMs` sets a deadline. At the deadline, the sandbox is killed or paused. `setTimeout()` resets it. | A sandbox stays until you delete it, or until its retention timers do. `auto_stop_minutes` stops an idle sandbox. The SDKs set it at create only. See [Retention](sandboxes.md#retention). |
 | Reconnect | `Sandbox.connect()` resumes a paused sandbox. | `connect()` returns a handle only. Call `start()` or `resume()`. A request to a [preview URL](networking.md#use-preview-urls) also starts a stopped sandbox. |
-| Pause | `pause()` saves the filesystem and memory. | `pause()` is an alias of `stop()`. It keeps memory where it can. The sandbox then reports `stopped`. See [What a stop saved](sandboxes.md#what-a-stop-saved). |
+| Pause | `pause()` saves the filesystem and memory. | `pause()` is an alias of `stop()`. It keeps memory where it can. The sandbox then reports `stopped`. See [What a stop saved](sandboxes.md#check-what-came-back). |
 | Command output | `onStdout` and `onStderr` stream output. | `exec` returns all output when the command exits. It times out after 30 s by default, and one call waits about 85 s at most. To stream output, start a [managed process](processes.md). A managed process keeps the last 256 KiB of each stream and drops older bytes, so read its output while it runs. |
 | Per-command options | `commands.run()` takes `envs`. | `exec` has no per-call `cwd` or `env`. Use a shell string such as `cd /app && make`, or a managed process. |
 | Default user | The default user is `user`. | Sandboxes give you a root shell. |

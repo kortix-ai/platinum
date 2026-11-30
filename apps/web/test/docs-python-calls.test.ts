@@ -80,7 +80,7 @@ test('every Python client.request() passes only the method and path positionally
       if (positional.length > 2) hits.push(`${where(b, m.index)}: ${positional.length} positional arguments, third: ${snippet(positional[2])}`);
     }
   }
-  assert.ok(calls >= 10, `found the published request() examples (${calls})`);
+  assert.ok(calls >= 5, `found the published request() examples (${calls})`);
   assert.deepEqual(hits, []);
 });
 

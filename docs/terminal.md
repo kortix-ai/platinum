@@ -1,39 +1,33 @@
 ---
 icon: Terminal
 title: Terminal & SSH
-description: Open an interactive shell in a sandbox — dashboard, CLI, or raw WebSocket — and inject SSH keys.
+description: Get an interactive shell in any running sandbox.
 ---
 
-The terminal gives you an interactive shell inside a sandbox. Use it from the dashboard, the `pt` CLI, or any WebSocket client. For programmatic commands, use [exec](exec.md).
+Open a shell inside a running sandbox from the dashboard, the CLI, or any WebSocket client. To run commands from code, use [exec](exec.md) instead.
 
-## Open the web terminal
+## Quickstart
 
-Open the dashboard → [sandbox](https://www.platinum.dev/dashboard#sandboxes) → **Terminal** tab. This gives an in-browser shell on any `running` sandbox. It runs over the WebSocket endpoint below.
+```bash
+pt sandbox ssh $ID
+```
 
-## Open an interactive shell
+You get a login shell; `exit` leaves. Pipe a script in with `echo "uptime" | pt sandbox ssh $ID`. In the dashboard, use the sandbox's **Terminal** tab.
 
-The endpoint is a raw byte pipe to a shell in the sandbox:
+## Connect over WebSocket
 
 ```
 GET wss://api.platinum.dev/v1/sandboxes/:id/terminal
-Upgrade: websocket
 ```
 
-Before you connect, note:
-
-- The sandbox must be `running`.
-- The terminal opens at 80×24. It cannot resize, and the shell dies with the connection. For a PTY that resizes, survives a reconnect, and reports an exit code, start a [managed process](processes.md) with `pty: true`.
-- The SDKs have no terminal wrapper. Connect any WebSocket client.
-- Authenticate with `Authorization: Bearer $PT_TOKEN`. Browsers cannot set headers on a WebSocket upgrade. Pass `?token=$PT_TOKEN` instead — only this endpoint accepts it. The dashboard uses your session cookie.
+A raw byte pipe to the shell. Feed the output straight to an xterm. The SDKs have no wrapper, so use any WebSocket client.
 
 ```ts
-// no SDK wrapper — connect any WebSocket client, for example "ws"
 import WebSocket from "ws";
 
-const ws = new WebSocket(
-  `wss://api.platinum.dev/v1/sandboxes/${id}/terminal`,
-  { headers: { Authorization: `Bearer ${process.env.PT_TOKEN}` } },
-);
+const ws = new WebSocket(`wss://api.platinum.dev/v1/sandboxes/${id}/terminal`, {
+  headers: { Authorization: `Bearer ${process.env.PT_TOKEN}` },
+});
 ws.on("open", () => {
   process.stdin.setRawMode(true);
   process.stdin.on("data", (b) => ws.send(b));
@@ -41,9 +35,7 @@ ws.on("open", () => {
 ws.on("message", (data) => process.stdout.write(data as Buffer));
 ws.on("close", () => process.exit(0));
 ```
-
 ```python
-# no SDK wrapper — connect any WebSocket client, for example "websockets"
 import asyncio, os, sys, websockets
 
 async def shell(sandbox_id: str):
@@ -52,59 +44,19 @@ async def shell(sandbox_id: str):
     async with websockets.connect(url, additional_headers=hdrs) as ws:
         await ws.send("uptime\n")
         async for chunk in ws:
-            out = chunk if isinstance(chunk, bytes) else chunk.encode()
-            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.write(chunk if isinstance(chunk, bytes) else chunk.encode())
             sys.stdout.buffer.flush()
 
 asyncio.run(shell("sbx_..."))
 ```
 
-```bash
-pt sandbox ssh sbx_123           # alias: pt sandbox shell
-echo "uptime" | pt sandbox ssh sbx_123   # pipe stdin to run a script
-```
-
-```curl
-# curl cannot upgrade to WebSocket. Use a raw byte client, such as the TS or Python sample above, or pt sandbox ssh.
-# wscat connects, but it sends each line without a newline, so the shell never runs it.
-```
-
-Output is the raw shell stream. Feed it straight to an xterm. When the socket closes, the shell dies. When the shell exits, the socket closes.
-
-Keystrokes and output count as [auto-stop](sandboxes.md) activity. An idle terminal does not keep the sandbox alive.
-
-## Refusals
-
-A request the API can refuse is refused before the upgrade, with an HTTP status and a JSON `code`, like every other route:
-
-| Status | `code` | Meaning |
-|---|---|---|
-| `401` | | no or invalid credential |
-| `403` | | host credential, a key without `sandboxes:write`, or a key scoped to another sandbox |
-| `404` | `sandbox_not_found` | no such sandbox in your org (another org's sandbox answers the same) |
-| `409` | `sandbox_not_running` | the sandbox is not `running`; `state` says what it is |
-| `426` | `upgrade_required` | a plain HTTP request, without `Upgrade: websocket` |
-| `501` | `runtime_capability_unsupported` | the sandbox's runtime has no terminal |
-
-## Close codes
-
-After the upgrade:
-
-| Code | Meaning |
-|---|---|
-| `1000` | shell exited |
-| `1011` | the guest could not be reached, or an upstream error — the reason string says which |
-| `1012` | the API is restarting — reconnect immediately |
+- The sandbox must be `running`, and your key needs `sandboxes:write`.
+- Browsers can't set headers on a WebSocket, so pass `?token=$PT_TOKEN` instead.
+- The terminal is 80×24 and can't be resized. Closing the socket kills the shell. For a PTY that resizes and survives a reconnect, start a [process](processes.md) with `pty: true`.
+- Keystrokes count as activity, so a terminal you're typing in won't [auto-stop](sandboxes.md#retention).
+- If the sandbox runs in another [region](regions.md), connect to its `api_url`.
 
 ## Inject SSH keys
-
-Pass OpenSSH public keys at create, or replace the set later. Keys land in `/root/.ssh/authorized_keys`.
-
-Before you call:
-
-- Each call **replaces** the whole set. Send the complete list every time. To rotate a key out, call again without it.
-- The sandbox must be `running`.
-- Before you publish a [template](templates.md) from a sandbox with injected keys, snapshot with `clear_ssh_keys: true` — see [snapshots](snapshots.md).
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -113,7 +65,6 @@ const sbx = await client.sandboxes.create(
 );
 await sbx.addSshKeys(["ssh-ed25519 AAAA… you@laptop", "ssh-ed25519 AAAA… ci"]);
 ```
-
 ```python
 sbx = client.sandboxes.create(
     template="my-sshd-template",
@@ -122,24 +73,48 @@ sbx = client.sandboxes.create(
 )
 sbx.add_ssh_keys(["ssh-ed25519 AAAA… you@laptop", "ssh-ed25519 AAAA… ci"])
 ```
-
 ```bash
-pt api POST /v1/sandboxes/$ID/ssh-keys \
-  -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
+pt api POST /v1/sandboxes/$ID/ssh-keys -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
 ```
-
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$ID/ssh-keys" \
-  -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/ssh-keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
 ```
 
-The default template does not run an SSH server. To use these keys, your [template](templates.md) must install and start `openssh-server`. There is no public SSH gateway, and [preview URLs](networking.md) carry HTTP only. To get a shell, connect the terminal WebSocket above, not a plain `ssh` client.
+Keys go to `/root/.ssh/authorized_keys`.
+
+- Each call replaces the whole set. Send the full list every time.
+- The sandbox must be `running`.
+- `pt-base` runs no SSH server. Your [template](templates.md) has to install and start `openssh-server`.
+- There's no public SSH gateway. To reach `sshd` from outside, [expose port 22 as TCP](networking.md#expose-a-raw-tcp-port).
+- Before you turn a sandbox with keys into a template, [snapshot](snapshots.md) it with `clear_ssh_keys: true`.
+
+## Errors
+
+Refusals come back as HTTP, before the upgrade.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| `401` | | Missing or bad credential. |
+| `403` | | Key lacks `sandboxes:write`, or is scoped to another sandbox. |
+| `404` | `sandbox_not_found` | No such sandbox in your organization. |
+| `409` | `sandbox_not_running` | Start the sandbox first. `state` says what it is. |
+| `426` | `upgrade_required` | Plain HTTP request, no `Upgrade: websocket`. |
+| `429` | `rate_limited` | Too many long-running calls open on this sandbox (32) or organization (256). |
+| `501` | `runtime_capability_unsupported` | This sandbox's runtime has no terminal. |
+
+After the upgrade, the close code says why it ended:
+
+| Code | Meaning |
+|---|---|
+| `1000` | The shell exited. |
+| `1011` | The sandbox couldn't be reached. The reason says more. |
+| `1012` | The API is restarting. Reconnect. |
+| `1013` | You sent input faster than the shell read it. |
 
 ## See also
 
-- **[Exec](exec.md)** — programmatic command execution
-- **[Managed processes](processes.md)** — a resizable, reconnectable PTY that outlives the connection
-- **[Filesystem](filesystem.md)** — file transfer without scp
-- **[Networking](networking.md)** — expose ports, preview URLs, egress policy
-- [API reference](/docs/api)
+- **[Exec](exec.md)**: run commands from code.
+- **[Processes](processes.md)**: a PTY that resizes and outlives the connection.
+- **[Filesystem](filesystem.md)**: move files in and out.
+- **[Networking](networking.md)**: expose ports and control outbound traffic.
