@@ -1352,7 +1352,7 @@ const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cf
  * the next run to resume from, and leaves swept_bytes and the bill untouched.
  * `sliceMs` after its walk it stops between passes (paused) and the next call resumes.
  */
-export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number; detached?: boolean; headSampleMax?: number } = {}): Promise<OrgSweepResult> {
+export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number; detached?: boolean; headSampleMax?: number; spillBudget?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
@@ -1385,11 +1385,11 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       console.warn(`[vol-gc] sweep ${org}: ${keep}; billing as usual, deleting nothing this run`);
       captureMessage('volume block sweep ran without deletes: shared volume service out of reach', 'warning', { alertKey: 'vol_sweep_shared_unreachable', org, reason: keep });
     }
-    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, keep: !!keep, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax });
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, keep: !!keep, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs, headSampleMax: opts.headSampleMax, spillBudget: opts.spillBudget });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
     res.walk = walk;
-    console.log(`[vol-gc] sweep ${org} walk: roots=${walk.rootReads} maps=${walk.mapReads} reach_hits=${walk.reachHits} recipes_listed=${walk.recipeListed} recipe_reads=${walk.recipeReads} whole_blocks=${walk.wholeBlocks} cblk=${walk.cblkRecords} resolve_ms=${walk.resolveMs} peak_reach_bytes=${walk.peakReachBytes}`);
+    console.log(`[vol-gc] sweep ${org} walk: walks=${out.walks} roots=${walk.rootReads} maps=${walk.mapReads} reach_hits=${walk.reachHits} recipes_listed=${walk.recipeListed} recipe_reads=${walk.recipeReads} whole_blocks=${walk.wholeBlocks} cblk=${walk.cblkRecords} resolve_ms=${walk.resolveMs} peak_reach_bytes=${walk.peakReachBytes} peak_spill_bytes=${out.peakSpillBytes} block_spill_bytes=${out.blockSpillBytes}`);
     if (out.resumed) res.resumed = true;
     if (out.deletedMissing) {
       res.deletedMissing = out.deletedMissing;

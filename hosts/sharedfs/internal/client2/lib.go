@@ -159,6 +159,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 	err := fd.ensureCurrent()
 	fd.addOpen()
 	fd.writers++
+	fd.streamed = true
 	fd.mu.Unlock()
 	defer func() {
 		fd.mu.Lock()
@@ -182,6 +183,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 				return off, ioErrno(err)
 			}
 			off += int64(n)
+			fd.writeBehind(off)
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break
