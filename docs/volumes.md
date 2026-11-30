@@ -46,7 +46,7 @@ Every volume is one of two types, fixed when you create it.
 | | **Shared** (default) | **Block** |
 |---|---|---|
 | What a mount sees | One live file system. A write is visible to every mount. | Its own copy. Changes travel as commits. |
-| Many writers | Yes, up to 10,000 read/write mounts at once | Yes, merged file by file |
+| Many writers | Yes, thousands of read/write mounts at once | Yes, merged file by file |
 | Locks across sandboxes | `flock` and `fcntl`, held across every mount | Within one sandbox only |
 | History, tags, restore, fork | Yes | Yes |
 | Ask for it with | nothing, or `type: "sharedfs"` | `type: "block"` |
@@ -207,7 +207,7 @@ What you can count on:
 
 - **Close-to-open.** Once a writer closes a file, every `open` after that, on any sandbox, sees the new contents.
 - **Real locks.** `flock`, POSIX `fcntl` and OFD locks hold across every mount, on any host. A lock held by a sandbox that dies is released when its lease runs out.
-- **Up to 10,000 writers.** A shared volume takes 10,000 read/write mounts at once. The next one fails with `409 sharedfs_writers_full`. Read-only mounts never count, and neither do stopped sandboxes.
+- **Thousands of writers.** A shared volume takes thousands of read/write mounts at once. Past its limit, the next one fails with `409 sharedfs_writers_full`. Read-only mounts never count, and neither do stopped sandboxes.
 
 ## Commit and pull
 
@@ -347,7 +347,7 @@ A sync is a copy, not a mirror, and moves at most 10,000 objects and 10 GiB per 
 | Volumes per organization | 3 | Unlimited |
 | Size of one volume | 10 GiB | 1 TiB |
 | Stored data per organization, history included | 120 GiB | 2,000 GiB and up |
-| Read/write mounts of one shared volume | 10,000 | 10,000 |
+| Read/write mounts of one shared volume | Thousands | Thousands |
 | Block volume mounts per sandbox | 8 | 8 |
 | Mounts per sandbox, any type | 64 | 64 |
 | Tags per volume | 100 | 100 |
@@ -362,7 +362,7 @@ A full volume behaves like a full disk inside the sandbox. Read your organizatio
 | `volume_not_found` | 404 | No volume has that name in this organization. |
 | `volume_exists` | 409 | The name is taken. Use `open` to get it. |
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
-| `sharedfs_writers_full` | 409 | The shared volume has 10,000 writers. Mount read-only or retry later. |
+| `sharedfs_writers_full` | 409 | The shared volume is at its writer limit. Mount read-only or retry later. |
 | `sharedfs_unavailable` | 503 | Shared volumes are unavailable right now. Retry, or create a block volume. |
 | `sharedfs_unsupported` | 422 | The call is block-only (pull, `upload`, `copy`). |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names which one. |
