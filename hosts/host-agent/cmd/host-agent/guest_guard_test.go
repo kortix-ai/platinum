@@ -735,6 +735,61 @@ func TestPtGuardKillsTheHeaviestTabWhenANewTabIsThePick(t *testing.T) {
 	}
 }
 
+// A browser in the shape the image runs it, its CDP proxy (node, a sibling of
+// Chromium under the supervisor shell) small and growing fastest as it pages
+// itself back in while the heavy tabs sit stalled. The proxy holds less than
+// pt-hog's ceiling, so moved there it would not be slowed, and nothing it
+// started is a tab: it is never the one acted on. The biggest process that
+// can be slowed is judged instead, and the browser's heaviest tab is killed
+// (rig 2026-11-30: the proxy was slowed, paused and killed, every client
+// disconnected, and the browser read unresponsive with its heavy tabs still
+// open). When no process is big enough to be slowed at all, the heaviest
+// marked process in the work is killed instead (one mostly swapped out).
+func TestPtGuardNeverActsOnAPickTooSmallToSlow(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name    string
+		swapped bool // the tabs are mostly in swap: nothing resident is over the ceiling
+		want    string
+	}{
+		{"the tabs are resident", false, "stopped chromium (pid 93, 0.7 GB), which its program marks as the first to give up memory."},
+		{"the tabs are in swap", true, "stopped chromium (pid 93, 0.5 GB), which its program marks as the first to give up memory."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "70", "sh", "1", 256, "0", "666")
+			proc(t, root, "80", "node", "70", 2560, "0", "670")
+			proc(t, root, "90", "chromium", "70", 12800, "0", "680")
+			proc(t, root, "91", "chromium", "90", 6400, "0", "670")
+			proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+			proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+			if c.swapped {
+				for _, p := range []string{"92", "93"} {
+					writeFile(t, root, "proc/"+p+"/statm", "900000 8192 10 1 0 0 0\n")
+				}
+				writeFile(t, root, "proc/92/status", "VmRSS:\t32768 kB\nVmSwap:\t409600 kB\n")
+				writeFile(t, root, "proc/93/status", "VmRSS:\t32768 kB\nVmSwap:\t460800 kB\n")
+			}
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n70\n80\n90\n91\n92\n93\n")
+			// The proxy grows 4 MiB every second; the stalled tabs do not.
+			nap(t, root, decayAfterKill+`; [ -e $R/proc/80 ] && echo "900000 $((2560 + (n + 1) * 1024)) 10 1 0 0 0" > $R/proc/80/statm`)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+			if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+				t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+			}
+			if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+				t.Errorf("pt-hog holds %q: something was slowed", got)
+			}
+			ev := readFile(t, root, "run/pt/events")
+			if !strings.Contains(ev, c.want) || strings.Contains(ev, "node") || strings.Contains(ev, "slowed") {
+				t.Errorf("events lack %q, or name the proxy or slowed something:\n%s", c.want, ev)
+			}
+		})
+	}
+}
+
 // A pick that is the only process of its program (a runaway python3 under a
 // shell) finds nothing to climb to: it is slowed as ever, and a browser it
 // did not start is never touched.

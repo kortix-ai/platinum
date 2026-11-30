@@ -63,6 +63,15 @@
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
 #              new allocations waits on its own reclaim. Never PID 1, the
 #              control path or an interactive shell.
+#   too small  a pick holding no more than HOG_HIGH (resident) is never
+#              slowed: in pt-hog it would not be held back, and what it holds
+#              is not what fills the box. The fastest growing of the bigger
+#              ones (else the biggest) is judged in its place, as below; with
+#              none, the marked process the kernel ranks highest that holds
+#              more than HOG_HIGH is killed, and with none of those nothing is
+#              done (a browser's CDP proxy paging itself back in grew fastest
+#              and was slowed, paused and killed while the heavy tabs held the
+#              stall: every client disconnected, rig 2026-11-30).
 #   marked     but when the pick, or a process it started (its tree), is marked
 #              to go first (oom_score_adj over 0, as a browser marks each tab's
 #              renderer) and holds more than HOG_HIGH, the marked one the kernel
@@ -323,9 +332,11 @@ rss() {
 }
 
 # pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
-# fastest over 1 s, or the biggest when none grew. "0" when none qualifies.
+# fastest over 1 s, or the biggest when none grew, then the same four of the
+# one so picked among those holding more than HOG_HIGH ("0" when there is
+# none). "0" when none qualifies.
 pick_hog() {
-	best=0 bp= bc= big=0 gp= gc=
+	best=0 bp= bc= big=0 gp= gc= qbest=0 qp= qc= qr=
 	while read -r p; do
 		[ "$p" = 1 ] && continue
 		eval "r0_$p=$(rss "$p")"
@@ -341,9 +352,14 @@ pick_hog() {
 		d=$((r - a))
 		[ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
 		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
+		[ "$r" -gt "$HOG_HIGH" ] && [ "$d" -gt "$qbest" ] && { qbest=$d qp=$p qc=$c qr=$r; }
 	done < "$CG/pt-work/cgroup.procs"
-	if [ -n "$bp" ]; then echo "$bp $bc $br $best"
-	elif [ -n "$gp" ]; then echo "$gp $gc $big 0"
+	# The biggest of all is the biggest of the bigger ones, when it is one.
+	if [ -n "$qp" ]; then q="$qp $qc $qr $qbest"
+	elif [ -n "$gp" ] && [ "$big" -gt "$HOG_HIGH" ]; then q="$gp $gc $big 0"
+	else q=0; fi
+	if [ -n "$bp" ]; then echo "$bp $bc $br $best $q"
+	elif [ -n "$gp" ]; then echo "$gp $gc $big 0 $q"
 	else echo 0; fi
 }
 
@@ -433,6 +449,29 @@ program_root() {
 		rp=$pp n=$((n + 1))
 	done
 	echo "$rp ${rc:-?}"
+}
+
+# tab_of <pid> <comm>: tp, tc and tb, the "<pid> <comm> <bytes>" of the
+# marked process to kill for the pick (tp 0 when there is none), and hp and hc,
+# the process it was judged from: the pick, or its program's outermost
+# process when nothing in the pick's own tree is worth a kill. A tab picked (a
+# new one paging itself in, or one not yet marked, while the heavy ones sit
+# stalled) is judged with its whole browser: the browser's heaviest tab goes,
+# as when the browser process is the pick, not the small one slowed for a
+# minute while the heavy ones hold the stall.
+tab_of() {
+	hp=$1 hc=$2
+	set -- $(marked_under "$hp")
+	if [ "${1:-0}" -le 1 ]; then
+		set -- $(program_root "$hp")
+		if [ "$1" != "$hp" ]; then
+			hp=$1 hc=$2
+			set -- $(marked_under "$hp")
+		else
+			set -- 0
+		fi
+	fi
+	tp=${1:-0} tc=${2:-} tb=${3:-0}
 }
 
 # hog_alive: a process is still in pt-hog.
@@ -663,28 +702,28 @@ while :; do
 		[ -n "$again" ] && [ "${4:-0}" -lt 67108864 ] && set -- 0
 		tab=0
 		if [ "${1:-0}" -gt 1 ]; then
-			pk="$*" hp=$1 hc=$2
-			set -- $(marked_under "$hp")
-			if [ "${1:-0}" -le 1 ]; then
-				# A tab picked (a new one paging itself in, or one not yet
-				# marked, while the heavy ones sit stalled) is judged with
-				# its whole browser: the browser's heaviest tab goes, as when
-				# the browser process is the pick, not the small one slowed
-				# for a minute while the heavy ones hold the stall.
-				set -- $(program_root "$hp")
-				if [ "$1" != "$hp" ]; then
-					hp=$1 hc=$2
-					set -- $(marked_under "$hp")
+			pk="$1 $2 $3 $4" qk="${5:-0} ${6:-} ${7:-} ${8:-}"
+			tab_of "$1" "$2"
+			if [ "$tp" -le 1 ] && [ "$3" -le "$HOG_HIGH" ]; then
+				# Too small to be slowed (see "too small" above): the bigger
+				# one in its place, else the marked process the kernel ranks
+				# highest, else nothing.
+				set -- $qk
+				if [ "${1:-0}" -gt 1 ]; then
+					pk=$qk
+					tab_of "$1" "$2"
 				else
-					set -- 0
+					pk=0
+					set -- $(marked_under 1)
+					tp=${1:-0} tc=${2:-} tb=${3:-0} hp=${1:-0}
 				fi
 			fi
-			if [ "${1:-0}" -gt 1 ]; then
-				killp KILL "$1"
-				if [ "$1" = "$hp" ]; then
-					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), which its program marks as the first to give up memory. Nothing else was stopped."
+			if [ "$tp" -gt 1 ]; then
+				killp KILL "$tp"
+				if [ "$tp" = "$hp" ]; then
+					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $tc (pid $tp, $(gb "$tb")), which its program marks as the first to give up memory. Nothing else was stopped."
 				else
-					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $2 (pid $1, $(gb "$3")), a part of $hc (pid $hp) its program marks as the first to give up memory. Nothing else was stopped."
+					tell "the box is short of memory (stalled ${m}% for ${mon}s); stopped $tc (pid $tp, $(gb "$tb")), a part of $hc (pid $hp) its program marks as the first to give up memory. Nothing else was stopped."
 				fi
 				# The window starts now, after the kill (a leading word, so the
 				# count is samples + 1).
