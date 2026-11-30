@@ -1377,16 +1377,6 @@ func (k *kicks) wait(key string) <-chan struct{} {
 	return ch
 }
 
-// forget drops key's channel if it is still ch (a waiter that gave up), so
-// keys nobody fires do not stay.
-func (k *kicks) forget(key string, ch <-chan struct{}) {
-	k.mu.Lock()
-	if c := k.m[key]; c != nil && (<-chan struct{})(c) == ch {
-		delete(k.m, key)
-	}
-	k.mu.Unlock()
-}
-
 func (k *kicks) fire(key string) {
 	k.mu.Lock()
 	ch := k.m[key]
