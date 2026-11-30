@@ -12350,7 +12350,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const res = await applyNetworkPolicy(c, id, policyFromLegacy(body.mode, cidrs));
     if (!res.ok) return res.response;
     await audit(auth, 'sandbox.egress_policy', id, c);
-    return c.json({ ok: true, mode: body.mode, cidrs, pending: res.pending });
+    // The original surface's answer stays byte-for-byte what it always was
+    // (callers compare it whole). Whether a stored policy is pending is on
+    // GET /:id/network.
+    return c.json({ ok: true, mode: body.mode, cidrs });
   })
 
   // GET /:id/network — read back the policy IN FORCE, in E2B's vocabulary.

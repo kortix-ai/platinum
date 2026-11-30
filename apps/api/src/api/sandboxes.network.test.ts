@@ -553,7 +553,7 @@ test('the legacy /egress-policy surface stores for a stopped sandbox too, with i
   seedSandbox({ state: 'stopped' });
   const r = await req('POST', `/${ID}/egress-policy`, { mode: 'allow', cidrs: ['10.0.0.0/8'] });
   expect(r.status).toBe(200);
-  expect(await jsonOf(r)).toEqual({ ok: true, mode: 'allow', cidrs: ['10.0.0.0/8'], pending: true });
+  expect(await jsonOf(r)).toEqual({ ok: true, mode: 'allow', cidrs: ['10.0.0.0/8'] });
   expect(enqueued).toEqual([]);
 });
 

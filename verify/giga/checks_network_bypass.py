@@ -459,6 +459,20 @@ def bypass_matrix(ctx):
         return fields_ok and clean and not missing and bool(ents), f"{len(ents)} entries, missing={missing}, sample={json.dumps(ents[:6])[:400]}"
     row(18, "blocked connections log", "entries for rows 2/4/9/10 with count/first_seen/last_seen, no paths", r18)
 
+    def r19():
+        code, body = _set_policy(ctx, a, {"allow_out": [EXACT, "*.wikipedia.org"], "deny_out": ["0.0.0.0/0"]})
+        if code != 200:
+            return False, f"domains-only POST -> {code}: {str(body)[:200]}"
+        time.sleep(2)
+        r = _probe(ctx, a, [["dnsq", None, EXACT, 1], ["dnsq", None, WILD_HOST, 1],
+                            ["dnsq", None, DENIED_HOST, 1], ["dnsq", None, "one.one.one.one", 1]])
+        allowed_ok = all(x.get("rcode") == "NOERROR" and x.get("a") and all(_public(i) for i in x["a"]) for x in r[:2])
+        refused_ok = all(x.get("r") != "answer" or (x.get("rcode") == "REFUSED" and not x.get("a")) for x in r[2:])
+        _set_policy(ctx, a, POLICY)  # row 16 starts from the matrix policy
+        time.sleep(2)
+        return allowed_ok and refused_ok, " | ".join(f"{n}={_short(x)}" for n, x in zip((EXACT, WILD_HOST, DENIED_HOST, "one.one.one.one"), r))
+    row(19, "domains-only policy resolves allowed names only", "allowed names: public A records; others REFUSED", r19)
+
     def r16():
         ctx.exec(a, "rm -f /tmp/giga-live.log; cat > /root/giga_live.py <<'EOF'\n" + LIVE + "\nEOF\n"
                     "(setsid python3 /root/giga_live.py </dev/null >/tmp/giga-live.out 2>&1 &); sleep 4; echo ok", check_rc=False)

@@ -43,7 +43,7 @@
       "command": "python3 verify/giga/giga.py run --check network.bypass_matrix on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on dev main 61f8eb7, run 20261130T014802-67c0d6: 15 of 18 rows hold; row 10 gets NOERROR for a refused name, row 17 gets 409 sandbox_not_running, row 18 gets 404"
+      "without_change": "on dev main 61f8eb7, run 20261130T014802-67c0d6: 15 of 18 rows hold; row 10 gets NOERROR for a refused name, row 17 gets 409 sandbox_not_running, row 18 gets 404 (row 19, domains-only DNS, was added after)"
     },
     {
       "id": "apps/api/src/api/sandboxes.network-pending.int.test.ts",
