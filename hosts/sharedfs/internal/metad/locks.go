@@ -3,6 +3,7 @@ package metad
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -428,13 +429,18 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		if ex := time.Until(time.Unix(0, x.blocked.Exp)) + 10*time.Millisecond; ex < wait {
 			wait = ex
 		}
+		// an unlock through this metad wakes the wait at its commit; the
+		// watch (a store round trip after the change) catches the others
+		off := v.lkoff.wait(strconv.FormatUint(r.Ino, 10))
 		ch, cancel := v.srv.kv.Watch(v.k.lk(r.Ino), x.raw)
 		select {
 		case <-ch:
+		case <-off:
 		case <-time.After(wait):
 		case <-v.srv.quit:
 		}
 		cancel()
+		v.lkoff.forget(strconv.FormatUint(r.Ino, 10), off) // (another waiter on it falls back to its watch)
 	}
 }
 
@@ -464,6 +470,7 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	if err != nil {
 		return resultL(nil, err), n
 	}
+	v.lkoff.fire(strconv.FormatUint(r.Ino, 10)) // committed: waiters here retry now
 	return &wire2.RespL{}, n
 }
 
