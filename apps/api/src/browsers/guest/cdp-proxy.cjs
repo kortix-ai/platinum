@@ -83,9 +83,11 @@ let fp = loadFp();
 // a minified module has no directory name of its own).
 const { ptStealth } = require(path.join(path.dirname(process.argv[1]), 'stealth.cjs'));
 
-/** The init script for one kind of global: the fingerprint's values only, as JSON. */
+/** The init script for one kind of global: the fingerprint's values only, as JSON. The platform
+ *  only when it is not the guest's own (Linux), which needs no getter of ours. */
 const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
   deviceMemory: f?.deviceMemory, webgl: f?.webgl, voices: f?.voices, network: f?.network,
+  platform: f && f.platform !== 'linux' ? f.navigatorPlatform : undefined,
 })}, ${inWorker});`;
 
 /** Chrome's GREASE brand list for a major version (its user-agent utils; the same function as

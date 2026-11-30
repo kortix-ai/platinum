@@ -1,6 +1,7 @@
 // What the CDP proxy (cdp-proxy.cjs) runs in every page, frame and worker of the browser before
 // any of its own script, for the parts of a fingerprint that no Chromium switch or CDP override
-// reaches: navigator.deviceMemory, the unmasked WebGL vendor and renderer, and the speech voices.
+// reaches: navigator.deviceMemory, the unmasked WebGL vendor and renderer, and the speech voices,
+// and navigator.platform, which a client's own CDP override can undo.
 // Everything else is native (switches, Emulation.*), and is better for it: a property redefined
 // here is something a careful page can find; one Chromium itself reports is not.
 //
@@ -68,6 +69,12 @@ function ptStealth(fp, inWorker) {
   // navigator.deviceMemory: the native getter first, so a wrong receiver throws its own TypeError.
   const nav = inWorker ? g.WorkerNavigator : g.Navigator;
   if (fp.deviceMemory) getter(nav && nav.prototype, 'deviceMemory', (orig) => function () { orig.call(this); return fp.deviceMemory; });
+
+  // navigator.platform, given only for a platform that is not the guest's own. The CDP override
+  // sets it for the whole page rather than per session, so a client that sends an override of its
+  // own (Playwright sends every page an empty one) puts it back to the guest's "Linux x86_64"
+  // while the UA and client hints stay the fingerprint's.
+  if (fp.platform) getter(nav && nav.prototype, 'platform', (orig) => function () { orig.call(this); return fp.platform; });
 
   // WebGL: only the two unmasked strings (WEBGL_debug_renderer_info). The guest renders with
   // SwiftShader, whose name every detector knows; its limits and pixels are left as they are.

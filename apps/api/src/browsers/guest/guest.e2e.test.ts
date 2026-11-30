@@ -116,3 +116,44 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   // console.table goes out as a log: a table of a large object costs no more than its log.
   expect(r.tableMs).toBeLessThan(10 * Math.max(r.logMs, 0.1));
 }, 30_000);
+
+// Playwright sends every page an Emulation.setUserAgentOverride of its own (an empty one when it
+// was given no user agent). navigator.platform is the page's one setting, not each session's, so
+// that override put it back to the machine's own while the UA, client hints and the rest stayed
+// the fingerprint's: a Windows UA on a page that reads "Linux x86_64" (rig, 2026-11-30).
+test.skipIf(!chrome)('a client that sends its own user agent override leaves navigator.platform the fingerprint\'s', async () => {
+  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome!, '--version']).stdout.toString())![1];
+  const fp = fingerprintFor('e2e-platform', { platform: 'windows' }, version);
+  const env = { ...process.env, ...fingerprintEnv(fp) } as Record<string, string>;
+  const port = PORT + 2;
+  const dir = mkdtempSync(join(tmpdir(), 'pt-guest-test-'));
+  procs.push({ kill: () => rmSync(dir, { recursive: true, force: true }) });
+  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
+    : f.startsWith('--user-data-dir=') ? `--user-data-dir=${dir}` : f).map((f) => `'${f}'`).join(' ');
+  procs.push(Bun.spawn(['sh', '-c', `TZ="\${PT_BROWSER_TZ:-UTC}" exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS}`], { env, stdout: 'ignore', stderr: 'ignore' }));
+  procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+    env: { ...env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1' }, stdout: 'ignore', stderr: 'inherit',
+  }));
+  let c: Awaited<ReturnType<typeof cdp>> | null = null;
+  for (let i = 0; i < 100 && !c; i++) { await Bun.sleep(100); c = await cdp(`ws://127.0.0.1:${port}/`).catch(() => null); }
+  expect(c).not.toBeNull();
+  const site = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('<p>hi</p>', { headers: { 'content-type': 'text/html' } }) });
+  procs.push({ kill: () => site.stop(true) });
+  const { targetId } = await c!.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await c!.send('Target.attachToTarget', { targetId, flatten: true });
+  // What Playwright's page setup sends with no userAgent option.
+  await c!.send('Emulation.setUserAgentOverride', { userAgent: '' }, sessionId);
+  await c!.send('Page.navigate', { url: `http://127.0.0.1:${site.port}/` }, sessionId);
+  await Bun.sleep(500);
+  const res = await c!.send('Runtime.evaluate', {
+    expression: `new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage(navigator.platform)'])));
+      w.onmessage = (e) => res({ page: navigator.platform, worker: e.data, ua: navigator.userAgent,
+        getter: Function.prototype.toString.call(Navigator.prototype.__lookupGetter__('platform')) }); })`,
+    awaitPromise: true, returnByValue: true,
+  }, sessionId);
+  c!.close();
+  const r = res.result.value;
+  expect(r.ua).toBe(fp.userAgent);
+  expect([r.page, r.worker]).toEqual([fp.navigatorPlatform, fp.navigatorPlatform]);
+  expect(r.getter).toBe('function get platform() { [native code] }');
+}, 30_000);
