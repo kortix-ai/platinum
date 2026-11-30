@@ -19,6 +19,8 @@ import { renderUsageEmail, type UsageEmailProps } from './usageLimit';
 import { renderBalanceEmail, type BalanceEmailProps } from './balance';
 import { renderInviteEmail } from './invite';
 import { renderVerifyEmail } from './verify';
+import { renderResetPasswordEmail } from './reset';
+import { renderReferralPayoutEmail } from './referralPayout';
 
 const manageUrl = 'https://platinum.dev/dashboard?tab=billing';
 const recipientEmail = 'friend@example.com';
@@ -49,6 +51,11 @@ const ALL: Array<[string, string]> = [
     recipientEmail, expiresAt: new Date('2026-08-04T00:00:00.000Z'),
   }).html],
   ['verify', renderVerifyEmail({ verifyUrl: 'https://platinum.dev/verify?token=t', recipientEmail, expiresInHours: 24 }).html],
+  ['reset', renderResetPasswordEmail({ resetUrl: 'https://platinum.dev/reset?token=t', recipientEmail, expiresInHours: 1 }).html],
+  ['referral payout', renderReferralPayoutEmail({
+    amount: '$30.00', method: 'paypal', methodLabel: 'PayPal', payoutEmail: recipientEmail,
+    requestId: 'rpo_1', dashboardUrl: 'https://platinum.dev/dashboard#referrals', recipientEmail,
+  }).html],
 ];
 
 describe('the frame is fluid, not fixed-width', () => {
