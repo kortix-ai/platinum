@@ -10,14 +10,14 @@
 
 export type FeatureArtKind = 'isolate' | 'pause' | 'fork' | 'migrate' | 'scale';
 
-type Cell = { x: number; y: number; l?: number; p?: boolean };
+export type Cell = { x: number; y: number; l?: number; p?: boolean };
 // Z = √(W² + H2²): the vertical edge matches the horizontal edge lengths, so
 // a voxel is a TRUE cube on screen. The dashboard's 13/7/13 reads subtly
 // squashed at landing sizes — don't copy it back.
-const W = 13, H2 = 7, Z = 14.8;
-const proj = (x: number, y: number, l = 0): [number, number] => [(x - y) * W, (x + y) * H2 - l * Z];
+export const W = 13, H2 = 7, Z = 14.8;
+export const proj = (x: number, y: number, l = 0): [number, number] => [(x - y) * W, (x + y) * H2 - l * Z];
 
-function faces(c: Cell) {
+export function faces(c: Cell) {
   const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
   return {
     top:   `${cx},${cy - Z} ${cx + W},${cy + H2 - Z} ${cx},${cy + 2 * H2 - Z} ${cx - W},${cy + H2 - Z}`,
@@ -26,7 +26,7 @@ function faces(c: Cell) {
   };
 }
 
-function bounds(cells: Cell[]) {
+export function bounds(cells: Cell[]) {
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
   for (const c of cells) {
     const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
@@ -40,7 +40,7 @@ const sorted = (cells: Cell[]) =>
   [...cells].sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l ?? 0) - (b.l ?? 0));
 
 // exact eaVoxelSvg two-pass rendering: filled underlay below shaded faces
-function VoxelGroup({ cells }: { cells: Cell[] }) {
+export function VoxelGroup({ cells }: { cells: Cell[] }) {
   const s = sorted(cells);
   const face = (points: string, v: string, sw: number, key: string) => (
     <polygon key={key} points={points} style={{ fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw }} strokeLinejoin="round" />
@@ -67,7 +67,7 @@ function VoxelGroup({ cells }: { cells: Cell[] }) {
 
 // ghost = departed origin: just the outer silhouette, dashed. Convex hull
 // (monotone chain) over every projected face vertex of the block.
-function ghostOutline(cells: Cell[]) {
+export function ghostOutline(cells: Cell[]) {
   const pts: [number, number][] = [];
   for (const c of cells) {
     const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
@@ -90,7 +90,7 @@ function ghostOutline(cells: Cell[]) {
 }
 
 // solid 2×2×2 block with its back corner at (bx, by)
-const block = (bx: number, by: number): Cell[] => {
+export const block = (bx: number, by: number): Cell[] => {
   const cells: Cell[] = [];
   for (const x of [0, 1]) for (const y of [0, 1]) for (const l of [0, 1]) cells.push({ x: bx + x, y: by + y, l });
   return cells;

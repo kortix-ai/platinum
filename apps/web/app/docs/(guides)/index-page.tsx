@@ -1,24 +1,22 @@
-// The /docs landing — a designed page, not a rendered markdown file.
-// Machined-metal directory: engraved section labels, hairline cards with
-// corner ticks, one purple accent per card. Server component, zero JS.
+// The /docs landing — a designed page, not a rendered markdown file. One card, like a guide page: a head, the three
+// places to start, then a section per sidebar group under a `// group` heading, each a plain grid of link cards.
+// Server component, zero JS.
 import Link from 'next/link';
+import { ArrowRight } from '@phosphor-icons/react/dist/ssr';
 
 const START = [
   {
     href: '/docs/quickstart',
-    k: '01',
     title: 'Quickstart',
     desc: 'API key to a running sandbox and first exec, in under a minute.',
   },
   {
     href: '/docs/sandboxes',
-    k: '02',
     title: 'Sandboxes',
     desc: 'Create, run, and manage the core unit.',
   },
   {
     href: '/docs/api',
-    k: '03',
     title: 'API Reference',
     desc: 'Every endpoint, with a live request playground.',
   },
@@ -72,37 +70,33 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
 export function DocsIndex() {
   return (
     <main className="pt-index">
-      <header className="pt-index-hero">
-        <div className="pt-index-eyebrow">Documentation</div>
-        <h1 className="pt-index-title">The sandbox cloud for AI agents.</h1>
+      <header className="pt-index-cell pt-index-hero">
+        <span className="pt-index-eyebrow">Documentation</span>
+        <h1 className="pt-index-title">The sandbox cloud <strong>for AI agents.</strong></h1>
         <p className="pt-index-lede">
           Give an agent its own microVM: own kernel, own disk, hardware-isolated. Boot one in
           under a second, run any code, and keep the state between calls. From the SDK, API, or CLI.
         </p>
       </header>
 
-      <div className="pt-index-start">
+      <nav className="pt-index-row" aria-label="Start here">
         {START.map((c) => (
-          <Link key={c.href} href={c.href} className="pt-card pt-card-start">
-            <span className="pt-card-k">{c.k}</span>
+          <Link key={c.href} href={c.href} className="pt-card pt-index-cell pt-card-start">
             <span className="pt-card-title">{c.title}</span>
             <span className="pt-card-desc">{c.desc}</span>
-            <span className="pt-card-arrow" aria-hidden>
-              →
-            </span>
+            <ArrowRight className="pt-card-arrow" size={16} aria-hidden />
           </Link>
         ))}
-      </div>
+      </nav>
 
       {SECTIONS.map((s) => (
-        <section key={s.label} className="pt-index-section">
-          <div className="pt-index-label">
-            <span>{s.label}</span>
-            <span className="pt-index-rule" aria-hidden />
+        <section key={s.label} className="pt-index-section" aria-label={s.label}>
+          <div className="pt-index-cell pt-index-head">
+            <h2>{s.label}</h2>
           </div>
-          <div className="pt-index-grid">
+          <div className="pt-index-row">
             {s.items.map((c) => (
-              <Link key={c.href} href={c.href} className="pt-card">
+              <Link key={c.href} href={c.href} className="pt-card pt-index-cell">
                 <span className="pt-card-title">{c.title}</span>
                 <span className="pt-card-desc">{c.desc}</span>
               </Link>

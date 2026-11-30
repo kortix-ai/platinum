@@ -425,7 +425,7 @@ const START_CSS = `
 .rn-step-t .rn-push { margin-left: auto; font: 12px var(--font-mono); color: var(--color-zinc-500); }
 .rn-step-b { grid-column: 2; margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
 .rn-gh { display: inline-flex; align-items: center; gap: 10px; height: 38px; padding: 0 16px; background: var(--color-zinc-100); color: var(--color-zinc-950); font-size: 13.5px; font-weight: 500; }
-.rn-gh:hover { background: #fff; } .rn-gh:disabled { opacity: .5; cursor: not-allowed; }
+.rn-gh:hover { background: var(--color-zinc-50); } .rn-gh:disabled { opacity: .5; cursor: not-allowed; }
 .rn-mach { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; }
 .rn-mc { border: 1px solid var(--color-zinc-800); padding: 10px 12px; text-align: left; display: flex; flex-direction: column; gap: 3px; transition: border-color .15s; }
 .rn-mc:hover { border-color: var(--color-zinc-600); }

@@ -69,12 +69,12 @@ export default function ContactForm() {
         <Textarea rows={5} placeholder="Agents that run code, evals, previews…" value={form.message} onChange={set('message')} />
       </Field>
       <div className="pt-ct-send">
-        <Button type="submit" variant="primary" loading={state === 'sending'}>{state === 'sending' ? 'Sending' : 'Send'}</Button>
-        {state === 'error' && <span className="pt-ct-help" role="alert">That failed. Email hello@platinum.dev instead.</span>}
+        <p className="pt-ct-legal">
+          By sending, you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.
+        </p>
+        <Button type="submit" variant="primary" loading={state === 'sending'}>{state === 'sending' ? 'Sending' : 'Get in touch'}</Button>
       </div>
-      <p className="pt-ct-legal">
-        By sending, you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.
-      </p>
+      {state === 'error' && <span className="pt-ct-help" role="alert">That failed. Email hello@platinum.dev instead.</span>}
       <div ref={setLayer} className="pt-ct-layer" />
     </form>
     </UiPortalProvider>

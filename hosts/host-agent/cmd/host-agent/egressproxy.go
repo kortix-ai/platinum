@@ -1683,10 +1683,14 @@ func decideConn(ent *proxyEntry, host string, dst netip.AddrPort) (egresspolicy.
 	return egresspolicy.VerdictAllowByCIDR, to
 }
 
+// lookupUpstreamIPs resolves through the cache the host resolver answers
+// guests from (egressdns.go), so a name's answer and its dial agree.
 func lookupUpstreamIPs(host string) ([]netip.Addr, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	defer cancel()
-	return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	return cachedLookup(egresspolicy.NormalizeHost(host), func(h string) ([]netip.Addr, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		return net.DefaultResolver.LookupNetIP(ctx, "ip4", h)
+	})
 }
 
 // dialUpstreamForPolicy closes the second half of explicit-deny precedence for
@@ -1713,7 +1717,7 @@ func dialUpstreamForPolicy(p *egresspolicy.Policy, v egresspolicy.Verdict, host 
 	ips = egresspolicy.FilterDialable(ips)
 	var lastErr error
 	for _, ip := range ips {
-		if !p.AllowsDomainAddress(ip) {
+		if !p.DomainAddressOK(ip) {
 			continue
 		}
 		candidate := netip.AddrPortFrom(ip, uint16(port))
@@ -1749,7 +1753,21 @@ func dialUpstream(v egresspolicy.Verdict, host string, dst netip.AddrPort, port 
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", host, err)
 		}
+		// A domain verdict exists only under default-deny (Parse refuses
+		// domains without it), where the guest reaches no private address it
+		// was not explicitly allowed. An allow-listed name whose DNS points at
+		// private, CGNAT, loopback or link-local space is a rebinding attempt:
+		// only public answers are dialed, the same ones the host resolver gives
+		// the guest (Policy.DomainAddressOK). A private address the tenant
+		// allowed by CIDR is reached by that address, which Decide admits.
 		ips = egresspolicy.FilterDialable(ips)
+		pub := ips[:0:0]
+		for _, ip := range ips {
+			if egresspolicy.IsPublicAddr(ip) {
+				pub = append(pub, ip)
+			}
+		}
+		ips = pub
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("%s resolves only to addresses a sandbox may not reach", host)
 		}
@@ -1952,6 +1970,19 @@ func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
 }
 
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
+	// A refusal by name is a blocked-log entry, recorded before the line
+	// itself is rate-limited: the log aggregates, it cannot flood.
+	switch event {
+	case "deny", "deny-resolved", "connect-refused", "host-sni-mismatch":
+		dest := egresspolicy.NormalizeHost(host)
+		if h, _, err := net.SplitHostPort(dest); err == nil {
+			dest = h // a CONNECT names host:port
+		}
+		if dest == "" {
+			dest = dst.Addr().String()
+		}
+		recordBlocked(ent.sandboxID, dest, int(dst.Port()), "tcp", egresspolicy.ViaProxy)
+	}
 	suppressed := 0
 	switch event {
 	case "splice", "transform", "secret-substituted", "allow-resolved-address":

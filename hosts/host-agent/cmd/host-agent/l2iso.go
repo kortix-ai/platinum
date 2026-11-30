@@ -57,8 +57,11 @@ var (
 var (
 	l2Mu               sync.Mutex
 	antispoofInstalled bool
-	l2ModeBadLogged    bool
-	l2LastUncovered    string
+	// antispoofExempt is the exempt set's content as last armed: the bridge
+	// ports with no binding. Sorted. Empty in the steady state.
+	antispoofExempt []string
+	l2ModeBadLogged bool
+	l2LastUncovered string
 	// managedTaps spans the lifecycle gap between TAP creation and vms map
 	// registration. It remains populated until teardown so reconciliation can
 	// distinguish an agent-created TAP from an unaccounted bridge port. l2Mu
@@ -539,7 +542,11 @@ func withManagedTaps(ports []string) []string {
 // every pt-* bridge port is covered. Coverage false is the guard for the case
 // recoverRunningVMs cannot cover: it silently skips a VM whose ch-remote probe
 // failed, and that VM is alive, on the bridge, and absent from the vms map.
-func reconcileL2Sets() (covered bool, err error) {
+//
+// uncovered lists the ports with no binding when the sets were applied without
+// a failure. After a failed element apply it is nil with covered false: the
+// plan's coverage cannot be trusted then, and the caller must disarm.
+func reconcileL2Sets() (covered bool, uncovered []string, err error) {
 	desired := desiredBindings()
 	ports, err := bridgePorts()
 	if err != nil {
@@ -550,7 +557,7 @@ func reconcileL2Sets() (covered bool, err error) {
 		if os.IsNotExist(err) && len(desired) == 0 {
 			ports = []string{}
 		} else {
-			return false, fmt.Errorf("read %s: %w", brifDir, err)
+			return false, nil, fmt.Errorf("read %s: %w", brifDir, err)
 		}
 	}
 	ports = withManagedTaps(ports)
@@ -596,67 +603,98 @@ func reconcileL2Sets() (covered bool, err error) {
 	if applyFailed {
 		log.Printf("[host-agent] l2iso: set reconcile had failures — reporting UNCOVERED so anti-spoof disarms " +
 			"rather than arming over a TAP with no binding (retried next cycle)")
-		return false, nil
+		return false, nil, nil
 	}
-	return plan.Covered(), nil
+	return plan.Covered(), plan.Uncovered, nil
 }
 
 // ensureAntispoof is PHASE B. It never gates schedulability and never returns
-// an error: the worst outcome it allows is anti-spoof staying off, which leaves
-// HOST-M5 open (a guest can still forge a source address to dodge its own
-// egress policy) but keeps every guest reachable.
+// an error.
+//
+// A bridge port with no binding (a VM the agent could not re-adopt) used to
+// disarm the whole chain, so EVERY guest on the host could forge a source
+// address and dodge its own egress policy. Now only that port is exempt
+// (l2iso.SetAntispoofExempt) and every bound TAP stays checked. The whole chain
+// is still emptied when the set apply itself failed: then no plan says which
+// TAPs hold a binding, and arming over one without would blackhole it.
+// antispoofEnforcing (the secrets gate) stays false while any port is exempt:
+// an exempt guest can forge a neighbour's address, and the proxy identifies a
+// tenant by source address.
 func ensureAntispoof() {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
 
-	covered, err := reconcileL2Sets()
+	covered, uncovered, err := reconcileL2Sets()
 	if err != nil {
 		log.Printf("[host-agent] WARN l2iso: cannot reconcile anti-spoof sets: %v (anti-spoof left as-is)", err)
 		return
 	}
-	if !covered {
-		// Recompute the uncovered list for the log; Reconcile already applied
-		// everything it could.
-		ports, _ := bridgePorts()
-		ports = withManagedTaps(ports)
-		doc := listTable("bridge", l2iso.BridgeTable)
-		plan := l2iso.Reconcile(desiredBindings(), doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
-		list := strings.Join(plan.Uncovered, ",")
-		if list != l2LastUncovered {
-			l2LastUncovered = list
-			captureErr(fmt.Errorf("l2iso: anti-spoof disarmed, uncovered bridge ports: %s", list),
+	if !covered && len(uncovered) == 0 {
+		if l2LastUncovered != "?" {
+			l2LastUncovered = "?"
+			captureErr(fmt.Errorf("l2iso: anti-spoof disarmed, set apply failed"),
 				"l2iso-uncovered", map[string]string{"host": hostID})
 		}
-		log.Printf("[host-agent] l2iso: anti-spoof DISARMED — bridge ports with no binding: %s "+
-			"(cross-tenant drops stay up; egress policy is spoofable until this clears)", list)
+		log.Printf("[host-agent] l2iso: anti-spoof DISARMED — the set apply failed, so no TAP is proven bound " +
+			"(cross-tenant drops stay up; egress policy is spoofable and restrictive policies are refused until this clears)")
 		if out, ferr := runNftScript(l2iso.DisarmAntispoofScript()); ferr != nil {
 			log.Printf("[host-agent] WARN l2iso: could not flush anti-spoof chain: %v: %s", ferr, bytes.TrimSpace(out))
 		}
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
-	l2LastUncovered = ""
+	if list := strings.Join(uncovered, ","); list != l2LastUncovered {
+		l2LastUncovered = list
+		if list != "" {
+			captureErr(fmt.Errorf("l2iso: anti-spoof exempts uncovered bridge ports: %s", list),
+				"l2iso-uncovered", map[string]string{"host": hostID})
+		}
+	}
+	if len(uncovered) > 0 {
+		log.Printf("[host-agent] l2iso: anti-spoof EXEMPTS bridge ports with no binding: %s "+
+			"(every bound TAP stays checked; org secrets are withheld until this clears)", strings.Join(uncovered, ","))
+	}
 
 	mode := l2Mode()
 	doc := listTable("bridge", l2iso.BridgeTable)
 	// Verified by content, not by rule count: a count passed a chain an older
 	// agent armed without the EtherType allowlist (l2iso.AntispoofRules), so
 	// an upgraded host would have kept letting VLAN-tagged frames past.
-	if antispoofInstalled && l2iso.VerifyAntispoof(doc, mode) == nil {
+	if antispoofInstalled && equalStrings(antispoofExempt, uncovered) && l2iso.VerifyAntispoof(doc, mode) == nil {
 		return // steady state: no transaction
 	}
-	if out, err := runNftScript(l2iso.AntispoofScript(mode)); err != nil {
+	if out, err := runNftScript(l2iso.AntispoofScript(mode, uncovered...)); err != nil {
 		log.Printf("[host-agent] WARN l2iso: anti-spoof apply failed: %v: %s", err, bytes.TrimSpace(out))
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
 	if err := l2iso.VerifyAntispoof(listTable("bridge", l2iso.BridgeTable), mode); err != nil {
 		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back: %v", err)
 		antispoofInstalled = false
+		antispoofExempt = nil
 		return
 	}
 	antispoofInstalled = true
-	log.Printf("[host-agent] l2iso: anti-spoof armed (mode=%s)", mode)
+	antispoofExempt = append([]string(nil), uncovered...)
+	log.Printf("[host-agent] l2iso: anti-spoof armed (mode=%s, exempt=%d)", mode, len(uncovered))
+}
+
+// antispoofCovers reports whether a forged source address from tap is dropped
+// right now: the chain is armed, in enforce mode, and tap is not exempt.
+func antispoofCovers(tap string) bool {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	if !antispoofInstalled || tap == "" || l2Mode() != l2iso.ModeEnforce {
+		return false
+	}
+	for _, p := range antispoofExempt {
+		if p == tap {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------

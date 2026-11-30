@@ -19,9 +19,11 @@
 // report, and reaped after PENDING_REAP_MS.
 //
 // Concurrent sessions committing the same new files store them once when
-// their claims reach the same process: it remembers which upload a chunk was
+// their claims reach the same process: it remembers which upload a hook was
 // answered mine to until a report records it or PENDING_TAKEOVER_MS passes,
-// and answers another upload pending meanwhile. Claims that reach different
+// and answers another upload pending meanwhile (its other chunks wait on
+// that hook, catalogcache.go tie). Other chunks are never held: a report
+// need not record them, so nothing would end the wait. Claims that reach different
 // processes (the other blue-green colour) may both be answered mine, and both
 // store the chunk: the second report counts it as already stored. That costs
 // one extra copy until GC, never data.
@@ -621,8 +623,16 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
     let stored = 0, pending = 0;
     const now = Date.now();
     const ages = { hit1d: 0, hit3d: 0, hit7d: 0, hit14d: 0, hitOld: 0 };
+    // Only a hook is held for its first claimer: a report records every hook
+    // (catalogKeep), so its report ends the wait. Any other chunk is recorded
+    // only if it lands first in its pack, which a claim cannot know; a claim
+    // held on one the report then left out answered every other writer
+    // pending until PENDING_TAKEOVER_MS, and each waited its whole PendingWait
+    // (30 s) to store it anyway (a root disk's stop missed its 4 s
+    // freeze-commit and its start answered 409 root_volume_flushing,
+    // release gate 2026-11-29). Both store it: one extra copy, never data.
     const mine = (s: string) => {
-      if (claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
+      if (isCatalogHook(s) && claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
       else out.push({ sha: s, state: 'mine' });
     };
     for (const s of shas) {

@@ -751,10 +751,11 @@ func secretsHealthy(sandboxID string) (bool, string) {
 // antispoofEnforcing reads l2iso.go's state under its own lock. Both halves
 // matter: an installed rule set running in `audit` mode is counters only, which
 // is indistinguishable from no rules at all as far as a forged source address
-// is concerned.
+// is concerned. An exempt port (a guest with no binding) counts as not
+// enforcing: it can forge a credential-bearing neighbour's address.
 func antispoofEnforcing() bool {
 	l2Mu.Lock()
-	installed := antispoofInstalled
+	installed := antispoofInstalled && len(antispoofExempt) == 0
 	l2Mu.Unlock()
 	return installed && l2Mode() == l2iso.ModeEnforce
 }

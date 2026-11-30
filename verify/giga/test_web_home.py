@@ -41,9 +41,9 @@ class Images(unittest.TestCase):
             run('<img src="/team.webp" width="1600" height="900"/>', {"team.webp": 66332})
         self.assertIn("not loading=lazy", str(e.exception))
 
-    def test_no_team_photo_fails(self):
-        with self.assertRaises(Fail):
-            run('<img src="/x.png" loading="lazy"/>', {})
+    def test_no_team_photo_passes_now_that_about_is_parked(self):
+        m = run('<img src="/x.png" loading="lazy"/>', {})
+        self.assertEqual(m["home_team_photo"], 0)
 
 
 if __name__ == "__main__":

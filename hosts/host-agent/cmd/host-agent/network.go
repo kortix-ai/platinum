@@ -349,6 +349,8 @@ var tapNet = struct {
 // link. On any error everything is torn down, after every step has finished.
 // policyErr is the egress policy's error, linkErr the link's or the bridge's.
 func prepareTapNetwork(sandboxID, tap, mac, ip string, egress *egresspolicy.Wire, clearZombies bool) (linkErr, policyErr error) {
+	// A new run of the guest starts its blocked log over (egressblocked.go).
+	forgetBlocked(sandboxID)
 	if clearZombies {
 		// The link first, then the meter's final read of it, as teardownTAP does.
 		delLinkIfPresent(tap)

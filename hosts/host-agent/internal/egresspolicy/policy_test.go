@@ -360,12 +360,13 @@ func TestFilterRulesOrderIsTheSemantics(t *testing.T) {
 	p := mustParse(t, Wire{V: 2, Proxy: true,
 		Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"},
 		AllowDNS: []string{"8.8.8.8/32"}, Domains: []string{"ok.com"}})
-	got := joined(p.FilterRules())
+	got := joined(p.FilterRulesLogged("egress_pt_tap_7"))
 	want := []string{
-		"ip daddr 10.42.0.0/16 drop",              // cross-tenant, never overridable
-		"ip daddr 8.8.8.8/32 udp dport 53 accept", // resolver, :53 only
-		"ip daddr 8.8.8.8/32 tcp dport 53 accept",
+		"ip daddr 10.42.0.0/16 drop", // cross-tenant, never overridable
+		// No resolver accept: under default-deny :53 is redirected to the host
+		// resolver, so an accept would only reopen 8.8.8.8 as a DNS tunnel.
 		"ip daddr 1.1.1.1/32 accept", // allow before deny → allow wins
+		`ip daddr 0.0.0.0/0 limit rate 10/second burst 20 packets log group 4210 prefix "egress_pt_tap_7"`,
 		"ip daddr 0.0.0.0/0 drop",
 		"accept",
 	}
@@ -407,6 +408,51 @@ func TestRedirectRulesExcludeTheBridgeSubnet(t *testing.T) {
 	}
 	if !strings.Contains(got[0], "ip saddr 10.42.1.5") || !strings.Contains(got[0], "redirect to :18050") {
 		t.Fatalf("bad redirect rule: %q", got[0])
+	}
+}
+
+func TestDNSIsRedirectedOnlyUnderDefaultDeny(t *testing.T) {
+	deny := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"}})
+	got := joined(deny.DNSRedirectRules("10.42.1.5", 18053))
+	if len(got) != 2 || got[0] != "ip saddr 10.42.1.5 udp dport 53 redirect to :18053" ||
+		got[1] != "ip saddr 10.42.1.5 tcp dport 53 redirect to :18053" {
+		t.Fatalf("default-deny must send every :53 query to the host resolver: %v", got)
+	}
+	// A deny-list policy restricts no name; a resolver accept stays where the
+	// CP sent one, and DNS is not intercepted.
+	list := mustParse(t, Wire{V: 2, Deny: []string{"8.8.4.4/32"}, AllowDNS: []string{"8.8.8.8/32"}})
+	if r := list.DNSRedirectRules("10.42.1.5", 18053); r != nil {
+		t.Fatalf("a deny-list policy must leave DNS alone: %v", r)
+	}
+	if !strings.Contains(strings.Join(joined(list.FilterRules()), "|"), "ip daddr 8.8.8.8/32 udp dport 53 accept") {
+		t.Fatal("a policy that is not default-deny keeps its resolver accept")
+	}
+	if strings.Contains(strings.Join(joined(list.FilterRules()), "|"), "log group") {
+		t.Fatal("FilterRules (no prefix) must add no log rule")
+	}
+}
+
+func TestDomainAddressOKRefusesRebindingUnderDefaultDeny(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Allow: []string{"192.168.7.0/24"}, Domains: []string{"ok.example"}})
+	for a, want := range map[string]bool{
+		"93.184.215.14":   true,  // public
+		"10.1.2.3":        false, // RFC 1918
+		"172.16.0.9":      false,
+		"192.168.7.4":     true, // inside an explicit address allow
+		"192.168.8.4":     false,
+		"127.0.0.1":       false,
+		"169.254.169.254": false,
+		"100.100.1.1":     false, // CGNAT
+		"10.42.0.9":       false, // a neighbour
+		"0.0.0.0":         false,
+	} {
+		if got := p.DomainAddressOK(addr(a)); got != want {
+			t.Errorf("DomainAddressOK(%s) = %v, want %v", a, got, want)
+		}
+	}
+	open := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "api.example.com", Headers: map[string]string{"X-A": "b"}}}})
+	if !open.DomainAddressOK(addr("10.1.2.3")) || open.DomainAddressOK(addr("127.0.0.1")) {
+		t.Fatal("a default-open policy keeps CheckDialable's parity with the forward path")
 	}
 }
 
@@ -582,8 +628,10 @@ func TestEvidenceHostnameRulesDecideByNameNotByAddress(t *testing.T) {
 
 func TestAllowedAddressPicksOnlyAnExplicitAllow(t *testing.T) {
 	p := evidencePolicy(t)
-	if !p.ResolvesRefusedNames() {
-		t.Fatal("allow 8.8.8.8 next to hostname rules does not resolve refused names")
+	// Default-deny: the guest's DNS answers only allow-listed names, so a host
+	// lookup of a refused server name would be a DNS channel out.
+	if p.ResolvesRefusedNames() {
+		t.Fatal("a default-deny policy resolves guest-chosen names on the host")
 	}
 	// dns.google answers both orders; either must land on 8.8.8.8.
 	for _, answer := range [][]netip.Addr{

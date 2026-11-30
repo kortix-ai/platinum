@@ -82,6 +82,12 @@ const (
 	// SetTapIP6 binds each TAP to the IPv6 address derived from its IPv4 one.
 	// Seeded alongside tap_ip from the same bindings, never separately.
 	SetTapIP6 = "tap_ip6"
+	// SetAntispoofExempt holds the bridge ports anti-spoof must let through
+	// unchecked: ports that have no binding (a VM the agent could not
+	// re-adopt). Without it one such port forced the whole chain off, so every
+	// bound guest on the host could forge its source address too. Empty in the
+	// steady state.
+	SetAntispoofExempt = "antispoof_exempt"
 	// SetPeerPairs / SetPeerIPs are the ONLY way guest-to-guest traffic is ever
 	// permitted, and they are EMPTY unless the control plane explicitly seeds
 	// them. An empty set is byte-for-byte today's behaviour: the two drops below
@@ -485,6 +491,10 @@ func AntispoofRules(mode Mode) []string {
 	verdict := antispoofVerdict(mode)
 	return []string{
 		fmt.Sprintf("%s comment %q", etherTypeRule(mode), EtherTypeTag(mode)),
+		// Ports with no binding pass the address rules below unchecked. Second,
+		// so the EtherType allowlist still applies to them. Only the ports in
+		// the set lose anti-spoof; every bound TAP keeps it.
+		fmt.Sprintf("iifname @%s accept", SetAntispoofExempt),
 		fmt.Sprintf("iifname %q ether type ip meta iifname . ip saddr != @%s counter name %s%s",
 			TapPrefix, SetTapIP, CounterSpoofIP, verdict),
 		fmt.Sprintf("iifname %q ether type arp meta iifname . arp saddr ip != @%s counter name %s%s",
@@ -510,12 +520,30 @@ func AntispoofRules(mode Mode) []string {
 // running host the bridge table verifies, so L2Ruleset is not re-applied, and
 // a rule naming a counter that does not exist fails the whole transaction.
 // `add counter` keeps an existing counter's count, as L2Ruleset relies on.
-func AntispoofScript(mode Mode) string {
+func AntispoofScript(mode Mode, exempt ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "flush chain bridge %s %s\n", BridgeTable, AntispoofChain)
 	fmt.Fprintf(&b, "add counter bridge %s %s\n", BridgeTable, CounterSpoofEtherType)
+	b.WriteString(ExemptScript(exempt))
 	for _, r := range AntispoofRules(mode) {
 		fmt.Fprintf(&b, "add rule bridge %s %s %s\n", BridgeTable, AntispoofChain, r)
+	}
+	return b.String()
+}
+
+// ExemptScript makes the exempt set hold exactly ports. The set is declared
+// here (idempotent) rather than in L2Ruleset, so a host whose bridge table
+// predates it gains it on its next arm, the same way it gains a new rule.
+func ExemptScript(ports []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "add set bridge %s %s { type ifname ; }\n", BridgeTable, SetAntispoofExempt)
+	fmt.Fprintf(&b, "flush set bridge %s %s\n", BridgeTable, SetAntispoofExempt)
+	if len(ports) > 0 {
+		q := make([]string, len(ports))
+		for i, p := range ports {
+			q[i] = fmt.Sprintf("%q", p)
+		}
+		fmt.Fprintf(&b, "add element bridge %s %s { %s }\n", BridgeTable, SetAntispoofExempt, strings.Join(q, ", "))
 	}
 	return b.String()
 }

@@ -19,6 +19,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   // the live OpenAPI spec) or a build without git history leaves it out instead of claiming "now".
   const marketing: MetadataRoute.Sitemap = [
     { url: `${base}/`, lastModified: routeLastModified(LASTMOD, '/'), priority: 1, changeFrequency: 'weekly' },
+    { url: `${base}/pricing`, lastModified: routeLastModified(LASTMOD, '/pricing'), priority: 0.8, changeFrequency: 'monthly' },
     { url: `${base}/contact`, lastModified: routeLastModified(LASTMOD, '/contact'), priority: 0.6, changeFrequency: 'monthly' },
     // dated by its newest entry, which is what changes the page
     { url: `${base}/changelog`, lastModified: changelogUpdated(), priority: 0.5, changeFrequency: 'weekly' },
