@@ -1218,6 +1218,20 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
   return Number.isFinite(v) && v >= 2;
 }
 
+/** How long GET /:id/network/blocked waits for the host's answer. */
+const BLOCKED_READ_WAIT_MS = 5_000;
+
+type NetworkApplyResult =
+  | { ok: true; wire: NetworkPolicy; warning?: string; pending: boolean }
+  | { ok: false; response: Response };
+
+/** 409 for a sandbox whose state is moving: no stored policy can be promised to
+ *  the boot already in flight, and the caller can repeat the request once the
+ *  state settles. Same code and fields as before, plus `retryable`. */
+function policyStateBusy(c: any, state: string): Response {
+  return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state, retryable: true }, 409);
+}
+
 /**
  * Apply a network policy to a RUNNING sandbox and persist it, or STORE it for a
  * settled, not-running one (POLICY_STORE_STATES) so its next boot applies it.
@@ -1263,20 +1277,6 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
  * leaked preview-URL token — is one of them. Losing that bump makes a revoked
  * token valid again.
  */
-/** How long GET /:id/network/blocked waits for the host's answer. */
-const BLOCKED_READ_WAIT_MS = 5_000;
-
-type NetworkApplyResult =
-  | { ok: true; wire: NetworkPolicy; warning?: string; pending: boolean }
-  | { ok: false; response: Response };
-
-/** 409 for a sandbox whose state is moving: no stored policy can be promised to
- *  the boot already in flight, and the caller can repeat the request once the
- *  state settles. Same code and fields as before, plus `retryable`. */
-function policyStateBusy(c: any, state: string): Response {
-  return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state, retryable: true }, 409);
-}
-
 async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<NetworkApplyResult> {
   const auth = c.get('auth');
   // Capped concurrency, wrapping the WHOLE entry. This transaction stays open

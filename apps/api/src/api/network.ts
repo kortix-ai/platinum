@@ -259,7 +259,10 @@ export interface NetworkPolicy {
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
  *  (infra/scripts/template-from-docker.sh). Auto-allowed on :53 when domain
  *  filtering is on, otherwise a default-deny policy would break DNS and the
- *  domain allow-list could never resolve anything. */
+ *  domain allow-list could never resolve anything. A host at netPolicyV >= 4
+ *  ignores this under default-deny: it redirects every :53 query to its own
+ *  resolver, which answers allow-listed names only (host-agent egressdns.go).
+ *  It is still sent for older hosts. */
 export const GUEST_RESOLVERS = ['1.1.1.1/32', '8.8.8.8/32'];
 
 export const ALL_TRAFFIC = '0.0.0.0/0';

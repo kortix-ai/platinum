@@ -489,7 +489,14 @@ def bypass_matrix(ctx):
         if code != 200 or not (isinstance(body, dict) and body.get("pending") is True):
             return False, first
         g.start(ctx, a)
-        code, got, _ = ctx.req("GET", f"/v1/sandboxes/{a}/network")
+        # applied_at is stamped once the host confirms the post-boot re-push
+        # (settlePendingPolicy), a round trip after the start completes.
+        deadline = time.time() + 20
+        while True:
+            code, got, _ = ctx.req("GET", f"/v1/sandboxes/{a}/network")
+            if not (isinstance(got, dict) and got.get("pending")) or time.time() > deadline:
+                break
+            time.sleep(1)
         r = _probe(ctx, a, [["tls", EXACT, 443, EXACT], ["tls", CIDR_IP, 443, "one.one.one.one"], ["tls", WILD_HOST, 443, WILD_HOST]])
         applied = isinstance(got, dict) and got.get("applied_at") and not got.get("pending")
         enforced = r[0].get("r") == "ok" and _blocked(r[1]) and _blocked(r[2])
