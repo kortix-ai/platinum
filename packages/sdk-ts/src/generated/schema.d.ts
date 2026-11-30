@@ -1692,12 +1692,54 @@ export interface components {
              */
             status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
+            /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
+            headful: boolean;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description Whether the browser signs its requests (Web Bot Auth). */
+            web_bot_auth: boolean;
             last_error: string | null;
+            /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
+            proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+        };
+        BrowserProxyView: {
+            /** @enum {string} */
+            type: "custom" | "managed";
+            /** @description scheme://host:port of a custom proxy, never with credentials; null for a managed one. */
+            server: string | null;
+            /** @description Whether a username was given. */
+            authenticated: boolean;
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            exit_ip: string | null;
+            /** @description ISO 3166-1 alpha-2 the browser presents as. */
+            country: string | null;
+            /** @description IANA zone the browser runs in. */
+            timezone: string | null;
+            /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
+            locale: string | null;
+        };
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. */
+        BrowserProxy: {
+            /**
+             * @description Optional: a body with `server` is a custom proxy.
+             * @enum {string}
+             */
+            type?: "custom";
+            /** @description http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both. */
+            server: string;
+            username?: string;
+            /** @description Sealed at rest; never returned, logged or echoed in an error. */
+            password?: string;
+            /** @description Exit country. Omitted: the country an exit-IP lookup through the proxy reports. */
+            country?: string;
+        } | {
+            /** @enum {string} */
+            type: "managed";
+            /** @description Exit country, e.g. US. Omitted: any. */
+            country?: string;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -4445,6 +4487,31 @@ export interface operations {
                     region?: string;
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
+                    fingerprint?: false | {
+                        /** @description ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US. */
+                        country?: string;
+                        /** @description IANA timezone, over the country's. */
+                        timezone?: string;
+                        /** @description BCP 47 locale such as de-DE, over the country's first language. */
+                        locale?: string;
+                        /**
+                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @enum {string}
+                         */
+                        platform?: "linux" | "windows" | "mac";
+                    };
+                    proxy?: components["schemas"]["BrowserProxy"];
+                    /**
+                     * @description Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy.
+                     * @default false
+                     */
+                    headful?: boolean;
+                    /**
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @default false
+                     */
+                    web_bot_auth?: boolean;
                 };
             };
         };

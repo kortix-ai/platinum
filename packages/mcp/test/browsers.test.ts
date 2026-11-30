@@ -34,11 +34,39 @@ describe('browser lifecycle tools', () => {
     ]);
     const r = await call('browser_create', { name: 'b' });
     expect(r.isError).toBeFalsy();
-    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z' });
+    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z', proxy: null });
     expect(r.text).toMatch(/bills while running/);
     const post = m.calls[0];
     expect(post.headers['idempotency-key']).toMatch(/^mcp-[0-9a-f-]{36}$/);
     expect(post.body).toEqual({ name: 'b', idle_timeout_minutes: 15 });
+    await c.close();
+  });
+
+  it('browser_create passes a proxy through and shows its exit, never its password', async () => {
+    const view = { type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.7', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' };
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), proxy: view, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'PROXY-PASS' } });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body.proxy).toEqual({ server: 'socks5://p.example:1080', username: 'u', password: 'PROXY-PASS' });
+    expect(r.structuredContent.proxy).toEqual(view);
+    expect(r.text).toContain('via socks5://p.example:1080 (exit 203.0.113.7, DE)');
+    expect(JSON.stringify(r)).not.toContain('PROXY-PASS');
+    const bad = await call('browser_create', { proxy: { type: 'managed', country: 'USA' } });
+    expect(bad.isError).toBe(true);
+    await c.close();
+  });
+
+  it('browser_create headful: true asks for a headful browser and says it made one', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), headful: true, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { name: 'b', headful: true });
+    expect(r.isError).toBeFalsy();
+    expect(r.structuredContent.headful).toBe(true);
+    expect(r.text).toContain('created headful browser brw_1');
+    expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, headful: true });
     await c.close();
   });
 

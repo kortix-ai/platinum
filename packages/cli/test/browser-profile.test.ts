@@ -50,6 +50,12 @@ describe('pt browser profiles', () => {
     expect(seen[0].body).toEqual({ profile_id: BPF });
   });
 
+  test('create --headful asks for a headful browser', async () => {
+    seen.length = 0;
+    await pt(['browser', 'create', '--headful', '--browser-profile', BPF]);
+    expect(seen[0].body).toEqual({ headful: true, profile_id: BPF });
+  });
+
   test('upload PUTs the storageState file', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pt-bpf-'));
     const f = join(dir, 'state.json');

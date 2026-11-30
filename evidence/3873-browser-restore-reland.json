@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-restore-reland",
+  "pr": 3873,
+  "commit": "3725127a7e2c0f486ade5e0778c0de9221070a24",
+  "claim": "A headless POST /v1/browsers restores the template's memory image and starts its own Chromium with its fingerprint: lane create 2059 ms to 759 ms on the #3728 head.",
+  "metrics": [
+    {
+      "name": "browsers.lifecycle browser_create on the load lane",
+      "unit": "ms",
+      "before": 2058.6,
+      "after": 759.1,
+      "n": 1,
+      "where": "lane",
+      "source": "Benchmaxxer / dynamic run of the #3728 head 944b27421 (pr-dynamic record on #3728, 2026-11-27 00:40 UTC); before is the lane reference without the restore. This merge carries the same restore path plus the fingerprint export and the proxy wait."
+    },
+    {
+      "name": "browsers.memory_pressure memory_victim_after on the load lane",
+      "unit": "ms",
+      "before": 111360.4,
+      "after": 44403.1,
+      "n": 1,
+      "where": "lane",
+      "source": "Same Benchmaxxer / dynamic run of 944b27421: the guard stopped one renderer (chromium 3066), 0 pings unanswered; before is the lane reference, which failed that check."
+    },
+    {
+      "name": "headless template entrypoint with the hold",
+      "unit": "characters",
+      "after": 15214,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun -e \"import {BROWSER_TEMPLATE_BUILD as b} from './src/browsers/image'; console.log(b.entrypoint.length)\" on 3725127a7e2c; the cap is TEMPLATE_CMD_MAX 16384."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/image.test.ts::an upgrade waits for a Chromium that is still starting instead of answering 503",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts -t 'still starting'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guest/cdp-proxy.cjs from feat/browsers-jumbo 07a1c6f20 the upgrade answered 'HTTP/1.1 503 Service Unavailable' while the stand-in Chromium was not yet listening; with the change it answered 101 once it was."
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts::a released guest takes its fingerprint from the create env, each value literal",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the export of the PT_BROWSER_ lines the supervisor has no such line and the test fails; a proxy and Chromium started from the builder's env get no fingerprint."
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts::the template is captured held before Chromium, with the builder env, never with a running Chromium",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With image.ts from feat/browsers-jumbo 07a1c6f20, BROWSER_TEMPLATE_BUILD.capture is undefined, not 'stateful'."
+    },
+    {
+      "id": "verify/giga/test_browser_pids.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m pytest -q test_browser_pids.py",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.lifecycle",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.survive",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.survive",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.memory_pressure",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.memory_pressure",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the three giga checks on this merge's head",
+      "why": "The Benchmaxxer / dynamic run of #3873's head gives them; the values above are from the #3728 head."
+    },
+    {
+      "what": "the in-guest guard on a restored browser after the guard fix",
+      "why": "ac2bf8a58 changes pt-guard.sh, which reaches guests only after a host-agent roll; the lane hosts' guard version is not checked here."
+    },
+    {
+      "what": "a fingerprinted restored browser on the rig",
+      "why": "Not run: the export is covered by the unit test only."
+    }
+  ],
+  "rollback": "Revert the merge. The template name carries the recipe, so the cold-boot template is built and serves creates again; restored browsers keep running until deleted.",
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "065b528461f429d67adee6e7be0be5fc62ab161e",
+      "result": "pass",
+      "detail": "#3728 on the load lane: browsers.lifecycle, browsers.survive and browsers.memory_pressure passed (the guard stopped one renderer, 0 pings unanswered). The lane ran the PR head 944b27421, which was squash-merged as this commit.",
+      "source": "pr-dynamic record in the #3728 report comment, 2026-11-27 00:40 UTC."
+    }
+  ]
+}

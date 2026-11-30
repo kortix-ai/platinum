@@ -3,6 +3,11 @@
 // settle. Without this a shared volume's history moved only when the
 // retention pass took an automatic commit, every 10 minutes at best.
 //
+// A files API write is a version of its own as it lands
+// (versionSharedfsWrite), as a block volume's write is a commit: a client
+// that saves a file and lists its history at once sees the save. Mounted
+// sandboxes' writes, and API writes past a per-volume rate, settle here.
+//
 // Every CHECK_MS the leader reads the head stamp of each shared volume that
 // can be changing (a read/write mount is live, a files API write was noted,
 // or a change is not versioned yet), all in one usage batch of the file API.
@@ -61,6 +66,55 @@ export function noteSharedfsWrite(volumeId: string): void {
   noted.add(volumeId);
   const st = state.get(volumeId);
   if (st) st.api = true;
+}
+
+/** Files API writes per volume per minute that are versions of their own; the rest of a burst is one version once it settles. */
+export const WRITE_VERSIONS_PER_MIN = 30;
+const writeWindow = new Map<string, { since: number; n: number }>();
+
+/**
+ * A files API write to a shared volume is a version of its own, as each
+ * write to a block volume is a commit: a snapshot at the write's stamp, made
+ * before the write answers, so a history listed right after it shows it
+ * (a page saved twice lists both saves). Past WRITE_VERSIONS_PER_MIN writes
+ * to one volume in a minute (a bulk upload), the rest are versioned by the
+ * pass above as one version once they settle; so is a write whose snapshot
+ * failed. `changes` is what the write changed, as its commit counts it.
+ */
+export async function versionSharedfsWrite(
+  volumeId: string, stamp: string | null, changes: { changed: number; deleted: number; truncated?: boolean },
+  h: SfsHistory = sfsHistory, now = Date.now(),
+): Promise<boolean> {
+  noteSharedfsWrite(volumeId);
+  if (!stamp) return false;
+  const w = writeWindow.get(volumeId);
+  if (!w || now - w.since >= 60_000) {
+    if (writeWindow.size >= 10_000) for (const [id, x] of writeWindow) if (now - x.since >= 60_000) writeWindow.delete(id);
+    writeWindow.set(volumeId, { since: now, n: 1 });
+  } else if (w.n >= WRITE_VERSIONS_PER_MIN) {
+    return false;
+  } else {
+    w.n++;
+  }
+  const name = withChanges(`api-${now}-${randomBytes(4).toString('hex')}`, { truncated: false, ...changes });
+  // A stamp can run ahead of the head an instant (PostgreSQL xid mode: an
+  // older transaction still committing): such a snapshot is refused, so retry.
+  for (let i = 0; ; i++) {
+    try {
+      await h.snapshot(volumeId, { name, kind: 'api', at: stamp });
+      break;
+    } catch (e: any) {
+      if (i >= 2) {
+        console.warn(`[sharedfs] version of a write to ${volumeId}: ${e?.message ?? e}`);
+        return false;
+      }
+      await Bun.sleep(50 * (i + 1));
+    }
+  }
+  // the pass versions from here: what was written up to the stamp has its version
+  const st = state.get(volumeId);
+  if (st && (st.done === null || stamp > st.done)) st.done = stamp;
+  return true;
 }
 
 export type Deps = { batch: typeof sfsMeterBatch; history: SfsHistory; live: () => Promise<string[]>; changes: typeof sfsChanges };
@@ -152,5 +206,5 @@ async function step(id: string, head: string | null, now: number, wrote: boolean
 }
 
 /** Test seam: forget every volume. */
-export function __resetCheckpointsForTests(): void { state.clear(); noted.clear(); }
+export function __resetCheckpointsForTests(): void { state.clear(); noted.clear(); writeWindow.clear(); }
 

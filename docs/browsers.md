@@ -93,7 +93,25 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
+| `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
+| `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
+| `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
+
+### Headful browsers
+
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price; the display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+
+```ts
+const browser = await client.browsers.create({ headful: true });
+```
+```python
+browser = client.browsers.create(headful=True)
+```
+```bash
+pt browser create --headful
+```
 
 ## Connect
 
@@ -351,6 +369,81 @@ List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profil
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
 | `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
 
+## Fingerprint
+
+Every browser presents one consistent desktop Chrome. The user agent and client hints have no
+`HeadlessChrome` and agree with the platform. The browser also reports a real screen and window
+size, core and memory counts, a WebGL GPU, languages, locale, timezone, network figures and
+speech voices. The same values hold in every page, frame and worker, whatever client library
+you connect with.
+
+The fingerprint is drawn from the saved profile when you pass `profile_id`, and from the browser
+otherwise. So every browser you start from one profile is the same machine.
+
+| Field | Meaning |
+|---|---|
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's `country`, else `US`. |
+| `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
+| `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
+| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+
+```bash
+curl -X POST https://api.platinum.dev/v1/browsers \
+  -H "Authorization: Bearer $PLATINUM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "'$PROFILE_ID'", "fingerprint": {"country": "DE"}}'
+```
+
+Pass `"fingerprint": false` if your client applies a fingerprint of its own.
+
+With a [proxy](#use-a-proxy), the fingerprint's `country` defaults to the proxy's `country` when you give one. While the fingerprint is on, it alone sets the timezone and languages; with `"fingerprint": false` they follow the proxy's exit.
+
+While the fingerprint is on, `console.table` reaches your client as a `console.log` message. And
+while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
+`Name: message` text. The page sees no difference.
+
+## Use a proxy
+
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's exit country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+
+Bring your own HTTP, HTTPS, or SOCKS5 proxy:
+
+```ts
+const browser = await client.browsers.create({
+  proxy: { server: 'socks5://proxy.example.com:1080', username: 'me', password: process.env.PROXY_PASSWORD, country: 'DE' },
+});
+console.log(browser.proxy); // { type: 'custom', server: 'socks5://proxy.example.com:1080', authenticated: true, exit_ip: '…', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' }
+```
+
+```python
+browser = client.browsers.create(proxy={"server": "http://proxy.example.com:8080", "username": "me", "password": os.environ["PROXY_PASSWORD"]})
+```
+
+Or use the managed residential proxy, the same one sandboxes use with [`network.residential_proxy`](networking.md):
+
+```bash
+curl -X POST https://api.platinum.dev/v1/browsers \
+  -H "Authorization: Bearer $PLATINUM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"proxy": {"type": "managed", "country": "US"}}'
+```
+
+| Field | Meaning |
+|---|---|
+| `type` | `custom` (the default when `server` is given) or `managed`. |
+| `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
+| `username`, `password` | At most 255 bytes each. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+
+Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
+
+Notes:
+
+- Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
+- Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
+- Chromium's own background requests also go through the proxy.
+- The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
+- The proxy is set at create and cannot be changed. Create a new browser to use a different one.
+
 ## Security
 
 A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
@@ -382,6 +475,11 @@ Errors use the standard `{ error, code }` shape.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
+| `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
+| `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
+| `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

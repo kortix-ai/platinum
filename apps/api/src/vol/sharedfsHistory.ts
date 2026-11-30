@@ -8,7 +8,9 @@
 // digits) and a commit is a snapshot: a name that pins one stamp, made in
 // one small transaction whatever the volume holds. A commit's id IS its
 // stamp, so `at=<commit id>` reads files as of it, as `at=<stamp>` already
-// did. A tag is a snapshot named `tag:<name>`. Restore and fork never copy
+// did. Each files API write is a commit as it lands, and mounted writers'
+// work one once it settles (sharedfsCheckpoint.ts). A tag is a snapshot
+// named `tag:<name>`. Restore and fork never copy
 // a chunk: restore republishes the earlier chunk lists, a fork reads its
 // source as of the stamp (the source keeps those rows pinned).
 //

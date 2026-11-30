@@ -12,7 +12,8 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { fingerprintFor } from '../browsers/fingerprint';
 
 // Profiles are sealed under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -21,14 +22,21 @@ const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any; service?: any };
 const calls: Call[] = [];
 let bootState = 'running';
+// How the faked create says the box came up: 'cold-boot', or 'restore' from the template's image.
+let via = 'cold-boot';
 // Runs inside the faked sandbox create, before it answers: a DELETE that lands
 // while the sandbox is still being made.
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
 let templateId = '';
-// What the in-guest CDP probe answers, and how often it was asked.
+// Templates a test made besides templateId, removed once their sandboxes are.
+const moreTemplates: string[] = [];
+// What the in-guest CDP probe answers, and how often it was asked; whether a restored guest's
+// CDP proxy listens, and how often that was asked.
 let cdpUp = true;
 let probes = 0;
+let listening = true;
+let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
 const builds: { body: any; id: string }[] = [];
@@ -51,7 +59,7 @@ mock.module('../compat/core/dispatch', () => ({
                WHERE id = ${id}`;
       lastSandbox = id;
       // A create whose hold saw the box running exposes the port and says so.
-      return { status: 201, body: { id, state: bootState, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
+      return { status: 201, body: { id, state: bootState, via, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -65,7 +73,11 @@ mock.module('../compat/core/dispatch', () => ({
 // `guestState`, the load script with `loadAnswer`; every other exec is the CDP probe.
 let guestState: unknown = { cookies: [], origins: [] };
 let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
-const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string }[] = [];
+// What the in-guest proxy check answers: the exit-IP lookup through the proxy.
+let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
+// Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
+let wbaReady = true;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -78,13 +90,29 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'load', sandboxId, argv: cmd });
       return { ok: true, exit_code: loadAnswer.includes('"ok":true') ? 0 : 1, stdout: loadAnswer + '\n' };
     }
+    // The proxy check through the in-guest forwarder (browsers/proxy.ts applyProxy).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
+      guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd });
+      return { ok: true, exit_code: proxyAnswer.includes('"ok":true') ? 0 : 1, stdout: proxyAnswer + '\n' };
+    }
+    // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
+    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
+      guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
+      return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
+      listens++;
+      return { ok: true, exit_code: listening ? 0 : 1, stdout: '' };
+    }
     probes++;
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
       : { ok: true, exit_code: 1, stdout: '' };
   },
-  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
-    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body) });
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array, mode?: number) => {
+    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body), mode });
   },
   deletePath: async (sandboxId: string, path: string) => { guestCalls.push({ op: 'delete', sandboxId, path }); return { ok: true }; },
 }));
@@ -104,9 +132,9 @@ mock.module('../api/templates', () => {
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, loadConfig, setConfig } = await import('../config');
 
-function appAs(orgId: string, scopes?: string[]) {
+function appAs(orgId: string, scopes?: string[], role = 'org') {
   const app = new Hono<any>();
-  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org', ...(scopes ? { scopes } : {}) }); await next(); });
+  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role, ...(scopes ? { scopes } : {}) }); await next(); });
   app.use('/v1/browsers', browsersGate);
   app.use('/v1/browsers/*', browsersGate);
   app.route('/v1/browsers', browsersRoute);
@@ -139,7 +167,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
-  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  for (const t of [templateId, ...moreTemplates]) await pg`DELETE FROM templates WHERE id = ${t}`;
   await pg.end();
 });
 
@@ -153,6 +181,28 @@ dbTest('off: every /v1/browsers route is a 404 before any handler runs', async (
   }
 });
 
+dbTest('a fingerprint follows the caller\'s country, false sends none of it, and a bad one is a 400 before any sandbox', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  const de = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-de', fingerprint: { country: 'DE' } });
+  expect(de.status).toBe(201);
+  expect(calls[0].body.envVars.PT_BROWSER_TZ).toBe('Europe/Berlin');
+  expect(calls[0].body.envVars.PT_BROWSER_LANG).toBe('de-DE');
+  calls.length = 0;
+  const none = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-none', fingerprint: false });
+  expect(none.status).toBe(201);
+  // Only the env that releases a browser restored from the template's image.
+  expect(calls[0].body.envVars).toEqual({ PT_BROWSER_START: '1' });
+  calls.length = 0;
+  for (const fingerprint of [{ country: 'XX' }, { timezone: 'Mars/Base' }, { platform: 'beos' }, { extra: 1 }, true]) {
+    const bad = await call(orgA, 'POST', '/v1/browsers', { fingerprint });
+    expect(bad.status).toBe(400);
+  }
+  expect(calls).toHaveLength(0);
+  for (const b of [de, none]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+});
+
 dbTest('another org cannot read, pause, mint for or delete a browser', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -163,8 +213,13 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
   // The create exposed the port while running: no second round trip for it.
   expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
-  // The current image takes no sandbox env: everything is in its recipe.
-  expect(calls[0].body.envVars).toBeUndefined();
+  // The current image takes the fingerprint, drawn from the browser (no profile), and the env
+  // that releases a browser restored from its image.
+  const env = calls[0].body.envVars;
+  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
+  expect(env.PT_BROWSER_START).toBe('1');
+  expect(env.PT_BROWSER_UA).not.toContain('Headless');
+  expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString())).toEqual(fingerprintFor(created.body.id));
   const id = created.body.id;
 
   calls.length = 0;
@@ -180,6 +235,36 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(mine.status).toBe(200);
   expect(mine.body.status).toBe('running');
 }, 20_000);
+
+dbTest('a browser restored from the template image is handed out without waiting for Chromium; a cold boot waits', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    // Restored: once its proxy listens, which holds a client until Chromium answers, the create
+    // does not wait on the probe. The probe still runs, unawaited.
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0;
+    const warm = await call(orgA, 'POST', '/v1/browsers', { name: 'warm' });
+    expect(warm.status).toBe(201);
+    expect(warm.body.status).toBe('running');
+    expect(warm.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+    expect(listens).toBe(1);
+    await Bun.sleep(50);
+    expect(probes).toBe(1);
+    // Restored, but its proxy does not listen: the create waits for Chromium as a cold one does.
+    via = 'restore'; cdpUp = true; probes = 0; listens = 0; listening = false;
+    const slow = await call(orgA, 'POST', '/v1/browsers', { name: 'slow' });
+    expect(slow.status).toBe(201);
+    expect(listens).toBe(1);
+    expect(probes).toBeGreaterThanOrEqual(1);
+    // Cold: the create answers only once Chromium does, and never asks for the listener.
+    via = 'cold-boot'; cdpUp = true; probes = 0; listens = 0; listening = true;
+    const cold = await call(orgA, 'POST', '/v1/browsers', { name: 'cold' });
+    expect(cold.status).toBe(201);
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(listens).toBe(0);
+    for (const b of [warm, slow, cold]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+  } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
+});
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
@@ -319,6 +404,106 @@ dbTest('a browser whose Chromium stops answering reads unresponsive and refuses 
   }
 }, 20_000);
 
+const PROXY_PASS = 'pr0xy-int-s3cret';
+
+dbTest('a custom proxy: the browser starts on it, and no read, list or row shows its password', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: 'socks5://p.example:1080', username: 'alice', password: PROXY_PASS } });
+  expect(r.status).toBe(201);
+  expect(r.body.proxy).toEqual({ type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.7', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' });
+  // A custom proxy does not touch the sandbox network.
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toBeUndefined();
+  const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+  const list = await call(orgA, 'GET', '/v1/browsers');
+  for (const body of [r.body, got.body, list.body]) expect(JSON.stringify(body)).not.toMatch(/pr0xy-int|alice/);
+  expect(got.body.proxy.server).toBe('socks5://p.example:1080');
+  const [row] = await pg`SELECT proxy, proxy_enc FROM browsers WHERE id = ${r.body.id}`;
+  expect(row.proxy_enc.v).toBe(2);
+  expect(JSON.stringify(row)).not.toMatch(/pr0xy-int|alice/);
+  // The guest got the forwarder config (credentials only there), the flags and the env.
+  const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+  expect(JSON.parse(wrote('/upstream.json.new')!.body!)).toMatchObject({ s: 'socks5', h: 'p.example', p: 1080, u: 'alice', w: PROXY_PASS });
+  // The fingerprint named no place and the proxy no country: the whole identity follows the exit
+  // the check found (DE), Chromium's switches and env and the CDP proxy's fingerprint alike.
+  expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --lang=de-DE --accept-lang=de-DE,de,en-US,en');
+  expect(wrote('/env')!.body!.trim()).toBe('TZ=Europe/Berlin LANG=de_DE.UTF-8');
+  const created = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  const followed = JSON.parse(Buffer.from(wrote('/pt-browser-launch/fp')!.body!.trim(), 'base64').toString());
+  expect(followed).toEqual(fingerprintFor(r.body.id, { country: 'DE', timezone: 'Europe/Berlin' }));
+  // The same machine, now in Germany: the drawn identity apart from its place is unchanged.
+  expect(followed.userAgent).toBe(JSON.parse(Buffer.from(created.PT_BROWSER_FP, 'base64').toString()).userAgent);
+  expect(created.PT_BROWSER_TZ).not.toBe('Europe/Berlin');
+  // Nothing the guest was asked to run carries the password: it is in the file alone.
+  expect(JSON.stringify(guestCalls.filter((g) => g.op !== 'write'))).not.toContain(PROXY_PASS);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
+dbTest('a fingerprint that names its place keeps it behind a proxy that exits elsewhere', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { fingerprint: { country: 'FR' }, proxy: { server: 'http://p.example:3128' } });
+  expect(r.status).toBe(201);
+  const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+  expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+  expect(wrote('/env')!.body!.trim()).toBe('');
+  expect(wrote('/pt-browser-launch/fp')).toBeUndefined();
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_TZ).toBe('Europe/Paris');
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
+dbTest('a proxy that refuses the password fails the create with proxy_auth_failed and cleans up', async () => {
+  await setFlag(true);
+  bootState = 'running'; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":false,"code":"proxy_auth_failed","error":"the proxy refused the username and password (407)"}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: `http://bob:${PROXY_PASS}@p.example:3128` } });
+  expect(r.status).toBe(400);
+  expect(r.body.code).toBe('proxy_auth_failed');
+  expect(JSON.stringify(r.body)).not.toContain(PROXY_PASS);
+  const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} ORDER BY created_at DESC LIMIT 1`;
+  expect(row.failed_at).toBeTruthy();
+  expect(String(row.last_error)).not.toContain(PROXY_PASS);
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+  // The credentials are taken back out of the guest.
+  expect(guestCalls.some((g) => g.op === 'delete' && g.path?.endsWith('/upstream.json'))).toBe(true);
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+}, 20_000);
+
+dbTest('a malformed proxy is a 400 before any sandbox is made, and never echoes the password', async () => {
+  await setFlag(true);
+  calls.length = 0;
+  for (const proxy of [
+    { server: 'ftp://p:1', username: 'u', password: PROXY_PASS },
+    { server: `http://u:${PROXY_PASS}@p:1`, username: 'u', password: PROXY_PASS },
+    { type: 'managed', country: 'USA' },
+    { server: 'http://p:1', username: 'u', password: PROXY_PASS, extra: 1 },
+  ]) {
+    const r = await call(orgA, 'POST', '/v1/browsers', { proxy });
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body)).not.toContain(PROXY_PASS);
+  }
+  expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+});
+
+dbTest('a managed proxy is the sandbox residential proxy, with the geo of its country', async () => {
+  await setFlag(true);
+  bootState = 'running'; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.20","country":"US","timezone":"America/Chicago"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+  expect(r.status).toBe(201);
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toEqual({ residential_proxy: { country: 'us' } });
+  expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago', locale: 'en-US' });
+  const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))!.body!;
+  expect(flags).not.toContain('--proxy-server');
+  expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+  expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
+  // The lookup ran straight out: the host carries it through the residential exit.
+  expect(guestCalls.find((g) => g.op === 'proxy-probe')!.argv!.join(' ')).toContain('probe direct');
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
 dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -356,6 +541,68 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
   }
 }, 20_000);
 
+
+dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  // No headful template yet: refused, and the headless one does not stand in for it.
+  calls.length = 0;
+  const none = await call(orgA, 'POST', '/v1/browsers', { headful: true });
+  expect(none.status).toBe(503);
+  expect(none.body.code).toBe('browser_template_unavailable');
+  expect(none.body.error).toBe('Headful browsers are not available yet. Ask your administrator to finish setting them up.');
+  expect(calls).toEqual([]);
+
+  const headfulId = await makeTemplate(pg);
+  moreTemplates.push(headfulId);
+  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headfulId}`;
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'headful', headful: true });
+  expect(r.status).toBe(201);
+  expect(r.body.headful).toBe(true);
+  const plain = await call(orgA, 'POST', '/v1/browsers', { name: 'headless' });
+  expect(plain.status).toBe(201);
+  expect(plain.body.headful).toBe(false);
+  const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
+  expect(creates.map((c) => c.body.template)).toEqual([headfulId, templateId]);
+  expect(creates[0].body).toMatchObject({ cpu: HEADFUL_SANDBOX.cpu, ram_mb: HEADFUL_SANDBOX.ram_mb, disk_gb: HEADFUL_SANDBOX.disk_gb });
+  expect(creates[1].body).toMatchObject({ cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb });
+
+  expect((await call(orgA, 'GET', `/v1/browsers/${r.body.id}`)).body.headful).toBe(true);
+  const list = (await call(orgA, 'GET', '/v1/browsers')).body.rows as any[];
+  expect(list.find((b) => b.id === r.body.id)?.headful).toBe(true);
+  expect(list.find((b) => b.id === plain.body.id)?.headful).toBe(false);
+  for (const b of [r.body, plain.body]) expect((await call(orgA, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+}, 20_000);
+
+dbTest('the operator builds the headful template with {"headful": true}, once', async () => {
+  await setFlag(true);
+  const asAdmin = async (body?: unknown) => {
+    const res = await appAs(orgA, undefined, 'admin').request('/v1/browsers/template', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  builds.length = 0;
+  // Out of the way for this test: a ready headful template another test made.
+  const moved = `${HEADFUL_TEMPLATE}-moved`;
+  await pg`UPDATE templates SET name = ${moved} WHERE name = ${HEADFUL_TEMPLATE} AND org_id IS NULL`;
+  try {
+    expect((await call(orgA, 'POST', '/v1/browsers/template', { headful: true })).status).toBe(403);
+    expect((await asAdmin({ headful: 'yes' })).status).toBe(400);
+    const first = await asAdmin({ headful: true });
+    expect(first.status).toBe(202);
+    expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
+    const again = await asAdmin({ headful: true });
+    expect(again.body).toMatchObject({ name: HEADFUL_TEMPLATE, state: 'building' });
+    // No body is the headless template, as before: already there, nothing built.
+    expect((await asAdmin()).body).toMatchObject({ id: templateId, name: BROWSER_TEMPLATE, state: 'ready' });
+    expect(builds.length).toBe(1);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE} WHERE name = ${moved} AND org_id IS NULL`;
+  }
+});
 
 // ── saved profiles ──────────────────────────────────────────────────────────
 
@@ -493,4 +740,77 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   // Deleting the profile leaves the browsers started from it alone.
   expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
   expect((await call(orgA, 'GET', `/v1/browsers/${started.body.id}`)).body.status).toBe('running');
+}, 30_000);
+
+// Web Bot Auth (browsers/webBotAuth.ts): the create option, the token the guest gets, and the
+// sign route that token opens, for as long as the browser lives.
+dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that signs until the browser is deleted', async () => {
+  const { webBotAuthRoute } = await import('../browsers/webBotAuth');
+  const { WBA_CONFIG } = await import('../browsers/image');
+  const sign = async (token: string, authority = 'shop.example.com') => {
+    const res = await webBotAuthRoute.request('/v1/web-bot-auth/sign', {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ authority }),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const prev = process.env.PT_WEB_BOT_AUTH_KEYS;
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    delete process.env.PT_WEB_BOT_AUTH_KEYS;
+    calls.length = 0;
+    const off = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(off.status).toBe(400);
+    expect(off.body.code).toBe('web_bot_auth_unavailable');
+    expect(calls).toEqual([]);
+    expect((await webBotAuthRoute.request('/.well-known/http-message-signatures-directory')).status).toBe(404);
+
+    process.env.PT_WEB_BOT_AUTH_KEYS = Buffer.alloc(32, 3).toString('base64url');
+    guestCalls.length = 0;
+    const plain = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(plain.status).toBe(201);
+    expect(plain.body.web_bot_auth).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'write' || g.op === 'wba-ready')).toEqual([]);
+
+    guestCalls.length = 0;
+    const made = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(made.status).toBe(201);
+    expect(made.body.web_bot_auth).toBe(true);
+    const write = guestCalls.find((g) => g.op === 'write')!;
+    expect(write.path).toBe(WBA_CONFIG);
+    expect(write.mode).toBe(0o600);
+    expect(write.sandboxId).toBe(made.body.sandbox_id);
+    const cfg = JSON.parse(write.body!);
+    expect(cfg.endpoint).toMatch(/\/v1\/web-bot-auth\/sign$/);
+    expect(guestCalls.map((g) => g.op).slice(-2)).toEqual(['write', 'wba-ready']);
+    // Only the token's hash is kept.
+    const [row] = await pg`SELECT web_bot_auth_token_hash AS h FROM browsers WHERE id = ${made.body.id}`;
+    expect(row.h).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.h).not.toContain(cfg.token);
+    expect((await call(orgA, 'GET', `/v1/browsers/${made.body.id}`)).body.web_bot_auth).toBe(true);
+
+    const ok = await sign(cfg.token);
+    expect(ok.status).toBe(200);
+    expect(ok.body.headers['Signature-Input']).toMatch(/^sig1=\("@authority" "signature-agent"\);/);
+    expect((await sign(cfg.token, 'Not A Host')).status).toBe(400);
+    expect((await sign(cfg.token.slice(0, -1) + (cfg.token.endsWith('A') ? 'B' : 'A'))).status).toBe(401);
+    expect((await sign('wba_not_a_token')).status).toBe(401);
+
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`)).status).toBe(200);
+    expect((await sign(cfg.token)).status).toBe(401);
+
+    // A signer that never says it intercepts fails the create: no browser that sends unsigned.
+    wbaReady = false;
+    calls.length = 0;
+    const failed = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(failed.status).toBe(502);
+    expect(failed.body.code).toBe('browser_web_bot_auth_failed');
+    const sid = lastSandbox;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+    const [f] = await pg`SELECT failed_at FROM browsers WHERE sandbox_id = ${sid}`;
+    expect(f.failed_at).not.toBeNull();
+  } finally {
+    wbaReady = true;
+    if (prev === undefined) delete process.env.PT_WEB_BOT_AUTH_KEYS; else process.env.PT_WEB_BOT_AUTH_KEYS = prev;
+  }
 }, 30_000);

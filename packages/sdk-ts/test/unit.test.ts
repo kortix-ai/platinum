@@ -1275,7 +1275,7 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await dn.browsers.profiles.upload('bpf_1', state);
   await dn.browsers.profiles.download('bpf_1');
   await dn.browsers.saveProfile('brw_1', 'bpf_1');
-  await dn.browsers.create({ profile_id: 'bpf_1' });
+  await dn.browsers.create({ profile_id: 'bpf_1', headful: true });
   await dn.browsers.profiles.delete('bpf_1');
   expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
     'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles', 'GET /v1/browsers/profiles/bpf_1',
@@ -1286,8 +1286,18 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   expect(calls[1].url.search).toBe('?limit=3');
   expect(JSON.parse(calls[3].body as string)).toEqual(state);
   expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
-  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
+  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1', headful: true });
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('browsers.create sends a custom or managed proxy as given', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'brw_1', cdp_url: 'wss://x', cdp_url_expires_at: 'z' }));
+  await dn.browsers.create({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  await dn.browsers.create({ proxy: { type: 'managed', country: 'US' } });
+  await dn.browsers.create({ name: 'n' });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ proxy: { type: 'managed', country: 'US' } });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'n' });
 });
 
 test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {

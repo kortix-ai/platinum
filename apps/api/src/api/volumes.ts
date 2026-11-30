@@ -68,7 +68,7 @@ import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount 
 import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
-import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
+import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
@@ -1315,7 +1315,7 @@ export const volumesRoute = new Hono<Env>()
         ...(b.mtime_ms !== undefined ? { mtimeMs: parseMtimeValue(b.mtime_ms, 'mtime_ms') } : {}),
       };
       const r = await sfsFiles.mkdir(vol.id, `/${path}`, attrs);
-      noteSharedfsWrite(vol.id);
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'created', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` }, 201);
     }
@@ -1339,7 +1339,7 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const dst = finalDst(t);
       const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
-      noteSharedfsWrite(vol.id);
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 1 });
       await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, stamp: r.stamp } });
       return c.json({ outcome: 'moved', commit_id: r.stamp, stamp: r.stamp, path: r.entry.path });
     }
@@ -1355,8 +1355,10 @@ export const volumesRoute = new Hono<Env>()
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     if (isSharedfs(vol)) {
-      const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));
-      noteSharedfsWrite(vol.id);
+      const recursive = boolQ(c.req.query('recursive'));
+      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
+      // a folder's removal counts the folder: what was in it is not known here
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 0, deleted: 1, truncated: recursive });
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
@@ -1404,7 +1406,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
       throw e;
     }
   }, () => size);
-  noteSharedfsWrite(vol.id);
+  await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
   await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
   c.header('ETag', `"${r.entry.fp}"`);
   return c.json({ outcome: 'written', commit_id: r.stamp, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);

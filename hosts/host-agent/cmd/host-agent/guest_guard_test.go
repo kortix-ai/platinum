@@ -790,6 +790,36 @@ func TestPtGuardNeverActsOnAPickTooSmallToSlow(t *testing.T) {
 	}
 }
 
+// A headful browser in the shape its supervisor runs it: beside Chromium, the
+// display server it draws on (Xvfb, the biggest process here and unmarked)
+// and the window manager. The display is never the pick: slowing it stalls
+// every tab and killing it takes the browser down. The browser's heaviest tab
+// is killed instead, and nothing is slowed.
+func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "75", "Xvfb", "70", 307200, "0", "700")
+	proc(t, root, "76", "openbox", "70", 2560, "0", "666")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n75\n76\n90\n91\n92\n93\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+		t.Errorf("pt-hog holds %q: something was slowed", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "Xvfb") || strings.Contains(ev, "openbox") {
+		t.Errorf("events touch the display:\n%s", ev)
+	}
+}
+
 // A pick that is the only process of its program (a runaway python3 under a
 // shell) finds nothing to climb to: it is slowed as ever, and a browser it
 // did not start is never touched.

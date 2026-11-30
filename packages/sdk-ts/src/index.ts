@@ -995,13 +995,56 @@ export interface Browser {
   name: string | null;
   status: BrowserStatus;
   sandbox_id: string | null;
+  /** A real Chromium window on a virtual display (created with `headful: true`). */
+  headful: boolean;
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** Whether the browser signs its requests (Web Bot Auth). */
+  web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
+  /** The browser's proxy, or null. Never carries its username or password. */
+  proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Bring your own proxy. Credentials go beside `server` or inside it
+ *  (`http://user:pass@host:port`), not both. Platinum seals them at rest and never returns them. */
+export interface BrowserCustomProxy {
+  type?: 'custom';
+  /** `http://`, `https://` or `socks5://` host:port. */
+  server: string;
+  username?: string;
+  password?: string;
+  /** ISO 3166-1 alpha-2. The timezone and languages follow it; omitted, they follow the
+   *  country an exit-IP lookup through the proxy reports. */
+  country?: string;
+}
+/** Platinum's residential proxy (the sandbox `network.residential_proxy`): billed per GiB,
+ *  available once the organization has bought credits. */
+export interface BrowserManagedProxy {
+  type: 'managed';
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  country?: string;
+}
+export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
+
+/** What reads show of a browser's proxy. */
+export interface BrowserProxyView {
+  type: 'custom' | 'managed';
+  /** `scheme://host:port`, never with credentials; null for a managed proxy. */
+  server: string | null;
+  /** Whether a username was given. */
+  authenticated: boolean;
+  /** The exit IP the check through the proxy saw at start; null when the lookup did not answer. */
+  exit_ip: string | null;
+  country: string | null;
+  /** IANA zone the browser runs in, e.g. `Europe/Berlin`. */
+  timezone: string | null;
+  /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
+  locale: string | null;
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -1024,6 +1067,20 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** The desktop the browser presents, drawn from the profile (else the browser): the same
+   *  machine every time for one profile. `country` picks languages and timezone (give your
+   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+  fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
+  /** Route the browser through a proxy. Its timezone and languages follow the exit country and
+   *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`. */
+  proxy?: BrowserProxy;
+  /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
+   *  set and WebGL, instead of headless. Default false. */
+  headful?: boolean;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
+   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
+  web_bot_auth?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1493,7 +1550,7 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
-  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+  /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
    *  every call 404s while it is off. */
   readonly browsers = {
@@ -1504,6 +1561,10 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
+      if (opts?.proxy !== undefined) body.proxy = opts.proxy;
+      if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
