@@ -1,21 +1,21 @@
 {
   "title": "Self-hosting",
   "icon": "Server",
-  "defaultOpen": false,
   "pages": [
     "index",
+    "architecture",
     "installation",
     "sandbox-hosts",
     "single-server",
+    "console",
     "hardware",
     "configuration",
     "domains-tls",
     "object-storage",
-    "console",
+    "building-templates",
     "upgrades",
     "backups",
     "hardening",
-    "troubleshooting",
-    "building-templates"
+    "troubleshooting"
   ]
 }

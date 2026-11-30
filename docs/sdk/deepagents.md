@@ -1,6 +1,5 @@
 ---
 title: LangChain Deep Agents
-icon: Bot
 description: Run a LangChain Deep Agents (deepagents) agent with its file and shell tools in a Platinum microVM, through a sandbox backend in the Python SDK.
 ---
 

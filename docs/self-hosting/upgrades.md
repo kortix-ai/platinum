@@ -1,5 +1,5 @@
 ---
-icon: RefreshCw
+icon: ArrowCircleUp
 title: Upgrades
 description: Move the control plane and sandbox hosts to a new version, and what a rollback can and cannot undo.
 ---

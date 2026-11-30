@@ -1,6 +1,5 @@
 ---
 title: Pydantic AI
-icon: Bot
 description: Give a Pydantic AI agent a Platinum sandbox as its workspace, so the harness's Coder, Shell and FileSystem tools run in a microVM of their own.
 ---
 

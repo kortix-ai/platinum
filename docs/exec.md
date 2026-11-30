@@ -1,6 +1,7 @@
 ---
-icon: SquareTerminal
-title: Processes & code execution
+icon: Code
+title: "Commands & code execution"
+sidebarTitle: "Commands & code"
 description: Run one-shot commands and code snippets inside a sandbox.
 ---
 

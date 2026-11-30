@@ -1,5 +1,5 @@
 ---
-icon: Globe
+icon: Browser
 title: Browsers
 description: Headless Chromium you drive with Playwright over a CDP URL, with a profile that keeps its logins.
 ---

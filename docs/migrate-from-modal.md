@@ -1,6 +1,6 @@
 ---
-icon: ArrowRightLeft
 title: Migrate from Modal
+sidebarTitle: From Modal
 description: Map Modal sandbox calls to Platinum SDK calls, port Modal Image builds to templates, and see what behaves differently.
 ---
 

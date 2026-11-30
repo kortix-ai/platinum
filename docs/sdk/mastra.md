@@ -1,6 +1,5 @@
 ---
 title: Mastra
-icon: Bot
 description: Run a Mastra agent's workspace tools, commands, background processes and files in a Platinum microVM, through the @platinum-dev/mastra sandbox provider.
 ---
 

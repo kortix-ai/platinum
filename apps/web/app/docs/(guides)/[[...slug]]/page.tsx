@@ -23,16 +23,18 @@ import type { Metadata } from 'next';
 
 type DocsPageEntry = NonNullable<ReturnType<typeof source.getPage>>;
 
-/** The page's section in the sidebar ("Sandboxes", "Work inside"…), shown over its title as a `// section` eyebrow:
- *  the nearest separator or folder above it in the page tree. */
+/** The page's section in the sidebar ("Sandboxes", "Inside a sandbox"…), shown over its title as a `// section` eyebrow:
+ *  the nearest separator or folder above it in the page tree. A folder's own index page (Self-hosting › Architecture
+ *  opens architecture/index.md) takes the section the folder sits in. */
 function sectionOf(page: DocsPageEntry): string {
-  type Node = { type: string; name?: unknown; url?: string; children?: Node[] };
+  type Node = { type: string; name?: unknown; url?: string; index?: Node; children?: Node[] };
   const label = (n: Node) => (typeof n.name === 'string' ? n.name : '');
   const find = (nodes: Node[], above: string): string | null => {
     let section = above;
     for (const n of nodes) {
       if (n.type === 'separator' && label(n)) section = label(n);
       else if (n.type === 'page' && n.url === page.url) return section;
+      else if (n.type === 'folder' && n.index?.url === page.url) return section;
       else if (n.type === 'folder' && n.children) {
         const hit = find(n.children, label(n) || section);
         if (hit !== null) return hit;

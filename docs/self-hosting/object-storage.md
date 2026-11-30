@@ -1,5 +1,5 @@
 ---
-icon: Database
+icon: Cloud
 title: Object storage
 description: Connect an S3-compatible bucket for templates across hosts, volumes, snapshots and backups.
 ---

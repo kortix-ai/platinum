@@ -1,6 +1,7 @@
 ---
 icon: Box
 title: Sandboxes
+sidebarTitle: "Create & manage"
 description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes. Stop keeps memory and running processes; a stopped sandbox bills only its disk."
 ---
 
