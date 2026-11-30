@@ -1389,9 +1389,17 @@ function LivePage({ api, ui }) {
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
+  // A machine is named by the job it ran; its runner name is only an id.
+  const vmTitle = (v) => {
+    const j = v.job;
+    if (!j) return h('span', { className: 'p' }, v.state === 'busy' ? 'Running a job' : 'Waiting for a job');
+    const text = [j.workflow, j.name].filter(Boolean).join(' / ');
+    return j.url ? h('a', { className: 'p', href: j.url, target: '_blank', rel: 'noreferrer', title: v.runner_name }, text)
+      : h('span', { className: 'p', title: v.runner_name }, text);
+  };
   const vmCell = (v, extra) => h('div', { className: 'rn-cell' },
-    h('span', { className: 'p mono' }, v.runner_name),
-    h('span', { className: 's' }, [sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, short(v.repo), extra].filter(Boolean).join(' / ')));
+    vmTitle(v),
+    h('span', { className: 's' }, [short(v.repo), v.job?.branch, sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, extra].filter(Boolean).join(' / ')));
   return h('div', { className: 'rn-page' }, head,
     recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
       h(UiAlert, { variant: 'destructive',
