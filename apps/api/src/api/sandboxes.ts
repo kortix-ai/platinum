@@ -12398,7 +12398,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // call, and a host that predates the op answers `host_unsupported`.
   .get('/:id/network/blocked', async (c) => {
     const id = c.req.param('id');
-    const { sbx } = await loadSbx(c);
+    // The lite row: state and host_id are all this reads, and env_vars has a
+    // frozen full-row budget (dbEgress.guard.test.ts).
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const empty = { sandbox_id: id, live: false, state: sbx.state, capacity: BLOCKED_CAPACITY, evicted: 0, firewall_recording: false, entries: [] };
     if (sbx.state !== 'running' || !sbx.hostId) return c.json({ ...empty, reason: 'sandbox_not_running' });
