@@ -3,7 +3,8 @@
 Until 2026-11-15 platinum.dev transferred 1388 KB on a phone before the reader scrolled, and 566 KB of it was
 /team.png, a 1920x1080 PNG the page loaded eagerly although it sits about six screens down. The page now shows
 a 65 KB lazy WebP. This check reads the served home page: every <img> that is not loading="lazy" is fetched
-before the reader scrolls, so none of them may be heavy, and the team photo must stay lazy.
+before the reader scrolls, so none of them may be heavy, and the team photo, when the page shows it, must stay lazy.
+Since the 2026-11-30 redesign the About section (and its photo) is parked, so a page with no team photo passes.
 
 Runs like the other web checks: against the target's public web origin, or (no public web on the target) a
 local next start of this checkout.
@@ -53,7 +54,7 @@ def _size(url: str) -> int | None:
 
 @check("web.home_images", "web", kind="correctness", cost="light")
 def web_home_images(ctx):
-    """The home page loads no image over 150 KB before the reader scrolls, and the team photo is lazy."""
+    """The home page loads no image over 150 KB before the reader scrolls, and a team photo, if shown, is lazy."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
         with web._local_origin() as local:
@@ -72,8 +73,7 @@ def _assert_home_images(ctx, origin: str):
         raise Fail(f"GET {origin}/ -> {code}, wanted 200")
     imgs = images(body)
     team = [(src, lazy) for src, lazy in imgs if TEAM_IMAGE.search(src)]
-    if not team:
-        raise Fail(f"the home page shows no team photo (/team.*); images: {[s for s, _ in imgs][:6]}")
+    ctx.metric("home_team_photo", len(team))
     eager_bytes, heavy, missing = 0, [], []
     for src, lazy in imgs:
         if lazy:
@@ -92,5 +92,5 @@ def _assert_home_images(ctx, origin: str):
     if heavy:
         raise Fail(f"the home page loads these before the reader scrolls (over {EAGER_IMAGE_MAX_BYTES // 1024} KB, "
                    f"not loading=lazy): {heavy[:4]}")
-    if not all(lazy for _, lazy in team):
+    if team and not all(lazy for _, lazy in team):
         raise Fail(f"the team photo {team[0][0]} is not loading=lazy: it sits about six screens down")

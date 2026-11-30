@@ -58,6 +58,16 @@ export const TERMINAL_API_SANDBOX_STATES = ['failed-provision', 'failed-start', 
 /** A start is in flight: a second /start joins it. */
 export const START_JOINABLE_STATES = ['starting', 'unarchiving', 'resuming'] as const satisfies readonly SandboxState[];
 
+/**
+ * Settled and not running: no guest, no TAP, and no fresh-TAP command in
+ * flight. POST /:id/network STORES the policy for these (applied at the next
+ * boot) instead of pushing it. Every way out of them is a claim UPDATE on the
+ * row (-> starting / unarchiving / restoring / migrating), which serializes
+ * with the store's conditional UPDATE on the row lock, and every boot command
+ * reads the row after its claim committed.
+ */
+export const POLICY_STORE_STATES = ['stopped', 'archived', 'failed-start'] as const satisfies readonly SandboxState[];
+
 /** Transient: a /start is told to retry once it settles. */
 export const START_TRANSIENT_STATES = ['stopping', 'archiving', 'migrating', 'provisioning'] as const satisfies readonly SandboxState[];
 

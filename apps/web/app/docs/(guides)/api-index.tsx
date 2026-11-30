@@ -13,6 +13,8 @@ const GROUP_TITLES: Record<string, string> = {
   inference: 'Inference',
   platform: 'Platform',
 };
+/** A group's heading: its title, or its key with a capital. */
+const groupTitle = (key: string) => GROUP_TITLES[key] ?? key.charAt(0).toUpperCase() + key.slice(1);
 
 export function ApiIndex() {
   const ops = source
@@ -44,9 +46,9 @@ export function ApiIndex() {
 
   return (
     <main className="pt-index">
-      <header className="pt-index-hero">
-        <div className="pt-index-eyebrow">API Reference</div>
-        <h1 className="pt-index-title">API reference</h1>
+      <header className="pt-index-cell pt-index-hero">
+        <span className="pt-index-eyebrow">API reference</span>
+        <h1 className="pt-index-title">Every endpoint, <strong>with a live playground.</strong></h1>
         <p className="pt-index-lede">
           Every endpoint of the Platinum REST API, generated from the OpenAPI spec. Open any
           operation and send a real request from the playground.
@@ -54,11 +56,12 @@ export function ApiIndex() {
       </header>
 
       {ordered.map(([key, list]) => (
-        <section key={key} className="pt-index-section">
-          <div className="pt-index-label">
-            <span>{GROUP_TITLES[key] ?? key}</span>
-            <span className="pt-index-rule" aria-hidden />
-            <span className="pt-api-count">{list.length}</span>
+        <section key={key} className="pt-index-cell pt-api-cell" aria-label={groupTitle(key)}>
+          <div className="pt-index-head">
+            <h2>
+              {groupTitle(key)}
+              <span className="pt-api-count">{list.length}</span>
+            </h2>
           </div>
           <div className="pt-api-list">
             {list.map((op) => (

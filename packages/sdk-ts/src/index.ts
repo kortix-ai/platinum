@@ -268,6 +268,39 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   return out;
 }
 
+/** One denied egress destination, aggregated per (destination, port,
+ *  protocol). Never carries a URL path, a header, a body or a query string. */
+export interface BlockedConnection {
+  /** The SNI/Host name the proxy refused, the DNS name the resolver refused, or
+   *  the IPv4/IPv6 address the firewall dropped. */
+  destination: string;
+  /** 0 for a protocol without ports (ICMP). */
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  /** proxy: refused by name on :80/:443. firewall: dropped by address.
+   *  dns: a name the policy does not allow. */
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+/** GET /:id/network/blocked: the egress the policy denied, newest first. */
+export interface BlockedConnections {
+  sandbox_id: string;
+  /** true when the running sandbox's host answered; false: see `reason`. */
+  live: boolean;
+  state: string;
+  reason?: 'sandbox_not_running' | 'host_unsupported';
+  /** Entries the host keeps per sandbox (the least recently seen is evicted). */
+  capacity: number;
+  evicted: number;
+  /** false: the host cannot record firewall drops (still enforced). Optional
+   *  only because a control plane older than this field omits it. */
+  firewall_recording?: boolean;
+  entries: BlockedConnection[];
+}
+
 /** Read-back shape of GET /:id/network.
  *
  *  The top level is the policy IN FORCE, which since org-secret bindings can
@@ -283,7 +316,12 @@ export interface NetworkView {
    *  entries; the default registries are not repeated. */
   residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
-  applied_at?: string;
+  /** When the host last confirmed this policy. `null` while it is pending. */
+  applied_at?: string | null;
+  /** true: stored while the sandbox was not running (stopped, archived,
+   *  failed-start); its next start applies it before the guest's first packet.
+   *  Optional only because a control plane older than this field omits it. */
+  pending?: boolean;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
    *  vocabulary it accepts.
    *
@@ -2166,9 +2204,17 @@ export class Sandbox {
   async updateNetwork(net: NetworkConfig = {}): Promise<NetworkView & { ok: boolean }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/network`, serializeNetwork(net) ?? {});
   }
-  /** GET /:id/network — the policy currently in force. */
+  /** GET /:id/network — the policy currently in force (or `pending: true`:
+   *  stored while stopped, applied at the next start). */
   async getNetwork(): Promise<NetworkView> {
     return this.client.request('GET', `/v1/sandboxes/${this.id}/network`);
+  }
+  /** GET /:id/network/blocked — the egress this sandbox's policy denied:
+   *  proxy refusals by name, firewall drops by address, DNS refusals by name.
+   *  Held in the host's memory, so a sandbox that is not running answers
+   *  `live: false` with no entries. */
+  async getBlockedConnections(): Promise<BlockedConnections> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/network/blocked`);
   }
   /** POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys. */
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {

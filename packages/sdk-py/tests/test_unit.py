@@ -2584,3 +2584,24 @@ def test_async_browser_profiles_routes():
     ]
     assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
+    seen = []
+    body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,
+            "entries": [{"destination": "example.org", "port": 443, "protocol": "tcp", "via": "proxy",
+                         "count": 1, "first_seen": "2026-11-30T00:00:00.000Z", "last_seen": "2026-11-30T00:00:00.000Z"}]}
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as dn:
+        assert Sandbox(dn, "sbx_1").get_blocked_connections() == body
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").get_blocked_connections() == body
+
+    run(scenario())
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2

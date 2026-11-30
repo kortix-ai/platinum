@@ -20,13 +20,15 @@ const GrainGradient = dynamic(
   { ssr: false },
 );
 
-export default function JourneyNoiseBg() {
+/** `follow` (the landing) fades the field with the journey's progress; the product pages keep it at full. */
+export default function JourneyNoiseBg({ follow = true }: { follow?: boolean } = {}) {
   const ref = useRef<HTMLDivElement | null>(null);
   // null until the first effect, like WebGLOnly: the server and the first paint render no backdrop either way.
   const [moving, setMoving] = useState<boolean | null>(null);
   useEffect(() => setMoving(!prefersReducedMotion()), []);
 
   useEffect(() => {
+    if (!follow) return;
     return subscribeProgress((p) => {
       // hide the backdrop while in the atom band; at full fade also drop it
       // from compositing entirely so the shader canvas stops costing GPU
@@ -36,7 +38,7 @@ export default function JourneyNoiseBg() {
         ref.current.style.visibility = op < 0.02 ? 'hidden' : 'visible';
       }
     });
-  }, []);
+  }, [follow]);
 
   const still = <div className="pt-field-still" style={{ position: 'absolute', inset: 0, background: `#0a0a0c url(${GROUNDS.field}) center / cover no-repeat` }} />;
 

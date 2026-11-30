@@ -263,6 +263,7 @@ const CONTROL_PLANE_ROUTES: Record<string, string> = {
   '/:id/migrate': 'placement',
   '/:id/move': 'placement',
   '/:id/network': 'host-side network policy',
+  '/:id/network/blocked': 'host-side denial buffer of the network policy, read by the host-agent',
   '/:id/pause': 'lifecycle',
   '/:id/recreate': 'lifecycle: boots the managed runner again',
   '/:id/restart': 'lifecycle',

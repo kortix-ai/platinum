@@ -21,6 +21,7 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
+  blockedView, BLOCKED_CAPACITY,
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
@@ -202,7 +203,7 @@ import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -1217,8 +1218,25 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
   return Number.isFinite(v) && v >= 2;
 }
 
+/** How long GET /:id/network/blocked waits for the host's answer. */
+const BLOCKED_READ_WAIT_MS = 5_000;
+
+type NetworkApplyResult =
+  | { ok: true; wire: NetworkPolicy; warning?: string; pending: boolean }
+  | { ok: false; response: Response };
+
+/** 409 for a sandbox whose state is moving: no stored policy can be promised to
+ *  the boot already in flight, and the caller can repeat the request once the
+ *  state settles. Same code and fields as before, plus `retryable`. */
+function policyStateBusy(c: any, state: string): Response {
+  return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state, retryable: true }, 409);
+}
+
 /**
- * Apply a network policy to a RUNNING sandbox and persist it.
+ * Apply a network policy to a RUNNING sandbox and persist it, or STORE it for a
+ * settled, not-running one (POLICY_STORE_STATES) so its next boot applies it.
+ * Every other state is a retryable 409: a boot or a stop is in flight, and no
+ * stored policy could be promised to it.
  *
  * The single write path behind both POST /:id/network and the legacy
  * POST /:id/egress-policy, so the two surfaces can never drift into enforcing
@@ -1259,9 +1277,7 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
  * leaked preview-URL token — is one of them. Losing that bump makes a revoked
  * token valid again.
  */
-async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
-  { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
-> {
+async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<NetworkApplyResult> {
   const auth = c.get('auth');
   // Capped concurrency, wrapping the WHOLE entry. This transaction stays open
   // across a host round trip AND asks the pool for a second connection from
@@ -1273,9 +1289,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     return await withPolicyApplySlot(String(auth?.orgId ?? ''), async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
-  return db.transaction(async (tx): Promise<
-    { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
-  > => {
+  return db.transaction(async (tx): Promise<NetworkApplyResult> => {
     await lockSandboxPolicy(tx, id);
 
     // Re-read on the locked handle rather than through loadSbx: loadSbx is a
@@ -1286,9 +1300,8 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     if (!sbx || sbx.deletedAt) {
       return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
     }
-    if (sbx.state !== 'running') {
-      return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
-    }
+    const storeOnly = (POLICY_STORE_STATES as readonly string[]).includes(sbx.state);
+    if (sbx.state !== 'running' && !storeOnly) return { ok: false, response: policyStateBusy(c, sbx.state) };
 
     // Merge CP-owned transforms onto the requested tenant base before applying
     // it. Refuse rather than clamp on the cap: a policy over a
@@ -1307,6 +1320,34 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
         }, 409) };
       }
       throw e;
+    }
+    // ── NOT RUNNING: store now, apply at the next boot ─────────────────────
+    // There is no TAP to push to. The row IS the policy the next boot gets:
+    // every fresh-TAP command reads `metadata` when it is enqueued
+    // (withEgressReplay), and every boot is enqueued after a claim UPDATE that
+    // moves the row out of POLICY_STORE_STATES. This UPDATE re-checks the state
+    // on the row it locks, so the two serialize: the policy commits first and
+    // the claim's command carries it, or the claim commits first and this
+    // matches nothing and answers a retryable 409. Never stored-but-skipped.
+    //
+    // `applied_at: null` marks it pending. The boot that carries it clears the
+    // mark (settlePendingPolicy, after the host reports `running`).
+    if (storeOnly) {
+      const stored = JSON.stringify({ network: { ...policy, applied_at: null } });
+      const rows = await tx.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET metadata = (coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb
+         WHERE ${sandboxes.id} = ${id}
+           AND ${sandboxes.state} IN (${sqlExpr.join(POLICY_STORE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)})
+           AND ${sandboxes.deletedAt} IS NULL
+        RETURNING ${sandboxes.id} AS id`) as unknown as unknown[];
+      if (!rows.length) {
+        const [now] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+        if (!now || now.deletedAt) return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
+        return { ok: false, response: policyStateBusy(c, now.state) };
+      }
+      return { ok: true, wire, pending: true };
     }
     // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
     // connection, so a command inserted inside this transaction stays invisible
@@ -1349,7 +1390,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     await tx.update(sandboxes)
       .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
       .where(eq(sandboxes.id, id));
-    return { ok: true, wire, warning };
+    return { ok: true, wire, warning, pending: false };
   }).catch((e: any) => {
     if (e instanceof PolicyLockBusyError) {
       return { ok: false as const, response: c.json({ error: e.message, code: 'policy_apply_busy' }, 409) };
@@ -12309,6 +12350,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const res = await applyNetworkPolicy(c, id, policyFromLegacy(body.mode, cidrs));
     if (!res.ok) return res.response;
     await audit(auth, 'sandbox.egress_policy', id, c);
+    // The original surface's answer stays byte-for-byte what it always was
+    // (callers compare it whole). Whether a stored policy is pending is on
+    // GET /:id/network.
     return c.json({ ok: true, mode: body.mode, cidrs });
   })
 
@@ -12326,11 +12370,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const p = storedPolicy(sbx);
     const appliedAt = (sbx.metadata as any)?.network?.applied_at;
+    // Pending: stored while the sandbox was not running (applied_at is an
+    // explicit null), not yet carried by a boot the host confirmed.
+    const pending = !!p && appliedAt === null;
     try {
       // `p` is passed as `owned` so the read-back can separate what the tenant
       // wrote from what the bindings added — see toPublicView.
       const effective = await effectivePolicy(db, id, p);
-      return c.json(toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p));
+      return c.json({ ...toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p), pending });
     } catch (e: any) {
       // Unreachable through the API — bind and POST both refuse an over-cap
       // merge — so this is a hand-edited row, and a read is the wrong place to
@@ -12339,11 +12386,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof PolicyCapError) {
         return c.json({
           ...toPublicView(p ?? policyFromLegacy('allow', []), appliedAt, p),
+          pending,
           warning: `${e.message}; secret transform rules are not being applied`,
         });
       }
       throw e;
     }
+  })
+
+  // GET /:id/network/blocked — the egress this sandbox's policy denied, read
+  // from the host's in-memory buffer (api/network.ts blockedView). Same auth
+  // and org scope as GET /:id/network. Only a running sandbox has a host
+  // holding the buffer; any other state answers `live: false` with no host
+  // call, and a host that predates the op answers `host_unsupported`.
+  .get('/:id/network/blocked', async (c) => {
+    const id = c.req.param('id');
+    // The lite row: state and host_id are all this reads, and env_vars has a
+    // frozen full-row budget (dbEgress.guard.test.ts).
+    const { sbx } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const empty = { sandbox_id: id, live: false, state: sbx.state, capacity: BLOCKED_CAPACITY, evicted: 0, firewall_recording: false, entries: [] };
+    if (sbx.state !== 'running' || !sbx.hostId) return c.json({ ...empty, reason: 'sandbox_not_running' });
+    const cmdId = await enqueueHostCommand({
+      hostId: sbx.hostId, sandboxId: id, op: 'sandbox.egress_blocked', payload: { sandboxId: id },
+    });
+    const cmd = await waitForCommand(cmdId, BLOCKED_READ_WAIT_MS, 25);
+    if (!cmd) return c.json({ error: 'the host did not answer in time', code: 'blocked_read_timeout' }, 504);
+    if (cmd.status === 'failed') {
+      if (/^unknown op:/.test(String(cmd.errorMessage ?? ''))) return c.json({ ...empty, reason: 'host_unsupported' });
+      return c.json({ error: 'the host could not read the blocked connections', code: 'blocked_read_failed' }, 502);
+    }
+    return c.json({ sandbox_id: id, live: true, state: 'running', ...blockedView(cmd.result) });
   })
 
   // POST /:id/network — E2B's updateNetwork. REPLACE semantics, not merge: the
@@ -12401,7 +12474,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // supplied. `policy` (what was STORED) rides along as `owned`, so a client
     // that re-POSTs the response's `owned` block sends back exactly what it just
     // set instead of freezing the derived half into its own policy.
-    return c.json({ ok: true, ...toPublicView(res.wire, new Date().toISOString(), policy), ...(res.warning ? { warning: res.warning } : {}) });
+    // A stored-only apply (stopped / archived / failed-start) answers the same
+    // view with `applied_at: null, pending: true`: the next boot applies it.
+    return c.json({
+      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), policy),
+      pending: res.pending,
+      ...(res.warning ? { warning: res.warning } : {}),
+    });
   })
 
   .post('/:id/expose', async (c) => {

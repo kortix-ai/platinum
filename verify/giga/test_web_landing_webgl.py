@@ -7,9 +7,9 @@ from core import Fail, REGISTRY
 
 HTML = ('<script src="/_next/static/chunks/a.js" async=""></script><script src="/_next/static/chunks/b.js" async=""></script>'
         '<script src="/_next/static/chunks/c.js" async=""></script><script src="/_next/static/chunks/a.js" async=""></script>')
-# What Next/Turbopack emits for WebGLOnly's effect, minified (copied from next build of this head).
-DEFERS = 'let t=new IntersectionObserver(e=>{e.some(e=>e.isIntersecting)&&(t.disconnect(),n(u()))},{rootMargin:"150% 0px"});'
-EAGER = '(0,r.useEffect)(()=>n(u()),[])'   # main before this change: probe on mount, no observer
+# A chunk that bundles three.js (its renderer class) versus the page's own code.
+THREE = 'class WebGLRenderer{constructor(e={}){this.domElement=e.canvas}}'
+APP = '(0,r.useEffect)(()=>{import("./three.chunk.js").then(n)},[])'
 
 
 def run(chunks):
@@ -28,17 +28,18 @@ class Defers(unittest.TestCase):
     def test_page_scripts_in_order_once(self):
         self.assertEqual(w.page_scripts(HTML), ["/_next/static/chunks/a.js", "/_next/static/chunks/b.js", "/_next/static/chunks/c.js"])
 
-    def test_passes_when_a_chunk_waits_for_the_box(self):
-        self.assertEqual(run({"a.js": "x", "b.js": DEFERS, "c.js": "y"})["home_upfront_scripts"], 3)
+    def test_passes_when_three_is_not_up_front(self):
+        m = run({"a.js": "x", "b.js": APP, "c.js": "y"})
+        self.assertEqual((m["home_upfront_scripts"], m["home_upfront_three_chunks"]), (3, 0))
 
-    def test_fails_on_the_eager_mount(self):
+    def test_fails_when_an_up_front_chunk_carries_three(self):
         with self.assertRaises(Fail) as e:
-            run({"a.js": "x", "b.js": EAGER, "c.js": "y"})
-        self.assertIn("fetches three.js on load", str(e.exception))
+            run({"a.js": "x", "b.js": THREE, "c.js": "y"})
+        self.assertIn("before the page is up", str(e.exception))
 
-    def test_an_observer_with_another_margin_is_not_enough(self):
-        self.assertFalse(w.defers('new IntersectionObserver(f,{rootMargin:"0px"})'))
-        self.assertTrue(w.defers(DEFERS))
+    def test_the_mark_is_three_renderer(self):
+        self.assertTrue(w.carries_three(THREE))
+        self.assertFalse(w.carries_three(APP))
 
 
 if __name__ == "__main__":

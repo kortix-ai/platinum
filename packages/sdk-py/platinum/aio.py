@@ -947,6 +947,8 @@ class AsyncSandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
     async def get_network(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
+    async def get_blocked_connections(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network/blocked"))
 
     async def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(

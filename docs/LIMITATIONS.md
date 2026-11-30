@@ -126,8 +126,12 @@ read/write path only.
 - **Separate Postgres roles per org**: one bad `WHERE` clause = leak.
 - **mTLS control plane ↔ host agent**: shared `ADMIN_TOKEN` today. Fine on
   single-box; required for a multi-host fleet.
-- **SNI-aware egress**: nftables egress filter is CIDR + port. CDN allowlists
-  ("`*.cloudfront.net`") aren't expressible.
+- **Name-aware egress beyond HTTP(S)**: a domain allow-list
+  (`allow_out: ["api.example.com", "*.cloudfront.net"]`) is enforced by name
+  only on ports 80 and 443, where the host's transparent egress proxy reads the
+  TLS SNI or the HTTP `Host` header ([networking](networking.md)). Every other
+  port and protocol is filtered by destination address (nftables CIDR rules),
+  so a hostname cannot allow, for example, SSH to `git.example.com`.
 - **Audit immutability**: `audit_events` is an ordinary Postgres table; admin
   can DELETE rows.
 - **Admin panel network isolation**: same `:3000` as the API by default. The

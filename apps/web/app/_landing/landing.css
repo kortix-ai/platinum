@@ -1150,3 +1150,26 @@
   .landing-root .pt-band::after,
   .landing-root :is(.pt-fcard, .pt-ucard)::before { transition: none; }
 }
+
+/* ── section heading: the site's rule for a page or section head (owner call, 2026-11-30) ─────────────────────────
+   An eyebrow over a heading. Eyebrow: Inter 16/24, regular, muted (pt-400). Heading:
+   Inter 36/40, weight 600, tracking -0.025em, balanced, muted (pt-400) with the key words in <strong> at full
+   strength (pt-100, still 600), 16 px under the eyebrow. Use these two classes for every new section or page head
+   instead of hand-setting sizes; the mono display type (.pt-hero-h1, .pl-h1) stays for the home hero only. */
+.landing-root .pt-eyebrow {
+  display: block; font-family: var(--font-inter), Inter, system-ui, sans-serif;
+  font-size: 16px; line-height: 24px; font-weight: 400; letter-spacing: normal; text-transform: none; color: var(--pt-400);
+}
+.landing-root .pt-section-h {
+  margin: 16px 0 0; font-family: var(--font-inter), Inter, system-ui, sans-serif;
+  font-size: 36px; line-height: 40px; font-weight: 600; letter-spacing: -0.025em; text-wrap: balance; color: var(--pt-400);
+}
+.landing-root .pt-section-h strong { font-weight: 600; color: var(--pt-100); }
+
+/* The wordmark is always Obel Mono, on every page, whatever the page sets its text in (the owner's call,
+   2026-11-30). Pages that put everything in Inter use !important, so this does too, at a higher specificity. */
+.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark.pt-wordmark {
+  font-family: var(--font-obel), var(--font-mono), ui-monospace, Menlo, monospace !important;
+  letter-spacing: 0.22em !important;
+  text-transform: none !important;
+}

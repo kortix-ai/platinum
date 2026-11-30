@@ -27,13 +27,20 @@ export const SIGN_IN: NavLink = { id: 'sign-in', label: 'Sign in', href: '/dashb
 export const START: NavLink = { id: 'start', label: 'Start building', href: '/dashboard#signup' };
 
 export const CHANGELOG_PATH = '/changelog';
+
+/** The Products panel's "Start here" column: where a new reader goes first. */
+export const START_HERE: readonly (NavLink & { line: string })[] = [
+  { id: 'quickstart', label: 'Quickstart', href: '/docs', line: 'Create your first sandbox' },
+  { id: 'pricing', label: 'Pricing', href: '/pricing', line: 'Published rates, billed per second' },
+  { id: 'changelog', label: 'Changelog', href: '/changelog', line: 'What shipped, week by week' },
+];
 /** The live status page, served by the API through the same-origin proxy (lib/api-proxy.ts `/status`). */
 export const STATUS_PATH = '/status';
 
 /** The header links after Products, in order. */
 export function headerLinks(blog: boolean): NavLink[] {
   return [
-    { id: 'pricing', label: 'Pricing', href: '/#pricing' },
+    { id: 'pricing', label: 'Pricing', href: '/pricing' },
     { id: 'docs', label: 'Docs', href: '/docs' },
     ...(blog ? [{ id: 'blog', label: 'Blog', href: '/blog' }] : []),
     { id: 'changelog', label: 'Changelog', href: CHANGELOG_PATH },
@@ -77,4 +84,4 @@ export function footerColumns(blog: boolean): FooterColumn[] {
 }
 
 /** Which header item a page marks as current: the first path segment, so /blog/<slug> marks Blog. */
-export type SiteSection = 'blog' | 'changelog' | 'contact' | 'docs' | 'products' | 'none';
+export type SiteSection = 'blog' | 'changelog' | 'contact' | 'docs' | 'pricing' | 'products' | 'none';

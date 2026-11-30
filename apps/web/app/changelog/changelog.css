@@ -1,6 +1,10 @@
 /* /changelog on the landing's tokens, inside the site's header and footer (app/_site/site.css). A week is one row:
-   its dates in a sticky rail on the left (mono), its changes on the right, hairlines between weeks and between
-   entries. The kind is a square and a word; no colour codes. */
+   its dates in a sticky rail on the left, its changes on the right, hairlines between weeks and between
+   entries. The kind is a coloured tag (New green, Improved blue, Fixed orange), then the area, muted. Inter
+   throughout; only code keeps its own face. */
+.landing-root .pt-cl-week :not(code, code *), .landing-root .pt-cl-head :not(code, code *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
 .landing-root h1.pt-cl-h1 { margin: 0; }
 .landing-root .pt-cl-lead { margin: 14px 0 48px; max-width: 620px; font-size: 15px; line-height: 1.65; color: var(--pt-300); }
 
@@ -13,23 +17,42 @@
 .landing-root .pt-cl-when p { margin: 6px 0 0; font-size: 12px; color: var(--pt-500); }
 @media (min-width: 900px) {
   .landing-root .pt-cl-week { grid-template-columns: 220px minmax(0, 1fr); column-gap: 48px; }
-  .landing-root .pt-cl-when { position: sticky; top: 60px; align-self: start; padding: 32px 0; }
+  /* the week's dates sit on the line of its first badge */
+  .landing-root .pt-cl-when { position: sticky; top: 60px; align-self: start; padding: 29px 0 32px; }
 }
 
 .landing-root .pt-cl-list { list-style: none; margin: 0; padding: 0; }
 .landing-root .pt-cl-item { padding: 28px 0; max-width: 72ch; }
 .landing-root .pt-cl-item + .pt-cl-item { border-top: 1px solid var(--pt-850); }
 .landing-root .pt-cl-tags {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0 0 12px;
-  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
-  font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--pt-500);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; line-height: 1;
+  font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 12.5px; color: var(--pt-500);
 }
-.landing-root .pt-cl-kind { display: inline-flex; align-items: center; gap: 8px; color: var(--pt-200); }
-.landing-root .pt-cl-sq { display: inline-block; width: 7px; height: 7px; background: var(--pt-200); }
-.landing-root .pt-cl-kind[data-kind='Improved'] .pt-cl-sq { background: var(--pt-400); }
-.landing-root .pt-cl-kind[data-kind='Fixed'] .pt-cl-sq { background: transparent; box-sizing: border-box; border: 1px solid var(--pt-400); }
+/* The kind leads, in its own colour; the area follows, muted. One colour per kind, in order of weight:
+   New green, Improved blue, Fixed orange (the owner's call, 2026-11-30). Each colour has a dark and a light value
+   that reads at 4.5:1 or better on its theme's cell. */
+.landing-root {
+  --cl-new: #4ade80;
+  --cl-improved: #60a5fa;
+  --cl-fixed: #fb923c;
+}
+html[data-pt-theme='light'] .landing-root {
+  --cl-new: #15803d;
+  --cl-improved: #1d4ed8;
+  --cl-fixed: #c2410c;
+}
+.landing-root .pt-cl-kind {
+  --c: var(--pt-200);
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  font-size: 12px; font-weight: 500; color: var(--c);
+  /* a fill only, no border (the owner's call, 2026-11-30) */
+  background: color-mix(in srgb, var(--c) 14%, transparent);
+}
+.landing-root .pt-cl-kind[data-kind='New'] { --c: var(--cl-new); }
+.landing-root .pt-cl-kind[data-kind='Improved'] { --c: var(--cl-improved); }
+.landing-root .pt-cl-kind[data-kind='Fixed'] { --c: var(--cl-fixed); }
 .landing-root .pt-cl-item h3 {
-  margin: 0 0 8px; font-size: 18px; line-height: 1.35; font-weight: 500; letter-spacing: -0.01em; color: var(--pt-100); text-wrap: balance;
+  margin: 0 0 8px; font-size: 18px; line-height: 1.35; font-weight: 600; letter-spacing: -0.015em; color: var(--pt-100); text-wrap: balance;
 }
 .landing-root .pt-cl-body { margin: 0; font-size: 15px; line-height: 1.65; color: var(--pt-300); }
 .landing-root .pt-cl-item code {
@@ -55,3 +78,9 @@
 @media (hover: hover) and (pointer: fine) {
   .landing-root .pt-cl-title:hover { text-decoration-color: var(--pt-300); }
 }
+
+/* on the landing's cell grid (SiteShell grid): the head in one cell, each week in its own, text on the header's line */
+.landing-root.pl-root .pt-cl-head { padding: clamp(48px, 7vw, 96px) var(--pl-px) clamp(32px, 4vw, 48px); }
+.landing-root.pl-root .pt-cl-head .pt-cl-lead { margin: 16px 0 0; }
+.landing-root.pl-root .pt-cl-week { border-bottom: 0; padding: 0 var(--pl-px); }
+.landing-root.pl-root .pt-cl-when { top: 61px; }

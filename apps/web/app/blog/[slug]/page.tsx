@@ -3,13 +3,15 @@
 //
 // Reading order: back to the blog, the cover, the title, the byline (date, author, minutes), the lead, then the
 // prose in a 68-character column. Long posts add an "On this page" list beside it. Every h2/h3 carries a # link to
-// itself. The end holds the tags, the call to start, and the newer and older posts.
+// itself. It sits on the landing's cell grid: the article in one cell on the header's text line (tags and the
+// Markdown link close it), then the newer and older posts as two cells, then one plain call to start.
 import { BlogCover, BlogShell } from '../shell';
 import { CodeBlock } from '../code-block';
+import Row from '../../_landing/row';
 import { getPost, posts } from '@/lib/blog-source';
-import { blogCover } from '@/lib/blog-covers';
 import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes, shownUpdate } from '@/lib/blog';
 import { BLOG_PATH, blogMarkdownPath } from '@/lib/blog-routes';
+import CtaRow from '../../_landing/cta-row';
 import { SITE_ORIGIN } from '@/lib/site';
 import { notFound } from 'next/navigation';
 import type { ComponentProps } from 'react';
@@ -68,62 +70,66 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
   return (
     <BlogShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogPostJsonLd(post, SITE_ORIGIN)) }} />
-      <div className={sections.length >= 2 ? 'pt-blog-post' : 'pt-blog-post no-toc'}>
-        {sections.length >= 2 ? (
-          <nav className="pt-blog-toc" aria-label="On this page">
-            <span className="pt-label">On this page</span>
-            {sections.map((t) => <a key={t.url} href={t.url} data-depth={t.depth}>{t.title}</a>)}
+      <Row>
+        <div className={sections.length >= 2 ? 'pt-blog-post pt-post-cell' : 'pt-blog-post pt-post-cell no-toc'}>
+          {sections.length >= 2 ? (
+            <nav className="pt-blog-toc" aria-label="On this page">
+              <span className="pt-label">On this page</span>
+              {sections.map((t) => <a key={t.url} href={t.url} data-depth={t.depth}>{t.title}</a>)}
+            </nav>
+          ) : null}
+          <article className="pt-blog-article">
+            <a className="pt-blog-up hit-area-y-3" href={BLOG_PATH}><span aria-hidden>←</span> Blog</a>
+            <h1 className="pt-blog-h1 pt-metal">{post.title}</h1>
+            <p className="pt-blog-meta tabular-nums">
+              <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
+              {shownUpdate(post) ? <span><time dateTime={post.updated}>Updated {formatDate(post.updated!)}</time></span> : null}
+              <span>{post.author}</span>
+              <span>{minutes} min read</span>
+            </p>
+            <p className="pt-blog-desc">{post.description}</p>
+            <figure className="pt-blog-cover"><BlogCover post={post} priority /></figure>
+            <div className="pt-blog-prose">
+              <Body components={components} />
+            </div>
+            <footer className="pt-blog-end">
+              {post.tags.length ? (
+                <ul className="pt-blog-tags" aria-label="Tags">
+                  {post.tags.map((t) => <li key={t}>{t}</li>)}
+                </ul>
+              ) : <span />}
+              <a className="pt-blog-md" href={blogMarkdownPath(post.slug)}>View as Markdown</a>
+            </footer>
+          </article>
+        </div>
+      </Row>
+
+      {newer || older ? (
+        <Row bare>
+          <nav className="pt-post-pager" aria-label="More posts">
+            {newer ? (
+              <a href={newer.url} className="pl-cell">
+                <span className="pt-post-pager-k">Newer post</span>
+                <span className="pt-post-pager-t">{newer.title}</span>
+              </a>
+            ) : <span className="pl-cell" aria-hidden />}
+            {older ? (
+              <a href={older.url} className="pl-cell pt-post-pager-older">
+                <span className="pt-post-pager-k">Older post</span>
+                <span className="pt-post-pager-t">{older.title}</span>
+              </a>
+            ) : <span className="pl-cell" aria-hidden />}
           </nav>
-        ) : null}
-        <article className="pt-blog-article">
-          <a className="pt-blog-up hit-area-y-3" href={BLOG_PATH}><span aria-hidden>←</span> Blog</a>
-          <p className="pt-label pt-blog-topic">{blogCover(post).label}</p>
-          <h1 className="pt-blog-h1 pt-metal">{post.title}</h1>
-          <p className="pt-blog-meta tabular-nums">
-            <span><time dateTime={post.date}>{formatDate(post.date)}</time></span>
-            {shownUpdate(post) ? <span><time dateTime={post.updated}>Updated {formatDate(post.updated!)}</time></span> : null}
-            <span>{post.author}</span>
-            <span>{minutes} min read</span>
-          </p>
-          <p className="pt-blog-desc">{post.description}</p>
-          <figure className="pt-blog-cover"><BlogCover post={post} priority /></figure>
-          <div className="pt-blog-prose">
-            <Body components={components} />
-          </div>
-          <footer className="pt-blog-end">
-            {post.tags.length ? (
-              <ul className="pt-blog-tags" aria-label="Tags">
-                {post.tags.map((t) => <li key={t}>{t}</li>)}
-              </ul>
-            ) : null}
-            <p>Platinum is the sandbox cloud for AI agents: microVM sandboxes that boot in under a second and stop and resume on demand.</p>
-            <div className="pt-blog-end-ctas">
-              <a className="pt-btn-primary" href="/dashboard?ref=blog">Start building</a>
-              <a className="pt-btn-secondary" href="/docs">Read the docs</a>
-            </div>
-            {newer || older ? (
-              <nav className="pt-blog-pager" aria-label="More posts">
-                {newer ? (
-                  <a href={newer.url} className="pt-blog-pager-newer">
-                    <span className="pt-label"><span aria-hidden>←</span> Newer</span>
-                    <span className="pt-blog-pager-t">{newer.title}</span>
-                  </a>
-                ) : <span aria-hidden />}
-                {older ? (
-                  <a href={older.url} className="pt-blog-pager-older">
-                    <span className="pt-label">Older <span aria-hidden>→</span></span>
-                    <span className="pt-blog-pager-t">{older.title}</span>
-                  </a>
-                ) : <span aria-hidden />}
-              </nav>
-            ) : null}
-            <div className="pt-blog-back">
-              <a className="pt-cta-quiet hit-area-y-3" href={BLOG_PATH}>← All posts</a>
-              <a className="pt-cta-quiet hit-area-y-3" href={blogMarkdownPath(post.slug)}>View as Markdown</a>
-            </div>
-          </footer>
-        </article>
-      </div>
+        </Row>
+      ) : null}
+
+      <CtaRow
+        eyebrow="Platinum"
+        title={<>Run your agents in <strong>their own sandbox.</strong></>}
+        lead="MicroVM sandboxes that boot in under a second, and stop and resume on demand."
+        primary={{ label: 'Start building', href: '/dashboard?ref=blog' }}
+        secondary={{ label: 'Read the docs', href: '/docs' }}
+      />
     </BlogShell>
   );
 }

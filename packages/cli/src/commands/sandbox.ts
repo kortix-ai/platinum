@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
-import { render, paint, type Column } from '../output';
+import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
@@ -983,7 +983,7 @@ function residentialFlag(args: Record<string, unknown>): boolean | { country?: s
 // REPLACE semantics, matching the API: what you pass is the complete new
 // policy, and `pt sandbox network <id>` with no flags clears everything.
 const network = defineCommand({
-  meta: { name: 'network', description: "Set a running sandbox's egress policy (addresses, domains, header transforms)." },
+  meta: { name: 'network', description: "Set a sandbox's egress policy (addresses, domains, header transforms); a stopped sandbox applies it at its next start." },
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true },
@@ -992,12 +992,29 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    blocked: { type: 'boolean', description: 'Print the connections the policy blocked (newest first) and exit' },
     'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
     'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
+    if (args.blocked) {
+      const b = await ctx.client.get(`/v1/sandboxes/${args.id}/network/blocked`);
+      if (ctx.output !== 'table') return render(b, ctx.output);
+      if (!b.live) {
+        note(ctx, b.reason === 'host_unsupported'
+          ? "this sandbox's host does not record blocked connections yet"
+          : `not running (${termSafe(b.state)}): blocked connections are kept only while the sandbox runs`);
+        return;
+      }
+      if (!b.entries.length) return note(ctx, 'no blocked connections');
+      render(b.entries, ctx.output, BLOCKED_COLUMNS);
+      if (b.evicted) note(ctx, `${b.evicted} older entr${b.evicted === 1 ? 'y' : 'ies'} evicted (capacity ${b.capacity})`);
+      return;
+    }
     if (args.show) {
-      render(await ctx.client.get(`/v1/sandboxes/${args.id}/network`), ctx.output);
+      const v = await ctx.client.get(`/v1/sandboxes/${args.id}/network`);
+      render(v, ctx.output);
+      if (v?.pending) note(ctx, 'pending: applies at next start');
       return;
     }
     const split = (v: unknown) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : undefined);
@@ -1028,9 +1045,16 @@ const network = defineCommand({
     if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
-    render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
+    const res = await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body);
+    render(res, ctx.output);
+    if (res?.pending) note(ctx, 'pending: applies at next start');
   }),
 });
+
+const BLOCKED_COLUMNS: Column[] = [
+  { key: 'destination' }, { key: 'port' }, { key: 'protocol' }, { key: 'via' },
+  { key: 'count' }, { key: 'last_seen' },
+];
 
 // `pt sandbox secrets <id>` — which org secrets this box may spend, and whether
 // the datapath is actually carrying them.
