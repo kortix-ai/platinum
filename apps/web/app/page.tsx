@@ -1,54 +1,29 @@
-// Platinum landing: one column of cells. Every section is a row of three: an empty gutter cell, the content cell
-// (max 1152 px) and another gutter, rounded cells 1 px apart on a lighter ground (grid.css). The hero is the cube
-// field (cube-field.tsx). Nothing fades in on scroll.
-// Order: hero, stats, quickstart, use cases, a computer per agent, storage, pricing, FAQ, call to action.
-// About is parked (the team photo and the Kortix story); restore it from this file's git history.
-// Server component; the interactive parts are the client islands in /_landing/*.
+// Platinum landing — split-screen, sharp edges, off-white metallic primary.
+// Server component; interactive bits live in /_landing_classic/* client components.
 
-import './_landing/landing.css';
-import './_landing/grid.css';
-import '@/components/ui/ui.css';
-import './_site/site.css';
-import { SiteFooter, SiteHeader } from './_site/site-chrome';
-import CubeFieldMount from './_landing/cube-field-mount';
-import CtaRow from './_landing/cta-row';
-import Row from './_landing/row';
-import Stats from './_landing/stats';
-import CodeDemo from './_landing/code-demo';
-import AgentFeatures from './_landing/agent-features';
-import Economics from './_landing/economics';
-import Faq, { FAQ_ITEMS } from './_landing/faq';
-import UseCaseTabs from './_landing/use-case-tabs';
-import AgentCycle from './_landing/agent-cycle';
-import { highlight } from './_landing/highlight';
-import { SNIPPETS, type Tab } from './_landing/snippets';
+import './_landing_classic/landing.css';
+import LandingCtaProbe from './_landing_classic/cta-probe';
+import JourneyMount from './_landing_classic/journey-mount';
+import JourneyNoiseBg from './_landing_classic/journey-noise-bg';
+import JourneyQuote from './_landing_classic/journey-quote';
+import ScaleHud from './_landing_classic/scale-hud';
+import RightPane from './_landing_classic/right-pane';
+import InstallCode from './_landing_classic/install-code';
+import FeatureWords from './_landing_classic/feature-words';
+import UseCases from './_landing_classic/use-cases';
+import Economics from './_landing_classic/economics';
+import WheelForwarder from './_landing_classic/wheel-forwarder';
+import ThemeToggle from './_landing_classic/theme-toggle';
+import BrandMenu from './_landing_classic/brand-menu';
+import { jetbrainsStack, jetbrainsVariables } from './_landing_classic/fonts/jetbrains-mono';
+import Faq, { FAQ_ITEMS } from './_landing_classic/faq';
+import { highlight } from './_landing_classic/highlight';
+import { SNIPPETS, type Tab } from './_landing_classic/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
-import { Database, GitFork, Key, Timer } from '@phosphor-icons/react/dist/ssr';
+import { hasPosts } from '@/lib/blog-source';
 import type { Metadata } from 'next';
-import type { ReactNode } from 'react';
 
 export const metadata: Metadata = { alternates: { canonical: '/' } };
-
-/** A section head (landing.css .pt-eyebrow + .pt-section-h): an eyebrow, the heading muted with its key words
- *  strong, and an optional line of context on the right. */
-function Head({ eyebrow, title, lead }: { eyebrow: string; title: ReactNode; lead?: ReactNode }) {
-  return (
-    <div className="pl-head">
-      <div>
-        <span className="pt-eyebrow">{eyebrow}</span>
-        <h2 className="pt-section-h">{title}</h2>
-      </div>
-      {lead ? <p className="pl-lead">{lead}</p> : null}
-    </div>
-  );
-}
-
-const SMALL = [
-  { t: 'Copy-on-write', Icon: GitFork, d: 'Forks share pages with their parent until they write.' },
-  { t: 'Object storage', Icon: Database, d: 'The source of truth for every disk, not the host.' },
-  { t: 'Per-second billing', Icon: Timer, d: 'Pay for running time. Stop a sandbox and compute stops.' },
-  { t: 'One API key', Icon: Key, d: 'Sandboxes, volumes, runners, browsers and inference.' },
-];
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -59,7 +34,17 @@ export default async function Home() {
   ) as Record<Tab, string>;
 
   return (
-    <div className="landing-root pt-site pl-root pl-home">
+    <div
+      // The classic landing (restored 2026-11-30) keeps its own face: JetBrains Mono, scoped to this page, as the
+      // site set it on <html> before the Obel Mono brand pass.
+      className={`landing-root ${jetbrainsVariables}`}
+      style={{
+        display: 'flex', height: '100vh', overflow: 'hidden',
+        ['--font-jetbrains' as string]: jetbrainsStack,
+        ['--font-mono' as string]: "var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace",
+      }}
+    >
+      {/* pre-paint theme restore lives in layout.tsx — one script, all routes */}
       {/* structured data: Organization + SoftwareApplication + FAQ (mirrors FAQ_ITEMS) */}
       <script
         type="application/ld+json"
@@ -114,147 +99,208 @@ export default async function Home() {
           }),
         }}
       />
-      <a href="#main" className="pt-site-skip">Skip to content</a>
-      <SiteHeader current="none" />
+      {/* ─────────────────────────── LEFT (fixed) ─────────────────────────── */}
+      <aside
+        className="pt-left pt-frame-r"
+        style={{
+          position: 'relative',
+          width: '42%',
+          height: '100vh',
+          display: 'flex',
+          flexDirection: 'column',
+          flexShrink: 0,
+          overflow: 'hidden',
+        }}
+      >
+        {/* frosted-glass noise backdrop (ours, GrainGradient-based) */}
+        <JourneyNoiseBg />
+        {/* full-bleed WebGL journey — composites on top, transparent where empty */}
+        <JourneyMount />
+        {/* subtle depth vignette over the scene */}
+        <div className="pt-vignette" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }} />
 
-      <main id="main" className="pl-grid">
-        {/* ── HERO: the cube field on the right, the copy inset bottom-left ─ */}
-        {/* full bleed: no gutters, no frame; only the copy keeps the page's max width */}
-        <div className="pl-row-full">
-          <section className="pl-hero" aria-labelledby="pl-hero-h">
-            <CubeFieldMount />
-            <div className="pl-hero-shade" aria-hidden />
-            <div className="pl-hero-in">
-            <div className="pl-hero-copy">
-              <h1 id="pl-hero-h" className="pl-h1">
-                The sandbox cloud<br /> for{' '}
-                <AgentCycle />{' '}
-                AI agents.
-              </h1>
-              <p className="pl-hero-sub">
-                Small, powerful computers for AI agents. They&apos;re <b>running in 0.6 s</b>, <b>stop and resume</b> at
-                any time, and <b>bill by the second</b>.
-              </p>
-              <div className="pl-hero-cta">
-                <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-primary pl-btn">Start building</a>
-                <a href="/docs" className="pt-btn-secondary pl-btn">Read the docs</a>
-              </div>
-            </div>
-            </div>
-          </section>
+        {/* scale readout rail — the only on-canvas text */}
+        <ScaleHud />
+
+        {/* header: just the wordmark */}
+        <header
+          className="flex items-center px-8"
+          style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
+        >
+          {/* right-click: copy the logo as SVG, download the kit, open /design-system */}
+          <BrandMenu style={{ color: 'var(--pt-100)' }} />
+        </header>
+
+        {/* the journey owns the whole pane */}
+        <div style={{ flex: '1 1 auto', minHeight: 0 }} />
+
+        {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
+        <div
+          className="pt-pane-bar px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
+        >
+          <div>
+            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
+              Get Started <span style={{ marginLeft: 5 }}>→</span>
+            </a>
+          </div>
+          <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
+            <JourneyQuote />
+            <ThemeToggle />
+          </div>
         </div>
 
-        {/* ── STATS: four figures, each with its receipt ───────────────────── */}
-        <Stats />
+        <LandingCtaProbe />
+        <WheelForwarder />
+      </aside>
 
-        {/* ── QUICKSTART: the code, and the sandbox it makes, live ─────────── */}
-        <Row id="readme">
-          <Head
-            eyebrow="Quickstart"
-            title={<>From install to a <strong>running sandbox.</strong></>}
-            lead="Pick the CLI, TypeScript or Python, and watch the sandbox that code creates."
-          />
-          <div><CodeDemo html={codeHtml} /></div>
-        </Row>
-
-        {/* ── USE CASES ─────────────────────────────────────────────────── */}
-        <Row id="usecases">
-          <Head
-            eyebrow="Use cases"
-            title={<>What runs on <strong>Platinum.</strong></>}
-            lead="Each of these runs in its own sandbox, with its own kernel, disk and network."
-          />
-          <UseCaseTabs />
-        </Row>
-
-        {/* ── A COMPUTER PER AGENT ──────────────────────────────────────── */}
-        <Row bare id="features">
-          <div className="pl-cell"><Head eyebrow="Sandboxes" title={<>A computer per agent. <strong>Nothing shared.</strong></>} /></div>
-          <AgentFeatures />
-        </Row>
-
-        {/* ── STORAGE ───────────────────────────────────────────────────── */}
-        <Row bare id="storage">
-          <div className="pl-cell"><Head eyebrow="Volumes" title={<><strong>Storage that remembers.</strong> Compute that doesn&apos;t.</>} /></div>
-          <div className="pl-feat-big">
-            <article className="pl-cell pl-feat">
-              <div>
-                <h3 className="pl-h3">Versioned volumes</h3>
-                <p className="pl-body">Every disk is a versioned volume in object storage. Roll it back to any commit, or fork it.</p>
-              </div>
-              <div className="pl-feat-ui" aria-hidden>
-                <div className="pl-feat-ui-head"><span className="pl-mono">vol / workspace</span><span className="pl-mono">commits</span></div>
-                <ul className="pl-rows">
-                  <li><span className="pl-tick pl-tick-on" /><span className="pl-on">npm install</span><span className="pl-mono">c12</span></li>
-                  <li><span className="pl-tick" /><span>git clone repo</span><span className="pl-mono">c11</span></li>
-                  <li><span className="pl-tick" /><span>apt install build tools</span><span className="pl-mono">c10</span></li>
-                  <li><span className="pl-tick" /><span>base image</span><span className="pl-mono">c01</span></li>
-                </ul>
-              </div>
-            </article>
-            <article className="pl-cell pl-feat">
-              <div>
-                <h3 className="pl-h3">Kill any machine. Lose nothing.</h3>
-                <p className="pl-body">Work lives in versioned storage, not on a host. Acknowledged writes survived a lost host, 3 of 3.</p>
-              </div>
-              <div className="pl-feat-ui" aria-hidden>
-                <div className="pl-feat-ui-head"><span className="pl-mono">sandbox / agent-7</span><span className="pl-mono">events</span></div>
-                <ul className="pl-rows">
-                  <li><span className="pl-tick" /><span className="pl-off">host a lost</span><span className="pl-mono">t+0 s</span></li>
-                  <li><span className="pl-tick" /><span>volume keeps the last acknowledged write</span><span className="pl-mono">c12</span></li>
-                  <li><span className="pl-tick" /><span>restoring on host b</span><span className="pl-mono">c12</span></li>
-                  <li><span className="pl-tick pl-tick-on" /><span className="pl-on">running</span><span className="pl-mono">c12</span></li>
-                </ul>
-              </div>
-            </article>
+      {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
+      <RightPane blog={hasPosts}>
+        {/* ── README ───────────────────────────────────────────────────── */}
+        <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band">
+            <span className="pt-label">README</span>
           </div>
-          <div className="pl-feat-small">
-            {SMALL.map(({ t, Icon, d: desc }, i) => (
-              <div key={t} className="pl-cell pl-small">
-                <span className="pl-small-t"><Icon size={16} weight="regular" aria-hidden />{t}</span>
-                <p className="pl-body">{desc}</p>
-              </div>
+
+          <h1 className="pt-hero-h1">
+            <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
+          </h1>
+
+          <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
+            Small, powerful computers for AI agents. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
+            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
+          </p>
+
+          <div className="pt-frame" style={{ maxWidth: 760 }}>
+            <InstallCode html={codeHtml} />
+          </div>
+        </section>
+
+        {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}
+        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Use cases</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            What runs on Platinum.
+          </h2>
+          <UseCases />
+        </section>
+
+        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
+        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Features</span></div>
+          <FeatureWords />
+        </section>
+
+        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
+            the 0.6 s claim lives in the hero/Boot card, Docker-as-template in
+            the install snippets. Components (docker-native.tsx, console-
+            preview.tsx) stay in the repo; restore from git history of this
+            file if revived. */}
+
+        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
+        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Pricing</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Same sandboxes. <span className="pt-metal">Lower bill.</span>
+          </h2>
+          <Economics />
+        </section>
+
+        {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
+        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">FAQ</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Common questions.
+          </h2>
+          <Faq />
+        </section>
+
+        {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
+        <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">About</span></div>
+          {/* full-width team photo (transparent cut-out) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
+              alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
+              the page, which loaded eagerly although it sits six screens down. Lazy now; width/height reserve its
+              box. team.png stays in public/ for links that already point at it. */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/team.webp"
+            width={1600}
+            height={900}
+            loading="lazy"
+            decoding="async"
+            alt="The Kortix team"
+            style={{
+              width: '100%',
+              height: 'auto',
+              display: 'block',
+              filter: 'grayscale(1) contrast(1.05)',
+              // Normal vignette: a soft top fade + a long, smooth bottom fade so the
+              // photo transitions cleanly into the page (no ellipse, no sharp edge).
+              maskImage:
+                'linear-gradient(to bottom, transparent 0%, #000 9%, #000 70%, transparent 100%)',
+              WebkitMaskImage:
+                'linear-gradient(to bottom, transparent 0%, #000 9%, #000 70%, transparent 100%)',
+              maskRepeat: 'no-repeat',
+              WebkitMaskRepeat: 'no-repeat',
+            }}
+          />
+          <div className="mt-10">
+            <h2 className="text-[26px] sm:text-[32px] leading-[1.1] mb-5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+              Built by the Kortix team.
+            </h2>
+            <p className="text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
+              We ran <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>3+ million sandboxes</strong> on
+              incumbent providers while building{' '}
+              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix</a>.
+              We hit the cost ceiling, so we rebuilt the infrastructure we needed, and it{' '}
+              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>runs Kortix in production today</strong>.
+            </p>
+            <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
+              It&apos;s also how the price works. Platinum is{' '}
+              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong>. We run this
+              infrastructure for ourselves anyway, and productizing it is what lets us charge a third less than the
+              others do.
+            </p>
+            <div className="mt-7 flex flex-wrap gap-2">
+              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                  <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3" />
+                </svg>
+                kortix.com
+              </a>
+              <a href="https://github.com/kortix-ai/suna" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                  <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+                </svg>
+                20k+ stars
+              </a>
+            </div>
+          </div>
+        </section>
+
+        {/* ── GET STARTED ──────────────────────────────────────────────── */}
+        <section id="start" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Get started</span></div>
+          <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Start building.
+          </h2>
+          <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
+            {[
+              { k: 'Cloud', t: 'Open the dashboard', href: '/dashboard#login', cta: 'Dashboard' },
+              { k: 'Migrate', t: 'Switch in an afternoon', href: '/docs', cta: 'Read the docs' },
+              { k: 'Enterprise', t: 'Talk to us', href: '/contact', cta: 'Get in touch' },
+            ].map((c) => (
+              <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
+                <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
+                <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span aria-hidden>→</span></div>
+              </a>
             ))}
           </div>
-        </Row>
-
-        {/* ── PRICING ───────────────────────────────────────────────────── */}
-        <Row bare id="pricing">
-          <div className="pl-cell">
-            <Head
-              eyebrow="Pricing"
-              title={<>Same sandboxes. <strong>Lower bill.</strong></>}
-              lead="Pick a size and a workload. Every bar uses that provider's published rates."
-            />
-          </div>
-          <Economics />
-        </Row>
-
-        {/* ── FAQ ───────────────────────────────────────────────────────── */}
-        <Row id="faq">
-          <div className="pl-pad pl-faq">
-            <div>
-              <span className="pt-eyebrow">FAQ</span>
-              <h2 className="pt-section-h">Common <strong>questions.</strong></h2>
-            </div>
-            <div><Faq /></div>
-          </div>
-        </Row>
-
-        {/* ── CALL TO ACTION: the shader waves across the row (cta-row.tsx, shared with the blog and changelog) ── */}
-        <CtaRow
-          id="start"
-          eyebrow="Get started"
-          title={<>Create your <strong>first sandbox.</strong></>}
-          lead="Sign up, install the CLI or an SDK, and pay only for the seconds it runs."
-          primary={{ label: 'Start building', href: '/dashboard#signup' }}
-          secondary={{ label: 'Talk to us', href: '/contact' }}
-        />
-
-        <Row className="pl-row-foot">
-          <SiteFooter />
-        </Row>
-      </main>
+        </section>
+      </RightPane>
     </div>
   );
 }
