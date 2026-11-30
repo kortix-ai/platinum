@@ -195,6 +195,7 @@ func TestRmRFOfAnotherMountsTree(t *testing.T) {
 	const nd, nf = 8, 250
 	makeTree(t, a, root, nd, nf) // a keeps its leases (a live writer host)
 	waitFor(t, func() bool { return len(a.dl.leases) > 0 })
+	waitFor(t, func() bool { g := b.evGen.Load(); time.Sleep(50 * time.Millisecond); return b.evGen.Load() == g }) // b has a's tree
 	u0, bt0 := opN(s, wire2.OUnlink), opN(s, wire2.OBatch)
 	t0 := time.Now()
 	n := rmRF(t, b, wire2.RootIno, "w", root)
