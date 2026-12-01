@@ -62,15 +62,15 @@ def stop_discard_memory_cold_boots(ctx):
     ctx.metric("reached", "after_start")
     g.until(lambda: ctx.exec(sid, "echo up", check_rc=False)[1] == 0, 60, 0.5, "the cold-booted sandbox answering")
     # /dev/shm is not RAM-backed in every guest, so a leftover PID file proves nothing; the boot_id does.
-    out, rc = ctx.exec(sid, f"cat /proc/sys/kernel/random/boot_id; "
-                            f"pgrep -f '[/]dev/shm/{marker}.pid' >/dev/null && echo counter || echo no-counter; "
-                            f"test -e /dev/shm/{marker}.pid && echo pid-file || echo no-pid-file; "
-                            f"cat /var/tmp/{marker}.disk", check_rc=False)[:2]
-    lines = out.split()
-    ctx.metric("after_start", out.strip()[:200])
-    if not lines or lines[0] == boot_before:
-        raise Fail(f"the guest did not boot again: boot_id {boot_before!r} before the stop, {lines[:1]!r} after the start")
-    if "counter" in lines:
-        raise Fail(f"a process from before the stop runs after the start: {out.strip()!r}")
-    if marker not in lines:
-        raise Fail(f"the disk file is missing after the cold boot: {out.strip()!r} (rc {rc})")
+    # Each probe is its own exec: a command line that names the counter's path matches `pgrep -f` itself.
+    boot_after = ctx.exec(sid, "cat /proc/sys/kernel/random/boot_id")[0].strip()
+    counter = ctx.exec(sid, f"pgrep -f '[/]dev/shm/{marker}[.]pid' >/dev/null && echo counter || echo no-counter",
+                       check_rc=False)[0].strip()
+    disk, rc = ctx.exec(sid, f"cat /var/tmp/{marker}.disk", check_rc=False)[:2]
+    ctx.metric("after_start", f"boot_changed={boot_after != boot_before} {counter} disk={disk.strip()}")
+    if not boot_after or boot_after == boot_before:
+        raise Fail(f"the guest did not boot again: boot_id {boot_before!r} before the stop, {boot_after!r} after the start")
+    if counter != "no-counter":
+        raise Fail(f"a process from before the stop runs after the start: {counter!r}")
+    if disk.strip() != marker:
+        raise Fail(f"the disk file is missing after the cold boot: {disk.strip()!r} (rc {rc})")
