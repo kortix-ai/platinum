@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -938,5 +939,86 @@ exec sleep "$1"
 	}
 	if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, "slowed eslint (pid 88)") {
 		t.Errorf("the growing second hog was not picked:\n%s", ev)
+	}
+}
+
+// member writes a fake process of process group pgid: its comm, stat (parent,
+// group), resident size and oom_score_adj.
+func member(t *testing.T, root, pid, comm, ppid, pgid string, pages int, adj string) {
+	t.Helper()
+	writeFile(t, root, "proc/"+pid+"/comm", comm+"\n")
+	writeFile(t, root, "proc/"+pid+"/stat", pid+" ("+comm+") S "+ppid+" "+pgid+" "+pgid+" 0 -1\n")
+	writeFile(t, root, "proc/"+pid+"/statm", fmt.Sprintf("900000 %d 10 1 0 0 0\n", pages))
+	writeFile(t, root, "proc/"+pid+"/oom_score_adj", adj+"\n")
+	writeFile(t, root, "proc/"+pid+"/oom_score", "500\n")
+}
+
+// Many middling processes of one command (a script that starts 40 CLIs in the
+// background, prod 2026-11-28) fill the box together, and no single one is
+// the hog: slowing or killing one at a time never ends the stall. The guard
+// takes the command's whole process group: slowed, paused, then every process
+// in it killed, never its shell, and never the processes of another group (a
+// daemon and its model process, smaller together).
+func TestPtGuardStopsAWholeCommandGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	member(t, root, "214", "bash", "1", "214", 1000, "0")
+	member(t, root, "260", "kortix-agent", "214", "214", 153600, "0") // 600 MB
+	member(t, root, "336", "claude", "260", "214", 76800, "0")        // 300 MB
+	member(t, root, "700", "bash", "260", "700", 1000, "0")
+	work := "214\n260\n336\n700\n"
+	for i := 0; i < 6; i++ {
+		pid := fmt.Sprint(701 + i)
+		member(t, root, pid, "kortix", "700", "700", 262144, "0") // 1 GiB each
+		work += pid + "\n"
+	}
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+
+	killed := strings.Fields(strings.ReplaceAll(readFile(t, root, "run/pt/killed"), "KILL", ""))
+	sort.Strings(killed)
+	if want := []string{"701", "702", "703", "704", "705", "706"}; strings.Join(killed, " ") != strings.Join(want, " ") {
+		t.Errorf("killed %v, want the 6 processes of the command group (701-706)", killed)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed the 6 processes of kortix's group (pgid 700), which hold 6.4 GB together",
+		"stopped the 6 processes of kortix's group (pgid 700, 6.4 GB) so the box stays usable",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Contains(ev, "claude") || strings.Contains(ev, "kortix-agent") {
+		t.Errorf("another group was named:\n%s", ev)
+	}
+}
+
+// A group whose processes mark themselves to go first (a browser's tabs) is
+// left to the tab rule, never taken whole; a group that holds less than twice
+// the single pick is not the hog either: the pick alone is, as before.
+func TestPtGuardTakesNoMarkedOrSmallGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	// node (77) holds 30 GB alone in memRoot. A marked group of 3 x 15 GB and
+	// an unmarked group of 2 x 20 GB (40 GB < 2 x 30 GB) beside it.
+	member(t, root, "800", "sh", "1", "800", 1000, "0")
+	member(t, root, "801", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "802", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "803", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "900", "sh", "1", "900", 1000, "0")
+	member(t, root, "901", "python3", "900", "900", 5242880, "0")
+	member(t, root, "902", "python3", "900", "900", 5242880, "0")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n800\n801\n802\n803\n900\n901\n902\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "group") {
+		t.Errorf("a group was taken:\n%s", ev)
 	}
 }
