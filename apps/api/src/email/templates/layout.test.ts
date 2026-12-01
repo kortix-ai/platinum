@@ -167,3 +167,27 @@ describe('the brand lockup matches the shared component', () => {
     });
   }
 });
+
+describe('every email renders in the one Refined frame', () => {
+  for (const [name, html] of ALL) {
+    test(`${name}: the lockup sits above the card, not inside it`, () => {
+      const lockup = html.indexOf('>PLATINUM</td>');
+      const card = html.indexOf('<!-- card -->');
+      expect(card).toBeGreaterThan(-1);
+      expect(lockup).toBeGreaterThan(-1);
+      expect(lockup).toBeLessThan(card);
+    });
+
+    test(`${name}: sentences are set in Inter, headings in mono`, () => {
+      expect(html).toMatch(/<h1 class="pt-title" style="font-family:'Obel Mono'/);
+      expect(html).toMatch(/<p style="font-family:Inter,/);
+    });
+
+    test(`${name}: no uppercase eyebrow over the heading; a quiet link fallback and the Platinum line close it`, () => {
+      const body = html.slice(html.indexOf('<!-- body -->'), html.indexOf('<h1'));
+      expect(body).not.toContain('text-transform:uppercase');
+      expect(html).toContain('Button not working? Paste this link into your browser:');
+      expect(html).toContain('Platinum &middot; <a href="https://platinum.dev"');
+    });
+  }
+});
