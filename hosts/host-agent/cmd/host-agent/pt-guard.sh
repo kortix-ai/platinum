@@ -90,7 +90,9 @@
 #              2026-11-28: one script started 40 CLIs at ~100 MB each on 4 GB,
 #              and slowing or killing one at a time never ended the stall).
 #              Every process of the group the guard may touch moves to pt-hog,
-#              and the last line kills them all, never the group's shell. Only
+#              and the last line kills them all, never the group's shell. A
+#              group caught again after a release is still working (paused, the
+#              stall goes; thawed, it is back): it is killed at once. Only
 #              groups of two or more such processes count, and never one with a
 #              process marked to go first (the tab rule below owns those).
 #   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
@@ -805,7 +807,19 @@ while :; do
 				set -- $pk
 			fi
 		fi
-		if [ "$tab" = 0 ] && [ -n "$gpg" ]; then
+		if [ "$tab" = 0 ] && [ -n "$gpg" ] && [ "pg:$gpg" = "$lasthog" ]; then
+			# The same group again, after a pause and a release: its processes
+			# are still working (paused, the stall was gone; thawed, it is back),
+			# so pausing it once more only repeats the cycle. It is stopped.
+			kn=0 kbytes=0
+			for p in $(group_procs "$gpg"); do
+				held_v "$p"
+				killp KILL "$p"
+				kn=$((kn + 1)) kbytes=$((kbytes + H))
+			done
+			tell "the box is short of memory again (stalled ${m}%); stopped the $kn processes of $gcomm's group (pgid $gpg, $(gb "$kbytes")), which filled it again after a pause. Nothing else was stopped."
+			lasthog= mon=0 again=1
+		elif [ "$tab" = 0 ] && [ -n "$gpg" ]; then
 			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
 			for p in $(group_procs "$gpg"); do
 				echo "$p" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
@@ -813,13 +827,7 @@ while :; do
 			hog="the $gn processes of $gcomm's group (pgid $gpg)"
 			hogpg=$gpg
 			mstate=throttled mt=0
-			if [ "pg:$gpg" = "$lasthog" ]; then
-				echo 1 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
-				mstate=frozen
-				tell "the box is short of memory again (stalled ${m}%); paused $hog, which hold $(gb "$gbytes") together, as before. They resume once memory frees up."
-			else
-				tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which hold $(gb "$gbytes") together, so the shell and agent stay responsive."
-			fi
+			tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which hold $(gb "$gbytes") together, so the shell and agent stay responsive."
 			lasthog=pg:$gpg
 		elif [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
 			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null

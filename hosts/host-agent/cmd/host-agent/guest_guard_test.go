@@ -1022,3 +1022,48 @@ func TestPtGuardTakesNoMarkedOrSmallGroup(t *testing.T) {
 		t.Errorf("a group was taken:\n%s", ev)
 	}
 }
+
+// A group that is still working fills the box again as soon as it is thawed:
+// paused, the stall is gone; released, it is back (the lane, 2026-12-01: 243
+// processes of one command were slowed, paused and released, and the ladder
+// would only ever pause them again). Caught again after a release, the group
+// is stopped at once.
+func TestPtGuardStopsAGroupThatFillsTheBoxAgain(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	member(t, root, "214", "bash", "1", "214", 1000, "0")
+	member(t, root, "260", "kortix-agent", "214", "214", 153600, "0")
+	member(t, root, "700", "bash", "260", "700", 1000, "0")
+	work := "214\n260\n700\n"
+	for i := 0; i < 6; i++ {
+		pid := fmt.Sprint(701 + i)
+		member(t, root, pid, "kortix", "700", "700", 262144, "0")
+		work += pid + "\n"
+	}
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+	writeFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.freeze", "0\n")
+	// Stalled while the group runs, calm while it is paused, calm once it is
+	// gone. The fake cgroup.procs keeps only the last pid written, so each tick
+	// puts the real membership back, as the kernel keeps it across moves.
+	nap(t, root, `if [ -e $R/run/pt/killed ] || [ "$(cat $R/sys/fs/cgroup/pt-hog/cgroup.freeze 2>/dev/null)" = 1 ]; then avg=0; else avg=60 inc=600000; fi
+printf '214\n260\n700\n701\n702\n703\n704\n705\n706\n' > $R/sys/fs/cgroup/pt-work/cgroup.procs`)
+	runGuard(t, root, "PT_GUARD_TICKS=12", "PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=30", "PT_GUARD_MEM_OFF_SECS=2")
+
+	killed := strings.Fields(strings.ReplaceAll(readFile(t, root, "run/pt/killed"), "KILL", ""))
+	sort.Strings(killed)
+	if want := []string{"701", "702", "703", "704", "705", "706"}; strings.Join(killed, " ") != strings.Join(want, " ") {
+		t.Errorf("killed %v, want the 6 processes of the command group once (701-706)", killed)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed the 6 processes of kortix's group (pgid 700)",
+		"runs at full speed again",
+		"stopped the 6 processes of kortix's group (pgid 700, 6.4 GB), which filled it again after a pause",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+}

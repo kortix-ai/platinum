@@ -21,16 +21,17 @@ def _mem_kb(ctx, sid):
 
 @check("guest.guard_stops_a_command_group", "guest", kind="correctness", cost="heavy")
 def guard_stops_a_command_group(ctx):
-    """One command (POST /processes, so it outlives its call) starts N background holders of 100 MB each
-    (`dd bs=100M count=1 | sleep`: dd fills its 100 MB buffer and blocks writing to a pipe nobody reads),
-    N sized to 1.5x the guest's RAM plus swap. Within RESOLVE_S every
+    """One command (POST /processes, so it outlives its call) starts N background workers of 100 MB each
+    (`dd if=/dev/zero of=/dev/null bs=100M`: dd rewrites its 100 MB buffer for as long as it runs, so it
+    keeps the memory busy like a working CLI, never idles into swap), N sized to 1.2x the guest's RAM:
+    past pt-work's memory.high, under RAM plus swap, so the kernel's OOM killer stays out of it. Within RESOLVE_S every
     holder is gone, /run/pt/events names "processes of" a group as stopped, and the sandbox answers an exec
     within 10 s. Times guard_group_resolution_ms from the start of the command."""
     sid, _ = ctx.create()
     mem_kb, swap_kb = _mem_kb(ctx, sid)
-    n = max(4, int((mem_kb + swap_kb) * 1.5 / (HOLD_MB * 1024)))
+    n = max(4, int(mem_kb * 1.2 / (HOLD_MB * 1024)))
     seen = int(ctx.exec(sid, "wc -l < /run/pt/events 2>/dev/null || echo 0")[0].strip() or "0")
-    hold = f"dd if=/dev/zero bs={HOLD_MB}M count=1 2>/dev/null | sleep 3600"
+    hold = f"dd if=/dev/zero of=/dev/null bs={HOLD_MB}M 2>/dev/null"
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes",
                          {"cmd": f"for i in $(seq {n}); do ({hold}) & done; wait"}, timeout=60)
     if code != 201:
