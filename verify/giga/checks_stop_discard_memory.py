@@ -15,37 +15,50 @@ def stop_discard_memory_cold_boots(ctx):
     {"memory": "discard"} reaches stopped with memory_saved false. The start answers restore disk_only and
     ram_restored false; the counter's PID file (on /dev/shm, RAM only) is gone, no process runs the counter,
     and the disk file holds what was written."""
+    # Each step and each observed value is a metric: the PR lane report carries metrics, not Fail messages.
+    ctx.metric("reached", "create")
     sid, _ = ctx.create()
     marker = f"sdm-{int(clock() * 1000) % 10_000_000}"
+    ctx.metric("reached", "processes")
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes",
                          {"cmd": f"echo $$ > /dev/shm/{marker}.pid; while :; do sleep 1; done"}, timeout=60)
     if code != 201:
         raise Fail(f"POST /processes (the counter) -> {code}: {str(b)[:200]}")
     g.until(lambda: ctx.exec(sid, f"test -s /dev/shm/{marker}.pid", check_rc=False)[1] == 0, 30, 0.5,
             "the counter writing its PID")
+    ctx.metric("reached", "disk_file")
     ctx.exec(sid, f"echo {marker} > /var/tmp/{marker}.disk && sync")
 
+    ctx.metric("reached", "stop_bogus")
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {"memory": "bogus"}, timeout=60)
+    ctx.metric("stop_bogus_status", code)
     if code != 400 or (b or {}).get("code") != "invalid_memory":
         raise Fail(f"stop with memory=bogus -> {code}: {str(b)[:200]} (want 400 invalid_memory)")
     code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
     if (s or {}).get("state") != "running":
         raise Fail(f"a refused stop left the sandbox {(s or {}).get('state')!r}, not running")
 
+    ctx.metric("reached", "stop_discard")
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {"memory": "discard"}, timeout=240)
+    ctx.metric("stop_discard_status", code)
     if code not in (200, 202):
         raise Fail(f"stop with memory=discard -> {code}: {str(b)[:200]}")
     ctx.wait_state(sid, {"stopped"}, timeout=300)
     code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+    ctx.metric("memory_saved", str((s or {}).get("memory_saved")))
+    ctx.metric("stop_path", str(((s or {}).get("metadata") or {}).get("last_stop")))
     if (s or {}).get("memory_saved") is not False:
         raise Fail(f"a stop asked to discard memory answered memory_saved={(s or {}).get('memory_saved')!r}, want false")
 
+    ctx.metric("reached", "start")
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+    ctx.metric("start_restore", str((r or {}).get("restore")))
     if code not in (200, 202):
         raise Fail(f"start after the stop -> {code}: {str(r)[:200]}")
     ctx.wait_state(sid, {"running"}, timeout=300)
     if (r or {}).get("restore") not in (None, "disk_only") or (r or {}).get("ram_restored") is True:
         raise Fail(f"the start resumed memory: restore={(r or {}).get('restore')!r} ram_restored={(r or {}).get('ram_restored')!r}")
+    ctx.metric("reached", "after_start")
     g.until(lambda: ctx.exec(sid, "echo up", check_rc=False)[1] == 0, 60, 0.5, "the cold-booted sandbox answering")
     out, rc = ctx.exec(sid, f"test -e /dev/shm/{marker}.pid && echo pid-file; "
                             f"pgrep -f '[/]dev/shm/{marker}.pid' >/dev/null && echo counter; "
