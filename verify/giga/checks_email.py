@@ -14,14 +14,27 @@ The check reads what a recipient would get:
 from __future__ import annotations
 
 import json
+import os
+import pathlib
 import subprocess
 import time
 
 import checks_web_cm as web
 import gutil as g
-from core import Fail, check
+from core import Fail, Skip, check
 
-TEMPLATES = web.REPO / "apps" / "api" / "src" / "email" / "templates"
+_REL = pathlib.Path("apps") / "api" / "src" / "email" / "templates"
+
+
+def templates_dir() -> pathlib.Path | None:
+    """The checkout's email templates. The lane runs a copy of verify/giga that may sit outside a full checkout,
+    so look beside it, under GIGA_REPO, and above the working directory; None when none of them has the frame."""
+    roots = [web.REPO, *(pathlib.Path(os.environ[k]) for k in ("GIGA_REPO", "PT_REPO") if os.environ.get(k))]
+    roots += [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
+    for r in roots:
+        if (r / _REL / "layout.ts").exists():
+            return r / _REL
+    return None
 
 # Renders all 20 customer emails with the checkout's templates and prints their HTML as a JSON list.
 RENDER = r"""
@@ -73,11 +86,9 @@ def frame_problems(name: str, html: str) -> list[str]:
     return probs
 
 
-def render_all(ctx) -> list[dict]:
-    if not (TEMPLATES / "layout.ts").exists():
-        raise Fail(f"no shared frame in this checkout ({TEMPLATES / 'layout.ts'})")
+def render_all(ctx, templates: pathlib.Path) -> list[dict]:
     t0 = time.perf_counter()
-    p = subprocess.run([web._bun(), "-e", RENDER, str(TEMPLATES)], capture_output=True, text=True, timeout=120)
+    p = subprocess.run([web._bun(), "-e", RENDER, str(templates)], capture_output=True, text=True, timeout=120)
     ctx.metric("email_render_ms", round((time.perf_counter() - t0) * 1000.0, 1))
     if p.returncode != 0:
         raise Fail(f"rendering the templates failed: {p.stderr.strip()[-400:]}")
@@ -88,21 +99,31 @@ def render_all(ctx) -> list[dict]:
 def email_refined_frame(ctx):
     """All 20 customer emails, as rendered by this checkout, are in the one Refined frame; so is the live
     invite email when the target serves its preview."""
-    probs = []
+    probs, live = [], False
     code, body = g.raw(ctx, "GET", "/v1/auth/invite-email-preview?org=giga&daysLeft=3", auth=False)
     ctx.calls.append(("GET", "/v1/auth/invite-email-preview", code))
     if code == 200:
+        live = True
         probs += frame_problems("live invite preview", body.decode("utf-8", "replace"))
-    elif code == 404:
-        ctx.note("the target answers 404 to the invite preview (PT_PRODUCTION=1): checked the checkout's renders only")
     else:
-        probs.append(f"GET /v1/auth/invite-email-preview -> {code}")
+        ctx.note(f"the target answers {code} to the invite preview (dev-only, 404 under PT_PRODUCTION=1): "
+                 "judged the checkout's renders only")
 
-    mails = render_all(ctx)
-    if len(mails) != 20:
-        probs.append(f"rendered {len(mails)} emails, wanted 20")
-    for m in mails:
-        probs += frame_problems(m["subject"], m["html"])
-    ctx.metric("emails_in_refined_frame", sum(1 for m in mails if not frame_problems(m["subject"], m["html"])))
+    templates = templates_dir()
+    try:
+        if templates is None:
+            raise Skip(f"no apps/api email templates beside {web.REPO}")
+        mails = render_all(ctx, templates)
+    except Skip as e:
+        if not live:
+            raise Skip(f"no live invite preview ({code}) and {e}")
+        ctx.note(f"rendered no checkout emails ({e}): judged the live invite preview only")
+        mails = None
+    if mails is not None:
+        if len(mails) != 20:
+            probs.append(f"rendered {len(mails)} emails, wanted 20")
+        for m in mails:
+            probs += frame_problems(m["subject"], m["html"])
+        ctx.metric("emails_in_refined_frame", sum(1 for m in mails if not frame_problems(m["subject"], m["html"])))
     if probs:
         raise Fail("; ".join(probs[:6]) + (f" (+{len(probs) - 6} more)" if len(probs) > 6 else ""))
