@@ -37,6 +37,10 @@ def guard_stops_a_command_group(ctx):
         raise Fail(f"POST /processes (the holders) -> {code}: {str(b)[:200]}")
     t0 = clock()
     ctx.note(f"{n} holders of {HOLD_MB} MB on {mem_kb // 1024} MB RAM + {swap_kb // 1024} MB swap")
+    # The PR lane report carries metrics, not Fail messages: what the check saw goes there.
+    ctx.metric("holders", n)
+    ctx.metric("guest_mem_mb", mem_kb // 1024)
+    ctx.metric("guest_swap_mb", swap_kb // 1024)
 
     events = ""
     while True:
@@ -45,6 +49,8 @@ def guard_stops_a_command_group(ctx):
                                timeout_ms=60000, check_rc=False)[:2]
         except Fail as e:  # a stalled box may not answer while the guard works
             out, rc = str(e), -1
+        ctx.metric("last_poll", out.splitlines()[0][:60] if out else f"rc={rc}")
+        ctx.metric("last_event", (out.strip().splitlines() or [""])[-1][:160])
         if rc == 0 and out.startswith("holders=0") and "processes of" in out:
             events = out
             break
