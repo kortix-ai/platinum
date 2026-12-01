@@ -1,0 +1,112 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "email-refined-frame",
+ "pr": 3889,
+ "commit": "59ae27ceee9cd0b042fb6d45994958bed8c16cd8",
+ "claim": "All 20 customer emails Platinum sends now render in one shared Refined frame (0 to 20), drawn by 1 HTML shell instead of 5 copies.",
+ "metrics": [
+  {
+   "name": "customer emails rendered in the Refined frame (lockup above the card, link fallback 'Button not working?')",
+   "unit": "emails",
+   "before": 0,
+   "after": 20,
+   "n": 20,
+   "where": "local",
+   "source": "bun scratchpad measure.ts: renders verify, reset, invite x2, usage x7, balance x8 and the referral payout confirmation through the real render functions; before = the five templates from origin/main a739fc446 plus the referral body as referrals.ts built it inline (paragraph tags, no document), after = apps/api/src/email/templates at 59ae27cee"
+  },
+  {
+   "name": "customer emails sent with no HTML design (no document shell)",
+   "unit": "emails",
+   "before": 1,
+   "after": 0,
+   "n": 20,
+   "where": "local",
+   "source": "the same measure.ts run: count of the 20 renders without '<!DOCTYPE html>'; before it is the referral payout confirmation built inline in referrals.ts, after it renders through referralPayout.ts"
+  },
+  {
+   "name": "template files carrying their own copy of the HTML shell",
+   "unit": "files",
+   "before": 5,
+   "after": 1,
+   "n": 7,
+   "where": "local",
+   "source": "git grep -l '<!DOCTYPE html>' origin/main -- apps/api/src/email/templates (5: verify, reset, invite, usageLimit, balance) vs grep -l on the same directory at 59ae27cee without tests (1: layout.ts)"
+  },
+  {
+   "name": "customer emails passing the email.refined_frame giga check",
+   "unit": "emails",
+   "before": 0,
+   "after": 20,
+   "n": 20,
+   "where": "local",
+   "source": "python3 -I giga.py run --target dev --check email.refined_frame, metric emails_in_refined_frame: run 20261201T084522-15e12e on this head (20) vs run 20261201T084537-73c0e4 from a detached origin/main a739fc446 checkout with checks_email.py, layout.ts and referralPayout.ts copied in (FAIL on the five old templates)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_email.py::email.refined_frame",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json (dev: https://api-dev.platinum.dev, public GET only) python3 -I giga.py run --target dev --check email.refined_frame: Dev answers 404 to the invite preview (PT_PRODUCTION=1), so the check renders all 20 emails from this checkout with bun; run 20261201T084522-15e12e PASS 0.2 s",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same run from a detached origin/main a739fc446 worktree with checks_email.py, layout.ts and referralPayout.ts copied in (run 20261201T084537-73c0e4): FAIL email.refined_frame, 'Verify your email address for Platinum: the lockup is not above the card; no Inter body copy' and the same for the other old templates"
+  },
+  {
+   "id": "apps/api/src/email/templates/layout.test.ts: every email renders in the one Refined frame",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/email/templates/layout.test.ts (148 pass, 0 fail)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With verify.ts, reset.ts, invite.ts, usageLimit.ts and balance.ts restored from origin/main and the test file kept: 112 pass, 36 fail. All three new tests fail for each of the 12 emails those templates draw: the lockup is not above the card, no Inter body copy, the uppercase eyebrow and the old link fallback remain."
+  },
+  {
+   "id": "apps/api/src/email",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/email (148 in layout.test.ts plus invite.test.ts and client.test.ts, 0 fail)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/billingNotify.test.ts, auth.emailverify.test.ts, referrals.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/billingNotify.test.ts; bun test src/auth.emailverify.test.ts; bun test src/referrals.test.ts (25, 34 and 20 pass, 0 fail)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "59ae27ceee9cd0b042fb6d45994958bed8c16cd8",
+   "result": "pass",
+   "detail": "Local run on this head: giga email.refined_frame PASS (Dev run 20261201T084522-15e12e); verify/giga unittest discover OK; bun test src/email/templates/layout.test.ts 148 pass, 0 fail; billingNotify 25, auth.emailverify 34, referrals 20 pass; tsc --noEmit reports no error in email/templates or referrals.ts. All 20 emails rendered side by side against origin/main at desktop and 375 px width with no horizontal overflow.",
+   "source": "feat/email-refined worktree on macOS, bun from apps/api/package.json"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the live invite preview half of email.refined_frame",
+   "why": "GET /v1/auth/invite-email-preview answers 404 under PT_PRODUCTION=1 (Dev did on 2026-12-01), so on Dev and the lane the check judges the checkout's renders; it reads the live route on any target that serves it"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the change is HTML inside outgoing mail and moves no latency or throughput path; the lane bench runs once the PR is labelled ready-for-test"
+  },
+  {
+   "what": "live-dev eval on dev.platinum.dev",
+   "why": "the PR is not merged, so Development still sends the old templates; a verify or reset mail from dev after merge shows the frame"
+  },
+  {
+   "what": "rendering in real mail clients",
+   "why": "no mail was sent to Gmail (web, iOS dark mode), Apple Mail or Outlook; the frame keeps the rules layout.test.ts pins (fluid width, one Outlook ghost table, no images, flat colours)"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. Every email returns to its own template and the referral confirmation to plain paragraphs. No data, schema or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3889",
+  "apps/api/src/email/templates/layout.ts",
+  "apps/api/src/email/templates/referralPayout.ts",
+  "apps/api/src/email/templates/layout.test.ts",
+  "verify/giga/checks_email.py"
+ ]
+}
