@@ -141,3 +141,19 @@ dbTest("the stop command carries the sandbox's runtime — a host whose memory o
   await pg!`DELETE FROM sandboxes WHERE id = ${cell}`;
 });
 
+dbTest('a stop asked to discard memory tells the host so; a plain stop does not', async () => {
+  const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const discard = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(plain, discard);
+
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: discard, hostId, hints: { discardMemory: true } })).toBeTruthy();
+
+  const payloads = await pg!`
+    SELECT sandbox_id, payload FROM host_commands
+     WHERE op='sandbox.stop' AND sandbox_id IN ${pg!([plain, discard])}`;
+  const byId = Object.fromEntries(payloads.map((r) => [r.sandbox_id, r.payload]));
+  expect(byId[discard]).toMatchObject({ sandboxId: discard, discardMemory: true });
+  expect(byId[plain]).toMatchObject({ sandboxId: plain });
+  expect(byId[plain]).not.toHaveProperty('discardMemory');
+});

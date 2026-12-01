@@ -1195,9 +1195,18 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// 51.158.248.126 2026-10-30). Kill first, commit crash-consistently, stop
 	// disk-only, inside hungStopBudget.
 	if hung, why := stopTakesHungPath(sandboxID, true); hung {
+		stopDiscardsMemory(sandboxID) // the hung path is disk-only already
 		timing.mode = "hung_disk_only"
 		stopHungDiskOnly(sandboxID, v, why, token)
 		return nil
+	}
+
+	// CALLER'S WORD (stop_discard_memory.go): POST /stop {"memory":"discard"}.
+	// Disk-only, so the next start cold-boots the kept disk instead of resuming
+	// the memory that was the problem.
+	if stopDiscardsMemory(sandboxID) {
+		timing.mode = "disk_only"
+		return stopDiskOnly(sandboxID, v, "the caller asked for a stop without memory; the next start cold-boots the kept disk", token)
 	}
 
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)

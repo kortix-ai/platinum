@@ -441,6 +441,7 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 
 `stop` saves memory. The host saves only the disk in these cases:
 
+- You asked for it: `{"memory": "discard"}` (see [Stop without memory](#stop-without-memory)).
 - The guest stopped responding.
 - The guest filesystem would not freeze.
 - Guest processes are stuck on I/O. A memory image would bring the stuck state back, so the next start boots clean.
@@ -465,6 +466,20 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H 
 # {"id":"sbx_01K…","state":"stopped","memory_saved":false}
 # memory_saved=false: the next start cold-boots; plan to restart what the sandbox runs
 ```
+
+#### Stop without memory
+
+A memory resume brings back everything that ran. When memory itself is the problem (a workload that filled RAM and swap, a wedged process), stop without it. The stop keeps the disk and takes no memory image, so the next start cold-boots the sandbox from its disk. `/pause` takes the same option. `"keep"` is the default. Any other value answers `400` with `code: "invalid_memory"`, and nothing stops.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"memory":"discard"}'
+# {"id":"sbx_01K…","state":"stopped","memory_saved":false}
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_01K…","state":"running","restore":"disk_only","ram_restored":false}
+```
+
+`?memory=discard` works too. A sandbox that boots from a volume (`root_volume`) never saves memory, so the option changes nothing there.
 
 On a self-hosted host running the official Cloud Hypervisor binary, a sandbox that was already resumed once stops disk-only every time. See [Troubleshooting](self-hosting/troubleshooting.md#fix-memory-that-is-not-kept-across-stop).
 

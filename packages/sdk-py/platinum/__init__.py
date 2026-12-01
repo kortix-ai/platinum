@@ -1660,17 +1660,20 @@ class Sandbox:
         self.delete()
 
     def stop(self, wait_for_stopped: bool = False,
-             wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
+             wait_timeout_ms: Optional[int] = None,
+             memory: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/stop — stop the VM, keep identity + disk (restart later
         with .start()). ``wait_for_stopped`` holds the response server-side
         until the host confirms. The server caps that hold at 60s; past it the
         SDK polls until ``stopped`` or ``wait_timeout_ms``, then raises
-        PlatinumTimeoutError."""
+        PlatinumTimeoutError. ``memory="discard"`` stops without a memory
+        image: the next start cold-boots the kept disk."""
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         started = time.time()
         r = cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop",
+            json={"memory": memory} if memory else {},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):

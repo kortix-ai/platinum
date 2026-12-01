@@ -806,12 +806,14 @@ class AsyncSandbox:
     async def resume(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
     async def stop(self, wait_for_stopped: bool = False,
-                   wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
+                   wait_timeout_ms: Optional[int] = None,
+                   memory: Optional[str] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         started = time.time()
         r = cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop",
+            json={"memory": memory} if memory else {},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):

@@ -4753,10 +4753,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// or a restart of such a box). The stop then never waits on the guest
 			// (guest_liveness.go).
 			GuestHung bool `json:"guestHung,omitempty"`
+			// DiscardMemory: the caller asked for a stop without memory
+			// (stop_discard_memory.go). The next start cold-boots the kept disk.
+			DiscardMemory bool `json:"discardMemory,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
 		noteStopGuestHung(p.SandboxID, p.GuestHung)
+		noteStopDiscardMemory(p.SandboxID, p.DiscardMemory)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -4769,8 +4773,9 @@ func handle(ctx context.Context, c hostCommand) {
 			stop = func() error { return stopRootVolume(p.SandboxID) }
 		}
 		stopErr := stop()
-		// The hint was for this stop only, whichever path it took.
+		// The hints were for this stop only, whichever path it took.
 		noteStopGuestHung(p.SandboxID, false)
+		noteStopDiscardMemory(p.SandboxID, false)
 		if err := stopErr; err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op

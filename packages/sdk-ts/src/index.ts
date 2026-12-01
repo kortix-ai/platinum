@@ -2092,12 +2092,14 @@ export class Sandbox {
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
    *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
    *  A waited stop carries `memory_saved`: false when the host could save only
-   *  the disk (the next start cold-boots it), null when unknown. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
+   *  the disk (the next start cold-boots it), null when unknown.
+   *  `memory: 'discard'` stops without a memory image: the next start
+   *  cold-boots the kept disk, for a box whose memory is the problem. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number; memory?: 'keep' | 'discard' }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, opts?.memory ? { memory: opts.memory } : {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
