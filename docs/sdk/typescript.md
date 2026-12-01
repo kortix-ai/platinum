@@ -1,5 +1,5 @@
 ---
-icon: Braces
+icon: FileTs
 title: TypeScript SDK
 description: TypeScript client for the Platinum API. Create sandboxes, run commands, manage files, and build templates.
 ---

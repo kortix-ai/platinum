@@ -1,6 +1,7 @@
 ---
 icon: Server
 title: Self-hosting
+sidebarTitle: Overview
 description: Run the Platinum control plane and your own sandbox hosts on machines you control.
 ---
 
@@ -17,6 +18,8 @@ An install has two parts, on separate machines.
 | Count | One | One or more |
 
 For evaluation or a small install, both can run on one KVM machine: see [One machine](single-server.md).
+
+For the parts inside each machine and how they talk, see [Architecture](architecture/index.md).
 
 ## Check the requirements
 

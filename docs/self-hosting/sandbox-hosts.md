@@ -1,5 +1,5 @@
 ---
-icon: ServerCog
+icon: Cpu
 title: Sandbox hosts
 description: Enroll a KVM machine with a one-time install command, then check it is ready.
 ---

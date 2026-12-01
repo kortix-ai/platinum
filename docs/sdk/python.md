@@ -1,5 +1,5 @@
 ---
-icon: Braces
+icon: FilePy
 title: Python SDK
 description: The typed Python client for Platinum, in sync and async form.
 ---

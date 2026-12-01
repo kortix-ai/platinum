@@ -1,6 +1,7 @@
 ---
-icon: Bot
+icon: ClaudeMark
 title: Run Claude Code in a cloud sandbox
+sidebarTitle: Run Claude Code
 description: Run Claude Code headless in a Platinum sandbox, one microVM per task, with the API key held outside the VM and a stop that keeps the agent running.
 ---
 

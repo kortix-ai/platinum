@@ -1,5 +1,5 @@
 ---
-icon: Boxes
+icon: PuzzlePiece
 title: Components
 description: The four binaries that make up Platinum, what each one owns, and where it runs.
 ---

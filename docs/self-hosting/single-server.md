@@ -1,5 +1,5 @@
 ---
-icon: Box
+icon: DesktopTower
 title: One machine
 description: Run the control plane and a sandbox host on the same KVM machine.
 ---

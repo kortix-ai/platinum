@@ -13,6 +13,9 @@ import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
 import './docs.css';
 
+// Every page outside the API reference, and /docs itself: the "Documentation" tab's pages.
+const DOCS_URLS = new Set(['/docs', ...source.getPages().map((p) => p.url).filter((u) => !u.startsWith('/docs/api'))]);
+
 export default function Layout({ children }: { children: ReactNode }) {
   return (
     <div className="pt-docs-root">
@@ -27,9 +30,13 @@ export default function Layout({ children }: { children: ReactNode }) {
             ),
           }}
           sidebar={{
+            // The switcher at the top of the sidebar names the half of the docs a page is in. Fumadocs shows it
+            // only on a page one of its tabs matches, and a tab matched its url and the pages under it: the first
+            // tab was /docs/quickstart, so the switcher showed on Quickstart and the API pages and was gone from
+            // every other guide. DOCS_URLS lists every guide, so it shows on all of them.
             tabs: [
-              { title: 'Guides', description: 'How-to & concepts', url: '/docs/quickstart' },
-              { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
+              { title: 'Documentation', description: 'Concepts, guides & SDKs', url: '/docs', urls: DOCS_URLS },
+              { title: 'API reference', description: 'Every endpoint, live', url: '/docs/api' },
             ],
             // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the automation policy as one
             // quiet line (it used to be a strip above every page), then the theme buttons and the X link.

@@ -179,9 +179,9 @@ test('the page reads no file at runtime except landing.css by a literal path (no
 });
 
 test('every page with the PtLogo header carries the brand menu', () => {
-  // /cm draws its own header; every other Site page wears the shared one (app/_site/site-chrome.tsx). The landing
-  // places the shared header and footer itself around its cell grid.
-  assert.match(src('app/page.tsx'), /<SiteHeader\b/, 'app/page.tsx wears the shared site header');
+  // /cm and the classic landing (app/page.tsx, restored 2026-11-30) draw their own header; every other Site page
+  // wears the shared one (app/_site/site-chrome.tsx).
+  assert.match(src('app/page.tsx'), /<BrandMenu\b/, 'app/page.tsx carries the brand menu in its own header');
   for (const file of ['app/_site/site-chrome.tsx', 'app/cm/[id]/page.tsx']) {
     assert.match(src(file), /<BrandMenu\b/, file);
   }
