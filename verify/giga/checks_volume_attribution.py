@@ -1,6 +1,6 @@
 """Commit attribution on a block volume (docs/volumes.md, "Record who a change is for, and why"): a
-single-file write, an upload and a restore each take an optional on_behalf_of {kind, id, label} and a
-message, store both on the commit, and history and a single commit read return them. A write without
+single-file write, an upload, a removal and a restore each take an optional on_behalf_of {kind, id, label}
+and a message, store both on the commit, and history and a single commit read return them. A write without
 them answers on_behalf_of null and message null, the author is the caller either way, and a bad value
 is 400 bad_request with nothing written."""
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 
+import gutil as g
 from checks_deep_template import err_ok, rq
 from checks_deep_volumes import _VOL, Vols, must_put, put
 from core import Fail, check
@@ -28,10 +29,11 @@ def _head_id(ctx, v):
 @check("volume.attribution.write_upload_restore", "volume", kind="correctness", cost="light", needs=("fleet",))
 def attribution_write_upload_restore(ctx):
     """A PUT with on_behalf_of_* and message query parameters, an upload whose plan names them and
-    whose commit sends {}, and a restore whose body names them: each commit reads them back from
+    whose commit sends {}, a DELETE with the same query parameters, and a restore whose body names
+    them: each commit reads them back from
     GET /commits and GET /commits/:id, with the same author as an unnamed write. A PUT without them
-    reads null and null. A partial on_behalf_of query, an extra key, a control character and an
-    over-long message are 400 bad_request, and the head does not move."""
+    reads null and null. A partial on_behalf_of query, an extra key, a control character, an
+    over-long message, a blank label and a bidi override are 400 bad_request, and the head does not move."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -104,6 +106,17 @@ def _attribution(ctx, v):
     if got.get("on_behalf_of") != by or got.get("message") != "Undo debug":
         raise Fail(f"the restore commit: on_behalf_of={got.get('on_behalf_of')!r} message={got.get('message')!r}")
 
+    ctx.metric("reached", "remove")
+    qs = "&".join(f"{k}={g.q(x)}" for k, x in named_q.items())
+    code, body, _ = rq(ctx, "DELETE", f"/v1/volumes/{v}/files?path={g.q('/cfg.txt')}&{qs}", timeout=60)
+    d = g.jbody(body) or {}
+    if code != 200 or not d.get("commit_id"):
+        raise Fail(f"DELETE with on_behalf_of and message -> {code}: {body[:200]!r}")
+    got = _commit(ctx, v, d["commit_id"])
+    ctx.metric("remove_named", f"{got.get('on_behalf_of')} {got.get('message')!r}")
+    if got.get("on_behalf_of") != who or got.get("message") != "Turn on debug":
+        raise Fail(f"the removal commit: on_behalf_of={got.get('on_behalf_of')!r} message={got.get('message')!r}")
+
     ctx.metric("reached", "refusals")
     head = _head_id(ctx, v)
     bad = []
@@ -114,7 +127,9 @@ def _attribution(ctx, v):
     err_ok(bad, "PUT with a control character in message", code, b, {400}, {"bad_request"})
     for what, body in (("an extra on_behalf_of key", {"to": plain, "on_behalf_of": {**by, "email": "x"}}),
                        ("a 2,001-character message", {"to": plain, "message": "m" * 2001}),
-                       ("an empty on_behalf_of id", {"to": plain, "on_behalf_of": {**by, "id": ""}})):
+                       ("an empty on_behalf_of id", {"to": plain, "on_behalf_of": {**by, "id": ""}}),
+                       ("a blank label", {"to": plain, "on_behalf_of": {**by, "label": "   "}}),
+                       ("a bidi override in the label", {"to": plain, "on_behalf_of": {**by, "label": "Admin\u202eresu"}})):
         code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", body, retry_503=False)
         err_ok(bad, f"restore with {what}", code, b, {400}, {"bad_request"})
     after = _head_id(ctx, v)

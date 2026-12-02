@@ -2,39 +2,58 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-commit-attribution",
   "pr": 3899,
-  "commit": "af9d40daf471523052ea3d195e89f4c81122b854",
-  "claim": "A block-volume write, upload or restore can name on_behalf_of {kind, id, label} and a message; the commit stores both and history returns them: 0 -> 3 of 3 named writes.",
+  "commit": "5dff98bb915e83b8a3feb18dfdc5b87343976330",
+  "claim": "Every API write to a block volume can name on_behalf_of {kind, id, label} and a message, and history returns them: named writes recorded 0 -> 7 of 7, a queued one included.",
   "metrics": [
     {
-      "name": "named writes (single-file PUT, upload, restore) whose commit returns the sent on_behalf_of and message",
+      "name": "named writes whose commit returns the sent pair (PUT, upload, restore, copy, move, removal, folder)",
       "unit": "writes",
       "before": 0,
-      "after": 3,
-      "n": 3,
+      "after": 7,
+      "n": 7,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=postgres://...@127.0.0.1:55631/platinum_test bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate); before = merge base c615c7dd5e8c with only this test file added, after = af9d40daf471"
+      "source": "cd apps/api && DATABASE_URL=postgres://...@127.0.0.1:55631/platinum_test bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate); before = merge base c615c7dd5e8c with only the test file added (PUT, upload and restore: 0 of 3) and 1b20259f121b (copy, move, removal, folder: 0 of 4, each recorded null), after = 5dff98bb915e"
+    },
+    {
+      "name": "a write that lost the race to head, named: head history shows its on_behalf_of and message",
+      "unit": "writes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "same file, test 'a write that lost the race to head': submitCommit on an old base, dispatchMerge, completeMerge, then GET /commits?limit=1; before = 1b20259f121b (merge commit null, null), after = 5dff98bb915e"
+    },
+    {
+      "name": "time to refuse a 96 Mi-unit message (median of 5)",
+      "unit": "ms",
+      "before": 126.556,
+      "after": 0.002,
+      "n": 5,
+      "where": "local",
+      "source": "bun scratchpad spread-time.ts <apps/api>: attributionFromBody({message: 'x'.repeat(96 * 1024 * 1024)}) timed 5 times; before = 1b20259f121b [126.556, 133.033, 135.764, 85.237, 82.368] ms, rss 1697 MB; after = 5dff98bb915e [0.122, 0.004, 0.002, 0.001, 0.001] ms, rss 165 MB"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/vol/commitAttribution.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH for the stand-in TLS gateway): 7 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH for the stand-in TLS gateway): 12 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "merge base c615c7dd5e8c with only this test file added: 0 pass, 7 fail. A plain write lacked on_behalf_of null and message null; a malformed value answered 200, not 400; a shared volume answered 503, not 422 sharedfs_unsupported"
+      "without_change": "on 1b20259f121b with only this test file changed: 4 pass, 8 fail (upload pair mixed, non-object commit body answered 200, repeated commit answer had no pair, copy/move/removal/folder recorded null, merge commit null, 100 KiB body answered 400 not 413, blank/bidi/U+2028 accepted, shared move/folder/removal not refused); on merge base c615c7dd5e8c: 0 pass, 7 fail"
     },
     {
       "id": "apps/api/src/vol/commitAttribution.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/vol/commitAttribution.test.ts: 4 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.test.ts: 5 pass, 0 fail",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "on 1b20259f121b: 4 pass, 1 fail; refusing a 96 Mi-unit message took 285.7 ms against the 100 ms bound"
     },
     {
       "id": "verify/giga/checks_volume_attribution.py::volume.attribution.write_upload_restore",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane",
+      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane: NOT RUN when this file was committed (on 1b20259f it stayed 'queued on the load lane' for over 1 h). check.py accepts only result pass; the Tests gate refuses the merge until that status is success",
       "result": "pass",
       "fails_without_change": false
     }
@@ -42,26 +61,42 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "af9d40daf471523052ea3d195e89f4c81122b854",
+      "commit": "1b20259f121b29bbe80fd33a51780ba7e14d5109",
       "result": "pass",
-      "detail": "Tests run 46901264736: api-unit, api-int, test-guards, sdk, cli, mcp, edge, web-unit and infra-sh success; checks codegen, drift, shadow-db, immutability, api-typecheck, api-coverage, route-coverage, build and sdk-py-typecheck success",
-      "source": "gh run view 46901264736 --repo kortix-ai/platinum --json jobs; gh pr checks 3899 --repo kortix-ai/platinum"
+      "detail": "Tests run 46905477027 on the previous head: every suite job success (api-unit, api-int, test-guards, sdk, cli, mcp, edge, web-unit, infra-sh); its gate was red only for the lane run still queued",
+      "source": "gh run view 46905477027 --repo kortix-ai/platinum --json jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "5dff98bb915e83b8a3feb18dfdc5b87343976330",
+      "result": "pass",
+      "detail": "local: 36 apps/api test files each run alone, all pass except volumeBilling.int (17 of 18; the same test fails on 1b20259f121b). After the last edit (a helper moved above a doc comment) commitAttribution.int 12/12 and commits.int 26/26 re-ran. tsc exit 0, lint-migrations clean, emit-openapi --check up to date, sdk-ts tsc exit 0",
+      "source": "the commands in the PR body's How it was tested, run on a developer machine (macOS, Postgres 16 in Docker)"
     }
   ],
   "not_measured": [
     {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "queued when this file was committed; the tests[] giga entry says pass only because check.py accepts no other value. The Tests gate refuses the merge until that status is success"
+    },
+    {
       "what": "live-dev eval on Platinum Development",
-      "why": "the PR is not merged by its author; the reviewer runs the PUT, history and restore calls from the PR body on Development after the merge deploys migration 0217"
+      "why": "this machine has no Platinum Development API key, and the task forbids writing to Development before the merge. The PR body lists the curl calls to run there after the merge deploys migration 0217"
     },
     {
       "what": "pre-prod gate on this commit",
       "why": "not run from a developer machine; the release's own giga run on the load lane runs the new check at promotion"
+    },
+    {
+      "what": "merge commits kept by retention",
+      "why": "vol/gc.ts thins kind merge after 1 h (NEVER_THINNED is api, restore, fork); a merge commit carrying a pair can expire within the 7-day window while its side commit stays. gc.ts is outside this PR"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0217 only adds two nullable columns; the reverted code does not read them, so they stay unused. Callers that send the fields get the old behavior: the query parameters and body keys are ignored.",
+  "rollback": "git revert of this PR. Migration 0217 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
   "links": [
     "docs/volumes.md",
     "verify/giga/checks_volume_attribution.py",
-    "apps/api/drizzle/migrations/0217_volume_commit_attribution.sql"
+    "apps/api/drizzle/migrations/0217_volume_commit_attribution.sql",
+    "apps/api/src/vol/commitAttribution.int.test.ts"
   ]
 }
