@@ -10,7 +10,7 @@ Stay on E2B for a stateful code interpreter or forks that preserve loaded variab
 
 ## Keep your E2B code
 
-The E2B SDK runs against Platinum unchanged. Set `E2B_API_KEY` to a Platinum API key and `E2B_DOMAIN` to `e2b.sbx.platinum.dev`. [E2B SDK compatibility](/docs/sdk/e2b) lists what the layer supports.
+The E2B SDK's sandbox, command and file calls run against Platinum unchanged. Set `E2B_API_KEY` to a Platinum API key and `E2B_DOMAIN` to `e2b.sbx.platinum.dev`. [E2B SDK compatibility](/docs/sdk/e2b) lists what the layer supports.
 
 ## Compare the execution and state model
 
@@ -38,7 +38,7 @@ A Platinum fork cold-boots from disk. It does not copy running processes or memo
 
 ## Plan the E2B migration
 
-Platinum is not a drop-in replacement for the E2B SDK. Use the [E2B migration guide](/docs/migrate-from-e2b) to map calls and behavior before changing a production agent. Test reconnects, process output, and file handoffs with a representative agent session before switching providers.
+The E2B SDK's sandbox, command and file calls run against Platinum unchanged. Template builds, snapshots, volumes and directory watching do not ([compatibility matrix](/docs/sdk/e2b#compatibility-matrix)). To move to Platinum's own SDK, use the [E2B migration guide](/docs/migrate-from-e2b) to map calls and behavior before changing a production agent. Test reconnects, process output, and file handoffs with a representative agent session before switching providers.
 
 | Existing assumption | Change for Platinum |
 |---|---|
