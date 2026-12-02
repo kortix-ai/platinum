@@ -202,6 +202,7 @@ import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
+import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
@@ -793,8 +794,8 @@ const CreateBody = z.object({
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
   metadata: z.record(z.string(), z.unknown()).default({}).refine(
-    (m) => JSON.stringify(m).length <= 16 * 1024,
-    { message: 'metadata too large (16 KiB max)' },
+    metadataFits,
+    { message: METADATA_TOO_LARGE },
   ).transform((m) => {
     return stripReservedMetadata(m as Record<string, unknown>);
   }),

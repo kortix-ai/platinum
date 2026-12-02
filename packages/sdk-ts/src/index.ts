@@ -1010,6 +1010,8 @@ export interface Browser {
   proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+  /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
+  metadata: Record<string, string>;
 }
 
 /** Bring your own proxy. Credentials go beside `server` or inside it
@@ -1063,6 +1065,9 @@ export interface BrowserWithCdp extends Browser {
 
 export interface BrowserCreateOptions {
   name?: string;
+  /** String tags returned on reads, such as your own user's id: `list({ metadata })` finds the
+   *  browsers that carry them. At most 50 keys (1-64 of `A-Za-z0-9_.:-`), values up to 512 characters. */
+  metadata?: Record<string, string>;
   /** Minutes idle before the browser pauses itself. 0 = never. */
   idle_timeout_minutes?: number;
   region?: string;
@@ -1089,7 +1094,35 @@ export interface BrowserCreateOptions {
   signal?: AbortSignal;
 }
 
-export interface BrowserListOptions { limit?: number; offset?: number }
+export interface BrowserListOptions {
+  limit?: number;
+  offset?: number;
+  /** Only rows whose metadata has every pair given, each value exactly (at most 5 keys). */
+  metadata?: Record<string, string>;
+}
+
+export interface BrowserProfileCreateOptions {
+  /** `false` makes a sealed profile: it loads into browsers and takes saves and uploads, but
+   *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed. */
+  exportable?: boolean;
+  /** String tags returned on reads; `profiles.list({ metadata })` finds the profiles that carry them. */
+  metadata?: Record<string, string>;
+}
+
+export interface BrowserProfileUpdate {
+  /** `false` seals the profile for good; `true` on a sealed profile is refused (409 `profile_sealed`). */
+  exportable?: boolean;
+  /** Replaces the profile's metadata whole. */
+  metadata?: Record<string, string>;
+}
+
+/** `{ owner: 'u1' }` as the `metadata[owner]=u1` query a browser list filters on. An empty value
+ *  throws: the query drops empty values, and a filter dropped on the way lists every row. */
+const metadataQuery = (m?: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(m ?? {}).map(([k, v]) => {
+    if (typeof v !== 'string' || v === '') throw new TypeError(`metadata filter ${k}: give a non-empty string value`);
+    return [`metadata[${k}]`, v];
+  }));
 
 /** A saved profile: a browser's cookies and localStorage under a name. Reads
  *  carry counts and origins, never the values. */
@@ -1105,6 +1138,10 @@ export interface BrowserProfile {
   saved_at: string | null;
   created_at: string;
   updated_at: string;
+  /** `false`: a sealed profile, whose state is never downloaded. */
+  exportable: boolean;
+  /** The profile's tags (`{}` for none). */
+  metadata: Record<string, string>;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1605,15 +1642,16 @@ export class Platinum {
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
         headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
       });
     },
-    /** GET /v1/browsers — one page; rows carry no `cdp_url`. */
+    /** GET /v1/browsers — one page; rows carry no `cdp_url`. `metadata` filters on tags. */
     list: async (opts?: BrowserListOptions): Promise<{ rows: Browser[]; total: number; has_more: boolean }> =>
-      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
@@ -1639,21 +1677,30 @@ export class Platinum {
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
-      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`. */
-      create: async (name: string): Promise<BrowserProfile> =>
-        this.request('POST', '/v1/browsers/profiles', { name }),
-      /** GET /v1/browsers/profiles — one page. */
+      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
+       *  `{ exportable: false }` makes it sealed: never downloaded. */
+      create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
+        const body: Record<string, unknown> = { name };
+        if (opts?.exportable !== undefined) body.exportable = opts.exportable;
+        if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+        return this.request('POST', '/v1/browsers/profiles', body);
+      },
+      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags. */
       list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
-        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
+      update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
+        this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),
       /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */
       delete: async (id: string): Promise<{ id: string; deleted: true }> =>
         this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
       /** PUT /v1/browsers/profiles/:id/state — replace the state with a storageState (at most 4 MiB). */
       upload: async (id: string, state: BrowserStorageState): Promise<BrowserProfile> =>
         this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`, state),
-      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`. */
+      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`.
+       *  A sealed profile refuses it (403 `profile_sealed`). */
       download: async (id: string): Promise<BrowserStorageState> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
     },

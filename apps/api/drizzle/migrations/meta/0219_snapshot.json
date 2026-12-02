@@ -1,6 +1,6 @@
 {
-  "id": "074b9052-2390-4df6-b9b0-7c968b2e889b",
-  "prevId": "55816bbb-184a-44f8-af0b-69e3cf0bbe17",
+  "id": "1f579515-d487-4135-98d3-eb1625f893a7",
+  "prevId": "53ad2659-253c-4d40-bd7c-b6bd22c42a22",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4244,6 +4244,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "exportable": {
+          "name": "exportable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4574,6 +4587,12 @@
         },
         "proxy_enc": {
           "name": "proxy_enc",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "metadata": {
+          "name": "metadata",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

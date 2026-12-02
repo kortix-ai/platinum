@@ -17,7 +17,7 @@ export interface paths {
         delete: operations["deleteV1BrowsersProfilesId"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["patchV1BrowsersProfilesId"];
         trace?: never;
     };
     "/v1/browsers/signing-keys/{id}": {
@@ -1754,6 +1754,10 @@ export interface components {
             proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+            /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
+            metadata: {
+                [key: string]: string;
+            };
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -1814,6 +1818,12 @@ export interface components {
             saved_at: string | null;
             created_at: string;
             updated_at: string;
+            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. */
+            exportable: boolean;
+            /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given. */
+            metadata: {
+                [key: string]: string;
+            };
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -3112,6 +3122,46 @@ export interface operations {
                         /** @enum {boolean} */
                         deleted: true;
                     };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed. */
+                    exportable?: boolean;
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -4584,6 +4634,10 @@ export interface operations {
     getV1Browsers: {
         parameters: {
             query?: {
+                /** @description metadata[key]=value: only browsers whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400. */
+                metadata?: {
+                    [key: string]: string;
+                };
                 limit?: number;
                 offset?: number;
             };
@@ -4666,6 +4720,10 @@ export interface operations {
                         /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
                         key_id: string;
                     };
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
                 };
             };
         };
@@ -4700,6 +4758,10 @@ export interface operations {
     getV1BrowsersProfiles: {
         parameters: {
             query?: {
+                /** @description metadata[key]=value: only profiles whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400. */
+                metadata?: {
+                    [key: string]: string;
+                };
                 limit?: number;
                 offset?: number;
             };
@@ -4743,6 +4805,15 @@ export interface operations {
                 "application/json": {
                     /** @description Unique in the org. */
                     name: string;
+                    /**
+                     * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
+                     * @default true
+                     */
+                    exportable?: boolean;
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
                 };
             };
         };
