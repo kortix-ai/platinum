@@ -23,6 +23,7 @@
 //      used, requested}, never a bare message (limitRefusal).
 import { VolConflict, type VolumeRecord } from './commits';
 import { volLimits } from '../config';
+import { neverExpireStoredCeiling } from './retention';
 
 const GIB = 1024 ** 3;
 
@@ -63,12 +64,29 @@ export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' 
   return Math.max(volumeSizeCap(v), subPathMaxBytes(v));
 }
 
+/**
+ * A volume's stored-bytes budget (service.ts assertStoredBudget), history and
+ * pending uploads included. A volume that keeps every commit (retention
+ * never_expire) has its own: its retention.max_stored_bytes, else
+ * limits.vol_never_expire_stored_bytes, and never more than that setting.
+ * Every other volume: its size cap x vol.stored_bytes_factor, whose history
+ * retention expires. The org's budget applies on top of either.
+ */
+export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number): number {
+  const r = v.retention;
+  if (r?.mode === 'never_expire') {
+    const ceiling = neverExpireStoredCeiling();
+    return r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), ceiling) : ceiling;
+  }
+  return volumeSizeCap(v) * storedFactor;
+}
+
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */
-export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>, storedFactor: number) {
+export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number) {
   const size = volumeSizeCap(v);
   return {
     size_bytes: size,
-    stored_bytes: size * storedFactor,
+    stored_bytes: volumeStoredBudget(v, storedFactor),
     sub_path_max_bytes: subPathMaxBytes(v),
     max_file_bytes: size,
     single_put_max_bytes: SINGLE_PUT_MAX_BYTES,

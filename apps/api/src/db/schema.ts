@@ -1628,6 +1628,11 @@ export const volumes = pgTable('volumes', {
   // mount (root, exclusive) on a host at vol_v >= 15. Rows from before the
   // column are async.
   durability: text('durability').notNull().default('async'),
+  // The volume's own history retention (vol/retention.ts parseRetention), set
+  // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
+  // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
+  // (vol/policy.ts historyPolicy), every volume before 0218.
+  retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
