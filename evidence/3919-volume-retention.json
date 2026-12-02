@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "1fb6818b15d02ba4930f685c0c9625b58afb6be7",
-  "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (0 -> 1 of 1), and a named merge commit is no longer thinned (0 -> 1 of 1).",
+  "commit": "494e928ad49317f4576b8e83efff60577600b7b1",
+  "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
       "name": "commits of a 56-commit history a retention run keeps on a never_expire volume",
@@ -12,7 +12,7 @@
       "after": 56,
       "n": 56,
       "where": "local",
-      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 1fb6818b15d0: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
+      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 494e928ad493: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
     },
     {
       "name": "a named merge commit older than 1 h, outside the newest 50, kept by a retention run",
@@ -21,66 +21,99 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 1fb6818b15d0: kept (52 of 53), the unnamed one still expires"
+      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 494e928ad493: kept (52 of 53), the unnamed one still expires"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/vol/volumeRetention.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/volumeRetention.int.test.ts (Postgres 16, bun run db:migrate): 5 pass, 0 fail, 27 expect() calls",
+      "command": "cd apps/api && bun test src/vol/volumeRetention.int.test.ts (Postgres 16, bun run db:migrate): 12 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with gc.ts, service.ts, limits.ts, sharedfs.ts and api/volumes.ts checked out from 25fe7548ebe0: 0 pass, 5 fail (the run gave the never_expire volume {keepLast 50, days 7} with no neverExpire; the oldest commit expired; the named merge expired; beyond_retention true; the budget refused at size x 4)"
+      "without_change": "with this round's test files copied onto 1b33eb1e49 (the previous head): 7 pass, 6 fail (a visit applied the setting the pass listed; a PATCH after the read or holding the row did not stop the expiry; a never_expire visit read 120 commit rows; the 403 offered a PATCH that cannot raise the budget). On 25fe7548ebe0: 0 pass, 5 fail"
     },
     {
       "id": "apps/api/src/api/volumes.retention.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/api/volumes.retention.int.test.ts (Postgres 16): 4 pass, 0 fail, 68 expect() calls",
+      "command": "cd apps/api && bun test src/api/volumes.retention.int.test.ts (Postgres 16): 4 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "same 5 files from 25fe7548ebe0: 0 pass, 4 fail (POST answered no retention; a window with days 0 created a volume with 201, not 400; open-by-name ignored retention; PATCH did not change it)"
+      "without_change": "with this round's test files copied onto 1b33eb1e49 (the previous head): 2 pass, 2 fail (an open naming never_expire of a volume with a 2 GiB budget answered 409; the audit entry was not written before the answer). On 25fe7548ebe0: 0 pass, 4 fail"
     },
     {
-      "id": "apps/api/src/vol/gc.test.ts",
-      "kind": "unit",
-      "command": "cd apps/api && bun test src/vol/gc.test.ts: 30 pass, 0 fail, 51 expect() calls",
+      "id": "apps/api/src/vol/driveToShared.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts (Postgres 16): 3 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "same 5 files from 25fe7548ebe0: 28 pass, 2 fail (computeRetained thinned and expired commits of a never_expire setting; a named merge commit older than 1 h was thinned)"
+      "without_change": "with this round's test files copied onto 1b33eb1e49 (the previous head): 0 pass, 3 fail (the batch listed a drive with never_expire and one with a window; a move of one passed the check; a PATCH stored never_expire on a volume a move had flipped to shared)"
+    },
+    {
+      "id": "apps/api/src/vol/driveToShared.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/driveToShared.test.ts: 13 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test files copied onto 1b33eb1e49 (the previous head): 12 pass, 1 fail (driveBlocker answered null for a drive with never_expire and with a window)"
+    },
+    {
+      "id": "apps/api/src/vol/driveHistory.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 4 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file copied onto 1b33eb1e49 (the previous head): 3 pass, 1 fail (a volume given never_expire while the move copied was flipped to shared)"
     },
     {
       "id": "apps/api/src/vol/retention.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/vol/retention.test.ts: 22 pass, 0 fail, 73 expect() calls",
+      "command": "cd apps/api && bun test src/vol/retention.test.ts: 23 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test files copied onto 1b33eb1e49 (the previous head): the file does not load (retention.ts exports no openMatches)"
+    },
+    {
+      "id": "apps/api/src/vol/gc.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/gc.test.ts: 30 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gc.ts, service.ts, limits.ts, sharedfs.ts and api/volumes.ts from 25fe7548ebe0: 28 pass, 2 fail (a never_expire setting was thinned and expired; a named merge commit older than 1 h was thinned)"
+    },
+    {
+      "id": "apps/api/src/vol/sharedfs.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sharedfs.test.ts: 12 pass, 0 fail (an untyped create that names a retention is block)",
       "result": "pass",
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_volume_retention.py::volume.retention.setting",
-      "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane: NOT RUN when this file was committed. check.py accepts only result pass; the Tests gate refuses the merge until that status is success",
+      "id": "packages/sdk-py/tests/test_volumes.py::test_retention",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_volumes.py (Python 3.12): 35 passed",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "against the client of 1b33eb1e49: 1 failed, 34 passed (create() got an unexpected keyword argument retention)"
     }
   ],
   "eval": [
     {
       "kind": "bench",
-      "commit": "1fb6818b15d02ba4930f685c0c9625b58afb6be7",
+      "commit": "494e928ad49317f4576b8e83efff60577600b7b1",
       "result": "pass",
-      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against this commit: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
+      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against this head: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
       "source": "scratch probe, not in the repo, run with ROOT set to the apps/api folder of each tree; DATABASE_URL on a local postgres:16 container; the probe deletes its rows after the run. The committed tests volumeRetention.int.test.ts and gc.test.ts assert the same outcomes"
     }
   ],
   "not_measured": [
     {
-      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
-      "why": "not run when this file was committed. The tests[] giga entry says pass only because check.py accepts no other value. The Tests gate refuses the merge until that status is success"
+      "what": "dynamic test verify/giga/checks_volume_retention.py::volume.retention.setting",
+      "why": "not run: it runs against a live API on the load lane (Benchmaxxer / dynamic), and no run exists for this pull request. It is not listed under tests[] because it has no result"
     },
     {
       "what": "a Tests run with the lanes on this PR",
-      "why": "the PR is a draft without ready-for-test, as the stack requires: tests.yml skips every lane on a draft and its gate reads red. Run 46947440721 on c42370679641: 18 jobs skipped, gate failure"
+      "why": "the PR is a draft without ready-for-test, as the stack requires: tests.yml skips every lane on a draft and its gate reads red. Runs 46947440721 (c42370679641) and 46949263499 (1b33eb1e4903): lanes skipped, gate failure"
     },
     {
       "what": "live-dev eval on Platinum Development",
@@ -101,10 +134,11 @@
   ],
   "rollback": "git revert of this PR. Migration 0218 only adds a nullable column and the index is a partial index; the reverted code reads neither. A never_expire volume then falls back to the default policy and its next run expires history outside 7 days and 50 commits.",
   "links": [
-    "docs/volumes.md",
-    "verify/giga/checks_volume_retention.py",
     "apps/api/drizzle/migrations/0218_volume_retention.sql",
     "apps/api/migrations/2026-12-02-volume-commits-named-idx.sql",
-    "apps/api/src/vol/volumeRetention.int.test.ts"
+    "apps/api/src/vol/driveToShared.retention.int.test.ts",
+    "apps/api/src/vol/volumeRetention.int.test.ts",
+    "docs/volumes.md",
+    "verify/giga/checks_volume_retention.py"
   ]
 }
