@@ -27,15 +27,15 @@ stops the server instead of starting it with wider access.
 
 | Flag | Effect |
 |---|---|
-| `--permissions read,exec,write,manage` | Register selected groups (`read`, `exec`, `write`, `manage`). Default is `read,exec,write`; `manage` is opt-in (env: `PT_MCP_PERMISSIONS`) |
+| `--permissions read,exec,write,manage` | Register selected groups (`read`, `exec`, `write`, `manage`, `solve`). Default is `read,exec,write`; `manage` and `solve` are opt-in (env: `PT_MCP_PERMISSIONS`) |
 | `--readonly` | Register only read tools (list/read/search) — the model never sees exec/write/manage tools |
 | `--allow-public-expose` | Permit `sandbox_expose` with `public:true` (default: private tokenized URLs only; env: `PT_MCP_ALLOW_PUBLIC_EXPOSE`) |
 | `--confine-sandbox <id>` | HARD-lock every tool to one box: a foreign `sandbox_id` is rejected, `sandbox_create`/`sandbox_delete` are not registered (env: `PT_MCP_CONFINE_SANDBOX`) |
 | `--sandbox <id>` | Pin all default-sandbox tools to one box; never auto-creates (env: `PT_MCP_SANDBOX`) |
 
-## Tools (54)
+## Tools (56)
 
-Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (39 tools) and `manage` is opt-in.
+Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (40 tools); `manage` and `solve` are opt-in.
 
 **read** — `sandbox_list`, `template_list`, `fs_read` (offset/limit paging, `utf8`/`base64`),
 `fs_list`, `fs_search` (`mode: name` glob / `mode: content` regex), `fs_stat`,
@@ -50,8 +50,17 @@ Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (39 tools)
 **browsers** (when the server has browsers on) — read: `browser_list`, `browser_get`;
 exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
 `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
-`browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`;
-manage: `browser_create`, `browser_delete`
+`browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,
+`browser_captcha_detect`; manage: `browser_create`, `browser_delete`; solve (opt-in): `browser_captcha_solve`
+
+### Browsers: CAPTCHAs
+
+`browser_captcha_detect` names each CAPTCHA on a tab (Turnstile, the Cloudflare challenge page,
+reCAPTCHA, hCaptcha, GeeTest) with its state, frame and box. It clicks nothing. `browser_captcha_solve`
+(the `solve` group, off by default) tries to pass Turnstile or the Cloudflare challenge page with
+`@platinum-dev/captcha-turnstile` over CDP input. It returns `{ ok, kind, ms, clicks }` and never the
+token. It refuses a browser created with `web_bot_auth`. Both read the page through the DOM and Target
+domains only, with no script in the page. Sites' terms may forbid automated solving; see docs/browsers.md.
 
 ### Browsers: the CDP URL stays in the server
 
