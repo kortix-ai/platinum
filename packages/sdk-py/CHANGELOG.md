@@ -5,6 +5,11 @@
 ### Added
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `Volume.retention`: a block volume's own history retention, `{"mode": "never_expire"}` (optional `max_stored_bytes`)
+  or `{"mode": "window", "days": D, "keep_last": K}`, `None` for the default policy. `volumes.create(name, retention=...)`
+  and `volumes.open(name, retention=...)` set it on a new volume (an open of an existing volume with another one is a
+  409 `retention_mismatch`); `volumes.set_retention(name_or_id, retention)` changes it, `None` included. The same on
+  `AsyncPlatinum`.
 
 ## 0.8.0
 

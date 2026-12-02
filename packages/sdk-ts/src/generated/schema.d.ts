@@ -2388,11 +2388,11 @@ export interface components {
             version?: string;
             state: string;
         };
-        /** @description A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400). */
+        /** @description A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume. */
         VolumeRetention: {
             /** @constant */
             mode: "never_expire";
-            /** @description The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting. */
+            /** @description The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: the larger of that setting and size_bytes x 4. */
             max_stored_bytes?: number | null;
         } | {
             /** @constant */
@@ -2772,7 +2772,7 @@ export interface components {
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
-            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit "stored_bytes". */
+            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, its max_stored_bytes, else the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
             /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
@@ -3864,12 +3864,30 @@ export interface operations {
                     "application/json": components["schemas"]["Volume"];
                 };
             };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -3958,6 +3976,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -5872,6 +5899,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */

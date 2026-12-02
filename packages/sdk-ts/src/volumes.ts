@@ -42,9 +42,9 @@ export type VolumeType = 'sharedfs' | 'block';
  * minutes once older than an hour).
  * - `never_expire`: no commit ever expires or is thinned. The volume's
  *   stored-bytes budget is `max_stored_bytes` (1 GiB up to the operator's
- *   ceiling, 400 GiB by default), else that ceiling, instead of 4 x its size.
+ *   limit, 400 GiB by default), else the larger of that limit and 4 x its size.
  * - `window`: the default rule with these numbers (`days` 1-3650, `keep_last` 1-100000).
- * A shared volume takes none (400).
+ * A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
  */
 export type VolumeRetention =
   | { mode: 'never_expire'; max_stored_bytes?: number | null }
@@ -1586,7 +1586,7 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. `retention` is the new volume's history retention; an open never changes it, and an existing volume with another one is a 409 `retention_mismatch`: change it with `setRetention`. */
+  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. `retention` is the new volume's history retention; an open never changes it. It compares the mode, a window's `days` and `keep_last`, and `max_stored_bytes` only when you name it: another setting is a 409 `retention_mismatch` (change it with `setRetention`), and an existing shared volume is a 400. */
   async open(name: string, opts?: { syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
@@ -1624,7 +1624,8 @@ export class Volumes {
 
   /**
    * Change a block volume's history retention; null goes back to the default policy. It applies at the
-   * next retention run (hourly): from `never_expire` to a window, that run deletes the history outside it.
+   * next retention run (hourly): from `never_expire` to a window, that run expires the history outside it,
+   * and its data is deleted 48 hours later.
    */
   async setRetention(nameOrId: string, retention: VolumeRetention | null): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { retention }));

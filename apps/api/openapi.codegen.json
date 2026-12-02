@@ -2662,7 +2662,7 @@
         ]
       },
       "VolumeRetention": {
-        "description": "A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).",
+        "description": "A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.",
         "oneOf": [
           {
             "type": "object",
@@ -2681,7 +2681,7 @@
                   "null"
                 ],
                 "minimum": 1073741824,
-                "description": "The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting."
+                "description": "The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: the larger of that setting and size_bytes x 4."
               }
             }
           },
@@ -3960,7 +3960,7 @@
           },
           "stored_bytes": {
             "type": "integer",
-            "description": "Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit \"stored_bytes\"."
+            "description": "Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, its max_stored_bytes, else the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor. Past it, a file API change and an upload plan: 403 quota_exceeded, limit \"stored_bytes\"."
           },
           "sub_path_max_bytes": {
             "type": "integer",
@@ -6088,7 +6088,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited (volume.update, with the old and the new setting) and applies at the next retention run.",
+                "description": "Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited before the answer (volume.update, with the old and the new setting) and applies at the next hourly retention run.",
                 "minProperties": 1,
                 "properties": {
                   "name": {
@@ -6143,6 +6143,16 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
           },
@@ -6175,7 +6185,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: one that differs from an existing volume's is a 409 retention_mismatch; omit it (or send null) to open whatever exists.",
+                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
@@ -6227,8 +6237,28 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -9400,6 +9430,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Volume"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }

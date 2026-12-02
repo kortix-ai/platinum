@@ -758,18 +758,18 @@ class TemplateInfo(BaseModel):
 
 class VolumeRetention1(BaseModel):
     """
-    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
     mode: Literal['never_expire']
-    max_stored_bytes: conint(ge=1073741824) | None = Field(None, description="The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting.")
+    max_stored_bytes: conint(ge=1073741824) | None = Field(None, description="The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: the larger of that setting and size_bytes x 4.")
 
 
 class VolumeRetention2(BaseModel):
     """
-    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -780,7 +780,7 @@ class VolumeRetention2(BaseModel):
 
 
 class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
-    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).")
+    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.")
 
 
 class Kind(Enum):
@@ -1191,7 +1191,7 @@ class VolumeLimitsOfVolume(BaseModel):
     The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
     """
     size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
-    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit "stored_bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, its max_stored_bytes, else the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".')
     sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
     max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
     single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')

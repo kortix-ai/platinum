@@ -792,11 +792,11 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   // ── Volumes v1 ──
   VolumeRetention: {
-    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).',
+    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
     oneOf: [
       { type: 'object', additionalProperties: false, required: ['mode'], properties: {
         mode: { type: 'string', const: 'never_expire' },
-        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'The volume\'s stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting.' },
+        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'The volume\'s stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: the larger of that setting and size_bytes x 4.' },
       } },
       { type: 'object', additionalProperties: false, required: ['mode', 'days', 'keep_last'], properties: {
         mode: { type: 'string', const: 'window' },
@@ -1076,7 +1076,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
-      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit "stored_bytes".' },
+      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, its max_stored_bytes, else the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".' },
       sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
@@ -1539,7 +1539,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: one that differs from an existing volume\'s is a 409 retention_mismatch; omit it (or send null) to open whatever exists.',
+    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
     properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
@@ -1547,7 +1547,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited (volume.update, with the old and the new setting) and applies at the next retention run.',
+    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited before the answer (volume.update, with the old and the new setting) and applies at the next hourly retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
@@ -2192,7 +2192,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '503': ref('TemplateMaterialization'),
   },
   // ── Volumes v1 ──
-  'POST /v1/volumes': { '201': ref('Volume'), '403': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes': { '201': ref('Volume'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes': {
     '200': {
       type: 'object',
@@ -2230,7 +2230,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes', 'sub_path_max_bytes', 'max_file_bytes', 'single_put_max_bytes', 'upload', 'transfer'],
     },
   },
-  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume') },
+  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}': { '200': ref('VolumeDetail'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/source': { '200': ref('VolumeSource'), '404': ref('ApiError') },
   'POST /v1/volumes/{v}/source': { '201': ref('VolumeSource'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '429': ref('ApiError') },
@@ -2239,7 +2239,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/sources/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '400': ref('ApiError'), '403': ref('ApiError'), '429': ref('ApiError') },
   'POST /v1/volumes/{v}/source/sync': { '202': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}/source/runs': { '200': { type: 'object', properties: { runs: { type: 'array', items: ref('VolumeSourceRun') } }, required: ['runs'] } },
-  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '409': ref('ApiError') },
+  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Block: the last commit. Shared: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },

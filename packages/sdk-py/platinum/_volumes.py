@@ -628,6 +628,13 @@ class _VolumeBase:
         return self._data.get("type") or "block"
 
     @property
+    def retention(self) -> Optional[Dict[str, Any]]:
+        """The block volume's own history retention: ``{"mode": "never_expire"}`` (optionally with
+        ``max_stored_bytes``) or ``{"mode": "window", "days": D, "keep_last": K}``. ``None``: the
+        default policy (also from an older control plane, which names none)."""
+        return self._data.get("retention")
+
+    @property
     def file_count(self) -> Optional[int]:
         return self._data.get("file_count")
 
@@ -1225,31 +1232,47 @@ def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 
-def _create_body(name: str, type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
-    return {"name": name, **({} if type is None else {"type": type}), **_sync_body(sync_mode)}
+def _retention_body(retention: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    # The server validates the shape and bounds (a bad one is a ValidationError).
+    return {} if retention is None else {"retention": retention}
+
+
+def _create_body(name: str, type: Optional[str], sync_mode: Optional[str], retention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return {"name": name, **({} if type is None else {"type": type}), **_sync_body(sync_mode), **_retention_body(retention)}
 
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
-    def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has."""
+    def open(self, name: str, *, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
+        """The volume called ``name``, created as a ``"block"`` volume (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored: a new volume is ``"drive"``, and an existing one opens in the mode it has.
+
+        ``retention`` is the new volume's history retention (see :meth:`create`). An open never changes it: it compares the mode, a window's ``days`` and ``keep_last``, and ``max_stored_bytes`` only when you name it. Another setting is a 409 ``retention_mismatch`` (change it with :meth:`set_retention`); an existing shared volume is a 400."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
-        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_sync_body(sync_mode), **_retention_body(retention)}))
 
-    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> Volume:
+    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
         ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
         or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
         operator has turned on one sync mode for your organization, its value is ignored.
-        Raises :class:`VolumeExistsError` when the name is taken."""
+        ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
+        block volume. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
-        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
         """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:
+        """Change a block volume's history retention; ``None`` goes back to the default policy (the
+        newest 50 commits and every commit of the last 7 days). ``{"mode": "never_expire"}`` keeps every
+        commit (optional ``max_stored_bytes``); ``{"mode": "window", "days": D, "keep_last": K}`` keeps
+        the newest ``K`` and every commit of the last ``D`` days. It applies at the next retention run
+        (hourly): from ``never_expire`` to a window, that run expires the history outside it."""
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     def get(self, name_or_id: str) -> Volume:
         return Volume(self._c, self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
@@ -1867,17 +1890,20 @@ class _AsyncVolumes:
     def __init__(self, client: Any):
         self._c = client
 
-    async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def open(self, name: str, *, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         if _VOLUME_ID.match(str(name or "")):
             return await self.get(name)
-        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_sync_body(sync_mode), **_retention_body(retention)}))
 
-    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         _volume_segment(name)
-        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    async def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     async def get(self, name_or_id: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
