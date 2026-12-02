@@ -1157,6 +1157,9 @@ export async function writeCommitJson(c: CommitRecord): Promise<boolean> {
   }
 }
 
+/** How long the reconciler waits on one commit.json write before moving to the next row. */
+export const COMMIT_JSON_WRITE_DEADLINE_MS = 60_000;
+
 /**
  * Retry commit.json for rows whose write did not land. Also rewrites after a
  * merge set `overwritten_count`. Reads the partial index on s3_written=false
@@ -1168,7 +1171,17 @@ export async function flushPendingCommitJson(limit = 2000): Promise<number> {
     .orderBy(asc(volumeCommits.createdAt)).limit(limit);
   let n = 0;
   let next = 0;
-  const worker = async () => { while (next < rows.length) if (await writeCommitJson(rows[next++]!)) n++; };
+  // One write that never settles (an S3 call or a statement left hanging by a
+  // dropped connection) holds only its own row: the worker moves on after
+  // COMMIT_JSON_WRITE_DEADLINE_MS and the next pass retries the row.
+  const bounded = (c: CommitRecord) => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      writeCommitJson(c),
+      new Promise<boolean>((resolve) => { t = setTimeout(() => resolve(false), COMMIT_JSON_WRITE_DEADLINE_MS); }),
+    ]).finally(() => clearTimeout(t));
+  };
+  const worker = async () => { while (next < rows.length) if (await bounded(rows[next++]!)) n++; };
   await Promise.all(Array.from({ length: Math.min(16, rows.length) }, worker));
   return n;
 }
