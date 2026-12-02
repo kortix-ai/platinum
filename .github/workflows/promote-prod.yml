@@ -155,7 +155,9 @@ jobs:
           # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
           # ref=prod → the Production GitHub Environment and rolls those nodes.
           target="$(git rev-parse HEAD)"
-          dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          # Look back 60 s: createdAt has 1 s resolution and this runner's clock can run ahead of
+          # the API's, which hid the run it had just dispatched (2 Dec staging 46933964468, prod 46941268833).
+          dispatched_at="$(date -u -d '60 seconds ago' +'%Y-%m-%dT%H:%M:%SZ')"
           if [ "$ALLOW_SWEEP" = true ]; then
             echo "::warning::The exact Production deploy may interrupt an active CAS sweep"
           fi
@@ -180,7 +182,7 @@ jobs:
             sleep 2
           done
           [ -n "$run_id" ] || {
-            echo "::error::could not find the production deploy run for ${target:0:12}"
+            echo "::error::could not find the production deploy run for ${target:0:12} (later steps, including the web app deploy, did NOT run)"
             exit 1
           }
 
