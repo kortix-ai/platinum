@@ -2553,6 +2553,15 @@ export interface components {
             path: string;
             reason: string;
         };
+        /** @description Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters. */
+        OnBehalfOf: {
+            /** @description e.g. user, agent, system. */
+            kind: string;
+            /** @description An opaque id in the caller's system. */
+            id: string;
+            /** @description A display name. */
+            label: string;
+        };
         VolumeCommit: {
             id: string;
             volume_id: string;
@@ -2569,6 +2578,10 @@ export interface components {
                 id?: string | null;
                 mount_id?: string | null;
             };
+            /** @description Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume. */
+            on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+            /** @description Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume. */
+            message?: string | null;
             created_at: string;
             logical_bytes?: number;
             file_count?: number;
@@ -6094,6 +6107,10 @@ export interface operations {
                 overwrite?: boolean;
                 mode?: string;
                 mtime_ms?: number;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
@@ -6260,6 +6277,10 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Recorded on the upload's commit unless the commit call names its own. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Recorded on the upload's commit unless the commit call names its own. */
+                    message?: string | null;
                 };
             };
         };
@@ -7980,7 +8001,12 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab. */
+                    message?: string | null;
+                };
             };
         };
         responses: {
@@ -8084,6 +8110,10 @@ export interface operations {
                 "application/json": {
                     /** @description A commit id or tag. */
                     to: string;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab. */
+                    message?: string | null;
                 };
             };
         };

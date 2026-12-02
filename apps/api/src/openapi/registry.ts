@@ -934,6 +934,17 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { path: { type: 'string' }, reason: { type: 'string' } },
     required: ['path', 'reason'],
   },
+  OnBehalfOf: {
+    type: 'object',
+    description: 'Who the authenticated caller wrote a commit for, in the caller\'s own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters.',
+    properties: {
+      kind: { type: 'string', minLength: 1, maxLength: 32, description: 'e.g. user, agent, system.' },
+      id: { type: 'string', minLength: 1, maxLength: 128, description: 'An opaque id in the caller\'s system.' },
+      label: { type: 'string', minLength: 1, maxLength: 200, description: 'A display name.' },
+    },
+    required: ['kind', 'id', 'label'],
+    additionalProperties: false,
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -944,6 +955,8 @@ export const COMPONENTS: Record<string, JSON> = {
       parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
       merged_from: { type: 'array', items: { type: 'string' } },
       author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume.' },
+      message: { type: ['string', 'null'], description: 'Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume.' },
       created_at: { type: 'string' },
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
@@ -1413,6 +1426,18 @@ const CreateRequest: JSON = {
 };
 
 // ── request bodies, keyed "METHOD path" ──
+// on_behalf_of and message on a block volume's write, upload commit or restore
+// (vol/validate.ts): stored on the commit, returned by history. A shared
+// volume refuses them (422 sharedfs_unsupported).
+const onBehalfOfField: JSON = {
+  oneOf: [ref('OnBehalfOf'), { type: 'null' }],
+  description: 'Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place.',
+};
+const messageField: JSON = {
+  type: ['string', 'null'], minLength: 1, maxLength: 2000,
+  description: 'Why, recorded as the commit\'s message. No control characters except newline and tab.',
+};
+
 export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers': {
     type: 'object',
@@ -1513,7 +1538,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
-  'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
+  'POST /v1/volumes/{v}/restore': {
+    type: 'object',
+    properties: { to: { type: 'string', description: 'A commit id or tag.' }, on_behalf_of: onBehalfOfField, message: messageField },
+    required: ['to'],
+  },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
@@ -1533,10 +1562,16 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         },
       },
       dirs: { type: 'array', items: { type: 'string' } },
+      on_behalf_of: { ...onBehalfOfField, description: 'Recorded on the upload\'s commit unless the commit call names its own.' },
+      message: { ...messageField, description: 'Recorded on the upload\'s commit unless the commit call names its own.' },
     },
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
-  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': { type: 'object', properties: {} },
+  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
+    type: 'object',
+    description: 'Optional. Each field left out is the one the plan named. A body that is not a JSON object is ignored.',
+    properties: { on_behalf_of: onBehalfOfField, message: messageField },
+  },
   'POST /v1/volumes/{v}/files/copy': {
     type: 'object',
     properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' } },
@@ -2395,7 +2430,13 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/usage': [q('path'), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
-  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' })],
+  'PUT /v1/volumes/{v}/files/content': [
+    q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' }),
+    q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none.' }),
+    q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
+    q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
+    q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message.' }),
+  ],
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };

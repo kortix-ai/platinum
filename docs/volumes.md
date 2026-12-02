@@ -271,6 +271,27 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 - **Shared volumes** take a commit on their own every 10 minutes when something changed. Call `vol.commit()` to take one now.
 - **Retention.** History keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. Tags are kept until you remove them, so tag anything you want to keep longer.
 
+### Record who a change is for, and why
+
+On a block volume, a file write, an upload and a restore can name who the change is for (`on_behalf_of`) and why (`message`).
+
+```curl
+curl -X PUT "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&on_behalf_of_kind=user&on_behalf_of_id=u_123&on_behalf_of_label=Example%20User&message=Turn%20on%20debug" \
+  -H "Authorization: Bearer $PT_TOKEN" --data-binary @config.json
+curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"to": "before-migration", "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration"}'
+curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT_TOKEN"
+# {"commits": [{"id": "vc_...", "kind": "restore", "author": {"kind": "api_key", "id": "key_...", "mount_id": null},
+#   "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration", ...}]}
+```
+
+- **Stored on the commit.** Both are optional. `history` and the single commit read return them. The commit's `author` is still the API key or user that called: `on_behalf_of` is added next to it and never replaces it.
+- **Fields.** `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000 characters. Platinum stores the values as you send them and does not interpret them. Control characters are refused, except a newline or a tab in `message`. A bad value is a `400` and nothing is written.
+- **Where they go.** A JSON body takes `on_behalf_of` and `message` (an upload plan, an upload commit, a restore). `PUT files/content` takes them as query parameters, because its body is the file: `on_behalf_of_kind`, `on_behalf_of_id` and `on_behalf_of_label` together, and `message`.
+- **Uploads.** Name them in the plan, in the commit, or in both. For each field, the commit's value wins and the plan's value fills in when the commit leaves it out.
+- **Without them** a commit has `"on_behalf_of": null` and `"message": null`.
+- **Shared volumes** keep no commit record for them: a write or restore that names either one is refused with `422 sharedfs_unsupported`. Their history returns both as `null`.
+
 ## Read and write files without a sandbox
 
 `vol.files` works straight on the volume. No sandbox needs to be running.
@@ -364,7 +385,7 @@ A full volume behaves like a full disk inside the sandbox. Read your organizatio
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
 | `sharedfs_writers_full` | 409 | The shared volume is at its writer limit. Mount read-only or retry later. |
 | `sharedfs_unavailable` | 503 | Shared volumes are unavailable right now. Retry, or create a block volume. |
-| `sharedfs_unsupported` | 422 | The call is block-only (pull, `upload`, `copy`). |
+| `sharedfs_unsupported` | 422 | The call is block-only (pull, `upload`, `copy`, `on_behalf_of` and `message`). |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names which one. |
 | `template_lacks_volume_support` | 409 | The template is too old. Build a new one. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |

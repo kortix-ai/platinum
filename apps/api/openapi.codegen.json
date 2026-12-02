@@ -3340,6 +3340,36 @@
           "reason"
         ]
       },
+      "OnBehalfOf": {
+        "type": "object",
+        "description": "Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters.",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "e.g. user, agent, system."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "An opaque id in the caller's system."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "A display name."
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "label"
+        ],
+        "additionalProperties": false
+      },
       "VolumeCommit": {
         "type": "object",
         "properties": {
@@ -3410,6 +3440,24 @@
                 ]
               }
             }
+          },
+          "on_behalf_of": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OnBehalfOf"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume."
           },
           "created_at": {
             "type": "string"
@@ -9744,6 +9792,50 @@
             }
           },
           {
+            "name": "on_behalf_of_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none."
+            }
+          },
+          {
+            "name": "on_behalf_of_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Block volumes: on_behalf_of.id on the commit."
+            }
+          },
+          {
+            "name": "on_behalf_of_label",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Block volumes: on_behalf_of.label on the commit."
+            }
+          },
+          {
+            "name": "message",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "description": "Block volumes: why, recorded as the commit's message."
+            }
+          },
+          {
             "name": "If-Match",
             "in": "header",
             "required": false,
@@ -10021,6 +10113,26 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Recorded on the upload's commit unless the commit call names its own."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Recorded on the upload's commit unless the commit call names its own."
                   }
                 }
               }
@@ -12807,7 +12919,29 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "description": "Optional. Each field left out is the one the plan named. A body that is not a JSON object is ignored.",
+                "properties": {
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab."
+                  }
+                }
               }
             }
           }
@@ -12959,6 +13093,26 @@
                   "to": {
                     "type": "string",
                     "description": "A commit id or tag."
+                  },
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab."
                   }
                 },
                 "required": [

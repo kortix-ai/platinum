@@ -16,6 +16,7 @@ import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } f
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
+import type { OnBehalfOf } from './validate';
 import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
@@ -170,6 +171,9 @@ type SubmitArgs = {
   stats?: Record<string, unknown>;
   authorKind: 'sandbox' | 'api_key' | 'user' | 'system';
   authorId?: string | null;
+  /** Who the author wrote it for, and why (vol/validate.ts Attribution): stored beside the author, never in place of it. */
+  onBehalfOf?: OnBehalfOf | null;
+  message?: string | null;
   /** Kind recorded when the commit lands on the head directly. */
   headKind?: 'fast' | 'api' | 'import';
   /** Kind recorded when it has to be merged. */
@@ -965,6 +969,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const common = {
       id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
+      onBehalfOf: args.onBehalfOf ?? null, message: args.message ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount,
       generation: args.mountId && args.generation != null ? Number(args.generation) : null,
@@ -1117,12 +1122,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 export async function appendHead(tx: Tx, vol: VolumeRecord, c: {
   id: string; kind: 'init' | 'restore' | 'fork'; ref: CommitRef; logicalBytes: number; fileCount: number;
   authorKind: SubmitArgs['authorKind']; authorId: string | null; baseId?: string | null; stats?: Record<string, unknown>;
+  onBehalfOf?: OnBehalfOf | null; message?: string | null;
 }): Promise<CommitRecord> {
   const now = new Date();
   const seq = Number(vol.commitSeq) + 1;
   const [row] = await tx.insert(volumeCommits).values({
     id: c.id, volumeId: vol.id, orgId: vol.orgId, seq, onHead: true, kind: c.kind, parentId: vol.headCommitId,
     baseId: c.baseId ?? vol.headCommitId, authorKind: c.authorKind, authorId: c.authorId,
+    onBehalfOf: c.onBehalfOf ?? null, message: c.message ?? null,
     // '' is refOf's "no index yet" (a fork or restore of a commit whose index
     // has not landed): stored as NULL, never as a sha.
     imageSha: c.ref.imageSha, indexSha: c.ref.indexSha || null, sizeBytes: c.ref.sizeBytes,

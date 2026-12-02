@@ -70,6 +70,21 @@ export async function jsonObjectBody(req: { text(): Promise<string> }, opts: { a
 }
 
 /**
+ * The body of a route that used to read none (POST files/upload/{id}/commit):
+ * a JSON object is returned; anything else (empty, not JSON, not an object)
+ * reads as {}, exactly as it was ignored before the route took fields.
+ */
+export async function optionalJsonObject(req: { text(): Promise<string> }): Promise<Record<string, any>> {
+  const text = await req.text().catch(() => '');
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, any>;
+  } catch { /* not JSON: ignored, as before */ }
+  return {};
+}
+
+/**
  * A `Range` header the gateway can answer: one `bytes=a-b`, `bytes=a-` or
  * `bytes=-n`. Anything else (another unit, several ranges, garbage, a range
  * whose end precedes its start) is not a range at all: HTTP says to ignore
@@ -117,6 +132,91 @@ export function unpinDiffCursor(raw: string | undefined): { from: string; to: st
   const m = /^([^.:]+)\.\.([^.:]+):(\/.*)$/s.exec(raw);
   if (!m || !COMMIT_ID_RE.test(m[1]!) || !COMMIT_ID_RE.test(m[2]!)) throw bad('cursor is not one this API returned');
   return { from: m[1]!, to: m[2]!, cursor: m[3]! };
+}
+
+// ── who a commit was written for, and why ────────────────────────────────
+
+/**
+ * The party a caller wrote a commit for, in the caller's own vocabulary
+ * (Kortix sends kinds such as user, agent and system, an opaque id and a
+ * display label). Stored and returned as given, never interpreted. It is
+ * added to the commit's author, never in place of it: `author` stays the
+ * authenticated caller (the API key or user).
+ */
+export type OnBehalfOf = { kind: string; id: string; label: string };
+/** What a write may say about itself. Both null when the caller said nothing. */
+export type Attribution = { onBehalfOf: OnBehalfOf | null; message: string | null };
+
+/** Unicode code points each field may hold. */
+export const ATTRIBUTION_LIMITS = { kind: 32, id: 128, label: 200, message: 2000 } as const;
+
+// Every control character (C0, DEL, C1). A message may span lines: \n and \t
+// stay allowed there, nowhere else. A lone surrogate is not text Postgres
+// can store.
+const CONTROL = /\p{Cc}/u;
+const MESSAGE_CONTROL = /[^\P{Cc}\n\t]/u;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function textField(v: unknown, name: string, max: number, control: RegExp): string {
+  if (typeof v !== 'string') throw bad(`${name} must be a string`);
+  const n = [...v].length;
+  if (n < 1 || n > max) throw bad(`${name} must be 1 to ${max} characters`);
+  if (control.test(v)) throw bad(`${name} must not contain control characters`);
+  if (LONE_SURROGATE.test(v)) throw bad(`${name} must be valid Unicode text`);
+  return v;
+}
+
+/** `on_behalf_of` as a JSON body sends it: exactly {kind, id, label}, or absent/null. */
+export function parseOnBehalfOf(v: unknown, name = 'on_behalf_of'): OnBehalfOf | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) throw bad(`${name} must be an object {kind, id, label}`);
+  const o = v as Record<string, unknown>;
+  const extra = Object.keys(o).filter((k) => k !== 'kind' && k !== 'id' && k !== 'label');
+  if (extra.length) throw bad(`${name} takes only kind, id and label, not ${extra.map((k) => JSON.stringify(k)).join(', ')}`);
+  return {
+    kind: textField(o.kind, `${name}.kind`, ATTRIBUTION_LIMITS.kind, CONTROL),
+    id: textField(o.id, `${name}.id`, ATTRIBUTION_LIMITS.id, CONTROL),
+    label: textField(o.label, `${name}.label`, ATTRIBUTION_LIMITS.label, CONTROL),
+  };
+}
+
+/** `message` in a JSON body or a query: absent/null, or 1 to 2,000 characters (lines and tabs allowed). */
+export function parseMessage(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE_CONTROL);
+}
+
+/** `on_behalf_of` and `message` from a JSON request body. */
+export function attributionFromBody(body: Record<string, unknown>): Attribution {
+  return { onBehalfOf: parseOnBehalfOf(body.on_behalf_of), message: parseMessage(body.message) };
+}
+
+/**
+ * The same two from a query string (PUT files/content, whose body is the
+ * file): on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label, all three
+ * or none, and message.
+ */
+export function attributionFromQuery(query: (name: string) => string | undefined): Attribution {
+  const parts = { kind: query('on_behalf_of_kind'), id: query('on_behalf_of_id'), label: query('on_behalf_of_label') };
+  const given = Object.values(parts).filter((p) => p !== undefined).length;
+  if (given !== 0 && given !== 3) throw bad('on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label go together: send all three or none');
+  return {
+    onBehalfOf: given ? {
+      kind: textField(parts.kind, 'on_behalf_of_kind', ATTRIBUTION_LIMITS.kind, CONTROL),
+      id: textField(parts.id, 'on_behalf_of_id', ATTRIBUTION_LIMITS.id, CONTROL),
+      label: textField(parts.label, 'on_behalf_of_label', ATTRIBUTION_LIMITS.label, CONTROL),
+    } : null,
+    message: parseMessage(query('message')),
+  };
+}
+
+export const hasAttribution = (a: Attribution) => a.onBehalfOf !== null || a.message !== null;
+
+/** A shared volume keeps no commit record to put them on: refused, never dropped. */
+export function assertNoSharedAttribution(a: Attribution): void {
+  if (hasAttribution(a)) {
+    throw new VolConflict(422, 'sharedfs_unsupported', 'a shared volume does not record on_behalf_of or message: leave them out, or write to a block volume');
+  }
 }
 
 /** The mkfs directory every volume image carries at its root: kept on the image, never shown or written through the files API. */

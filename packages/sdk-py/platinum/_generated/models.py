@@ -958,6 +958,18 @@ class PathReport(BaseModel):
     reason: str
 
 
+class OnBehalfOf(BaseModel):
+    """
+    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: constr(min_length=1, max_length=32) = Field(..., description='e.g. user, agent, system.')
+    id: constr(min_length=1, max_length=128) = Field(..., description="An opaque id in the caller's system.")
+    label: constr(min_length=1, max_length=200) = Field(..., description='A display name.')
+
+
 class Kind1(Enum):
     init = 'init'
     fast = 'fast'
@@ -986,6 +998,8 @@ class VolumeCommit(BaseModel):
     base_id: str | None = None
     merged_from: list[str] | None = None
     author: Author | None = None
+    on_behalf_of: OnBehalfOf | None = Field(None, description='Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume.')
+    message: str | None = Field(None, description='Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume.')
     created_at: str
     logical_bytes: int | None = None
     file_count: int | None = None
