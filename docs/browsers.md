@@ -382,7 +382,7 @@ otherwise. So every browser you start from one profile is the same machine.
 
 | Field | Meaning |
 |---|---|
-| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's `country`, else `US`. |
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
 | `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
@@ -404,7 +404,7 @@ while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives a
 
 ## Use a proxy
 
-Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's exit country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
 
 Bring your own HTTP, HTTPS, or SOCKS5 proxy:
 
@@ -432,13 +432,13 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 | `type` | `custom` (the default when `server` is given) or `managed`. |
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
-| `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
 Notes:
 
-- Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
+- Reads show `proxy` without the username or password. Platinum stores them encrypted and never logs or returns them. Inside the browser's VM, they sit unencrypted in a file only the proxy's forwarding process can read.
 - Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
 - Chromium's own background requests also go through the proxy.
 - The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.

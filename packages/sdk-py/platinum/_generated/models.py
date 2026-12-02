@@ -165,7 +165,7 @@ class BrowserProxy1(BaseModel):
     server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
     username: constr(max_length=255) | None = None
     password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
-    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country. Omitted: the country an exit-IP lookup through the proxy reports.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.')
 
 
 class Type2(Enum):

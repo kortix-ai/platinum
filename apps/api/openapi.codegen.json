@@ -495,7 +495,7 @@
               "country": {
                 "type": "string",
                 "pattern": "^[A-Za-z]{2}$",
-                "description": "Exit country. Omitted: the country an exit-IP lookup through the proxy reports."
+                "description": "ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports."
               }
             },
             "required": [
@@ -6970,7 +6970,7 @@
                             "type": "string",
                             "minLength": 2,
                             "maxLength": 2,
-                            "description": "ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US."
+                            "description": "ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US."
                           },
                           "timezone": {
                             "type": "string",

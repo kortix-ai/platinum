@@ -440,6 +440,8 @@ A residential proxy sends the sandbox's web traffic (ports 80 and 443) out throu
 
 The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`.
 
+Warning: `updateNetwork`, `update_network`, and `pt sandbox network` replace the whole policy. Sending only the residential proxy removes your allow, deny, and header rules. An update without it turns the proxy off. Read the policy with `pt sandbox network $ID --show`, then send all of it in one call.
+
 ```ts
 const sbx = await client.sandboxes.create({ network: { residentialProxy: true } });
 await sbx.updateNetwork({ residentialProxy: { country: "us" } });
@@ -464,13 +466,13 @@ curl -X POST "$PT_API_URL/v1/sandboxes" \
 | Option | Meaning |
 |---|---|
 | `true` | On. The exit can be in any country. |
-| `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. |
+| `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. The United Kingdom is `gb`; `uk` is refused. |
 | `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
 | `false` | Off. |
 
 While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
 
-Traffic through the proxy is billed per GiB, in both directions, as **Residential proxy** on the [usage page](billing.md). A sandbox whose org runs out of credits, or whose purchases are all refunded, loses its web connections within 5 minutes. It never falls back to the datacenter address.
+Traffic through the proxy is billed per GiB, in both directions, as **Residential proxy** on the [usage page](billing.md). If the org runs out of credits or has every purchase refunded, new web connections fail within 5 minutes. Connections that are already open keep working until they close or the sandbox [stops](billing.md#zero-balance). No connection falls back to the datacenter address.
 
 ## Add headers to outbound requests
 

@@ -577,7 +577,7 @@ export function registerBrowserTools(
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
       country: z.string().length(2).optional()
-        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else US."),
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's, else US."),
       proxy: z.union([
         z.object({
           type: z.literal('managed'),
@@ -588,7 +588,7 @@ export function registerBrowserTools(
           server: z.string().min(1).max(1024).describe("The user's own proxy: 'http://host:port', 'https://host:port' or 'socks5://host:port'."),
           username: z.string().max(255).optional(),
           password: z.string().max(255).optional(),
-          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Exit country; omitted, it is looked up through the proxy.'),
+          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe("Country the browser presents as (timezone and languages), e.g. 'DE'. It routes nothing: the exit is wherever this proxy goes. Omitted, it is looked up through the proxy."),
         }).strict(),
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
