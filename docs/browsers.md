@@ -205,7 +205,7 @@ You can also skip `resume`. Connecting with a valid CDP URL wakes a paused brows
 
 By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.
 
-> **Warning:** the idle timer counts new connections and HTTP requests. Traffic on a CDP connection that is already open does not count. A script that works over one long connection still gets paused when the timer runs out. Reconnect with a CDP URL to wake the browser.
+The idle timer counts new connections, HTTP requests, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. A script that only listens, sending nothing for the whole timeout, still gets paused. Reconnect with a CDP URL to wake the browser.
 
 ### What a pause keeps
 
