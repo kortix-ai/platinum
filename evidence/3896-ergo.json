@@ -3,7 +3,7 @@
   "feature": "ergo",
   "pr": 3896,
   "commit": "66c0ed70f37e664ecf6f5a6f021cd7d8357a829c",
-  "claim": "Amazon Ergo replaces Kimi K3.1 Pro on /v1/inference: Bedrock first, Morph second, $1.50 / $0.04 / $3.75 per 1M, with 15 s stream keepalives.",
+  "claim": "Amazon Ergo replaces Kimi K3.1 Pro on /v1/inference: Bedrock US, Bedrock Global, then Morph, $1.50 / $0.04 / $3.75 per 1M, with 15 s stream keepalives.",
   "metrics": [
     {
       "name": "ergo-1.0 requests the real router served from real Bedrock",
@@ -55,20 +55,20 @@
       "source": "python3 bedrock_probe.py cache, 2026-12-02: run 1 cache_write_tokens 18,418 cached 0; runs 2-3 cache_write_tokens 0 cached 18,418"
     },
     {
-      "name": "Bedrock Ergo burst: 120 concurrent ~48k-token requests at max_tokens 131,072",
-      "unit": "HTTP 429s",
-      "after": 41,
-      "n": 120,
-      "where": "local",
-      "source": "python3 burst.py 120 60000 131072 against Bedrock us-east-2 us.amazon.ergo-1.0 with Development's key, 2026-12-02: 79 x 200 (3,836,365 input tokens), 41 x 429 'Too many tokens, please wait before trying again.'"
-    },
-    {
       "name": "Bedrock Ergo burst: the same 120 requests at max_tokens 4,096",
       "unit": "HTTP 429s",
       "after": 0,
       "n": 120,
       "where": "local",
       "source": "python3 burst.py 120 60000 4096, 70 s after the previous burst, 2026-12-02: 120 x 200, 5,827,365 input tokens"
+    },
+    {
+      "name": "Bedrock Ergo burst: 120 concurrent ~48k-token requests at max_tokens 131,072, fresh window",
+      "unit": "HTTP 429s",
+      "after": 36,
+      "n": 120,
+      "where": "local",
+      "source": "python3 burst.py 120 60000 131072 against Bedrock us-east-2 us.amazon.ergo-1.0, Development's key, 75 s after the previous burst, 2026-12-02: 84 x 200 (4,078,843 input tokens), 36 x 429 'Too many tokens, please wait before trying again.'"
     },
     {
       "name": "Bedrock Ergo burst: 250 concurrent requests on one cached 48k-token prefix",
@@ -85,6 +85,14 @@
       "n": 3782,
       "where": "prod",
       "source": "read-only SELECT on inference_requests, 2026-12-02: per-minute sums for model kimi-k3.1-pro over 7 days; peak 8,897,162 tokens and 54 requests in one minute, p99 2,649,170 tokens and 36 requests"
+    },
+    {
+      "name": "Ergo burst through the real router: 150 concurrent ~48k-token requests at max_tokens 65,536",
+      "unit": "HTTP 200s",
+      "after": 150,
+      "n": 150,
+      "where": "local",
+      "source": "bun scratch script through inferenceRoute with Development's Bedrock key, 2026-12-02: 150 x 200 in 25 s, every one served by the first step (Bedrock US, attempts=1)"
     }
   ],
   "tests": [

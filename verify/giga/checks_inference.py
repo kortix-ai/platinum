@@ -10,11 +10,11 @@ config and the org's grants exactly as it found them. Needs the target's operato
 Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane: meta.cp_ssh) the box
 runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 
-  inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0 first
+  inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0, not first,
                                    (1,000,000 context, text input only, efforts low/medium/high/xhigh/max,
                                    $1.50 / $0.04 / $3.75 per 1M) and no kimi-k3.1-pro, and one tiny
                                    completion answers 200 under the public id with a positive
-                                   usage.cost, whichever vendor served it (Bedrock first, Morph behind
+                                   usage.cost, whichever vendor served it (Bedrock US, then Bedrock Global, then Morph behind
                                    it). One completion of at most 256 output tokens: under $0.01 a run.
 """
 import base64
@@ -294,7 +294,7 @@ RETIRED = "kimi-k3.1-pro"
 
 @check("inference.ergo_served", "inference", kind="correctness", cost="light")
 def ergo_served(ctx):
-    """Amazon Ergo is listed first with its limits and price, Kimi K3.1 Pro is gone, and a completion answers under Ergo's public id."""
+    """Amazon Ergo is listed (not first) with its limits and price, Kimi K3.1 Pro is gone, and a completion answers under Ergo's public id."""
     code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
     if code in (403, 404):
         raise Skip(f"inference is not enabled for this key on this target ({code})")
@@ -319,8 +319,8 @@ def ergo_served(ctx):
         return
     if entry is None:
         raise Fail(f"{ERGO} is not in /v1/inference/models")
-    if public[0].get("id") != ERGO:
-        raise Fail(f"{ERGO} is not the first public chat model: first is {public[0].get('id')!r}")
+    if public[0].get("id") == ERGO:
+        raise Fail(f"{ERGO} is the first public chat model: Kortix up to v0.16.9 would take it as its default")
     want = {"context_length": 1_000_000, "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
             "pricing": {"input": 1.5, "cached_input": 0.04, "output": 3.75}}
     got = {k: entry.get(k) for k in want}

@@ -19,7 +19,7 @@ function fakeUpstream(name: string) {
   const server = Bun.serve({ port: 0, async fetch(req) {
     const body = await req.json() as any;
     hits.push({ upstream: name, headers: req.headers, body });
-    const mode = plan[name] ?? 'ok';
+    const mode = plan[`${name}:${body.model}`] ?? plan[name] ?? 'ok';
     if (mode === 'hang') { await Bun.sleep(1_000); return new Response('late', { headers: { 'content-type': 'text/event-stream' } }); }
     if (typeof mode === 'number') return Response.json({ error: { message: `${name} says ${mode}`, code: mode, metadata: { provider_name: 'SomeHost' } } }, { status: mode });
     if (mode === 'frame429') {
@@ -195,15 +195,16 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
     pricing: { input: 0.3, cached_input: 0.006, output: 1.2 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
-  // The public named models end the public list, Amazon Ergo first (the preferred model); an admin also sees the private ones (inference.private.test.ts).
-  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-3)).toEqual(['ergo-1.0', 'deepseek-v4.1-flash', 'glm-5.3-flash']);
+  // The public named models end the public list, DeepSeek first: Kortix up to v0.16.9 takes the first as its default.
+  // An admin also sees the private ones (inference.private.test.ts).
+  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-3)).toEqual(['deepseek-v4.1-flash', 'ergo-1.0', 'glm-5.3-flash']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
 
 // ergo-1.0 at µ$/1M 1_500_000 in, 40_000 cached, 3_750_000 out.
 const ERGO_COST = (600 * 1.5 + 400 * 0.04 + 200 * 3.75) / 1e6;
 
-test('Amazon Ergo: Bedrock serves it as us.amazon.ergo-1.0; on a Bedrock 5xx Morph serves morph-ergo; the caller pays one price above both', async () => {
+test('Amazon Ergo: Bedrock serves it as us.amazon.ergo-1.0; Bedrock Global takes a US 429; on Bedrock 5xx Morph serves morph-ergo; one price', async () => {
   const res = await chat({ model: 'ergo-1.0', reasoning_effort: 'none', top_k: 20, frequency_penalty: 0.1, presence_penalty: 0.1, parallel_tool_calls: false,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }], reasoning: 'prior' }] });
   expect(res.status).toBe(200);
@@ -224,10 +225,18 @@ test('Amazon Ergo: Bedrock serves it as us.amazon.ergo-1.0; on a Bedrock 5xx Mor
   await chat({ model: 'ergo-1.0', reasoning_effort: 'xhigh', tools, parallel_tool_calls: false });
   expect(hits[0]!.body).toMatchObject({ reasoning_effort: 'xhigh', parallel_tool_calls: false });
 
+  // The US profile's token limit throttles: the Global profile, with its own limit, serves.
+  hits = []; plan['bedrock:us.amazon.ergo-1.0'] = 429;
+  const throttled = await chat({ model: 'ergo-1.0' });
+  expect(throttled.status).toBe(200);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0'], ['bedrock', 'global.amazon.ergo-1.0']]);
+  expect(((await throttled.json()) as any).usage.cost).toBeCloseTo(ERGO_COST, 12);
+  __resetBreakersForTest(); plan = {};
+
   hits = []; plan.bedrock = 503;
   const failed = await chat({ model: 'ergo-1.0' });
   expect(failed.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0'], ['morph', 'morph-ergo']]);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0'], ['bedrock', 'global.amazon.ergo-1.0'], ['morph', 'morph-ergo']]);
   const f = await failed.json() as any;
   expect(f.model).toBe('ergo-1.0');
   expect(f.usage.cost).toBeCloseTo(ERGO_COST, 12);

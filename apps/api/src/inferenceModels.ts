@@ -137,39 +137,6 @@ const VOICE_FAILOVER_MS = 2_500;
 
 // Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
-  // Amazon Ergo 1.0 (Amazon, Bedrock and open weights 2026-12-01), first: the
-  // preferred model. It replaced Kimi K3.1 Pro on 2026-12-02 (owner's call).
-  // Amazon Bedrock first, through the US geo profile: Ergo has no in-Region
-  // inference, and the US profile keeps every request in US Regions (the
-  // Global profile, $1 / $0.03 / $3, may route to any Region). AWS's US price
-  // is $1.10 / $0.033 / $3.30, and $1.375 for a cache write. Bedrock caches
-  // every prompt by itself: an 18,422-token prompt reported 18,418
-  // cache_write_tokens on its first request and 18,418 cached_tokens on the
-  // next two (2026-12-02), so uncached input costs about $1.375. Morph second
-  // as morph-ergo, $1 / $0.03 / $3 (Morph, 2026-12-02). Sold above both, as
-  // Kimi was, so every request earns margin whichever vendor serves it. Text
-  // only: both vendors answer an image with 400. It always reasons: Bedrock
-  // answers `none` and `minimal` with 400.
-  {
-    id: 'ergo-1.0',
-    name: 'Amazon Ergo',
-    contextLength: 1_000_000,
-    // Bedrock counts a request's max_tokens against the account's per-minute
-    // token limit when it starts, and Kortix asks for the whole limit listed
-    // here. 2026-12-02, us.amazon.ergo-1.0: 120 concurrent 48k-token requests
-    // at max_tokens 131,072 met 41 429s after about 14.2M tokens; at 4,096 all
-    // 120 passed. Kimi's peak minute on prod (8.9M tokens, 54 requests) fits
-    // under that limit at 65,536 (about 12.4M) and not at 131,072 (about 16M).
-    // The longest Ergo answer measured, reasoning included, was 27,378 tokens.
-    maxOutputTokens: 65_536,
-    vision: false,
-    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    price: price(1.5, 0.04, 3.75),
-    chain: [
-      { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375) },
-      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
-    ],
-  },
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
@@ -191,6 +158,43 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
         ],
         maxPrice: { prompt: 0.3, completion: 1.2 },
       },
+    ],
+  },
+  // Amazon Ergo 1.0 (Amazon, Bedrock and open weights 2026-12-01). It
+  // replaced Kimi K3.1 Pro on 2026-12-02 (owner's call). Listed after DeepSeek:
+  // Kortix up to v0.16.9 takes Platinum's first-listed model as its platform
+  // default, and the default stays the cheap model.
+  // Amazon Bedrock first, through the US geo profile: Ergo has no in-Region
+  // inference, and the US profile keeps every request in US Regions. AWS's US
+  // price is $1.10 / $0.033 / $3.30, and $1.375 for a cache write. Then the
+  // Global profile ($1 / $0.03 / $3, $1.25 a cache write), which may route to
+  // any Region and has its own token limit, so it takes what the US profile
+  // throttles (owner's call, 2026-12-02). Bedrock caches
+  // every prompt by itself: an 18,422-token prompt reported 18,418
+  // cache_write_tokens on its first request and 18,418 cached_tokens on the
+  // next two (2026-12-02), so uncached input costs about $1.375. Morph second
+  // as morph-ergo, $1 / $0.03 / $3 (Morph, 2026-12-02). Sold above both, as
+  // Kimi was, so every request earns margin whichever vendor serves it. Text
+  // only: both vendors answer an image with 400. It always reasons: Bedrock
+  // answers `none` and `minimal` with 400.
+  {
+    id: 'ergo-1.0',
+    name: 'Amazon Ergo',
+    contextLength: 1_000_000,
+    // Bedrock counts a request's max_tokens against the account's per-minute
+    // token limit when it starts, and Kortix asks for the whole limit listed
+    // here. 2026-12-02, us.amazon.ergo-1.0, ~48k-token prompts, fresh window:
+    // 120 concurrent at max_tokens 131,072 got 36 429s (84 passed); 150 at
+    // 65,536 and 120 at 4,096 all passed. The longest Ergo answer measured,
+    // reasoning included, was 27,378 tokens.
+    maxOutputTokens: 65_536,
+    vision: false,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    price: price(1.5, 0.04, 3.75),
+    chain: [
+      { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375) },
+      { upstream: 'bedrock', model: 'global.amazon.ergo-1.0', cost: price(1, 0.03, 3, 1.25) },
+      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
     ],
   },
   {

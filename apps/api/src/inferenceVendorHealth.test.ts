@@ -26,7 +26,7 @@ describe('what is probed', () => {
 
   test('the probe asks each chat vendor for the model Platinum routes there, with one tiny completion', () => {
     expect(probeModel('zen')).toBe('deepseek-v4.1-flash');
-    expect(probeModel('morph')).toBe('morph-ergo');
+    expect(probeModel('morph')).toBe('morph-dsv41flash-1017');
     expect(probeModel('bedrock')).toBe('us.amazon.ergo-1.0');
     expect(probeModel('google')).toBe('gemini-3.5-flash-lite');
     const zen = probeRequest('zen', { url: 'https://zen.test/v1', key: 'zk' })!;
