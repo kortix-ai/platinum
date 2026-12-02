@@ -1,0 +1,110 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ergo",
+  "pr": 3896,
+  "commit": "66c0ed70f37e664ecf6f5a6f021cd7d8357a829c",
+  "claim": "Amazon Ergo replaces Kimi K3.1 Pro on /v1/inference: Bedrock first, Morph second, $1.50 / $0.04 / $3.75 per 1M, with 15 s stream keepalives.",
+  "metrics": [
+    {
+      "name": "ergo-1.0 requests the real router served from real Bedrock",
+      "unit": "HTTP 200s",
+      "after": 6,
+      "where": "local",
+      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Development's PT_INFERENCE_BEDROCK_API_KEY, 2026-12-02: basic, stream, agent-shaped (tools, top_k, frequency_penalty, parallel_tool_calls, cache_control), effort none, two 18,422-token cached prompts: all 200, upstream=bedrock attempts=1",
+      "n": 6
+    },
+    {
+      "name": "ergo-1.0 failover to Morph when Bedrock fails",
+      "unit": "HTTP 200s",
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "same script: PT_INFERENCE_BEDROCK_API_KEY revoked -> bedrock 401, served by morph attempts=2; PT_INFERENCE_BEDROCK_URL unreachable -> served by morph attempts=2 (Production's Morph key: Development's and Staging's answer 401)"
+    },
+    {
+      "name": "longest silence on a Bedrock Ergo stream before its first byte, effort max",
+      "unit": "s",
+      "after": 59.96,
+      "n": 1,
+      "where": "local",
+      "source": "python3 stream_timing.py against https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1 model us.amazon.ergo-1.0, 2026-12-02: headers 0.86 s, first data frame 59.96 s, 26,265 reasoning tokens, total 62.49 s"
+    },
+    {
+      "name": "keepalive comments on a served Bedrock stream with 25 s of reasoning silence",
+      "unit": "comments",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "bun scratch script through inferenceRoute, ergo-1.0 stream effort low, 2026-12-02: keepalive@16.6s, first data@25.6s, done@27.5s, usage.cost 0.04335975"
+    },
+    {
+      "name": "Bedrock Ergo concurrent streamed requests answered 200",
+      "unit": "HTTP 200s",
+      "after": 30,
+      "n": 30,
+      "where": "local",
+      "source": "python3 load.py 30 (1,200 max tokens, effort low) against Bedrock us-east-2 with Development's key, 2026-12-02: 30/30 200, wall 11.0 s, 35,282 output tokens; Morph morph-ergo same load: 30/30 200, wall 61.4 s, 22 tok/s p50"
+    },
+    {
+      "name": "Bedrock cache_write_tokens on the first request of an 18,422-token prompt",
+      "unit": "tokens",
+      "after": 18418,
+      "n": 1,
+      "where": "local",
+      "source": "python3 bedrock_probe.py cache, 2026-12-02: run 1 cache_write_tokens 18,418 cached 0; runs 2-3 cache_write_tokens 0 cached 18,418"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: Amazon Ergo: Bedrock serves it as us.amazon.ergo-1.0; on a Bedrock 5xx Morph serves morph-ergo; the caller pays one price above both",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceModels.ts: 16 pass, 7 fail (public model order, Ergo routing, keepalive, margin, cache-write cost, /models entry, Kimi gone)"
+    },
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: a served stream whose upstream goes silent gets SSE keepalive comments, then the rest of the answer",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts -t keepalive",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's api/inference.ts: 22 pass, 1 fail (no ': keepalive' event in the stream)"
+    },
+    {
+      "id": "verify/giga/checks_inference.py::inference.ergo_served",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check inference.ergo_served",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "66c0ed70f37e664ecf6f5a6f021cd7d8357a829c",
+      "detail": "every inference unit suite: 121 pass, 0 fail; bunx tsc --noEmit clean",
+      "source": "cd apps/api && bun test src/api/inference src/inference && bunx tsc --noEmit -p .",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval of inference.ergo_served",
+      "why": "Development serves ergo-1.0 only after the merge to main; the run is added in a follow-up commit"
+    },
+    {
+      "what": "pre-prod gate run on this commit",
+      "why": "the change is the inference catalog and the stream relay; the gate is run at the staging promotion"
+    },
+    {
+      "what": "Bedrock quota for Ergo",
+      "why": "AWS lists no Ergo quota in Service Quotas for us-east-2 or us-east-1 on 2026-12-02; 30 concurrent requests met no 429"
+    }
+  ],
+  "rollback": "git revert this PR's merge commit: kimi-k3.1-pro returns to /v1/inference/models, ergo-1.0 leaves, and Kortix picks up the lineup within its 5 min refresh; PT_INFERENCE_BEDROCK_API_KEY can stay (unused)",
+  "links": [
+    "docs/internal/inference-router.md"
+  ]
+}
