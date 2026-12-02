@@ -639,6 +639,7 @@ export const ORPHAN_REASON = 'the browser sandbox was deleted outside the browse
  */
 export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> {
   const cutoff = new Date(now.getTime() - ORPHAN_GRACE_MS);
+  // DESTROY(browser-orphan-row-deleted): a browsers row only; the sandbox state is read as proof.
   const rows = await db.execute(sql`
     UPDATE browsers SET deleted_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
                         last_error = COALESCE(browsers.last_error, ${ORPHAN_REASON})
