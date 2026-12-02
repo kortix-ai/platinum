@@ -304,13 +304,12 @@ export const RETENTION_REVISIT_MS = DAY;
  * sits expired and unpurged (a new pin must revive it before the purge, and
  * the purge does not look at pins), otherwise the first moment a commit
  * crosses an age computeRetained judges (the hour its thinning starts, the
- * horizon), and at the latest RETENTION_REVISIT_MS on. A never_expire
- * volume has no such age: RETENTION_REVISIT_MS on.
+ * horizon), and at the latest RETENTION_REVISIT_MS on. (A never_expire
+ * volume has no such age: retainVolume marks it RETENTION_REVISIT_MS on.)
  */
-export function nextRetentionVisit(createdAts: number[], inTrash: boolean, now: number, days: number, neverExpire = false): number {
+export function nextRetentionVisit(createdAts: number[], inTrash: boolean, now: number, days: number): number {
   if (inTrash) return now;
   let next = now + RETENTION_REVISIT_MS;
-  if (neverExpire) return next;
   for (const at of createdAts) {
     for (const due of [at + HOUR + 1, at + days * DAY + 1]) if (due > now && due < next) next = due;
   }
@@ -392,7 +391,7 @@ export async function retainVolume(volumeId: string, now: number, defaults: Rete
       step = 'revive';
       await sdb.execute(sql`UPDATE volume_commits SET expired_at = NULL
         WHERE volume_id = ${volumeId} AND purged_at IS NULL AND expired_at IS NOT NULL AND ${guard}`);
-      await mark(new Date(nextRetentionVisit([], false, now, opts.days, true)));
+      await mark(new Date(now + RETENTION_REVISIT_MS));
       return 0;
     }
     step = 'pins';

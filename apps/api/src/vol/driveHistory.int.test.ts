@@ -39,10 +39,13 @@ function entries(t: Map<string, F>) {
   for (const d of dirs) out.push({ path: `/${d}`, type: 'dir', size: 0, mtime: 1, mode: 0o40755 });
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
+/** Runs once, at the stand-in gateway's next request: what happens while a move copies. */
+let onGatewayRequest: (() => Promise<void>) | null = null;
 const gateway = Bun.serve({
   hostname: '127.0.0.1', port,
   tls: { cert: readFileSync(join(dir, 'cert.pem')), key: readFileSync(join(dir, 'key.pem')) },
   async fetch(req) {
+    if (onGatewayRequest) { const f = onGatewayRequest; onGatewayRequest = null; await f(); }
     const u = new URL(req.url);
     const q = u.searchParams;
     const op = u.pathname.replace('/v1/vol-gw/', '');
@@ -283,4 +286,25 @@ t('an idle drive converts end to end: same id, the size of a shared volume, a fi
   expect(h.commits[0].parent_id).toBe(c1);
   // and the old ids read
   expect(await (await a.request(`/v1/volumes/${id}/files/content?path=/notes/a.md&at=${c1}`)).text()).toBe('# a');
+}, 180_000);
+
+t('a volume given its own retention while it is moved stays block: the flip refuses it and puts it back', async () => {
+  const { newVolumeId } = await import('./paths');
+  const { convertDrive } = await import('./driveToShared');
+  const id = newVolumeId();
+  const c0 = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, fs_type)
+           VALUES (${id}, ${orgId}, 'retention-mid-move', 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive', 'block')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
+           VALUES (${c0}, ${id}, ${orgId}, 1, true, 'api', 'api_key', ${sha('rm0')}, ${sha('rx0')}, 1073741824, true, '')`;
+  await pg`UPDATE volumes SET head_commit_id = ${c0} WHERE id = ${id}`;
+  trees.set(c0, new Map([['cfg.json', { body: '{}', mtime: Date.now() - 3600_000 }]]));
+  // The check passed with no setting; a PATCH lands while the move copies.
+  onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+  const o = await convertDrive(id, { log: () => {} });
+  expect(onGatewayRequest).toBeNull();
+  expect(o).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(o.detail).toContain('own_retention');
+  const [row] = await pg`SELECT fs_type, retention FROM volumes WHERE id = ${id}`;
+  expect(row).toEqual({ fs_type: 'block', retention: { mode: 'never_expire' } });
 }, 180_000);

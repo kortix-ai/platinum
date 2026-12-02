@@ -278,6 +278,20 @@ dbTest('the mount-image estimate follows the setting: nothing is beyond a never_
   expect(await check(null)).toBe(true);
   expect(await check({ mode: 'never_expire' })).toBe(false);
   expect(await check({ mode: 'window', days: 30, keep_last: 50 })).toBe(false);
+  // A named merge commit the image pins is within retention; an unnamed one in its bucket is not.
+  const v = await volume(null);
+  const bucket = Math.floor((now - 2 * HOUR) / 600_000) * 600_000;
+  const unnamed = await commit(v, 1, now - (bucket + 60_000), 'merge', now);
+  const named = await commit(v, 2, now - (bucket + 120_000), 'merge', now, { onBehalfOf: { kind: 'agent', id: 'agt_synthetic_2', label: 'Synthetic agent' } });
+  await commit(v, 3, now - (bucket + 180_000), 'merge', now);
+  for (let i = 0; i < 50; i++) await commit(v, 10 + i, 30 * 60_000 - i * 1000, 'fast', now);
+  for (const [c, p] of [[unnamed, '/a'], [named, '/b']] as const) {
+    await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes, last_used_at)
+             VALUES (${v}, ${c}, ${p}, ${sha('2')}, ${sha('3')}, 1024, now())`;
+  }
+  const byId = new Map((await mountImagePins(v, now))!.commits.map((c) => [c.commit_id, c.beyond_retention]));
+  expect(byId.get(named)).toBe(false);
+  expect(byId.get(unnamed)).toBe(true);
 }, 60_000);
 
 dbTest('budget: a never_expire volume past size x factor and under its own budget writes; past its own budget it is refused without "wait for retention"', async () => {
