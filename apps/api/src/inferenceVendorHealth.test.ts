@@ -17,21 +17,23 @@ const withProbe = (probes: VendorProbe[], p: VendorProbe) => probes.map((x) => (
 describe('what is probed', () => {
   test('every vendor a chain or an audio model routes to, with its models in routing order; never Groq', () => {
     const v = vendorsInUse();
-    expect([...v.keys()].sort()).toEqual(['google', 'inworld', 'morph', 'openrouter', 'zen']);
-    expect(v.get('zen')).toEqual(['kimi-k3.1-pro', 'deepseek-v4.1-flash', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
+    expect([...v.keys()].sort()).toEqual(['bedrock', 'google', 'inworld', 'morph', 'openrouter', 'zen']);
+    expect(v.get('bedrock')).toEqual(['ergo-1.0']);
+    expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
     expect(v.get('inworld')).toEqual(AUDIO_MODELS.map((m) => m.id));
     expect(v.get('google')).toEqual(['gemini-3.5-flash-lite', ...AUDIO_MODELS.map((m) => m.id)]);
   });
 
   test('the probe asks each chat vendor for the model Platinum routes there, with one tiny completion', () => {
-    expect(probeModel('zen')).toBe('kimi-k3.1-pro');
-    expect(probeModel('morph')).toBe('morph-kimik31');
+    expect(probeModel('zen')).toBe('deepseek-v4.1-flash');
+    expect(probeModel('morph')).toBe('morph-ergo');
+    expect(probeModel('bedrock')).toBe('us.amazon.ergo-1.0');
     expect(probeModel('google')).toBe('gemini-3.5-flash-lite');
     const zen = probeRequest('zen', { url: 'https://zen.test/v1', key: 'zk' })!;
     expect(zen.url).toBe('https://zen.test/v1/chat/completions');
     expect((zen.init.headers as any).authorization).toBe('Bearer zk');
     expect((zen.init.headers as any)['x-opencode-session']).toBe('platinum-vendor-probe');
-    expect(JSON.parse(zen.init.body as string)).toEqual({ model: 'kimi-k3.1-pro', max_tokens: 4, messages: [{ role: 'user', content: 'Reply with OK.' }] });
+    expect(JSON.parse(zen.init.body as string)).toEqual({ model: 'deepseek-v4.1-flash', max_tokens: 4, messages: [{ role: 'user', content: 'Reply with OK.' }] });
     const inworld = probeRequest('inworld', { url: 'https://iw.test', key: 'ik' })!;
     expect(inworld.url).toBe('https://iw.test/tts/v1/voices');
     expect((inworld.init.headers as any).authorization).toBe('Basic ik');
@@ -67,7 +69,7 @@ describe('what is probed', () => {
     expect(by.google.detail).not.toContain('AIza');
     expect(by.inworld).toMatchObject({ verdict: 'ok', status: 200 });
     expect(by.openrouter).toMatchObject({ verdict: 'unconfigured' });
-    expect(seen.sort()).toEqual(['https://google.test/chat/completions', 'https://inworld.test/tts/v1/voices', 'https://morph.test/chat/completions', 'https://zen.test/chat/completions']);
+    expect(seen.sort()).toEqual(['https://bedrock.test/chat/completions', 'https://google.test/chat/completions', 'https://inworld.test/tts/v1/voices', 'https://morph.test/chat/completions', 'https://zen.test/chat/completions']);
   });
 
   test('vendorMessage keeps the vendor\'s words, short, and never a credential', () => {

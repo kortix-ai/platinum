@@ -22,10 +22,14 @@ import { cfgJson, cfgString } from './config';
 // customer data (`from`, the end of the 30-day subprocessor notice plus 7 days
 // to ship). A host with no notice is not in the pool at all.
 
-/** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
-type TokenPrice = { input: number; cachedInput: number; output: number };
+/**
+ * µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served
+ * from its cache; `cacheWrite`, when set, to prompt tokens it wrote to its
+ * cache (Bedrock bills them above `input`).
+ */
+type TokenPrice = { input: number; cachedInput: number; output: number; cacheWrite?: number };
 
-export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
+export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google' | 'bedrock';
 
 /**
  * Our own inference (a GPU box serving an OpenAI-compatible API), configured,
@@ -48,6 +52,11 @@ type ChainStep =
   | { upstream: 'groq'; model: string; cost: TokenPrice }
   /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
   | { upstream: 'google'; model: string; cost: TokenPrice }
+  /**
+   * Amazon Bedrock through its OpenAI-compatible endpoint, authenticated with a
+   * Bedrock API key. `model` is an inference profile id. `cost` is AWS's price.
+   */
+  | { upstream: 'bedrock'; model: string; cost: TokenPrice }
   /**
    * OpenCode Zen. Serves the public id unchanged, or `model` when set (a
    * private id Zen does not know, served by a model Zen does). Reports no cost.
@@ -110,8 +119,8 @@ export type InferenceModel = {
 export const MIN_VENDORS_PER_MODEL = 2;
 
 const USD = (perMillion: number) => Math.round(perMillion * 1_000_000);
-const price = (input: number, cachedInput: number, output: number): TokenPrice =>
-  ({ input: USD(input), cachedInput: USD(cachedInput), output: USD(output) });
+const price = (input: number, cachedInput: number, output: number, cacheWrite?: number): TokenPrice =>
+  ({ input: USD(input), cachedInput: USD(cachedInput), output: USD(output), ...(cacheWrite === undefined ? {} : { cacheWrite: USD(cacheWrite) }) });
 
 // Subprocessor notice for the hosts added 2026-10-18 (Deep Infra, Together,
 // Parasail, Modal): 2026-10-18 + 30 + 7 days.
@@ -128,27 +137,30 @@ const VOICE_FAILOVER_MS = 2_500;
 
 // Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
-  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), first:
-  // the preferred model (owner's call, 2026-11-26), so Kortix's platform
-  // default takes it. Sold at $3 / $0.35 / $16, above both vendors (owner's
-  // call, 2026-11-26: the one model not at its maker's list, Moonshot's $2 /
-  // $0.20 / $10), so every request earns margin whichever vendor serves it.
-  // Zen first, at that list (usage.cost on dev, 2026-11-26: 8,504 prompt tokens
-  // $0.017008, 7,680 of them cached $0.001536): 33% / 43% / 38%. Morph second as
-  // morph-kimik31 at Morph's $2.50 / $0.29 / $14 (morphllm.com, 2026-11-26):
-  // 17% / 17% / 13%. Thinking is always on (no `none`); Moonshot's default
-  // output cap is 131,072.
+  // Amazon Ergo 1.0 (Amazon, Bedrock and open weights 2026-12-01), first: the
+  // preferred model. It replaced Kimi K3.1 Pro on 2026-12-02 (owner's call).
+  // Amazon Bedrock first, through the US geo profile: Ergo has no in-Region
+  // inference, and the US profile keeps every request in US Regions (the
+  // Global profile, $1 / $0.03 / $3, may route to any Region). AWS's US price
+  // is $1.10 / $0.033 / $3.30, and $1.375 for a cache write. Bedrock caches
+  // every prompt by itself: an 18,422-token prompt reported 18,418
+  // cache_write_tokens on its first request and 18,418 cached_tokens on the
+  // next two (2026-12-02), so uncached input costs about $1.375. Morph second
+  // as morph-ergo, $1 / $0.03 / $3 (Morph, 2026-12-02). Sold above both, as
+  // Kimi was, so every request earns margin whichever vendor serves it. Text
+  // only: both vendors answer an image with 400. It always reasons: Bedrock
+  // answers `none` and `minimal` with 400.
   {
-    id: 'kimi-k3.1-pro',
-    name: 'Kimi K3.1 Pro',
-    contextLength: 1_048_576,
+    id: 'ergo-1.0',
+    name: 'Amazon Ergo',
+    contextLength: 1_000_000,
     maxOutputTokens: 131_072,
-    vision: true,
-    reasoningEfforts: ['low', 'high', 'max'],
-    price: price(3, 0.35, 16),
+    vision: false,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    price: price(1.5, 0.04, 3.75),
     chain: [
-      { upstream: 'zen', cost: price(2, 0.2, 10) },
-      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
+      { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375) },
+      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
     ],
   },
   {
@@ -431,6 +443,8 @@ const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
   // Inworld's key is its Basic credential (inferenceAudio speech), not a bearer token.
   inworld: 'https://api.inworld.ai',
   google: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  // A US source Region of the US geo profiles; AWS routes us.* profiles to us-east-2.
+  bedrock: 'https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1',
 };
 
 /** The Authorization header an upstream takes: Inworld's key is its Basic credential, every other a bearer token. */
@@ -451,6 +465,8 @@ export function upstreamAccess(name: UpstreamName): { url: string; key: string }
 // `reasoning_format: 'hidden'` (the fast lane, routing, bridge, deep, offer)
 // got 400 from Zen once Zen served the voice ids (#3266); Morph ignores it.
 const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier', 'reasoning_format'];
+
+const BEDROCK_REFUSED_FIELDS = ['top_k', 'min_p', 'top_a', 'repetition_penalty', 'frequency_penalty', 'presence_penalty'];
 
 /** A request body Zen accepts: OpenAI fields only, prior reasoning as `reasoning_content`. */
 function toStrictChat(body: Record<string, any>): Record<string, unknown> {
@@ -647,6 +663,18 @@ export function upstreamRequest(
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
       return { upstream: 'google', step, url, headers, body: out };
     }
+    case 'bedrock': {
+      // OpenAI fields only, prior reasoning as `reasoning_content`, no
+      // `cache_control`. Bedrock answers 400 (and the router does not fail
+      // over on 400) to fields other vendors accept: an effort it lacks,
+      // top_k and the other non-OpenAI samplers, any nonzero frequency or
+      // presence penalty, and parallel_tool_calls without tools (2026-12-02).
+      const out = toStrictChat({ ...body, model: step.model });
+      if (out.reasoning_effort === 'none' || out.reasoning_effort === 'minimal') delete out.reasoning_effort;
+      for (const field of BEDROCK_REFUSED_FIELDS) delete out[field];
+      if (!Array.isArray(out.tools) || !out.tools.length) delete out.parallel_tool_calls;
+      return { upstream: 'bedrock', step, url, headers, body: out };
+    }
     case 'zen': {
       const out = toStrictChat(step.model ? { ...body, model: step.model } : body);
       if (step.reasoningEffort) out.reasoning_effort = step.reasoningEffort;
@@ -673,7 +701,11 @@ export function upstreamRequest(
 }
 
 /** What one request's usage costs at `p`, in µ$ (fractional; the meter rounds per row). */
-export type TokenCounts = { input: number; cachedInput: number; output: number };
+export type TokenCounts = {
+  input: number; cachedInput: number; output: number;
+  /** Of `input`, the tokens the upstream wrote to its prompt cache (Bedrock reports them). */
+  cacheWrite?: number;
+};
 
 export function tokenCounts(usage: unknown): TokenCounts | null {
   const u = usage as Record<string, any> | null | undefined;
@@ -684,9 +716,12 @@ export function tokenCounts(usage: unknown): TokenCounts | null {
   // OpenAI style first, then DeepSeek's own field.
   const cached = Math.min(prompt, n(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens));
   if (!prompt && !output) return null;
-  return { input: prompt - cached, cachedInput: cached, output };
+  const written = Math.min(prompt - cached, n(u.prompt_tokens_details?.cache_write_tokens));
+  return { input: prompt - cached, cachedInput: cached, output, ...(written ? { cacheWrite: written } : {}) };
 }
 
 export function costMicros(t: TokenCounts, p: TokenPrice): number {
-  return (t.input * p.input + t.cachedInput * p.cachedInput + t.output * p.output) / 1_000_000;
+  const written = t.cacheWrite ?? 0;
+  return ((t.input - written) * p.input + written * (p.cacheWrite ?? p.input)
+    + t.cachedInput * p.cachedInput + t.output * p.output) / 1_000_000;
 }

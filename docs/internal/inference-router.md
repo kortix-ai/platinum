@@ -43,7 +43,7 @@ never take a model down.
 
 | Model | Chain |
 |---|---|
-| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Zen → Morph (`morph-kimik31`). Sold at $3 / $0.35 / $16, above both vendors (owner's call, 2026-11-26), not Moonshot's $2 / $0.20 / $10 list: Zen-served earns 33% / 43% / 38%, a Morph failover 17% / 17% / 13%. |
+| `ergo-1.0` | Amazon Ergo. Listed first (the preferred model; it replaced `kimi-k3.1-pro` on 2026-12-02, owner's call). Bedrock (`us.amazon.ergo-1.0`, the US geo profile: requests stay in US Regions; Ergo has no in-Region inference) → Morph (`morph-ergo`). Sold at $1.50 / $0.04 / $3.75, above both vendors. Bedrock US is $1.10 / $0.033 / $3.30 and $1.375 per cache write; Bedrock caches every prompt by itself, so its uncached input is mostly cache writes (`cacheWrite`, from `prompt_tokens_details.cache_write_tokens`): 8% / 18% / 12% margin. A Morph failover ($1 / $0.03 / $3): 33% / 25% / 20%. Text only. Efforts `low`–`max`. Bedrock answers 400, with no failover, to `none`/`minimal` effort, `top_k` and other non-OpenAI samplers, a nonzero frequency or presence penalty, and `parallel_tool_calls` without tools; the router strips them for Bedrock. Key: `PT_INFERENCE_BEDROCK_API_KEY`, a Bedrock API key of IAM user `platinum-inference-<lane>` (account 935064898258), whose policy `platinum-inference-bedrock` allows only Ergo through the US profile. |
 | `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
@@ -178,8 +178,8 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
 - One org: `PATCH /internal/admin/org-overrides/:orgId` with `{"inference": true}`
   (`false` turns one org off while the flag is on).
 - Keys: `PT_INFERENCE_MORPH_API_KEY`, `PT_INFERENCE_ZEN_API_KEY`,
-  `PT_INFERENCE_GOOGLE_API_KEY`, `PT_INFERENCE_INWORLD_API_KEY` in the lane's
-  dotenvx profile (`PT_INFERENCE_OPENROUTER_API_KEY` and
+  `PT_INFERENCE_GOOGLE_API_KEY`, `PT_INFERENCE_INWORLD_API_KEY`,
+  `PT_INFERENCE_BEDROCK_API_KEY` in the lane's dotenvx profile (`PT_INFERENCE_OPENROUTER_API_KEY` and
   `PT_INFERENCE_GROQ_API_KEY` are blank on prod: a blank key skips its steps).
   Remove a key by blanking it (`bun run env:set prod KEY ""`): deleting the
   line makes `infra/env.sh render` refuse every deploy ("keys exist on the box

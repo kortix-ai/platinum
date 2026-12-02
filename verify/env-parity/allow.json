@@ -100,6 +100,7 @@
    "PT_INFERENCE_GROQ_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
    "PT_INFERENCE_INWORLD_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
    "PT_INFERENCE_MORPH_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
+   "PT_INFERENCE_BEDROCK_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
    "PT_INFERENCE_OPENROUTER_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
    "PT_INFERENCE_ZEN_API_KEY": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
    "PT_INFERENCE_UPSTREAM_TOKEN": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",
