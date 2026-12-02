@@ -2,7 +2,7 @@
 // of two shapes, integers in bounds, no other key; anything else is a 400 that
 // names the rule, and nothing is coerced.
 import { describe, expect, test } from 'bun:test';
-import { canonical, parseRetention, retentionOpts, sameRetention } from './retention';
+import { canonical, openMatches, parseRetention, retentionOpts, sameRetention } from './retention';
 import { volumeStoredBudget } from './limits';
 
 const GIB = 1024 ** 3;
@@ -67,12 +67,32 @@ test('retention options: the default policy, never_expire and a window', () => {
   expect(retentionOpts({ mode: 'window', days: 90, keep_last: 1000 }, h)).toEqual({ keepLast: 1000, days: 90 });
 });
 
-test('the stored-bytes budget: size x factor, a never_expire volume its own', () => {
+test('the stored-bytes budget: size x factor; never_expire: max_stored_bytes, else the larger of the ceiling and size x factor', () => {
   const v = { maxBytes: 10 * GIB, sizeGb: 10 };
   expect(volumeStoredBudget({ ...v, retention: null }, 4)).toBe(40 * GIB);
   expect(volumeStoredBudget({ ...v, retention: { mode: 'window', days: 30, keep_last: 50 } }, 4)).toBe(40 * GIB);
   expect(volumeStoredBudget({ ...v, retention: { mode: 'never_expire' } }, 4)).toBe(400 * GIB);
   expect(volumeStoredBudget({ ...v, retention: { mode: 'never_expire', max_stored_bytes: 2 * GIB } }, 4)).toBe(2 * GIB);
-  // Never past the setting, also for a value stored before it was lowered.
-  expect(volumeStoredBudget({ ...v, retention: { mode: 'never_expire', max_stored_bytes: 500 * GIB } }, 4)).toBe(400 * GIB);
+  // A 1 TiB volume: keeping every commit does not lower its 4 TiB budget.
+  const big = { maxBytes: 1024 * GIB, sizeGb: 1024 };
+  expect(volumeStoredBudget({ ...big, retention: null }, 4)).toBe(4096 * GIB);
+  expect(volumeStoredBudget({ ...big, retention: { mode: 'never_expire' } }, 4)).toBe(4096 * GIB);
+  // A named budget is that budget, below size x factor too.
+  expect(volumeStoredBudget({ ...big, retention: { mode: 'never_expire', max_stored_bytes: 300 * GIB } }, 4)).toBe(300 * GIB);
+});
+
+test('an open matches by mode, a window\'s numbers, and max_stored_bytes only when the open names it', () => {
+  const forever = { mode: 'never_expire' as const };
+  const capped = { mode: 'never_expire' as const, max_stored_bytes: 2 * GIB };
+  const win = { mode: 'window' as const, days: 7, keep_last: 50 };
+  expect(openMatches(forever, capped)).toBe(true);
+  expect(openMatches(capped, forever)).toBe(false);
+  expect(openMatches(capped, capped)).toBe(true);
+  expect(openMatches(capped, { ...capped, max_stored_bytes: 3 * GIB })).toBe(false);
+  expect(openMatches(win, win)).toBe(true);
+  expect(openMatches(win, { ...win, days: 8 })).toBe(false);
+  expect(openMatches(win, { ...win, keep_last: 51 })).toBe(false);
+  expect(openMatches(forever, win)).toBe(false);
+  expect(openMatches(win, null)).toBe(false);
+  expect(openMatches(forever, null)).toBe(false);
 });

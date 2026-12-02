@@ -2,11 +2,16 @@
 //
 //   - the done check of the plan: a never_expire volume keeps a commit more
 //     than 7 days old and outside the newest 50 through a retention run that
-//     expires the same commit on a default volume in the same run;
+//     expires the same commit on a default volume in the same run; the same
+//     through the admin's one-volume visit and an operator's full run;
 //   - from never_expire to a window, the next run (not an operator's full
 //     run) reads the volume and expires what falls outside the window;
-//   - a named merge commit (on_behalf_of or message) older than an hour and
-//     outside keep_last is not thinned; an unnamed one in the same bucket is;
+//   - a visit applies the setting the volume has when the visit reads it, and
+//     a PATCH that commits after that read (or holds the row while the visit
+//     writes) leaves no expiry and no mark, so the next pass reads it again;
+//   - a never_expire visit reads no commit list and revives what is expired;
+//   - a named merge commit (on_behalf_of, message, or both) older than an hour
+//     and outside keep_last is not thinned; an unnamed one in the same bucket is;
 //   - the mount-image estimate (beyond_retention) follows the setting;
 //   - a never_expire volume has its own stored-bytes budget, its refusal does
 //     not say to wait for retention, and the org's budget still applies.
@@ -60,12 +65,12 @@ async function volume(retention: unknown = null, o: { uniqueBytes?: number } = {
   return id;
 }
 
-async function commit(volumeId: string, seq: number | null, ageMs: number, kind: string, now: number, attr: { message?: string } = {}): Promise<string> {
+async function commit(volumeId: string, seq: number | null, ageMs: number, kind: string, now: number, attr: { message?: string; onBehalfOf?: unknown } = {}): Promise<string> {
   const { newCommitId } = await import('./paths');
   const id = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, message, created_at)
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, message, on_behalf_of, created_at)
            VALUES (${id}, ${volumeId}, ${orgId}, ${seq}, ${seq !== null}, ${kind}, 'api_key', ${sha('1')}, ${sha('e')}, 1, true,
-             ${attr.message ?? null}, ${new Date(now - ageMs)})`;
+             ${attr.message ?? null}, ${attr.onBehalfOf === undefined ? null : pg.json(attr.onBehalfOf as any)}, ${new Date(now - ageMs)})`;
   return id;
 }
 
@@ -77,17 +82,27 @@ async function history(volumeId: string, now: number): Promise<string> {
   return oldest;
 }
 
-/** One pass at `now`, reading only this file's volumes; what it was given for each. */
-async function pass(now: number, all = false): Promise<Map<string, unknown>> {
+/** One pass at `now`, reading only this file's volumes; the ids it visited. `before` runs ahead of each visit. */
+async function pass(now: number, o: { all?: boolean; before?: (id: string) => Promise<void> } = {}): Promise<Set<string>> {
   const { runRetention, retainVolume } = await import('./gc');
-  const given = new Map<string, unknown>();
-  await runRetention(now, async (id, n, o) => {
+  const visited = new Set<string>();
+  await runRetention(now, async (id, n, d) => {
     if (!made.includes(id)) return 0;
-    given.set(id, o);
-    return retainVolume(id, n, o);
-  }, { all });
-  return given;
+    visited.add(id);
+    await o.before?.(id);
+    return retainVolume(id, n, d);
+  }, { all: o.all });
+  return visited;
 }
+
+const record = async (id: string) => {
+  const { db } = await import('../db/client');
+  const { volumes } = await import('../db/schema');
+  const { eq } = await import('drizzle-orm');
+  return (await db.select().from(volumes).where(eq(volumes.id, id)))[0]!;
+};
+const patchRetention = async (id: string, retention: unknown) => (await import('./service')).updateVolume(await record(id), { retention });
+const markOf = async (id: string) => (await pg`SELECT next_at FROM volume_retention_marks WHERE volume_id = ${id}`)[0] as { next_at: Date } | undefined;
 
 const expiredAt = async (id: string) => (await pg`SELECT expired_at FROM volume_commits WHERE id = ${id}`)[0]!.expired_at as Date | null;
 
@@ -97,9 +112,8 @@ dbTest('done check: a never_expire volume keeps a commit older than 7 days and o
   const plain = await volume(null);
   const oldKept = await history(kept, now);
   const oldPlain = await history(plain, now);
-  const given = await pass(now);
-  expect(given.get(kept)).toEqual({ keepLast: 50, days: 7, neverExpire: true });
-  expect(given.get(plain)).toEqual({ keepLast: 50, days: 7 });
+  const visited = await pass(now);
+  expect(visited.has(kept) && visited.has(plain)).toBe(true);
   expect(await expiredAt(oldPlain)).not.toBeNull();
   expect(await expiredAt(oldKept)).toBeNull();
   const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${kept} AND expired_at IS NOT NULL`;
@@ -117,39 +131,137 @@ dbTest('from never_expire to a window: the next run reads the volume and expires
   expect(await expiredAt(oldest)).toBeNull();
   // Not due for a day: a run a minute on skips it.
   expect((await pass(now + 60_000)).has(v)).toBe(false);
-  const { updateVolume } = await import('./service');
-  const [row] = await pg`SELECT * FROM volumes WHERE id = ${v}`;
-  const { db } = await import('../db/client');
-  const { volumes } = await import('../db/schema');
-  const { eq } = await import('drizzle-orm');
-  const [rec] = await db.select().from(volumes).where(eq(volumes.id, row!.id));
-  const r = await updateVolume(rec!, { retention: { mode: 'window', days: 7, keep_last: 50 } });
+  const r = await patchRetention(v, { mode: 'window', days: 7, keep_last: 50 });
   expect(r.retentionChanged).toBe(true);
   expect(r.row.retention).toEqual({ mode: 'window', days: 7, keep_last: 50 });
-  const given = await pass(now + 120_000);
-  expect(given.get(v)).toEqual({ keepLast: 50, days: 7 });
+  expect((await pass(now + 120_000)).has(v)).toBe(true);
   expect(await expiredAt(oldest)).not.toBeNull();
   // And back to never_expire: the expired commit, still unpurged, is revived.
-  const [rec2] = await db.select().from(volumes).where(eq(volumes.id, v));
-  await updateVolume(rec2!, { retention: { mode: 'never_expire' } });
+  await patchRetention(v, { mode: 'never_expire' });
   await pass(now + 180_000);
   expect(await expiredAt(oldest)).toBeNull();
 }, 60_000);
 
-dbTest('a named merge commit older than an hour and outside keep_last is not thinned; an unnamed one in its bucket is', async () => {
+const AGENT = { kind: 'agent', id: 'agt_synthetic_1', label: 'Synthetic agent' };
+for (const [label, attr] of [
+  ['message alone', { message: 'Turn on debug' }],
+  ['on_behalf_of alone', { onBehalfOf: AGENT }],
+  ['both', { message: 'Turn on debug', onBehalfOf: AGENT }],
+] as const) {
+  dbTest(`a merge commit named by ${label}, older than an hour and outside keep_last, is not thinned; an unnamed one in its bucket is`, async () => {
+    const now = Date.now();
+    const v = await volume(null);
+    // One 10-minute bucket 2 h back: an unnamed merge, a named one, and the newest, unnamed.
+    const bucket = Math.floor((now - 2 * HOUR) / 600_000) * 600_000;
+    const at = (offsetMs: number) => now - (bucket + offsetMs);
+    const unnamed = await commit(v, 1, at(60_000), 'merge', now);
+    const named = await commit(v, 2, at(120_000), 'merge', now, attr);
+    const newest = await commit(v, 3, at(180_000), 'merge', now);
+    for (let i = 0; i < 50; i++) await commit(v, 10 + i, 30 * 60_000 - i * 1000, 'fast', now);
+    await pass(now);
+    expect(await expiredAt(newest)).toBeNull();
+    expect(await expiredAt(named)).toBeNull();
+    expect(await expiredAt(unnamed)).not.toBeNull();
+  }, 60_000);
+}
+
+dbTest('the admin one-volume visit (retainVolumeIfDue) and the full run (all: true) keep a never_expire volume\'s old commit', async () => {
+  const { retainVolumeIfDue, runRetention } = await import('./gc');
+  const now = Date.now();
+  const kept = await volume({ mode: 'never_expire' });
+  const plain = await volume(null);
+  const oldKept = await history(kept, now);
+  const oldPlain = await history(plain, now);
+  expect(await retainVolumeIfDue(kept, now)).toEqual({ volumes: 1, expired: 0 });
+  expect((await retainVolumeIfDue(plain, now)).expired).toBe(1);
+  expect(await expiredAt(oldKept)).toBeNull();
+  expect(await expiredAt(oldPlain)).not.toBeNull();
+
+  const kept2 = await volume({ mode: 'never_expire' });
+  const plain2 = await volume(null);
+  const old2 = await history(kept2, now);
+  const oldPlain2 = await history(plain2, now);
+  const r = await runRetention(now, undefined, { all: true });
+  expect(r.failed).toEqual([]);
+  expect(await expiredAt(old2)).toBeNull();
+  expect(await expiredAt(oldPlain2)).not.toBeNull();
+}, 60_000);
+
+dbTest('a visit applies the setting the volume has when it reads it, not the one the pass listed it with', async () => {
   const now = Date.now();
   const v = await volume(null);
-  // One 10-minute bucket 2 h back: an unnamed merge, a named one, and the newest, unnamed.
-  const bucket = Math.floor((now - 2 * HOUR) / 600_000) * 600_000;
-  const at = (offsetMs: number) => now - (bucket + offsetMs);
-  const unnamed = await commit(v, 1, at(60_000), 'merge', now);
-  const named = await commit(v, 2, at(120_000), 'merge', now, { message: 'Turn on debug' });
-  const newest = await commit(v, 3, at(180_000), 'merge', now);
-  for (let i = 0; i < 50; i++) await commit(v, 10 + i, 30 * 60_000 - i * 1000, 'fast', now);
-  await pass(now);
-  expect(await expiredAt(newest)).toBeNull();
-  expect(await expiredAt(named)).toBeNull();
-  expect(await expiredAt(unnamed)).not.toBeNull();
+  const oldest = await history(v, now);
+  // Listed by the pass as a default volume; the PATCH commits before the visit reads.
+  await pass(now, { before: async (id) => { if (id === v) await patchRetention(v, { mode: 'never_expire' }); } });
+  expect(await expiredAt(oldest)).toBeNull();
+  expect(await markOf(v)).toBeDefined();
+}, 60_000);
+
+dbTest('a PATCH that commits between the visit\'s read and its writes leaves no expiry and no mark; the next pass applies it', async () => {
+  const { __onRetentionRead } = await import('./gc');
+  const now = Date.now();
+  const v = await volume(null);
+  const oldest = await history(v, now);
+  __onRetentionRead(async (e) => { if (e.volumeId === v) await patchRetention(v, { mode: 'never_expire' }); });
+  try { await pass(now); } finally { __onRetentionRead(null); }
+  // The visit read the default and would have expired the oldest commit.
+  expect(await expiredAt(oldest)).toBeNull();
+  expect(await markOf(v)).toBeUndefined();
+  expect((await pass(now + 60_000)).has(v)).toBe(true);
+  expect(await expiredAt(oldest)).toBeNull();
+  expect(await markOf(v)).toBeDefined();
+}, 60_000);
+
+dbTest('a PATCH that holds the volume row while the visit writes: the write waits, reads the committed setting, and does nothing', async () => {
+  const { __onRetentionRead } = await import('./gc');
+  const now = Date.now();
+  const v = await volume(null);
+  const oldest = await history(v, now);
+  const patch = await pg.reserve();
+  let committed = false;
+  let waited = false;
+  __onRetentionRead(async (e) => {
+    if (e.volumeId !== v) return;
+    // A PATCH in flight: the row is changed and locked, not yet committed.
+    await patch`BEGIN`;
+    await patch`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${v}`;
+    await patch`DELETE FROM volume_retention_marks WHERE volume_id = ${v}`;
+    // Commit once the visit's first write waits on the row lock (no timer: each turn is a query).
+    void (async () => {
+      for (let i = 0; i < 20_000; i++) {
+        const [w] = await pg`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+                              WHERE NOT l.granted AND c.relname = 'volumes'`;
+        const [t] = await pg`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted AND locktype = 'transactionid'`;
+        if (w!.n > 0 || t!.n > 0) { waited = true; break; }
+      }
+      await patch`COMMIT`;
+      committed = true;
+    })();
+  });
+  try { await pass(now); } finally { __onRetentionRead(null); patch.release(); }
+  expect(committed).toBe(true);
+  expect(waited).toBe(true);
+  expect(await expiredAt(oldest)).toBeNull();
+  expect(await markOf(v)).toBeUndefined();
+}, 60_000);
+
+dbTest('a never_expire visit reads no commit list: it revives what is expired and expires nothing', async () => {
+  const { __onRetentionRead } = await import('./gc');
+  const now = Date.now();
+  const forever = await volume({ mode: 'never_expire' });
+  const plain = await volume(null);
+  for (const v of [forever, plain]) {
+    for (let i = 0; i < 120; i++) await commit(v, i + 1, 20 * DAY - i * HOUR, 'fast', now);
+  }
+  await pg`UPDATE volume_commits SET expired_at = now() - interval '1 hour' WHERE volume_id = ${forever} AND seq <= 30`;
+  const read = new Map<string, number>();
+  __onRetentionRead((e) => { if (made.includes(e.volumeId)) read.set(e.volumeId, e.rowsRead); });
+  try { await pass(now); } finally { __onRetentionRead(null); }
+  expect(read.get(forever)).toBe(0);
+  expect(read.get(plain)).toBe(120);
+  const [n] = await pg`SELECT count(*) FILTER (WHERE expired_at IS NOT NULL)::int AS expired, count(*)::int AS total FROM volume_commits WHERE volume_id = ${forever}`;
+  expect(n).toEqual({ expired: 0, total: 120 });
+  expect(new Date((await markOf(forever))!.next_at).getTime()).toBeGreaterThan(now + DAY - 60_000);
 }, 60_000);
 
 dbTest('the mount-image estimate follows the setting: nothing is beyond a never_expire volume\'s retention', async () => {
@@ -192,6 +304,18 @@ dbTest('budget: a never_expire volume past size x factor and under its own budge
   // No max_stored_bytes: limits.vol_never_expire_stored_bytes (400 GiB), not size x factor.
   const deflt = await volume({ mode: 'never_expire' }, { uniqueBytes: 5 * GIB });
   expect(await refusal(assertStoredBudget(await rec(deflt), GIB))).toBeNull();
+  // Past that budget a PATCH cannot raise it: the refusal names the platform limit and the two ways out.
+  const full = await volume({ mode: 'never_expire' }, { uniqueBytes: 400 * GIB });
+  const r3 = await refusal(assertStoredBudget(await rec(full), GIB));
+  expect(r3).toMatchObject({ status: 403, code: 'quota_exceeded', extra: { limit: 'stored_bytes', scope: 'volume', max: 400 * GIB, retention: 'never_expire' } });
+  expect(r3!.message).not.toContain('Raise retention.max_stored_bytes');
+  expect(r3!.message).toContain('a PATCH cannot raise');
+  expect(r3!.message).toContain('limits.vol_never_expire_stored_bytes');
+  expect(r3!.message).toContain('set a window retention');
+  expect(r3!.message).toContain('ask the operator');
+  // max_stored_bytes at the ceiling: nothing left to raise either.
+  const atCeiling = await volume({ mode: 'never_expire', max_stored_bytes: 400 * GIB }, { uniqueBytes: 400 * GIB });
+  expect((await refusal(assertStoredBudget(await rec(atCeiling), GIB)))!.message).toContain('a PATCH cannot raise');
 
   // The org's budget still applies: 6 GiB for the org refuses what the volume's own allows.
   const { patchOrgOverride } = await import('../config');

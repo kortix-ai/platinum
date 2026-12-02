@@ -68,7 +68,7 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
-import { canonical, parseRetention, sameRetention } from '../vol/retention';
+import { canonical, openMatches, parseRetention } from '../vol/retention';
 import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
@@ -557,12 +557,18 @@ export const volumesRoute = new Hono<Env>()
     if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
     // The volume's own history retention, for a create; null or absent opens
     // whatever exists. One that names a retention gets a volume with that
-    // retention or a 409, as for sync_mode: an open never changes it.
+    // retention or a 409, as for sync_mode: an open never changes it. The
+    // compare is vol/retention.ts openMatches: the mode, a window's numbers,
+    // and max_stored_bytes only when the open names it.
     const retention = parseRetention(body.retention) ?? null;
     // Otherwise an open that names a sync_mode gets a volume in that mode or
     // a 409, never silently the other one: the two modes sync very differently.
     const mismatch = (v: VolumeRecord) => {
-      if (retention && !sameRetention(retention, v.retention)) {
+      // A shared volume takes no setting at all (create and PATCH answer the same).
+      if (retention && isSharedfs(v)) {
+        return new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+      }
+      if (retention && !openMatches(retention, v.retention)) {
         return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
           { retention: canonical(v.retention), requested: canonical(retention), volume_id: v.id });
       }
@@ -676,7 +682,8 @@ export const volumesRoute = new Hono<Env>()
     if (r.retentionChanged) {
       // From never_expire to a window: the next retention run expires what
       // falls outside it. The entry keeps what the volume had.
-      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { retention: { from: canonical(vol.retention), to: canonical(r.row.retention) } } });
+      // sync: recorded before the response, as a change that can delete history must be.
+      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { retention: { from: canonical(vol.retention), to: canonical(r.row.retention) } }, sync: true });
     }
     if (r.durabilityChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });

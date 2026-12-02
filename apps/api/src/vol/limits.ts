@@ -66,19 +66,19 @@ export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' 
 
 /**
  * A volume's stored-bytes budget (service.ts assertStoredBudget), history and
- * pending uploads included. A volume that keeps every commit (retention
- * never_expire) has its own: its retention.max_stored_bytes, else
- * limits.vol_never_expire_stored_bytes, and never more than that setting.
- * Every other volume: its size cap x vol.stored_bytes_factor, whose history
- * retention expires. The org's budget applies on top of either.
+ * pending uploads included: its size cap x vol.stored_bytes_factor. A volume
+ * that keeps every commit (retention never_expire) has its own instead: its
+ * retention.max_stored_bytes when it names one (PATCH bounds it by
+ * limits.vol_never_expire_stored_bytes), else the larger of that setting and
+ * size cap x factor, so keeping every commit never lowers a large volume's
+ * budget. The org's budget applies on top of either.
  */
 export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number): number {
+  const sized = volumeSizeCap(v) * storedFactor;
   const r = v.retention;
-  if (r?.mode === 'never_expire') {
-    const ceiling = neverExpireStoredCeiling();
-    return r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), ceiling) : ceiling;
-  }
-  return volumeSizeCap(v) * storedFactor;
+  if (r?.mode !== 'never_expire') return sized;
+  if (r.max_stored_bytes != null) return Number(r.max_stored_bytes);
+  return Math.max(neverExpireStoredCeiling(), sized);
 }
 
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */

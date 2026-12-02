@@ -520,12 +520,18 @@ async function oldGuests(volumeId: string): Promise<string[]> {
   return rows.map((r) => `${r.sandbox_id} (template ${r.template_id ?? 'none'})`);
 }
 
-/** Why a volume cannot be moved, or null. */
-export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'driver' | 'deletedAt'>): string | null {
+/**
+ * Why a volume cannot be moved, or null. own_retention: the volume has its own
+ * history retention (volumes.retention, vol/retention.ts). A shared volume's
+ * history is kept on the default policy (vol/sharedfsHistory.ts), so a move
+ * would drop the setting while every read still answered it.
+ */
+export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'driver' | 'deletedAt' | 'retention'>): string | null {
   if (v.deletedAt) return 'deleted';
   if (v.driver !== 'vold') return 'not_a_vold_volume';
   if (v.mountPath === '/') return 'root_disk';
   if (v.syncMode !== 'drive') return 'not_drive_mode';
+  if (v.retention != null) return 'own_retention';
   return null;
 }
 
@@ -627,9 +633,11 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   let attaches: Array<{ cmd: string; slot: Slot }> = [];
   try {
     attaches = await db.transaction(async (tx: any) => {
-      const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+      const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
+      // A PATCH gave it its own retention after the check (driveBlocker own_retention).
+      if (v.retention != null) throw new Error('own_retention: the volume was given its own retention meanwhile');
       if (v.head_commit_id !== final) throw new Error('the head moved after the final pass');
       const now = await liveRows(volumeId, tx);
       const held = now.filter((r) => !deviceless(r));
@@ -788,6 +796,8 @@ export async function listDriveCandidates(opts: { orgs?: string[]; only?: string
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = 'drive' AND v.mount_path IS DISTINCT FROM '/'
        -- a volume cache entry stays the block volume it was saved as (volcache/service.ts)
        AND v.kind IS DISTINCT FROM 'cache'
+       -- a volume with its own retention stays block (driveBlocker own_retention)
+       ${opts.rollback ? sql`` : sql`AND v.retention IS NULL`}
        AND v.fs_type = ${opts.rollback ? 'sharedfs' : 'block'}
        ${opts.rollback ? sql`AND v.head_commit_id IS NOT NULL` : sql``}
        ${orgs.length ? sql`AND v.org_id = ANY(${arr(orgs)})` : sql``}

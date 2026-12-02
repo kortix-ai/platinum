@@ -7,10 +7,12 @@
 //   - GET and the list return it, and the volume's stored-bytes limit follows it;
 //   - PUT (open-by-name) creates with it; on an existing volume it never
 //     changes it: a different one is a 409 retention_mismatch, as a different
-//     sync_mode is, and an open without it opens whatever exists;
+//     sync_mode is, and an open without it opens whatever exists; the compare
+//     is the mode and a window's numbers, max_stored_bytes only when named;
+//     an existing shared volume answers the same 400 as create and PATCH;
 //   - PATCH changes it, writes a volume.update audit entry with the old and
-//     the new setting, and drops the volume's retention mark so the next
-//     retention run reads it; on a shared volume it is a 400.
+//     the new setting before it answers, and drops the volume's retention
+//     mark so the next retention run reads it; on a shared volume it is a 400.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
@@ -135,6 +137,34 @@ dbTest('open-by-name: creates with the setting; an existing volume is never chan
   expect(body.requested).toEqual({ mode: 'window', days: 7, keep_last: 50 });
   const [row] = await pg`SELECT retention FROM volumes WHERE org_id = ${org} AND name = ${n}`;
   expect(row!.retention).toEqual({ mode: 'never_expire' });
+
+  // max_stored_bytes counts only when the open names it: an operator's raised budget breaks no fixed open.
+  expect((await send('PATCH', `/${n}`, { retention: { mode: 'never_expire', max_stored_bytes: 2 * GIB } })).status).toBe(200);
+  const fixed = await send('PUT', `/${n}`, { retention: { mode: 'never_expire' } });
+  expect(fixed.status).toBe(200);
+  expect(((await fixed.json()) as any).retention).toEqual({ mode: 'never_expire', max_stored_bytes: 2 * GIB });
+  expect((await send('PUT', `/${n}`, { retention: { mode: 'never_expire', max_stored_bytes: 2 * GIB } })).status).toBe(200);
+  const other3 = await send('PUT', `/${n}`, { retention: { mode: 'never_expire', max_stored_bytes: 3 * GIB } });
+  expect(other3.status).toBe(409);
+  expect(((await other3.json()) as any).code).toBe('retention_mismatch');
+  // The other direction: a volume with no budget of its own, opened naming one.
+  const m = name('open-nomax');
+  expect((await send('PUT', `/${m}`, { retention: { mode: 'never_expire' } })).status).toBe(201);
+  const named = await send('PUT', `/${m}`, { retention: { mode: 'never_expire', max_stored_bytes: 2 * GIB } });
+  expect(named.status).toBe(409);
+  expect(((await named.json()) as any).retention).toEqual({ mode: 'never_expire' });
+
+  // An existing shared volume: the same 400 as create and PATCH, not a 409 that points to PATCH.
+  const { newVolumeId } = await import('../vol/paths');
+  const sid = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, fs_type)
+           VALUES (${sid}, ${org}, ${name('shared-open')}, 'vol', 'vold', 'volume', 'available', 10, ${10 * GIB}, 'sharedfs')`;
+  const so = await send('PUT', `/${name('shared-open')}`, { retention: { mode: 'never_expire' } });
+  const sob = await so.json() as any;
+  expect(so.status).toBe(400);
+  expect(sob.code).toBe('bad_request');
+  expect(sob.error).toMatch(/retention applies to block volumes only/);
+  expect((await send('PUT', `/${name('shared-open')}`, {})).status).toBe(200);
 }, 60_000);
 
 dbTest('PATCH changes the setting, writes the audit entry, and drops the retention mark; a shared volume refuses it', async () => {
@@ -147,6 +177,9 @@ dbTest('PATCH changes the setting, writes the audit entry, and drops the retenti
   const pb = await p.json() as any;
   expect(p.status, JSON.stringify(pb)).toBe(200);
   expect(pb.retention).toEqual({ mode: 'window', days: 7, keep_last: 50 });
+  // Recorded before the answer (sync), not in the buffer: read before any flush.
+  const early = await pg`SELECT metadata FROM audit_events WHERE org_id = ${org} AND action = 'volume.update' AND resource_id = ${vol.id}`;
+  expect(early.map((e: any) => e.metadata.retention)).toEqual([{ from: { mode: 'never_expire' }, to: { mode: 'window', days: 7, keep_last: 50 } }]);
   expect(((await (await send('GET', `/${n}`)).json()) as any).retention).toEqual({ mode: 'window', days: 7, keep_last: 50 });
   const [mark] = await pg`SELECT count(*)::int AS n FROM volume_retention_marks WHERE volume_id = ${vol.id}`;
   expect(mark!.n).toBe(0);

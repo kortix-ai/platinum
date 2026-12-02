@@ -817,8 +817,9 @@ export function restored(row: CommitRecord): void {
  */
 export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
   const retention = parseRetention(patch.retention);
-  // null (the default) is accepted on a shared volume: it is what one has, and it clears the
-  // setting a volume moved from block to shared kept from its block days.
+  // null (the default) is accepted on a shared volume: it is what one has. No shared volume
+  // carries a setting: create and PATCH refuse one, and the drive-to-shared move skips a
+  // volume that has one (vol/driveToShared.ts driveBlocker).
   if (retention && fsTypeOf(vol) === 'sharedfs') {
     throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
   }
@@ -850,7 +851,13 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
       const [r] = await tx.update(volumes).set({
         ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}),
         ...(retentionChanged ? { retention: canonical(retention) } : {}), updatedAt: new Date(),
-      }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
+        // A setting only on a block volume, also against a drive-to-shared move that
+        // flipped it after this request read it (vol/driveToShared.ts).
+      }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt), retentionChanged && retention ? eq(volumes.fsType, 'block') : undefined)).returning();
+      if (!r && retentionChanged && retention) {
+        const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).limit(1);
+        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+      }
       if (!r) throw new VolConflict(404, 'volume_not_found', 'volume not found');
       if (retentionChanged) await tx.delete(volumeRetentionMarks).where(eq(volumeRetentionMarks.volumeId, vol.id));
       return r as VolumeRecord;
@@ -1673,10 +1680,17 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {
     // A never_expire volume keeps every commit: waiting expires nothing, so
-    // the way out is a bigger budget or a retention that expires.
-    const why = neverExpires(vol.retention)
-      ? `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Raise retention.max_stored_bytes with PATCH (at most ${neverExpireStoredCeiling()}), or set a window retention: the next retention run then expires the commits outside it`
-      : `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`;
+    // the way out is a bigger budget or a retention that expires. A PATCH can
+    // raise the budget only while it is a max_stored_bytes below the platform
+    // limit; otherwise only the operator can (limits.vol_never_expire_stored_bytes).
+    const ceiling = neverExpireStoredCeiling();
+    const raisable = vol.retention?.mode === 'never_expire' && vol.retention.max_stored_bytes != null && cap < ceiling;
+    const expires = 'set a window retention (or null): the next retention run then expires the commits outside it';
+    const why = !neverExpires(vol.retention)
+      ? `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`
+      : raisable
+        ? `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Raise retention.max_stored_bytes with PATCH (at most ${ceiling}), or ${expires}`
+        : `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}, which a PATCH cannot raise (the platform limit limits.vol_never_expire_stored_bytes is ${ceiling}). Either ${expires}, or ask the operator to raise that limit`;
     throw new VolConflict(403, 'quota_exceeded', why,
       { limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding), ...(neverExpires(vol.retention) ? { retention: 'never_expire' } : {}) });
   }

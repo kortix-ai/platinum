@@ -79,6 +79,23 @@ export function sameRetention(a: VolumeRetention | null | undefined, b: VolumeRe
   return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
+/**
+ * Whether an open by name that names `requested` matches the volume's setting
+ * (api/volumes.ts PUT): the same mode, and for a window the same days and
+ * keep_last. max_stored_bytes counts only when the open names it, so an
+ * operator who raises one volume's budget by PATCH does not break every client
+ * that opens it with a fixed {"mode": "never_expire"}.
+ */
+export function openMatches(requested: VolumeRetention, have: VolumeRetention | null | undefined): boolean {
+  const h = canonical(have);
+  if (!h || h.mode !== requested.mode) return false;
+  if (requested.mode === 'window' && h.mode === 'window') return requested.days === h.days && requested.keep_last === h.keep_last;
+  if (requested.mode === 'never_expire' && h.mode === 'never_expire' && requested.max_stored_bytes != null) {
+    return Number(requested.max_stored_bytes) === Number(h.max_stored_bytes ?? NaN);
+  }
+  return true;
+}
+
 /** The setting as the API returns it: keys in one order, null for the default. */
 export function canonical(r: VolumeRetention | null | undefined): VolumeRetention | null {
   if (!r) return null;
