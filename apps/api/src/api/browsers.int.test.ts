@@ -75,6 +75,8 @@ let guestState: unknown = { cookies: [], origins: [] };
 let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
 // What the in-guest proxy check answers: the exit-IP lookup through the proxy.
 let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+// What a managed proxy's second check answers (proxy.ts EXIT_CHECK_URL): any probe of another URL than the lookup.
+let exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
 // Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
 let wbaReady = true;
@@ -92,8 +94,10 @@ mock.module('../invmAgent', () => ({
     }
     // The proxy check through the in-guest forwarder (browsers/proxy.ts applyProxy).
     if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
-      guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd });
-      return { ok: true, exit_code: proxyAnswer.includes('"ok":true') ? 0 : 1, stdout: proxyAnswer + '\n' };
+      const url = /'([^']+)'$/.exec(cmd[2])?.[1];
+      guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd, path: url });
+      const answer = url === GEO_LOOKUP_URL ? proxyAnswer : exitCheckAnswer;
+      return { ok: true, exit_code: answer.includes('"ok":true') ? 0 : 1, stdout: answer + '\n' };
     }
     // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
     if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
@@ -130,6 +134,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
+const { GEO_LOOKUP_URL, EXIT_CHECK_URL } = await import('../browsers/proxy');
 const { K, loadConfig, setConfig } = await import('../config');
 
 function appAs(orgId: string, scopes?: string[], role = 'org') {
@@ -499,10 +504,69 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(flags).not.toContain('--proxy-server');
   expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
   expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
-  // The lookup ran straight out: the host carries it through the residential exit.
-  expect(guestCalls.find((g) => g.op === 'proxy-probe')!.argv!.join(' ')).toContain('probe direct');
+  // The lookup ran straight out: the host carries it through the residential exit. It answered,
+  // so it was the only request.
+  const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
+  expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+  expect(probes[0].argv!.join(' ')).toContain('probe direct');
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
+
+dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit answers elsewhere', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  // ipinfo.io gives no answer (down, or dropping the connection): the exit check through the same exit decides.
+  for (const lookup of ['{"ok":true,"status":0,"body":null}', '{"ok":false,"code":"proxy_unreachable","error":"cannot connect (ENOTFOUND)"}']) {
+    guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = lookup;
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: 'America/New_York', locale: 'en-US' });
+    const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
+    expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+    expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(true);
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  }
+  // ipinfo.io refuses residential addresses: its 403 crossed the exit, so nothing else is asked.
+  guestCalls.length = 0;
+  proxyAnswer = '{"ok":true,"status":403,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+  expect(r.status).toBe(201);
+  expect(r.body.proxy.exit_ip).toBeNull();
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+}, 30_000);
+
+dbTest('a managed proxy whose exit answers nothing fails the create with proxy_exit_unreachable and cleans up', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  // The host takes the guest's connect and closes it: the residential exit carries nothing.
+  proxyAnswer = '{"ok":true,"status":0,"body":null}';
+  exitCheckAnswer = '{"ok":true,"status":0,"body":null}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'dead-exit', proxy: { type: 'managed', country: 'us' } });
+  expect(r.status).toBe(502);
+  expect(r.body.code).toBe('proxy_exit_unreachable');
+  expect(r.body.error).toContain('residential exit carries no connection');
+  expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
+  // Chromium was never restarted on it.
+  expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+  const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} AND name = 'dead-exit'`;
+  expect(row.failed_at).toBeTruthy();
+  expect(String(row.last_error)).toContain('residential exit carries no connection');
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+  const [sbx] = await pg`SELECT state, deleted_at FROM sandboxes WHERE id = ${row.sandbox_id}`;
+  expect(sbx.deleted_at).toBeTruthy();
+  const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
+  expect(got.body.status).toBe('failed');
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+}, 30_000);
 
 dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {
   await setFlag(true);

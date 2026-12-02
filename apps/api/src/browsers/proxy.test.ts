@@ -1,8 +1,11 @@
 // A browser's proxy: what a create may ask for, what reads show of it, the geo it
-// starts with, and the in-guest forwarder run for real (node, as in the guest)
-// against stand-in HTTP and SOCKS5 upstreams that demand a username and password.
+// starts with, the in-guest forwarder run for real (node, as in the guest)
+// against stand-in HTTP and SOCKS5 upstreams that demand a username and password,
+// and the guest step (applyProxy) over a stand-in guest.
+//
+// Installs a module mock (../invmAgent): run in its own process (scripts/test-files.sh does).
 
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, mock, test } from 'bun:test';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,13 +13,35 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { checkProxy, fingerprintLaunch, forwarderConfig, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
+import { RESIDENTIAL_DEFAULT_BYPASS } from '../residentialProxy';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 const SECRET = 'hunter2-sekr3t';
+
+// The guest as applyProxy sees it: a probe answers what `guestProbe` says for its URL (an Error
+// is an exec that fails), every other step succeeds. `probed` is each probe's [conf, url].
+type Answer = { exit_code?: number; stdout?: string } | Error;
+let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
+const probed: [string, string][] = [];
+const wroteFlags: string[] = [];
+const realInvm = await import('../invmAgent');
+mock.module('../invmAgent', () => ({
+  ...realInvm,
+  execInvm: async (_sid: string, cmd: string[]) => {
+    const m = /fwd\.js probe (\S+) '([^']+)'$/.exec(cmd[2] ?? '');
+    if (!m) return { ok: true, exit_code: 0, stdout: '' };
+    probed.push([m[1], m[2]]);
+    const a = guestProbe(m[2]);
+    if (a instanceof Error) throw a;
+    return { ok: true, ...a };
+  },
+  writeFile: async (_sid: string, path: string, body: Uint8Array) => { if (path.endsWith('/flags')) wroteFlags.push(new TextDecoder().decode(body).trim()); },
+  deletePath: async () => ({ ok: true }),
+}));
 
 const refusal = (f: () => unknown): BrowserError => {
   try { f(); } catch (e) { if (e instanceof BrowserError) return e; throw e; }
@@ -90,6 +115,81 @@ test('the geo follows the exit: the lookup zone within the country, else the cou
   ]);
   expect(launchEnv(launchGeo('DE'))).toEqual(['TZ=Europe/Berlin', 'LANG=de_DE.UTF-8']);
   expect(launchEnv(launchGeo(null))).toEqual(['LANG=en_US.UTF-8']);
+});
+
+// ── the managed check ───────────────────────────────────────────────────────
+
+const say = (o: object, exit = 0): Answer => ({ exit_code: exit, stdout: JSON.stringify(o) + '\n' });
+const LOOKUP = { ok: true, status: 200, body: { ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago' } };
+// What a managed probe prints when the host took the connection and the exit carried nothing.
+const NO_ANSWER = { ok: true, status: 0, body: null };
+const GUEST_DNS_FAILED = { ok: false, code: 'proxy_unreachable', error: 'cannot connect (ENOTFOUND)' };
+const managed = () => resolveProxy(ProxyInput.parse({ type: 'managed', country: 'US' }));
+const guest = (f: (url: string) => Answer) => { guestProbe = f; probed.length = 0; wroteFlags.length = 0; };
+
+test('the exit check leaves through the residential exit: another host than the lookup, on no bypass entry', () => {
+  const check = new URL(EXIT_CHECK_URL), lookup = new URL(GEO_LOOKUP_URL);
+  expect(check.protocol).toBe('https:');
+  expect(check.hostname).not.toBe(lookup.hostname);
+  // host-agent policy.go MatchOne: "*.x" matches a strict subdomain of x, any other entry exactly.
+  const bypassed = (h: string) => RESIDENTIAL_DEFAULT_BYPASS.some((d) => (d.startsWith('*.') ? h.endsWith(d.slice(1)) : h === d));
+  expect(bypassed('api.platinum.dev')).toBe(true);
+  expect(bypassed(check.hostname)).toBe(false);
+  expect(bypassed(lookup.hostname)).toBe(false);
+});
+
+test('a managed lookup that answers sets the exit, and nothing else is asked', async () => {
+  guest(() => say(LOOKUP));
+  const r = await applyProxy('sbx_t', managed());
+  expect(r.exitIp).toBe('198.51.100.20');
+  expect(r.geo.timezone).toBe('America/Chicago');
+  expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+});
+
+test('a managed lookup that fails, through an exit that answers elsewhere, starts with no exit IP', async () => {
+  // No answer from the lookup (down, slow, dropped), a guest that cannot resolve it, a failed exec:
+  // the exit check answers, so the browser starts on the caller's country.
+  for (const lookup of [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), new Error('exec timed out'), { exit_code: 137, stdout: '' }]) {
+    guest((url) => (url === GEO_LOOKUP_URL ? lookup : say({ ok: true, status: 200, body: null })));
+    const r = await applyProxy('sbx_t', managed());
+    expect(r.exitIp).toBeNull();
+    expect(r.geo).toEqual(launchGeo('US'));
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(wroteFlags).toHaveLength(1);
+  }
+  // Any HTTP answer from the lookup proves the exit, whatever its status or body: no second request.
+  for (const lookup of [{ ok: true, status: 403, body: null }, { ok: true, status: 429, body: { error: 'rate limited' } }, { ok: true, status: 200, body: null }, { ok: true, status: 200, body: { nope: 1 } }]) {
+    guest(() => say(lookup));
+    const r = await applyProxy('sbx_t', managed());
+    expect(r.exitIp).toBeNull();
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL]]);
+  }
+});
+
+test('a managed exit that answers neither request fails with 502 proxy_exit_unreachable, before Chromium restarts', async () => {
+  const cases: [Answer, Answer, string][] = [
+    [say(NO_ANSWER), say(NO_ANSWER), 'answered through it.'],
+    [say(NO_ANSWER), say(GUEST_DNS_FAILED, 1), '(cannot connect (ENOTFOUND))'],
+    [new Error('exec timed out'), new Error('exec timed out'), '(the check could not run (exec timed out))'],
+  ];
+  for (const [lookup, check, why] of cases) {
+    guest((url) => (url === GEO_LOOKUP_URL ? lookup : check));
+    const e = await applyProxy('sbx_t', managed()).then(() => null, (x: unknown) => x);
+    expect(e).toBeInstanceOf(BrowserError);
+    const b = e as BrowserError;
+    expect([b.status, b.code]).toEqual([502, 'proxy_exit_unreachable']);
+    expect(b.message).toContain('neither ipinfo.io nor www.cloudflare.com answered through it');
+    expect(b.message).toContain(why);
+    expect(probed).toEqual([['direct', GEO_LOOKUP_URL], ['direct', EXIT_CHECK_URL]]);
+    expect(wroteFlags).toEqual([]);
+  }
+});
+
+test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer passes, with no second request', async () => {
+  guest(() => say(NO_ANSWER));
+  const r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })));
+  expect(r.exitIp).toBeNull();
+  expect(probed).toEqual([['/var/lib/pt-browser-launch/upstream.json', GEO_LOOKUP_URL]]);
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
@@ -240,6 +340,17 @@ test('a wrong password answers 407 to Chromium, and the check says proxy_auth_fa
   const good = join(dir, 'good.json');
   writeFileSync(good, forwarderConfig({ scheme: 'http', host: '127.0.0.1', port: httpUp, username: 'alice', password: SECRET }));
   expect(JSON.parse((await probe(good, `https://127.0.0.1:${sitePort}/`)).out)).toEqual({ ok: true, status: 0, body: null });
+}, 30_000);
+
+test('straight out (a managed proxy), a connection the host takes and then closes reads as no answer', async () => {
+  // The host's answer to a guest whose residential exit fails: it accepts the connect, reads the
+  // TLS hello for the name, cannot get through the exit, and closes (upstream.go, fail closed).
+  const host = net.createServer((c) => { c.on('error', () => {}); c.once('data', () => c.destroy()); });
+  servers.push(host);
+  const port = await listen(host);
+  expect(JSON.parse((await probe('direct', `https://127.0.0.1:${port}/`)).out)).toEqual({ ok: true, status: 0, body: null });
+  // Nothing listening at all (the guest cannot connect) is ok: false.
+  expect(JSON.parse((await probe('direct', 'https://127.0.0.1:1/')).out)).toMatchObject({ ok: false, code: 'proxy_unreachable' });
 }, 30_000);
 
 // ── the identity follows the exit ──────────────────────────────────────────
