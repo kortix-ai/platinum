@@ -1,7 +1,7 @@
 import { defineCommand } from 'citty';
 import { readFileSync, openSync, fchmodSync, writeSync, closeSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
 
 const COLS: Column[] = [
@@ -19,12 +19,21 @@ function printCdp(ctx: { output: string }, r: any): void {
   process.stdout.write(String(r.cdp_url) + '\n');
 }
 
+/** A table is one page: say on stderr when there are more rows, and the flag that shows them.
+ *  JSON output carries `total` and `has_more` itself. */
+function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
+  if (ctx.output !== 'table' || !r?.has_more || !Array.isArray(r.rows)) return;
+  const next = (Number.parseInt(offset ?? '0', 10) || 0) + r.rows.length;
+  note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List browsers.' },
   args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.get('/v1/browsers', { limit: args.limit, offset: args.offset });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
+    morePages(ctx, r, args.offset);
   }),
 });
 const create = defineCommand({
@@ -114,6 +123,7 @@ const profileList = defineCommand({
   run: handler(async (ctx, args) => {
     const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit, offset: args.offset });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, PROFILE_COLS);
+    morePages(ctx, r, args.offset);
   }),
 });
 const profileGet = defineCommand({
