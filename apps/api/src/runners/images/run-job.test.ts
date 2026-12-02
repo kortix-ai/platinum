@@ -11,9 +11,9 @@ afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 const vm = (o?: Parameters<typeof makeVmRoot>[0]) => { const v = makeVmRoot(o); cleanups.push(v.cleanup); return v; };
 const read = (root: string, f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
 
-/** A stand-in for the host's runner cache: /healthz answers `healthy`. */
-function fakeCache(healthy = true) {
-  const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (r) => (new URL(r.url).pathname === '/healthz' && healthy ? new Response('ok\n') : new Response('no', { status: 503 })) });
+/** A stand-in for the host's runner cache: /healthz answers `body` when `healthy`. */
+function fakeCache(healthy = true, body = 'platinum-runner-cache ok\n') {
+  const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (r) => (new URL(r.url).pathname === '/healthz' && healthy ? new Response(body) : new Response('no', { status: 503 })) });
   cleanups.push(() => s.stop(true));
   return s;
 }
@@ -113,6 +113,15 @@ describe('run-job.sh: the host runner cache', () => {
       expect(r.runnerEnv).not.toContain('RESULTS_URL');
     }
   }, 30_000);
+
+  test('another service on the port that answers /healthz (one that does not pass artifacts on): results stay GitHub\'s', async () => {
+    const other = fakeCache(true, 'ok\n');
+    const { root } = vm();
+    const r = await runJob(root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${other.port}/` } });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).not.toContain('RESULTS_URL');
+    expect(r.stderr).toContain('is not the runner cache');
+  });
 });
 
 describe('run-job.sh and /tmp', () => {
@@ -163,7 +172,9 @@ describe('run-job.sh: a warm template\'s images and pnpm store', () => {
     const v = warm(['01-node.tar', '02-bad.tar', '03-pg.tar']);
     const r = await runJob(v.root, '');
     expect(r.code).toBe(0);
-    await until(() => existsSync(join(v.root, 'run/ci/warm-images.done')));
+    // run-job.sh writes .done, then removes .loading: wait for both, or the check below races the rm
+    // (it failed that way three times on 2026-11-27, once in the Dev deploy of c26d60b8e).
+    await until(() => existsSync(join(v.root, 'run/ci/warm-images.done')) && !existsSync(join(v.root, 'run/ci/warm-images.loading')));
     expect(read(v.root, 'docker.loads').trim().split('\n').map((l) => l.split('/').pop())).toEqual(['01-node.tar', '02-bad.tar', '03-pg.tar']);
     expect(read(v.root, 'run/ci/warm-images.done')).toMatch(/^2 loaded in \d+ s\n$/);
     expect(read(v.root, 'var/log/ci-warm-images.log')).toContain('02-bad.tar did not load');

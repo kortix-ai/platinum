@@ -234,7 +234,10 @@ type vol struct {
 	err       error
 	rootMu    sync.Mutex
 	batchMark atomic.Bool // upstream metad marks lease-batch events (HelloOK.BatchMark)
-	root      wire2.Inode
+	// store: the store id the first upstream hello was given
+	// (HelloOK.Store), sent on later ones and handed to guests
+	store atomic.Pointer[string]
+	root  wire2.Inode
 
 	smu      sync.Mutex
 	sessions map[string]*session
@@ -470,7 +473,16 @@ func (g *gconn) close() {
 	})
 }
 
-type helloErr struct{ msg string }
+func (v *vol) storeID() string {
+	if p := v.store.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// helloErr: metad refused the hello; code is its ErrorMsg.Code (a guest
+// told of it gets the same code)
+type helloErr struct{ msg, code string }
 
 func (e *helloErr) Error() string { return "metad: " + e.msg }
 
@@ -479,11 +491,12 @@ func (s *Server) serveGuest(nc net.Conn) {
 		tc.SetNoDelay(true)
 	}
 	t0 := time.Now()
-	fail := func(err error) {
+	failCode := func(err error, code string) {
 		nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		wire.WriteFrame(nc, wire2.FError, wire.ErrorMsg{Error: err.Error()})
+		wire.WriteFrame(nc, wire2.FError, wire.ErrorMsg{Error: err.Error(), Code: code})
 		nc.Close()
 	}
+	fail := func(err error) { failCode(err, "") }
 	if m := s.cfg.MaxGuests; m > 0 && int(s.st.guests.Load()) >= m {
 		fail(errors.New("hostd: too many guests"))
 		return
@@ -511,8 +524,17 @@ func (s *Server) serveGuest(nc net.Conn) {
 		return
 	}
 	v, err := s.volume(h.Volume, h.Create, h.NoHistory)
+	if he := (*helloErr)(nil); errors.As(err, &he) && he.code == wire2.CodeStoreMismatch {
+		failCode(err, he.code)
+		return
+	}
 	if err != nil {
 		fail(err)
+		return
+	}
+	if vs := v.storeID(); h.Store != "" && vs != "" && h.Store != vs {
+		// the guest read another store than the one metad serves this host
+		failCode(fmt.Errorf("hostd: the guest was served store %s, metad serves store %s", h.Store, vs), wire2.CodeStoreMismatch)
 		return
 	}
 	g := &gconn{s: s, nc: nc, v: v, cid: h.ClientID, ep: h.Epoch, sub: h.Subscribe,
@@ -521,7 +543,7 @@ func (s *Server) serveGuest(nc net.Conn) {
 	g.catchOnly = h.Catchup
 	g.slot = int(s.st.mounts.Load())
 	head := v.ring.join(g, h.FromStamp, h.Interest, h.InterestDirs)
-	ok := wire2.HelloOK{Head: head, Root: v.getRoot(), BatchMark: v.batchMark.Load(), Filtered: g.filtered()}
+	ok := wire2.HelloOK{Head: head, Root: v.getRoot(), BatchMark: v.batchMark.Load(), Filtered: g.filtered(), Store: v.storeID()}
 	g.ss = v.join(g)
 	s.gconns.Store(g, struct{}{})
 	s.st.guests.Add(1)

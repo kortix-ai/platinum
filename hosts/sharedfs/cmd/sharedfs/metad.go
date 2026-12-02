@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,31 @@ func init() {
 	register("metad-gc", runMetadGC)
 	register("metad-reach", runMetadReach)
 	register("metad-stamp", runMetadStamp)
+	register("metad-kvcopy", runMetadKVCopy)
+	register("metad-init", runMetadInit)
+}
+
+// runMetadInit marks a blank store as a new deployment's, once: metad
+// refuses to start on a store that holds no volume and no marker (a wrong
+// DSN or cluster file, a wiped store). A store that holds anything is
+// refused here; metad marks one with volumes itself.
+func runMetadInit(args []string) error {
+	fs := flag.NewFlagSet("metad-init", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	fs.Parse(args)
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	id, err := metad.InitStore(kv, *prefix)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("initialized a new store: prefix %q is store %s\n", *prefix, id)
+	return nil
 }
 
 // runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'
@@ -208,6 +234,7 @@ func runMetad(args []string) error {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("metad %s", version)
+	setMemLimit()
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
 			return err
@@ -317,4 +344,116 @@ func parseSize(s string) (int64, error) {
 	}
 	v, err := strconv.ParseInt(s, 10, 64)
 	return v * mult, err
+}
+
+// setMemLimit gives the Go runtime a soft memory limit of 85% of the
+// cgroup's memory.max (unless GOMEMLIMIT is set): the heap's garbage then
+// goes before the cgroup's OOM kill does. Without it the runtime collects
+// only when the heap doubles, so a live heap of 1.5 GiB under a 3 GiB cap
+// was enough to be killed.
+func setMemLimit() {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	lim := cgroupMemMax()
+	if lim <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(lim / 100 * 85)
+	log.Printf("metad memory: soft limit %d MiB (85%% of the cgroup's %d MiB)", lim/100*85>>20, lim>>20)
+}
+
+// cgroupMemMax is this process's cgroup v2 memory.max (0: none or unknown).
+func cgroupMemMax() int64 {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return 0
+	}
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if p, ok := strings.CutPrefix(ln, "0::"); ok {
+			v, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", p, "memory.max"))
+			if err != nil {
+				return 0
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+			if err != nil { // "max"
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
+}
+
+// runMetadKVCopy moves a stopped PostgreSQL store to another backend
+// (metad.CopyFromPg), then checks every volume of the two through metad's
+// read paths (metad.VerifyStores). Stop every metad of the source first;
+// start them on the target only after it reports verified. Without -apply
+// it checks the source, the target and their versions and counts.
+func runMetadKVCopy(args []string) error {
+	fs := flag.NewFlagSet("metad-kvcopy", flag.ExitOnError)
+	from := fs.String("from", os.Getenv("SFS_PG_DSN"), "source PostgreSQL DSN (default $SFS_PG_DSN)")
+	toKV := fs.String("to-kv", "fdb", "target store: fdb | pg")
+	to := fs.String("to", "", "target FDB cluster file (default /etc/foundationdb/fdb.cluster) or pg DSN")
+	apply := fs.Bool("apply", false, "copy and verify (default: check and count, change nothing)")
+	verifyOnly := fs.Bool("verify-only", false, "only compare the two stores (a copy made before)")
+	quiet := fs.Duration("quiet", 2*time.Minute, "refuse a source with a lease, lock or clock mark younger than this")
+	prefixes := fs.String("prefix", "", "metad prefixes to verify, comma-separated (default: those of the copied volumes)")
+	noFork := fs.Bool("no-fork", false, "skip the fork check of the verify")
+	par := fs.Int("parallel", 4, "volumes verified at once")
+	noVerify := fs.Bool("no-verify", false, "with -apply: stop after the copy and its byte read-back (digest), without the semantic verify (it reads every volume through metad: minutes on a large store)")
+	fs.Parse(args)
+	dst, err := metad.OpenKV(*toKV, *to)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	defer dst.Close()
+	var pf []string
+	if *prefixes != "" {
+		pf = strings.Split(*prefixes, ",")
+	}
+	if !*verifyOnly {
+		st, err := metad.CopyFromPg(context.Background(), *from, dst, metad.CopyOptions{Apply: *apply, Quiet: *quiet})
+		// a refusal before the source was read (a metad connected) has no
+		// stamp: an advance printed from it would be below the source
+		if st.Mode != "" {
+			fmt.Printf("source: mode %s, stamp %d, %d volumes %v; %d kv rows, %d kvd rows folded into %d keys (%d kvd only), %d heads, %d backend keys skipped\n",
+				st.Mode, st.SrcStamp, st.Volumes, st.Prefixes, st.KVRows, st.KVDRows, st.DeltaKeys, st.DeltaOnly, st.Heads, st.Skipped)
+			fmt.Printf("target: version %d (advance to %d: fdbcli --exec 'advanceversion %d')\n", st.DstVersion, st.AdvanceTo(), st.AdvanceTo())
+		}
+		if err != nil {
+			return err
+		}
+		what := "dry run: would copy"
+		if *apply {
+			what = "copied and read back"
+		}
+		fmt.Printf("%s %d keys, %d bytes, digest %s\n", what, st.Keys, st.Bytes, st.Digest)
+		if !*apply {
+			return nil
+		}
+		if *noVerify {
+			fmt.Println("copied: the target holds exactly the exported keys (digest read back); semantic verify skipped (-no-verify)")
+			return nil
+		}
+		if pf == nil {
+			pf = st.Prefixes
+		}
+	}
+	src, err := metad.OpenKV("pg", *from)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer src.Close()
+	rep, err := metad.VerifyStores(src, dst, metad.VerifyOptions{Prefixes: pf, NoFork: *noFork, Parallel: *par})
+	fmt.Printf("verify: %d volumes, %d dirs, %d inodes, %d snapshots, %d forks, %d counters, %d rows: %d differences\n",
+		rep.Volumes, rep.Dirs, rep.Inodes, rep.Snapshots, rep.Forks, rep.Counters, rep.Rows, rep.Differences)
+	for _, s := range rep.Samples {
+		fmt.Println("  " + s)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println("verified: the target serves the same volumes")
+	return nil
 }

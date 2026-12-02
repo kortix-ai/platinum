@@ -68,6 +68,31 @@ type ucState struct {
 	// before they were cleared; their bytes leave the volume's count in
 	// finishUncollapse (xattr.go xattrGone)
 	xgone []*vfut
+	// parent: the transaction's state when this one is a single op's
+	// within a group (sgroup.go): keys the group's earlier ops changed
+	// count as changed; this op's join the parent only if it commits
+	parent *ucState
+}
+
+// saw: did this transaction (or, in a group, an earlier committed op of
+// it) already change the key with history prefix hp?
+func (u *ucState) saw(hp string) bool {
+	for x := u; x != nil; x = x.parent {
+		if x.seen[hp] {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeUp: this op committed: its changed keys are the group's.
+func (u *ucState) mergeUp() {
+	if u.parent == nil {
+		return
+	}
+	for k := range u.seen {
+		u.parent.seen[k] = true
+	}
 }
 
 type ucPend struct {
@@ -94,19 +119,17 @@ func (c *txc) uncollapse(kd vkind, parts ...any) {
 	if c.uc == nil {
 		c.uc = &ucState{seen: map[string]bool{}}
 	}
-	if c.uc.seen[string(hp)] {
+	if c.uc.saw(string(hp)) {
 		return
 	}
 	c.uc.seen[string(hp)] = true
 	live := c.k.vcur(kd, parts...)
-	if ct, ok := c.tx.(*cacheTx); ok {
+	if ac, ok := c.tx.(absentCache); ok && ac.cachedAbsent(live) {
 		// the live row is known absent (read through the transaction, so its
 		// conflict range is recorded): resolveUC would do nothing, so the
 		// history range read (and its conflict range) is not needed. New
 		// keys (every create) take this path.
-		if e, ok := ct.m[string(live)]; ok && e.v == nil {
-			return
-		}
+		return
 	}
 	if has, ok := c.uc.hist[string(hp)]; ok {
 		if has {

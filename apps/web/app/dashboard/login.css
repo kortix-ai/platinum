@@ -56,11 +56,12 @@
 .pt-login-head { margin-bottom: 32px; }
 .pt-login-title {
   margin: 0;
-  font-family: var(--ui-mono);
-  font-weight: 500;
-  font-size: 24px;
-  line-height: 30px;
-  letter-spacing: -0.015em;
+  /* the site's heading face: Inter, semibold, tight */
+  font-family: var(--ui-sans);
+  font-weight: 600;
+  font-size: 26px;
+  line-height: 32px;
+  letter-spacing: -0.025em;
   color: var(--ui-head);
   text-wrap: balance;
 }
@@ -219,7 +220,7 @@
 
 @media (min-width: 1024px) {
   .pt-login .pt-login-main { padding: 64px 48px; }
-  .pt-login-title { font-size: 26px; line-height: 32px; }
+  .pt-login-title { font-size: 28px; line-height: 34px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -230,3 +231,16 @@
 
 /* a step with no field (the link is sent, the password changed): the button follows the heading directly */
 .pt-login-head + .pt-login-submit { margin-top: 0; }
+
+/* the site's type (the landing, blog and contact pages): Inter throughout the form, labels in sentence case.
+ * Only the address in a note keeps the mono face. */
+.pt-login-form,
+.pt-login-form :is(label, input, button, a, p, span, div):not(.pt-login-addr) { font-family: var(--ui-sans); }
+.pt-login-form label,
+.pt-login-form .ui-label,
+.pt-login-or,
+.pt-login-note-label { text-transform: none; letter-spacing: 0; }
+.pt-login-form label,
+.pt-login-form .ui-label { font-size: 13px; font-weight: 500; color: var(--ui-body); }
+.pt-login-or { font-size: 12px; }
+.pt-login-forgot { font-size: 13px; }

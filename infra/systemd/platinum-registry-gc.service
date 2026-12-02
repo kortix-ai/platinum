@@ -1,0 +1,31 @@
+# Garbage-collect the Docker Hub mirror (platinum-registry-mirror.service).
+# Started by mirror-cap.sh (platinum-registry-cap.service, MIRROR_GC) when
+# tags have gone stale or the mirror is over its cap, not on a schedule of its
+# own: GC needs the registry stopped, and while it is, dockerd and BuildKit in
+# the runner VMs pull from registry-1.docker.io instead.
+# Reference-counted: unlike the proxy TTL it never deletes a blob that a
+# remaining manifest still uses, and it removes the layer links of the blobs
+# it deletes. Runs as root (it stops and starts the registry); it only deletes
+# files, so nothing it leaves behind changes owner.
+[Unit]
+Description=Platinum Docker Hub mirror garbage-collect
+
+[Service]
+Type=oneshot
+Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
+Environment=REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY=/var/platinum/data/registry-mirror
+# Same value and override file as platinum-registry-cap.service, which decides when to run this.
+Environment=MIRROR_TAG_MAX_AGE_HOURS=48
+EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
+# Dangling links first; no restart needed, the registry is about to stop.
+ExecStartPre=/usr/bin/env REGISTRY_RESTART= /bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh
+ExecStartPre=/bin/systemctl stop platinum-registry-mirror
+# Tags nobody has pulled for MIRROR_TAG_MAX_AGE_HOURS: --delete-untagged then
+# collects their images (expire-stale-tags.sh says why).
+ExecStartPre=/bin/bash /opt/platinum/infra/registry-mirror/expire-stale-tags.sh
+# After the stop, so no pull can recreate one: a repository without _layers
+# or _manifests aborts the whole GC (prune-partial-repos.sh says why).
+ExecStartPre=/bin/bash /opt/platinum/infra/registry-mirror/prune-partial-repos.sh
+ExecStart=/usr/local/bin/registry garbage-collect --delete-untagged /opt/platinum/infra/registry-mirror/config.yml
+# ExecStopPost runs even when GC fails, so the mirror always comes back.
+ExecStopPost=/bin/systemctl start platinum-registry-mirror

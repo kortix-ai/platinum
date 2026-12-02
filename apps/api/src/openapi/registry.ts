@@ -38,6 +38,94 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  BlockedProtocol: { type: 'string', enum: ['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other'] },
+  BlockedVia: {
+    type: 'string', enum: ['proxy', 'firewall', 'dns'],
+    description: 'proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.',
+  },
+  BlockedReason: { type: 'string', enum: ['sandbox_not_running', 'host_unsupported'], description: 'Why live is false.' },
+  BlockedConnection: {
+    type: 'object',
+    description: 'One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.',
+    properties: {
+      destination: { type: 'string', maxLength: 253, description: 'The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.' },
+      port: { type: 'integer', minimum: 0, maximum: 65535, description: '0 for a protocol without ports (ICMP).' },
+      protocol: { $ref: '#/components/schemas/BlockedProtocol' },
+      via: { $ref: '#/components/schemas/BlockedVia' },
+      count: { type: 'integer', minimum: 1 },
+      first_seen: { type: 'string', format: 'date-time' },
+      last_seen: { type: 'string', format: 'date-time' },
+    },
+    required: ['destination', 'port', 'protocol', 'via', 'count', 'first_seen', 'last_seen'],
+  },
+  BlockedConnections: {
+    type: 'object',
+    description: 'The egress this sandbox\'s network policy denied, newest first. Held in the host-agent\'s memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox\'s network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.',
+    properties: {
+      sandbox_id: { type: 'string' },
+      live: { type: 'boolean', description: 'true when the running sandbox\'s host answered. false: see reason.' },
+      state: { type: 'string' },
+      reason: { $ref: '#/components/schemas/BlockedReason' },
+      capacity: { type: 'integer' },
+      evicted: { type: 'integer', description: 'Entries evicted since the buffer was created.' },
+      firewall_recording: { type: 'boolean', description: 'false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.' },
+      entries: { type: 'array', items: { $ref: '#/components/schemas/BlockedConnection' } },
+    },
+    required: ['sandbox_id', 'live', 'state', 'capacity', 'evicted', 'firewall_recording', 'entries'],
+  },
+  SandboxScheduleRunStatus: {
+    type: 'string',
+    enum: ['ok', 'failed', 'timed_out', 'error'],
+    description: 'ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).',
+  },
+  SandboxScheduleLastRun: {
+    type: 'object',
+    properties: {
+      at: { type: 'string', format: 'date-time' },
+      status: ref('SandboxScheduleRunStatus'),
+      exit_code: { type: ['integer', 'null'] },
+      duration_ms: { type: ['integer', 'null'] },
+      error: { type: ['string', 'null'] },
+    },
+    required: ['at', 'status', 'exit_code', 'duration_ms', 'error'],
+  },
+  SandboxSchedule: {
+    type: 'object',
+    description: 'A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.',
+    properties: {
+      id: { type: 'string' },
+      sandbox_id: { type: 'string' },
+      cron: { type: 'string', description: 'Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.' },
+      cmd: { type: 'array', items: { type: 'string' } },
+      timeout_s: { type: 'integer' },
+      stop_after: { type: 'boolean' },
+      next_run_at: { type: 'string', format: 'date-time' },
+      running: { type: 'boolean', description: 'A run of this schedule is in progress.' },
+      last_run: { oneOf: [ref('SandboxScheduleLastRun'), { type: 'null' }], description: 'The latest finished run (at = when it started); null before the first one finishes.' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'sandbox_id', 'cron', 'cmd', 'timeout_s', 'stop_after', 'next_run_at', 'running', 'last_run', 'created_at'],
+  },
+  SandboxKey: {
+    type: 'object',
+    description: 'An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string' },
+      prefix: { type: 'string', description: 'The leading part of the token, to tell keys apart.' },
+      scopes: { type: 'array', items: { type: 'string' } },
+      sandbox_id: { type: 'string' },
+      parent_key_id: { type: ['string', 'null'], description: 'The key that minted this one; null when a session did.' },
+      created_at: { type: 'string', format: 'date-time' },
+      expires_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'prefix', 'scopes', 'sandbox_id', 'parent_key_id', 'created_at', 'expires_at'],
+  },
+  SandboxKeyMinted: {
+    type: 'object',
+    description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
+    allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -50,13 +138,59 @@ export const COMPONENTS: Record<string, JSON> = {
           + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
       },
       sandbox_id: { type: ['string', 'null'] },
+      headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       last_error: { type: ['string', 'null'] },
+      proxy: {
+        oneOf: [ref('BrowserProxyView'), { type: 'null' }],
+        description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
+      },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at'],
+  },
+  BrowserProxyView: {
+    type: 'object',
+    properties: {
+      type: { type: 'string', enum: ['custom', 'managed'] },
+      server: { type: ['string', 'null'], description: 'scheme://host:port of a custom proxy, never with credentials; null for a managed one.' },
+      authenticated: { type: 'boolean', description: 'Whether a username was given.' },
+      exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.' },
+      country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
+      timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
+      locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+    },
+    required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
+  },
+  BrowserProxy: {
+    oneOf: [
+      {
+        type: 'object', title: 'BrowserCustomProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['custom'], description: 'Optional: a body with `server` is a custom proxy.' },
+          server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
+          username: { type: 'string', maxLength: 255 },
+          password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country. Omitted: the country an exit-IP lookup through the proxy reports.' },
+        },
+        required: ['server'],
+      },
+      {
+        type: 'object', title: 'BrowserManagedProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['managed'] },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any.' },
+        },
+        required: ['type'],
+      },
+    ],
+    description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
+      + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
+      + '402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -407,6 +541,32 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['stdout', 'stderr', 'exit_code'],
   },
+  CellResult: {
+    type: 'object',
+    description: 'One output of a context cell: the last expression\'s value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).',
+    properties: { type: { type: 'string' }, data: { type: 'string' } },
+    required: ['type', 'data'],
+  },
+  CellException: {
+    type: 'object',
+    description: 'The exception a context cell raised. ContextLost: the interpreter exited during the cell.',
+    properties: { name: { type: 'string' }, value: { type: 'string' }, traceback: { type: 'string' } },
+    required: ['name', 'value', 'traceback'],
+  },
+  RunCodeResult: {
+    type: 'object',
+    properties: {
+      stdout: { type: 'string' }, stderr: { type: 'string' },
+      exit_code: { type: 'integer' }, error: { type: 'string' },
+      duration_ms: { type: 'integer' }, lang: { type: 'string' },
+      context: { type: 'string', description: 'With a context: its name.' },
+      results: { type: 'array', items: ref('CellResult'), description: 'With a context: the cell\'s outputs.' },
+      exception: { oneOf: [ref('CellException'), { type: 'null' }], description: 'With a context: what the cell raised, or null.' },
+      context_started: { type: 'boolean', description: 'With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).' },
+      timed_out: { type: 'boolean', description: 'With a context: the cell was interrupted at timeout_ms; the context keeps its state.' },
+    },
+    required: ['stdout', 'stderr', 'exit_code'],
+  },
   FsEntry: {
     type: 'object',
     properties: {
@@ -528,6 +688,7 @@ export const COMPONENTS: Record<string, JSON> = {
       memory_saved: { type: ['boolean', 'null'], description: 'Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).' },
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
+      max_cost_usd: { type: ['number', 'null'], description: 'Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
       root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
       scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
@@ -651,6 +812,10 @@ export const COMPONENTS: Record<string, JSON> = {
       last_commit_at: { type: ['string', 'null'] },
       live_mounts: { type: 'integer' },
       mounted_by: { type: 'array', description: 'GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] } }, required: ['id', 'name'] } },
+      mount_summary: { type: 'object', description: 'GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key\'s sandbox counts its key\'s creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.', properties: {
+        sandboxes: { type: 'integer' }, read_only: { type: 'integer' }, user_count: { type: 'integer' },
+        users: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] }, email: { type: ['string', 'null'] }, image: { type: ['string', 'null'] }, sandboxes: { type: 'integer' } }, required: ['id', 'name', 'email', 'image', 'sandboxes'] } },
+      }, required: ['sandboxes', 'read_only', 'user_count', 'users'] },
       source: { oneOf: [ref('VolumeSource'), { type: 'null' }], description: 'The connected bucket, when one is.' },
       durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
       durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
@@ -1210,6 +1375,7 @@ const CreateRequest: JSON = {
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
     auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
+    max_cost_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000000, description: "Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend." },
     backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
@@ -1255,6 +1421,24 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      fingerprint: {
+        description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
+        oneOf: [
+          { type: 'boolean', enum: [false] },
+          {
+            type: 'object', additionalProperties: false,
+            properties: {
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default: the proxy\'s country when it names one, else US.' },
+              timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
+              locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
+              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
+            },
+          },
+        ],
+      },
+      proxy: ref('BrowserProxy'),
+      headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
+      web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
     },
   },
   'POST /v1/browsers/profiles': {
@@ -1371,7 +1555,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/network': {
     ...NetworkSpec,
-    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too.',
+    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too. On a running sandbox the host applies it before the response. On a stopped, archived or failed-start sandbox it is stored and answered with pending: true and applied_at: null; the next start applies it before the guest\'s first packet. Any other state answers 409 sandbox_not_running with retryable: true.',
     properties: { ...(NetworkSpec.properties as Record<string, JSON>), allow_internet_access: allowInternetAccess },
   },
   'POST /v1/sandboxes/{id}/clone': {
@@ -1418,6 +1602,30 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/keys': {
+    type: 'object',
+    description: 'Mint a key confined to this sandbox. A key that is itself confined to a sandbox mints only for that sandbox\'s direct children: 403 key_not_narrower for its own sandbox. 409 delegation_too_deep more than 15 levels below a root, sandbox_key_limit past 5 live keys per sandbox, delegated_key_limit past 1000 per organization.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 120 },
+      expires_at: { type: 'string', format: 'date-time', description: 'Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call.' },
+    },
+    additionalProperties: false,
+  },
+  'POST /v1/sandboxes/{id}/schedules': {
+    type: 'object',
+    description: 'Schedule a command on this sandbox. 403 schedules_not_enabled while the feature is off; 400 invalid_cron with the reason; 409 too_many_schedules past 10 per sandbox.',
+    properties: {
+      cron: { type: 'string', maxLength: 200, description: 'Five fields (minute hour day-of-month month day-of-week) or an alias (@hourly, @daily, @weekly, @monthly, @yearly), in UTC.' },
+      cmd: {
+        description: 'Command as argv array, or a string run via sh -c.',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+      },
+      timeout_s: { type: 'integer', minimum: 1, maximum: 86400, default: 3600, description: 'The run\'s deadline: the guest kills the process at it and the run is timed_out.' },
+      stop_after: { type: 'boolean', default: true, description: 'Stop the sandbox once the run exits, if the run was what started it.' },
+    },
+    required: ['cron', 'cmd'],
+    additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     type: 'object',
     properties: {
@@ -1449,6 +1657,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
+      max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
     },
   },
   'PATCH /v1/sandboxes/{id}/env': {
@@ -1466,9 +1675,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',
     properties: {
-      code: { type: 'string' },
+      code: { type: 'string', description: 'At most 1 MiB; at most 64 KiB with a context.' },
       lang: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
       timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 },
+      context: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,63}$', description: 'Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python).' },
+      reset: { type: 'boolean', description: 'Start the context\'s interpreter fresh before this cell.' },
     },
     required: ['code'],
   },
@@ -1671,7 +1882,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
-  'POST /v1/sandboxes/{id}/run-code': { '200': ref('ExecResult') },
+  'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {
       type: 'object',
@@ -1679,6 +1890,38 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         handle: { type: 'string' }, pid: { type: 'integer' }, pty: { type: 'boolean' },
       },
       required: ['handle', 'pid'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/keys': { '201': ref('SandboxKeyMinted') },
+  'GET /v1/sandboxes/{id}/keys': {
+    '200': {
+      type: 'object',
+      properties: { keys: { type: 'array', items: ref('SandboxKey') } },
+      required: ['keys'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/keys/{keyId}': {
+    '200': {
+      type: 'object',
+      description: 'The key and every key minted from it are revoked.',
+      properties: { id: { type: 'string' }, revoked: { type: 'boolean' } },
+      required: ['id', 'revoked'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/schedules': { '201': ref('SandboxSchedule') },
+  'GET /v1/sandboxes/{id}/schedules': {
+    '200': {
+      type: 'object',
+      properties: { schedules: { type: 'array', items: ref('SandboxSchedule') } },
+      required: ['schedules'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/schedules/{scheduleId}': {
+    '200': {
+      type: 'object',
+      description: 'The schedule runs no more. A run already in progress keeps running.',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean' } },
+      required: ['id', 'deleted'],
     },
   },
   'GET /v1/sandboxes/{id}/processes': {
@@ -1703,6 +1946,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
   'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
+  'GET /v1/sandboxes/{id}/network/blocked': { '200': ref('BlockedConnections'), '404': ref('ApiError'), '502': ref('ApiError'), '504': ref('ApiError') },
   'GET /v1/sandboxes/{id}/events': { '200': ref('SandboxEvents'), '404': ref('ApiError') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {

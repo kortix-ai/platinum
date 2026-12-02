@@ -58,6 +58,12 @@ type tenv struct {
 func newEnv(t *testing.T, mod func(*Config)) *tenv {
 	t.Helper()
 	kv, prefix := testKV(t)
+	return newEnvOn(t, kv, prefix, mod)
+}
+
+// newEnvOn: newEnv on a given store.
+func newEnvOn(t *testing.T, kv KV, prefix string, mod func(*Config)) *tenv {
+	t.Helper()
 	cfg := DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
 	if mod != nil {
@@ -80,6 +86,7 @@ func newEnv(t *testing.T, mod func(*Config)) *tenv {
 			}
 			s.mu.Unlock()
 		}
+		kv.Close() // Postgres: the test's pools
 	})
 	return e
 }
@@ -518,7 +525,7 @@ func TestOverwriteEventAndStreamOrder(t *testing.T) {
 	if ev := s1.event(wire2.EvPublish); ev.Overwrote != "A" || ev.By != "B" {
 		t.Fatalf("overwrite after create-with-data %+v", ev)
 	}
-	// concurrent writers: two subscribers see the same total order, stamps increasing
+	// concurrent writers: two subscribers see the same total order
 	s2 := e.dial("v", "S2", true, "")
 	var wg sync.WaitGroup
 	const per = 40
@@ -533,30 +540,37 @@ func TestOverwriteEventAndStreamOrder(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
-	var o1, o2 []string
+	// (shared ops committed in one group share a stamp: non-decreasing)
+	var o1, o2, n1 []string
 	for len(o2) < 4*per {
-		o2 = append(o2, s2.event(wire2.EvCreate).Stamp)
+		ev := s2.event(wire2.EvCreate)
+		o2 = append(o2, ev.Stamp+ev.Name)
 	}
 	for len(o1) < 4*per {
-		o1 = append(o1, s1.event(wire2.EvCreate).Stamp)
+		ev := s1.event(wire2.EvCreate)
+		o1 = append(o1, ev.Stamp+ev.Name)
+		n1 = append(n1, ev.Stamp)
 	}
 	for i := range o1 {
-		if o1[i] != o2[i] || (i > 0 && o1[i] <= o1[i-1]) {
-			t.Fatalf("order differs/non-increasing at %d", i)
+		if o1[i] != o2[i] || (i > 0 && n1[i] < n1[i-1]) {
+			t.Fatalf("order differs/decreasing at %d", i)
 		}
 	}
-	// resume from a stamp: exactly the events after it
-	mid := o1[100]
-	s3 := e.dial("v", "S3", true, mid)
-	for i := 101; i < len(o1); i++ {
-		if got := s3.event(wire2.EvCreate).Stamp; got != o1[i] {
-			t.Fatalf("resume %d: %s want %s", i, got, o1[i])
+	// resume from a stamp: exactly the events after it (after all of its group's)
+	m := 100
+	for m+1 < len(n1) && n1[m+1] == n1[m] {
+		m++
+	}
+	s3 := e.dial("v", "S3", true, n1[m])
+	for i := m + 1; i < len(o1); i++ {
+		if ev := s3.event(wire2.EvCreate); ev.Stamp+ev.Name != o1[i] {
+			t.Fatalf("resume %d: %s want %s", i, ev.Stamp+ev.Name, o1[i])
 		}
 	}
 }
 
 func TestIdempotentRetryAfterUnknownCommit(t *testing.T) {
-	if os.Getenv("SFS_FDB") != "" {
+	if os.Getenv("SFS_FDB") != "" || os.Getenv("SFS_PG") != "" {
 		t.Skip("uses memKV fault injection")
 	}
 	e := newEnv(t, nil)

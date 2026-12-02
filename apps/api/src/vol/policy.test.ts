@@ -116,6 +116,26 @@ describe('a retired key\'s stored row still wins, so a deploy changes nothing', 
   });
 });
 
+describe('PT_SHAREDFS_WRITERS_PER_VOLUME sets this control plane\'s shared-volume writer cap', () => {
+  const ENV = 'PT_SHAREDFS_WRITERS_PER_VOLUME';
+  const withEnv = (v: string | undefined, fn: () => void) => {
+    const old = process.env[ENV];
+    if (v === undefined) delete process.env[ENV]; else process.env[ENV] = v;
+    try { fn(); } finally { if (old === undefined) delete process.env[ENV]; else process.env[ENV] = old; }
+  };
+  test('it wins over the global stored row; unset or invalid, the row (else the default) applies', async () => {
+    await seed([{ key: K.VOL_SHAREDFS_WRITERS, value: 250 }]);
+    try {
+      await withEnv('5000', () => expect(sharedfsWriterCap()).toBe(5000));
+      await withEnv(' 5000 ', () => expect(sharedfsWriterCap()).toBe(5000));
+      await withEnv(undefined, () => expect(sharedfsWriterCap()).toBe(250));
+      for (const bad of ['', '0', '-5', '1.5', 'lots', '100001']) await withEnv(bad, () => expect(sharedfsWriterCap()).toBe(250));
+    } finally { await seed(); }
+    await withEnv('7', () => expect(sharedfsWriterCap()).toBe(7));
+    await withEnv(undefined, () => expect(sharedfsWriterCap()).toBe(SHAREDFS_WRITERS_PER_VOLUME));
+  });
+});
+
 describe('a stored vol.rpo_target_s or vol.retention_days row still wins, and everything derives from it', () => {
   test('a stored 120 s target moves every durability point; a stored 30 days moves the sweep', async () => {
     await seed([{ key: K.VOL_RPO_TARGET_S, value: 120 }, { key: K.VOL_RETENTION_DAYS, value: 30 }]);

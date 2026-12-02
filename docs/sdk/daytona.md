@@ -1,6 +1,6 @@
 ---
 title: Daytona SDK compatibility
-icon: Plug
+sidebarTitle: From Daytona
 description: Run the Daytona SDK against Platinum with no code changes.
 ---
 

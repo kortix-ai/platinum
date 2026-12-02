@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -535,6 +536,13 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 	_, err = f.Write(data)
 	if err == nil && s.fsync && !confirmed {
 		err = f.Sync()
+	}
+	if err == nil {
+		// stored for durability and the S3 upload (which takes the PUT's
+		// copy, fresh.go), read back rarely and then cached by that read:
+		// the write leaves no page cache in this process's cgroup (a bulk
+		// copy passed every byte through it; pagecache)
+		pagecache.Drop(f, 0, 0)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr

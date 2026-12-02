@@ -53,6 +53,8 @@ export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   // Durable Object of the Worker. Every /processes path is gated: the list,
   // logs, stdin and signal routes only act on processes this route started.
   { test: /^\/[^/]+\/processes(\/|$)/,         cap: 'exec',     what: 'running a process' },
+  // A schedule runs its command as a managed process (sandboxSchedules.ts).
+  { test: /^\/[^/]+\/schedules(\/|$)/,         cap: 'exec',     what: 'scheduling a process' },
   { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },
   { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
   // Writes /root/.ssh/authorized_keys into the guest: a file write, and a

@@ -144,6 +144,8 @@ func (s *ChunkStore) fetchWhole(pk volfmt.SHA, rs []volfmt.ChunkRef) {
 	ch := make(chan struct{})
 	ra.whole[pk] = ch
 	ra.mu.Unlock()
+	release := s3ReadBudget.take(wholePackMax + (1 << 20))
+	defer release()
 	defer func() {
 		ra.mu.Lock()
 		delete(ra.whole, pk)
@@ -196,6 +198,7 @@ func (s *ChunkStore) fetchWhole(pk volfmt.SHA, rs []volfmt.ChunkRef) {
 
 func (s *ChunkStore) fetchRanges(refs []volfmt.ChunkRef) {
 	for _, pr := range volfmt.PlanReads(refs) {
+		release := s3ReadBudget.take(int64(pr.End - pr.Off))
 		body, err := s.packRange(pr.Pack.String(), int64(pr.Off), int64(pr.End-pr.Off))
 		if err == nil {
 			s.packGets.Add(1)
@@ -212,7 +215,66 @@ func (s *ChunkStore) fetchRanges(refs []volfmt.ChunkRef) {
 			fr, ferr := volfmt.DecodeFrame(r, body[r.Off-pr.Off:r.Off-pr.Off+uint64(r.Stored)])
 			s.landFrame(id, fr, ferr)
 		}
+		release()
 	}
+}
+
+// s3ReadBudget bounds the bytes of S3 GET bodies held at once, across every
+// org store: each whole-pack or ranged GET of frames reserves its size
+// before it is sent and gives it back once its frames are decoded (a
+// frame stored bare is a slice of the body; the frame cache keeps the
+// body's other frames beside it, so a cached body is counted there). Without it the bodies in flight grew with the readers (every chunk
+// GET a client sends can start one, plus the read-ahead's), up to 13 MiB
+// each.
+var s3ReadBudget = newByteBudget(s3ReadBudgetMax)
+
+const s3ReadBudgetMax = 256 << 20
+
+// byteBudget is a counting semaphore over bytes. A request larger than the
+// whole budget waits for an empty budget and then takes all of it.
+type byteBudget struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	max  int64
+	used int64
+
+	waits atomic.Int64 // takes that had to wait (stats)
+}
+
+func newByteBudget(max int64) *byteBudget {
+	b := &byteBudget{max: max}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+// take reserves n bytes, waiting while they do not fit, and returns the
+// release (idempotent).
+func (b *byteBudget) take(n int64) func() {
+	n = min(max(n, 1), b.max)
+	b.mu.Lock()
+	if b.used+n > b.max {
+		b.waits.Add(1)
+		for b.used+n > b.max {
+			b.cond.Wait()
+		}
+	}
+	b.used += n
+	b.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			b.used -= n
+			b.mu.Unlock()
+			b.cond.Broadcast()
+		})
+	}
+}
+
+func (b *byteBudget) inUse() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
 }
 
 // footerOf: the footer and trailer at the end of a pack body ("PTPF" …

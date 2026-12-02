@@ -1,6 +1,6 @@
 ---
 title: E2B SDK compatibility
-icon: Plug
+sidebarTitle: Keep the E2B SDK
 description: Run the E2B SDK against Platinum by setting two environment variables. Your E2B code stays the same.
 ---
 

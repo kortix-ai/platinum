@@ -10,6 +10,7 @@ export type CoverChoice = { art: OgArt; label: string };
 /** slug → the piece that fits the post's topic, and that topic as the card's label. */
 export const BLOG_COVERS: Record<string, CoverChoice> = {
   'agent-substrate': { art: 'scale', label: 'Kubernetes' },
+  'agentcore-runtime-alternative': { art: 'pause', label: 'Agent runtimes' },
   'ai-agent-security-sandbox': { art: 'isolate', label: 'Security' },
   'background-agents-infrastructure': { art: 'evaluations', label: 'Background agents' },
   'claude-code-remote': { art: 'coding-agents', label: 'Claude Code' },

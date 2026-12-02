@@ -1,5 +1,6 @@
 // Runner cache storage: entry metadata in SQLite and blobs as files, both on
-// the host's local disk.
+// the host's local disk, and optionally an S3 tier the committed blobs are
+// copied to (s3.ts, replicate.ts). Without S3 the local disk is the only copy.
 //
 // Tenancy is (org_id, repo_id): the Platinum org the VM runs for and GitHub's
 // repository id. Every statement that reads or writes an entry names both, so
@@ -16,6 +17,12 @@
 //              must match, the file is renamed into place and the row flips to
 //              committed in one guarded UPDATE. First finalize wins; committed
 //              rows are immutable.
+//   (S3)     → this host copies the blob to S3 in the background and records
+//              s3_at; until then its disk is the only copy. A lookup that
+//              finds nothing here asks the S3 index for the tenant's entries
+//              of that scope and version and takes them in as rows whose
+//              bytes are filled from S3 on first use. Eviction here only
+//              frees this host: the S3 copy lives until the S3 retention.
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename, rm, stat, truncate } from 'node:fs/promises';
@@ -23,6 +30,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { randomId } from './hmac.ts';
 import type { LookupStep } from './scope.ts';
+import type { Manifest, S3Tier } from './s3.ts';
 
 export type Tenant = { orgId: string; repoId: number };
 
@@ -33,7 +41,13 @@ export type Entry = {
   created_at: number; committed_at: number | null; last_access_at: number | null;
   run_id: string | null; job_id: string | null; event: string | null; sha: string | null; head_repo_id: number | null;
   prev_upload_id: string | null;
+  // With an S3 tier only (columns added when the store opens with one).
+  sha256?: string | null; s3_at?: number | null; s3_attempts?: number; s3_next_at?: number | null;
+  s3_error?: string | null; s3_touched_at?: number | null;
 };
+
+/** Where a committed row can be served from: this disk, or S3 (filled on the way). */
+export type Where = 'local' | 's3';
 
 export type RepoCounter = 'hits' | 'misses' | 'saves' | 'write_denied' | 'bytes_saved' | 'bytes_restored';
 export type RepoStats = {
@@ -49,6 +63,8 @@ export type StoreOptions = {
   leaseMs?: number;          // pending upload lease (default 60 min)
   stagingGcMs?: number;      // orphan staging dirs removed after this (default 2 h)
   maxEntryBytes?: number;    // hard cap on one entry (default 10 GiB)
+  /** The S3 tier committed blobs are copied to (replicate.ts uploads and fills). Unset: local disk only. */
+  s3?: S3Tier;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
 };
 
@@ -62,6 +78,7 @@ export class Store {
   readonly leaseMs: number;
   readonly stagingGcMs: number;
   readonly maxEntryBytes: number;
+  readonly s3: S3Tier | null;
   private log: (msg: string, fields?: Record<string, unknown>) => void;
   /** Commit-path counters (exported as metrics). */
   readonly stats = { positionalCommits: 0, copiedCommits: 0, lateBlocks: 0 };
@@ -72,6 +89,7 @@ export class Store {
     this.stagingGcMs = o.stagingGcMs ?? 2 * 60 * 60_000;
     this.maxEntryBytes = o.maxEntryBytes ?? 10 * 1024 ** 3;
     this.log = o.log ?? (() => {});
+    this.s3 = o.s3 ?? null;
     mkdirSync(join(this.dir, '.staging'), { recursive: true });
     mkdirSync(join(this.dir, 'blobs'), { recursive: true });
     this.db = new Database(join(this.dir, 'runner-cache.sqlite'), { create: true });
@@ -103,6 +121,13 @@ export class Store {
         PRIMARY KEY (org_id, repo_id)
       );
     `);
+    // The S3 tier's columns, added in place when it is turned on. Existing
+    // committed rows then have s3_at NULL: they join the upload queue.
+    if (this.s3) {
+      const have = new Set(this.all<{ name: string }>('PRAGMA table_info(entries)').map(c => c.name));
+      for (const [c, ty] of S3_COLUMNS) if (!have.has(c)) this.db.exec(`ALTER TABLE entries ADD COLUMN ${c} ${ty}`);
+      this.db.exec(`CREATE INDEX IF NOT EXISTS entries_s3_queue ON entries (s3_next_at) WHERE s3_at IS NULL AND state = 'committed'`);
+    }
   }
 
   close() { this.db.close(); }
@@ -340,23 +365,116 @@ export class Store {
 
   // ─── lookup ──────────────────────────────────────────────────────────────
 
-  /** Run the lookup plan within one tenant; the first step with a committed match on disk wins. Dangling rows self-heal. */
-  async lookup(t: Tenant, version: string, plan: LookupStep[], now = Date.now()): Promise<Entry | null> {
+  /** Where a committed row can be served from, or null: on no disk and not in S3 (dangling). */
+  private where(r: Entry): Where | null {
+    if (this.hasLocal(r)) return 'local';
+    if (this.s3 && r.s3_at != null) return 's3';
+    return null;
+  }
+
+  /**
+   * Run the lookup plan within one tenant; the first step with a servable
+   * committed match wins. Dangling rows self-heal. With `remote` (the S3
+   * index, replicate.ts), a step that finds nothing here first takes in the
+   * tenant's entries of that scope and version from S3, once per scope per
+   * lookup, and looks again.
+   */
+  async lookup(t: Tenant, version: string, plan: LookupStep[], now = Date.now(),
+    remote?: (t: Tenant, scope: string, version: string) => Promise<void>): Promise<(Entry & { where: Where }) | null> {
+    const synced = new Set<string>();
     for (const step of plan) {
-      // Byte-wise, case-sensitive prefix match. Never LIKE (case-insensitive, wildcards).
-      const rows = step.mode === 'exact'
-        ? this.all<Entry>(`SELECT * FROM entries WHERE org_id = ? AND repo_id = ? AND scope = ? AND version = ? AND state = 'committed' AND key = ?`,
-          [t.orgId, t.repoId, step.scope, version, step.key])
-        : this.all<Entry>(`SELECT * FROM entries WHERE org_id = ? AND repo_id = ? AND scope = ? AND version = ? AND state = 'committed'
-                             AND substr(key, 1, length(?)) = ? ORDER BY committed_at DESC, id DESC`,
-          [t.orgId, t.repoId, step.scope, version, step.key, step.key]);
-      for (const r of rows) {
-        if (!this.hasLocal(r)) { await this.delete(r.id); continue; }
-        this.run(`UPDATE entries SET last_access_at = ? WHERE id = ?`, [now, r.id]);
-        return r;
+      for (;;) {
+        const hit = await this.lookupStep(t, version, step, now);
+        if (hit) return hit;
+        if (!remote || synced.has(step.scope)) break;
+        synced.add(step.scope);
+        try { await remote(t, step.scope, version); } catch (err) { this.log('s3 index lookup failed', { err: String(err).slice(0, 200) }); break; }
       }
     }
     return null;
+  }
+
+  private async lookupStep(t: Tenant, version: string, step: LookupStep, now: number): Promise<(Entry & { where: Where }) | null> {
+    // Byte-wise, case-sensitive prefix match. Never LIKE (case-insensitive, wildcards).
+    const rows = step.mode === 'exact'
+      ? this.all<Entry>(`SELECT * FROM entries WHERE org_id = ? AND repo_id = ? AND scope = ? AND version = ? AND state = 'committed' AND key = ?`,
+        [t.orgId, t.repoId, step.scope, version, step.key])
+      : this.all<Entry>(`SELECT * FROM entries WHERE org_id = ? AND repo_id = ? AND scope = ? AND version = ? AND state = 'committed'
+                           AND substr(key, 1, length(?)) = ? ORDER BY committed_at DESC, id DESC`,
+        [t.orgId, t.repoId, step.scope, version, step.key, step.key]);
+    for (const r of rows) {
+      const w = this.where(r);
+      if (!w) { await this.delete(r.id); continue; }
+      this.run(`UPDATE entries SET last_access_at = ? WHERE id = ?`, [now, r.id]);
+      return { ...r, where: w };
+    }
+    return null;
+  }
+
+  /**
+   * Take in an entry from the S3 index as a committed row whose bytes are in
+   * S3 only. Nothing changes when this host already has a row for the key
+   * (pending or committed) or for the blob. True when a row was added.
+   */
+  importRemote(m: Manifest, touchedAt: number, now = Date.now()): boolean {
+    if (!this.s3) return false;
+    return this.run(`
+      INSERT INTO entries (org_id, repo_id, owner_id, scope, key, version, state, blob_id, size, trusted, created_at, committed_at,
+                           last_access_at, run_id, job_id, event, sha, head_repo_id, sha256, s3_at, s3_touched_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`,
+    [m.org_id, m.repo_id, m.owner_id, m.scope, m.key, m.version, m.blob_id, m.size, m.trusted ? 1 : 0, now, m.committed_at,
+      now, m.run_id, m.job_id, m.event, m.sha, m.head_repo_id, m.sha256, now, touchedAt]) === 1;
+  }
+
+  /** Record that a committed row's blob and index object are in S3 (replicate.ts). False: the row is gone. */
+  markUploaded(e: Pick<Entry, 'id' | 'blob_id'>, sha256: string, now = Date.now()): boolean {
+    return this.run(`UPDATE entries SET s3_at = ?, s3_touched_at = ?, sha256 = ?, s3_error = NULL WHERE id = ? AND blob_id = ? AND state = 'committed'`,
+      [now, now, sha256, e.id, e.blob_id]) === 1;
+  }
+
+  /** A failed upload's next attempt (replicate.ts). */
+  markUploadFailed(id: number, attempts: number, nextAt: number, error: string) {
+    this.run(`UPDATE entries SET s3_attempts = ?, s3_next_at = ?, s3_error = ? WHERE id = ?`, [attempts, nextAt, error.slice(0, 500), id]);
+  }
+
+  /** When an entry's S3 index object was last re-written (marked used). */
+  markTouched(id: number, now = Date.now()) {
+    this.run(`UPDATE entries SET s3_touched_at = ? WHERE id = ?`, [now, id]);
+  }
+
+  /** Committed rows not in S3 yet whose next attempt is due, oldest first (replicate.ts). */
+  uploadQueue(skip: number[], limit: number, now = Date.now()): Entry[] {
+    return this.all<Entry>(
+      `SELECT * FROM entries WHERE state = 'committed' AND s3_at IS NULL AND COALESCE(s3_next_at, 0) <= ?
+       ${skip.length ? `AND id NOT IN (${skip.map(() => '?').join(', ')})` : ''}
+       ORDER BY COALESCE(s3_next_at, 0), id LIMIT ?`, [now, ...skip, limit]);
+  }
+
+  /** Committed rows not in S3 yet: what losing this host now would lose. */
+  uploadPending(): { entries: number; bytes: number; oldestAt: number | null } {
+    const r = this.one<{ n: number; b: number; oldest: number | null }>(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b, MIN(committed_at) AS oldest FROM entries WHERE state = 'committed' AND s3_at IS NULL`);
+    return { entries: r?.n ?? 0, bytes: r?.b ?? 0, oldestAt: r?.oldest ?? null };
+  }
+
+  /** Every queued upload due now (tests, a drain). */
+  retryUploadsNow() { this.run(`UPDATE entries SET s3_next_at = 0 WHERE s3_at IS NULL`); }
+
+  /** The blob ids among `ids` that have a row, committed or pending (the S3 index sync). */
+  knownBlobIds(ids: string[]): Set<string> {
+    return new Set(this.s3State(ids).keys());
+  }
+
+  /** The S3 state of rows by blob id (the local LRU). */
+  s3State(ids: string[]): Map<string, { s3_at: number | null }> {
+    const out = new Map<string, { s3_at: number | null }>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      for (const r of this.all<{ blob_id: string; s3_at: number | null }>(
+        `SELECT blob_id, s3_at FROM entries WHERE blob_id IN (${chunk.map(() => '?').join(', ')})`, chunk)) out.set(r.blob_id, r);
+    }
+    return out;
   }
 
   /** A committed entry by its blob id, only within the tenant asking. */
@@ -364,10 +482,19 @@ export class Store {
     return this.one<Entry>(`SELECT * FROM entries WHERE org_id = ? AND repo_id = ? AND blob_id = ? AND state = 'committed'`, [t.orgId, t.repoId, blobId]);
   }
 
-  /** Delete an entry: its row and its files. */
-  async delete(id: number) {
+  /** A row by id. */
+  get(id: number): Entry | null { return this.one<Entry>(`SELECT * FROM entries WHERE id = ?`, [id]); }
+
+  /**
+   * Delete an entry on this host: its row and its files. Its S3 copy, if any,
+   * stays (another host may restore it; the S3 retention removes it) unless
+   * `remote`: the copy itself is gone or corrupt.
+   */
+  async delete(id: number, o: { remote?: boolean } = {}) {
     const e = this.one<Entry>(`DELETE FROM entries WHERE id = ? RETURNING *`, [id]);
-    if (e) this.dropFiles(e);
+    if (!e) return;
+    this.dropFiles(e);
+    if (o.remote && this.s3) await this.s3.delete(e).catch(err => this.log('s3 delete failed', { blob: e.blob_id, err: String(err) }));
   }
 
   private dropFiles(e: Entry) {
@@ -402,23 +529,37 @@ export class Store {
     return n;
   }
 
-  /**
-   * Blob files with no row (a crash between rename and UPDATE, once the lease
-   * reaper drops the pending row). A finalize in flight keeps its file: its
-   * row is still pending.
-   */
-  async gcOrphanBlobs(): Promise<number> {
+  /** Every local blob file: path, blob id, size, last use (mtime: a hit or an S3 fill touches it). */
+  localBlobs(): Array<{ path: string; file: string; blobId: string; size: number; mtimeMs: number }> {
+    const out: Array<{ path: string; file: string; blobId: string; size: number; mtimeMs: number }> = [];
     const root = join(this.dir, 'blobs');
-    let n = 0;
     for (const org of readdirSync(root)) {
       for (const repo of readdirSync(join(root, org))) {
         for (const f of readdirSync(join(root, org, repo))) {
-          const blobId = f.replace(/\.bin$/, '');
-          if (this.one(`SELECT id FROM entries WHERE blob_id = ?`, [blobId])) continue;
-          rmSync(join(root, org, repo, f), { force: true });
-          n++;
+          const path = join(root, org, repo, f);
+          const st = statSync(path, { throwIfNoEntry: false });
+          if (!st) continue;
+          out.push({ path, file: f, blobId: f.replace(/\.bin$/, ''), size: st.size, mtimeMs: st.mtimeMs });
         }
       }
+    }
+    return out;
+  }
+
+  /**
+   * Blob files with no row (a crash between rename and UPDATE, once the lease
+   * reaper drops the pending row). A finalize in flight keeps its file: its
+   * row is still pending. A fill from S3 in progress (`<blob>.bin.<id>.fill`)
+   * is left alone for an hour.
+   */
+  async gcOrphanBlobs(now = Date.now()): Promise<number> {
+    let n = 0;
+    for (const f of this.localBlobs()) {
+      if (f.file.endsWith('.fill')) {
+        if (now - f.mtimeMs < 3600_000) continue;
+      } else if (this.one(`SELECT id FROM entries WHERE blob_id = ?`, [f.blobId])) continue;
+      rmSync(f.path, { force: true });
+      n++;
     }
     return n;
   }
@@ -530,6 +671,12 @@ export class Store {
     return n;
   }
 }
+
+/** The columns the S3 tier adds to entries. */
+const S3_COLUMNS: Array<[string, string]> = [
+  ['sha256', 'TEXT'], ['s3_at', 'INTEGER'], ['s3_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+  ['s3_next_at', 'INTEGER'], ['s3_error', 'TEXT'], ['s3_touched_at', 'INTEGER'],
+];
 
 /** A cache key's family: up to its last `-` (`turbo-Linux-<hash>` → `turbo-Linux`), the whole key without one. */
 export const keyFamily = (key: string) => { const i = key.lastIndexOf('-'); return i > 0 ? key.slice(0, i) : key; };

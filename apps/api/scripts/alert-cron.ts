@@ -1318,13 +1318,22 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // Shrinking matters in practice: the nightly cas-gc sweep and the reap that
     // #685 unblocks both drop usage hard, and a negative rate must not project
     // a negative deadline.
+    //
+    // The rate is the FLEET's, so each host is charged its share of it by
+    // capacity: a host with 1/n of the fleet's bytes gets 1/n of the growth,
+    // and the deadline is the host whose headroom, as a share of its own disk,
+    // is smallest. Dividing one host's headroom by the whole fleet's growth
+    // put all of it on that host: prod 2026-11-29 paged "~0.1 days" for a
+    // 1.7 TiB host at 65% beside six 6.8 TiB hosts, while the fleet was
+    // shrinking under cas-gc a few hours later.
     ['diskDaysToValve', sql`
       WITH cur AS (
         SELECT SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
                    - (metadata->'diskUsage'->>'fsAvailBytes')::numeric) AS used,
                SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric)   AS total,
-               MIN((metadata->'diskUsage'->>'fsAvailBytes')::numeric
-                   - (metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15) AS worst_headroom
+               MIN(((metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                    - (metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15)
+                   / (metadata->'diskUsage'->>'fsTotalBytes')::numeric) AS worst_headroom
           FROM hosts
          WHERE state = 'ready'
            AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
@@ -1345,7 +1354,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                -- legitimate value of this metric — see the guard in evaluate().
                WHEN cur.worst_headroom <= 0 THEN 'Infinity'
                ELSE round(
-                 cur.worst_headroom
+                 cur.worst_headroom * cur.total
                  / ((cur.used - anchor.used)
                     / (EXTRACT(EPOCH FROM (now() - anchor.ts)) / 86400.0)), 2)::text
              END AS n
@@ -3724,8 +3733,21 @@ async function main() {
 }
 
 // Only run when executed directly (not when imported by the test).
+//
+// Exit explicitly once the run is done. A returned main() is not the end of the
+// process: anything an import leaves on the event loop keeps it alive until systemd's
+// TimeoutStartSec kills it and marks the run failed. Prod us-east from 2026-11-28:
+// inferenceVendorCheck imports src/config, which imports db/client, and with
+// PT_DB_POOL_MIN set (us-east's node.env) the pool floor pings its connections every
+// 15 s, so they never go idle and never close. Every run finished its work in about
+// 3 s, then sat until the 110 s timeout and ended in 'timeout': about 26 failed runs
+// an hour, each one an "entered failed state" page. vol-sweep.ts exits the same way.
 if (import.meta.main) {
-  main().catch(async (e) => {
+  main().then(async () => {
+    // Events captured outside raiseAlerts (which flushes its own) must not be lost to the exit.
+    try { await flushSentry(3000); } catch {}
+    process.exit(0);
+  }, async (e) => {
     console.error('[alert-cron] fatal:', e);
     await reportFatal('crashed', e);
     process.exit(1);

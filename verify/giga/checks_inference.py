@@ -337,3 +337,59 @@ def kimi_k31_pro_served(ctx):
     if b.get("model") != KIMI or not isinstance(cost, (int, float)) or cost <= 0:
         raise Fail(f"{KIMI} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
     ctx.metric("kimi_k31_pro_cost_usd", cost)
+
+
+ABLITERATED = {
+    "kimi-k3.1-pro-abliterated": {"input": 6, "cached_input": 0.7, "output": 34},
+    "deepseek-v4.1-flash-abliterated": {"input": 0.36, "cached_input": 0.036, "output": 1.44},
+}
+
+
+@check("inference.abliterated_private", "inference", kind="correctness", cost="light")
+def abliterated_private(ctx):
+    """The abliterated models are private: an org without the grant neither sees them nor reaches them (404, as for
+    a model that does not exist). The operator sees them marked private, claiming no zero retention, at their price,
+    and a completion answers under the public id (or, on a target with no Morph key, is refused by name)."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    seen = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)}
+    leaked = sorted(seen & set(ABLITERATED))
+    if leaked:
+        raise Fail(f"an org without the grant is listed {leaked}")
+    for mid in ABLITERATED:
+        c, r = _chat(ctx, mid)
+        err = (r or {}).get("error") if isinstance(r, dict) else None
+        if c != 404 or not isinstance(err, dict) or err.get("code") != "model_not_found":
+            raise Fail(f"an org without the grant: {mid} completion -> {c} {str(r)[:200]} (wanted 404 model_not_found)")
+    ctx.metric("abliterated_refused_without_grant", len(ABLITERATED))
+
+    admin = _operator_key(ctx)
+    if not admin:
+        return
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False, headers=_as(admin))
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"operator GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    rows = {m.get("id"): m for m in b.get("data") or [] if isinstance(m, dict) and m.get("id") in ABLITERATED}
+    for mid, pricing in ABLITERATED.items():
+        row = rows.get(mid)
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": mid, "max_tokens": 64, "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, headers=_as(admin))
+        if row is None:
+            # Listed only while Morph has a key; the load lane holds none (verify/env-parity/allow.json).
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if c != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or mid not in str(err.get("message")):
+                raise Fail(f"{mid} unlisted for the operator, and its completion -> {c} {str(r)[:200]} (wanted 503 model_unavailable)")
+            continue
+        got = {"private": row.get("private"), "zdr": row.get("zdr"), "data_collection": row.get("data_collection"),
+               "pricing": {k: (row.get("pricing") or {}).get(k) for k in pricing}}
+        want = {"private": True, "zdr": False, "data_collection": None, "pricing": pricing}
+        if got != want:
+            raise Fail(f"{mid} listed as {got}, wanted {want}")
+        cost = (r.get("usage") or {}).get("cost") if isinstance(r, dict) else None
+        if c != 200 or r.get("model") != mid or not isinstance(cost, (int, float)) or cost <= 0:
+            raise Fail(f"{mid} completion -> {c} {str(r)[:300]}")
+        ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_cost_usd", cost)

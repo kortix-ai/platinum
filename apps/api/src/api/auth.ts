@@ -9,6 +9,7 @@ import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
+import { revokeKeyChain } from '../sandboxKeys';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -1371,7 +1372,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const live = await tx.execute(sql`
         SELECT count(*)::int AS n FROM api_keys
          WHERE org_id = ${auth.orgId} AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now())`);
+           AND (expires_at IS NULL OR expires_at > now())
+           -- Delegated sandbox keys have their own caps (sandboxKeys.ts), so an
+           -- agent tree minting them never uses up the keys its owner mints.
+           AND sandbox_id IS NULL`);
       const used = Number((live as any[])[0]?.n ?? 0);
       if (used >= keyCap) return { used };
       await tx.insert(apiKeys).values({
@@ -1415,7 +1419,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
       )).returning({ prefix: apiKeys.prefix });
       await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
-      return rows;
+      // Every key minted from this one (POST /v1/sandboxes/:id/keys), down the
+      // chain, goes with it: a delegated key never outlives the key it came from.
+      const minted = rows.length ? await revokeKeyChain(tx, auth.orgId, [keyId]) : [];
+      return [...rows, ...minted.map((prefix) => ({ prefix }))];
     });
     // Evict immediately so THIS control plane never serves the revoked row
     // again; the other processes learn it from the row above.

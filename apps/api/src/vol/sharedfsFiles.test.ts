@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsRange, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
+import { createServer } from 'node:net';
+import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsRange, sfsTryOrder, sharedfsFilesReachable, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { VolConflict } from './volConflict';
 
 test('a listing cursor carries the stamp of its first page', () => {
@@ -126,4 +127,122 @@ test('a streamed upload is bounded by its stalls, not its length', async () => {
     const stall = new ReadableStream<Uint8Array>({ async pull(c) { await Bun.sleep(1_000); c.close(); } });
     await expect(call('PUT', 'vol_slow', 'file', { path: '/g' }, { body: stall, timeoutMs: 200 })).rejects.toMatchObject({ status: 503 });
   } finally { api.stop(); }
+});
+
+// ---- failover over a comma list of file API addresses ----------------------
+
+/** A port nothing listens on (bound, then released). */
+function closedPort(): number {
+  const s = Bun.serve({ port: 0, fetch: () => new Response('') });
+  const p = s.port!;
+  s.stop(true);
+  return p;
+}
+
+/** A file API that records each call and answers an upload with its length. */
+function fileApi() {
+  const calls: string[] = [];
+  const srv = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const u = new URL(req.url);
+      calls.push(`${req.method} ${u.pathname}`);
+      if (u.pathname.endsWith('/head')) return Response.json({ stamp: '0000000000000000002a' });
+      if (req.method === 'PUT') {
+        const n = (await req.arrayBuffer()).byteLength;
+        return Response.json({ entry: { path: u.searchParams.get('path'), size: n }, stamp: null });
+      }
+      return Response.json({ stamp: null });
+    },
+  });
+  return { srv, calls, url: `http://127.0.0.1:${srv.port}` };
+}
+
+/** A TCP listener that accepts and closes every connection: reached, then failed. */
+async function dropper(): Promise<{ url: string; accepted: () => number; stop: () => void }> {
+  let n = 0;
+  const s = createServer((sock) => { n++; sock.destroy(); });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()));
+  const port = (s.address() as { port: number }).port;
+  return { url: `http://127.0.0.1:${port}`, accepted: () => n, stop: () => s.close() };
+}
+
+test('a read moves to the next address when the first refuses the connection, and prefers it after', async () => {
+  const dead = `http://127.0.0.1:${closedPort()}`;
+  const b = fileApi();
+  __setSharedfsFilesForTests({ url: `${dead}, ${b.url}/`, token: 't' });
+  try {
+    expect(await sfsFiles.head('vol_fo')).toBe('0000000000000000002a');
+    expect(b.calls).toEqual(['GET /v1/volumes/vol_fo/head']);
+    expect(sfsTryOrder([dead, b.url])).toEqual([b.url, dead]);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    b.srv.stop(true);
+  }
+});
+
+test('a streamed upload goes to the next address when the first refused it before reading the body', async () => {
+  // A answered a moment ago, so it is not probed: the refusal comes from the upload's own connect.
+  const a = fileApi();
+  const b = fileApi();
+  __setSharedfsFilesForTests({ url: `${a.url},${b.url}`, token: 't' });
+  const bytes = new Uint8Array(300_000).fill(7);
+  const body = new ReadableStream<Uint8Array>({
+    start(ctl) { for (let o = 0; o < bytes.length; o += 65_536) ctl.enqueue(bytes.subarray(o, o + 65_536)); ctl.close(); },
+  });
+  try {
+    expect(await sfsFiles.head('vol_fo')).toBe('0000000000000000002a');
+    a.srv.stop(true);
+    const r = await sfsFiles.put('vol_fo', '/a.bin', body);
+    expect(r.entry.size).toBe(bytes.length);
+    expect(a.calls).toEqual(['GET /v1/volumes/vol_fo/head']);
+    expect(b.calls).toEqual(['PUT /v1/volumes/vol_fo/file']);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    b.srv.stop(true);
+  }
+});
+
+test('a write the first address may have received is not resent there or elsewhere; a read is', async () => {
+  const d = await dropper();
+  const b = fileApi();
+  try {
+    __setSharedfsFilesForTests({ url: `${d.url},${b.url}`, token: 't' });
+    await expect(sfsFiles.mkdir('vol_fo', '/x')).rejects.toMatchObject({ status: 503, code: 'unavailable' });
+    expect(d.accepted()).toBeGreaterThan(0);
+    expect(b.calls).toEqual([]);
+    // The failed address is marked down: the caller's retry goes to the next one.
+    await sfsFiles.mkdir('vol_fo', '/x');
+    expect(b.calls).toEqual(['POST /v1/volumes/vol_fo/mkdir']);
+
+    __setSharedfsFilesForTests({ url: `${d.url},${b.url}`, token: 't' });
+    b.calls.length = 0;
+    expect(await sfsFiles.head('vol_fo')).toBe('0000000000000000002a');
+    expect(b.calls).toEqual(['GET /v1/volumes/vol_fo/head']);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    b.srv.stop(true);
+    d.stop();
+  }
+});
+
+test('one address keeps the single-URL behaviour: a refused connection answers 503 unavailable', async () => {
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${closedPort()}`, token: 't' });
+  try {
+    await expect(sfsFiles.head('vol_fo')).rejects.toMatchObject({ status: 503, code: 'unavailable' });
+  } finally {
+    __setSharedfsFilesForTests(null);
+  }
+});
+
+test('the health check answers true when any address answers', async () => {
+  const dead = `http://127.0.0.1:${closedPort()}`;
+  const b = fileApi();
+  __setSharedfsFilesForTests({ url: `${dead},${b.url}`, token: 't' });
+  try {
+    expect(await sharedfsFilesReachable(2_000)).toBe(true);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    b.srv.stop(true);
+  }
 });

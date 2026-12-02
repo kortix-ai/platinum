@@ -293,3 +293,27 @@
   filter: invert(1) hue-rotate(180deg);
 }
 [data-pt-theme='light'] .landing-root .pt-ds-stage-line { text-shadow: none; }
+
+/* ── on the landing's cell grid (2026-11-30, the owner's call) ───────────────────────────────────────────────────
+   The table of contents is a sticky cell on the left; the intro and every section are cells of their own, 1px apart
+   on the lighter ground. The page's own headings and prose read in Inter; the specimens keep the faces they show. */
+.landing-root.pl-root .pt-ds-wrap { max-width: none; margin: 0; padding: 0; gap: 1px; }
+@media (min-width: 1024px) { .landing-root.pl-root .pt-ds-wrap { grid-template-columns: 220px minmax(0, 1fr); column-gap: 1px; } }
+.landing-root.pl-root .pt-ds-toc-cell { display: none; }
+@media (min-width: 1024px) {
+  .landing-root.pl-root .pt-ds-toc-cell { display: block; overflow: visible; }
+  .landing-root.pl-root .pt-ds-toc { position: sticky; top: 61px; padding: 40px 28px; }
+}
+.landing-root.pl-root .pt-ds-main { display: flex; flex-direction: column; gap: 1px; padding: 0; }
+.landing-root.pl-root .pt-ds-intro { padding: clamp(48px, 6vw, 80px) var(--pl-px) clamp(40px, 5vw, 64px); }
+.landing-root.pl-root .pt-ds-sec { padding: clamp(40px, 5vw, 64px) var(--pl-px); scroll-margin-top: 61px; }
+.landing-root.pl-root .pt-ds-sec > .pt-band { display: none; }
+.landing-root.pl-root .pt-ds-sec > .pt-ds-h2::before {
+  content: '// ' attr(data-label); display: block; margin-bottom: 10px; font-size: 14px; letter-spacing: 0; color: var(--pt-400);
+}
+.landing-root.pl-root :is(.pt-ds-intro h1, .pt-ds-h2, .pt-ds-p, .pt-ds-lead, .pt-ds-tip, .pt-ds-src b, .pt-ds-toc a, .pt-ds-h2::before) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pl-root .pt-ds-intro h1 { font-weight: 600; letter-spacing: -0.035em; }
+.landing-root.pl-root .pt-ds-h2 { font-weight: 600; letter-spacing: -0.03em; }
+.landing-root.pl-root .pt-ds-toc a { font-size: 13px; letter-spacing: 0; text-transform: none; }

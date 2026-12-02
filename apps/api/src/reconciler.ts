@@ -29,6 +29,7 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
@@ -54,6 +55,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
@@ -152,7 +154,10 @@ async function settleTransition(args: {
   }
 }
 
+const SCHEDULES_TICK_MS = 15_000;
 const REAP_NEGATIVE_MS = 30_000;
+// Per-sandbox spend caps (sandboxBudget.ts): usage lands about once a minute, so twice a minute is enough.
+const REAP_BUDGET_MS = 30_000;
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 // The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
@@ -1276,6 +1281,26 @@ export function startReconciler(): void {
       try { await reapNegativeBalances(); }
       catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
       await Bun.sleep(REAP_NEGATIVE_MS);
+    }
+  })();
+  // Per-sandbox spend caps (max_cost_usd), on their own clock for the same reason: a running
+  // sandbox whose usage reached its cap is stopped (memory and disk kept), and /start 402s
+  // until the cap is raised or cleared.
+  (async () => {
+    while (true) {
+      try { await reapSandboxBudgets(); }
+      catch (e: any) { console.warn(`[reconciler] budget reap err: ${e?.message ?? e}`); }
+      await Bun.sleep(REAP_BUDGET_MS);
+    }
+  })();
+  // Sandbox schedules (flags.sandbox_schedules): every 15 s, settle the runs whose
+  // process exited and start the due ones. Minute-resolution crons fire within
+  // one pass of their minute.
+  (async () => {
+    while (true) {
+      try { await runSandboxSchedules(); }
+      catch (e: any) { console.warn(`[reconciler] schedules err: ${e?.message ?? e}`); }
+      await Bun.sleep(SCHEDULES_TICK_MS);
     }
   })();
   // The build queue drains on its own clock, not after the whole cycle: in prod

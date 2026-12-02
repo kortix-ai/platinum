@@ -59,6 +59,11 @@ type Config struct {
 	// Alert reports a condition an operator must see (a mount unflushed for
 	// 15 minutes). Optional.
 	Alert func(err error, tags map[string]string)
+	// Warn reports a condition that is the system working as designed but
+	// worth a line per episode (a guest writing faster than its saves
+	// drain, braked by the RPO's backpressure): not an operator's page.
+	// Optional; nil sends it to Alert.
+	Warn func(err error, tags map[string]string)
 	// Lane tags a context so the store queues its requests fairly per lane
 	// (volimg.WithLane). Optional.
 	Lane func(ctx context.Context, lane string) context.Context

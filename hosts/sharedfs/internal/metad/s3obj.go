@@ -85,7 +85,7 @@ func (s *S3) getRange(key string, off, n int64) ([]byte, error) {
 		if resp.StatusCode != 200 && resp.StatusCode != 206 {
 			return nil, drainErr(resp)
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, n+1))
+		b, err := readBody(resp, n)
 		if err != nil {
 			return nil, err
 		}
@@ -282,4 +282,20 @@ func (s *S3) listPage(q url.Values, lr *listResult) error {
 		return drainErr(resp)
 	}
 	return xml.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(lr)
+}
+
+// readBody reads at most n bytes of resp (n+1 to detect a longer one) into
+// one buffer of the announced length: io.ReadAll grows by doubling, so a
+// 9 MiB pack left a 16 MiB buffer behind it (pinned by every frame sliced
+// from it) and ~2x its size in garbage on the way.
+func readBody(resp *http.Response, n int64) ([]byte, error) {
+	cl := resp.ContentLength
+	if cl < 0 || cl > n {
+		return io.ReadAll(io.LimitReader(resp.Body, n+1))
+	}
+	b := make([]byte, cl)
+	if _, err := io.ReadFull(resp.Body, b); err != nil {
+		return nil, err
+	}
+	return b, nil
 }

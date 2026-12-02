@@ -65,10 +65,10 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
-import { admitSharedfsWriter, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
+import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
-import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
+import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
@@ -563,9 +563,19 @@ export const volumesRoute = new Hono<Env>()
     await throwIfElsewhere(auth.orgId, name);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
+    // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
+    // that an open naming sync_mode "drive" (the default every open of a drive
+    // sends) is an untyped open, so it gets a shared volume; only "git" asks
+    // for a block volume.
+    const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}) }, () => sharedfsServed(db));
+    if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
+    if (typeof fsType !== 'string') {
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+        { retryable: true, retry_after: 30 });
+    }
     try {
-      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, author: authorOf(auth) });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', ...(syncMode ? { sync_mode: syncMode } : {}) } });
+      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth) });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}) } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.
@@ -1305,7 +1315,7 @@ export const volumesRoute = new Hono<Env>()
         ...(b.mtime_ms !== undefined ? { mtimeMs: parseMtimeValue(b.mtime_ms, 'mtime_ms') } : {}),
       };
       const r = await sfsFiles.mkdir(vol.id, `/${path}`, attrs);
-      noteSharedfsWrite(vol.id);
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'created', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` }, 201);
     }
@@ -1329,7 +1339,7 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) {
       const dst = finalDst(t);
       const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
-      noteSharedfsWrite(vol.id);
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 1 });
       await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, stamp: r.stamp } });
       return c.json({ outcome: 'moved', commit_id: r.stamp, stamp: r.stamp, path: r.entry.path });
     }
@@ -1345,8 +1355,10 @@ export const volumesRoute = new Hono<Env>()
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     if (isSharedfs(vol)) {
-      const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));
-      noteSharedfsWrite(vol.id);
+      const recursive = boolQ(c.req.query('recursive'));
+      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
+      // a folder's removal counts the folder: what was in it is not known here
+      await versionSharedfsWrite(vol.id, r.stamp, { changed: 0, deleted: 1, truncated: recursive });
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
@@ -1394,7 +1406,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
       throw e;
     }
   }, () => size);
-  noteSharedfsWrite(vol.id);
+  await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 0 });
   await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
   c.header('ETag', `"${r.entry.fp}"`);
   return c.json({ outcome: 'written', commit_id: r.stamp, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
@@ -1880,6 +1892,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
+    }
+    // A guest whose agent predates shared volumes answers every share attach
+    // 'unknown op' and no retry changes it: refused here, required or not,
+    // like a template without volumes, never sent to the host to fail.
+    if (prepared?.sharedfs && !(await guestCanShare(sbx.id, sbx.templateId))) {
+      return err(c, 409, GUEST_LACKS_SHARE as any, GUEST_LACKS_SHARE_MSG, { template_id: sbx.templateId });
     }
     // An optional attach whose volume does not resolve has no row to hold.
     if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);

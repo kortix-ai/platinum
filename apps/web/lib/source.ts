@@ -2,49 +2,65 @@ import { docs } from '@/.source/server';
 import { openapi } from '@/lib/openapi';
 import { loader } from 'fumadocs-core/source';
 import {
-  Archive, ArrowClockwise, ArrowsLeftRight, BracketsCurly, Camera, Cpu, CreditCard, Cube, Database, DownloadSimple, Gear, Gift, Globe, Hammer, HardDrive, HardDrives, Key, Layout, Lifebuoy, LockKey, MapTrifold, Package, Path, Play, Plug, Robot, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, TreeStructure, WebhooksLogo,
+  Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
+import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
 
-// Sidebar icons. A docs page names one in its frontmatter (`icon: Rocket`). The names are the ones the pages were
-// written with; each maps to its Phosphor icon here (Phosphor is the site's one icon set). A Phosphor name works too.
+// Sidebar icons. A docs page names one in its frontmatter (`icon: Rocket`). Some names are the ones the pages were
+// first written with (Box, Layers…), each mapped to its Phosphor icon here; the rest are Phosphor names (Phosphor is
+// the site's one icon set), plus Claude's mark (components/doc-marks.tsx). Every page in the sidebar has its
+// own icon, or none: pages named after a product (agent frameworks, migrate, compare) carry none, since the name is
+// what tells them apart. test/docs-sidebar.test.ts holds that.
 const DOC_ICONS = {
   Archive: Archive,
-  ArrowRightLeft: ArrowsLeftRight,
-  Bot: Robot,
+  ArrowCircleUp: ArrowCircleUp,
+  Barricade: Barricade,
   Box: Cube,
-  Boxes: Cube,
   Braces: BracketsCurly,
+  Browser: Browser,
   Camera: Camera,
-  Container: Package,
+  Certificate: Certificate,
+  ClaudeMark: ClaudeMark,
+  Cloud: Cloud,
+  Code: Code,
   Cpu: Cpu,
   CreditCard: CreditCard,
   Database: Database,
+  DesktopTower: DesktopTower,
   Download: DownloadSimple,
+  FilePy: FilePy,
+  FileTs: FileTs,
   FolderTree: TreeStructure,
   Gift: Gift,
   Globe: Globe,
   Hammer: Hammer,
   HardDrive: HardDrive,
   KeyRound: Key,
+  Laptop: Laptop,
   Layers: Stack,
   LayoutDashboard: Layout,
   LayoutGrid: SquaresFour,
   LifeBuoy: Lifebuoy,
   LockKeyhole: LockKey,
   Map: MapTrifold,
+  Memory: Memory,
+  Network: Network,
+  OpenAiLogo: OpenAiLogo,
+  Package: Package,
   Play: Play,
   Plug: Plug,
+  PuzzlePiece: PuzzlePiece,
   RefreshCw: ArrowClockwise,
   Rocket: Rocket,
   ScrollText: Scroll,
   Server: HardDrives,
-  ServerCog: HardDrives,
   Settings: Gear,
   ShieldCheck: ShieldCheck,
   Sparkles: Sparkle,
-  SquareTerminal: TerminalWindow,
   Terminal: Terminal,
+  TerminalWindow: TerminalWindow,
+  Toolbox: Toolbox,
   Waypoints: Path,
   Webhook: WebhooksLogo,
 } as const;
@@ -74,6 +90,11 @@ export const source = loader(
           file(node, file) {
             const data = file ? (this.storage.read(file) as { data?: { sidebarTitle?: unknown } } | undefined)?.data : undefined;
             return typeof data?.sidebarTitle === 'string' ? { ...node, name: data.sidebarTitle } : node;
+          },
+          // The generated API pages sit in one folder under the "API reference" heading. With no meta file of its
+          // own, Fumadocs named it after its directory: the sidebar read "API reference", then "Api".
+          folder(node, folderPath) {
+            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle) } : node;
           },
         },
       ],

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { emptySourceForm, mountSnippet, runSummary, sandboxInitials, sourceBody, sourceFormError, toneIndex, withProvider } from '../lib/volumes.ts';
+import { emptySourceForm, mountSnippet, mountsView, runSummary, sourceBody, sourceFormError, withProvider } from '../lib/volumes.ts';
 
 test('presets decide which of region and endpoint are sent', () => {
   const aws = { ...emptySourceForm('aws'), bucket: 'b12', accessKeyId: 'id', secretAccessKey: 'sk' };
@@ -19,10 +19,19 @@ test('a run in a few words', () => {
   expect(runSummary(null)).toBe('');
 });
 
-test('the mount snippet and a sandbox avatar', () => {
+test('the mount snippet', () => {
   expect(mountSnippet('datasets')).toBe('volumes: { "/mnt/data": "datasets" }');
-  expect(sandboxInitials({ id: 'sbx_01ABC', name: 'eval-runner' })).toBe('er');
-  expect(sandboxInitials({ id: 'sbx_01ABCXY', name: null })).toBe('xy');
-  expect(toneIndex('sbx_1', 6)).toBe(toneIndex('sbx_1', 6));
-  expect(toneIndex('sbx_1', 6)).toBeLessThan(6);
+});
+
+test('the Mounts cell: sandboxes, people and the hover text', () => {
+  expect(mountsView({ live_mounts: 0 })).toMatchObject({ sandboxes: 0, users: [], title: 'Not mounted' });
+  // An API without mount_summary still gives the count.
+  expect(mountsView({ live_mounts: 4 })).toMatchObject({ sandboxes: 4, userCount: 0, title: '4 sandboxes' });
+  const allen = { id: 'u1', name: 'Allen Abraham', email: 'a@x.test', image: null, sandboxes: 101 };
+  expect(mountsView({ live_mounts: 104, mount_summary: { sandboxes: 101, read_only: 3, user_count: 1, users: [allen] } }).title)
+    .toBe('101 sandboxes · 1 person · 3 read-only\nAllen Abraham: 101 sandboxes');
+  const gone = { id: 'u9', name: null, email: null, image: null, sandboxes: 1 };
+  const v = mountsView({ mount_summary: { sandboxes: 250, read_only: 0, user_count: 7, users: [allen, gone] } });
+  expect(v.userCount).toBe(7);
+  expect(v.title.split('\n')).toEqual(['250 sandboxes · 7 people', 'Allen Abraham: 101 sandboxes', 'Former member: 1 sandbox', 'and 5 others']);
 });

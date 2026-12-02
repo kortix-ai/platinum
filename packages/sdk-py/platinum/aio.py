@@ -41,6 +41,9 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
+    _run_code_body,
+    _run_code_result,
+    _key_body,
     _browser_wait,
     serialize_network,
     _error_from_response,
@@ -65,6 +68,8 @@ from . import (
     _check_allow,
     _port_segment,
     _resource_id_segment,
+    _resume_query,
+    _resume_slack_s,
     _SNAPSHOT_NAME_DEPRECATED,
     _TYPE_DEPRECATED,
     _warn_deprecated,
@@ -563,13 +568,32 @@ class _AsyncBrowsers:
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
-               profile_id: Optional[str] = None) -> dict[str, Any]:
+               profile_id: Optional[str] = None,
+               fingerprint: Union[dict[str, Any], bool, None] = None,
+               proxy: Optional[dict[str, Any]] = None,
+               headful: Optional[bool] = None,
+               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
-        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
+        browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
+
+        ``proxy`` routes the browser through a proxy: bring your own with
+        ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
+        (http, https or socks5; credentials may instead ride in the URL), or Platinum's
+        residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
+        languages follow the exit country (with a fingerprint on, its ``country`` defaults to
+        the proxy's) and WebRTC never sends UDP around the proxy.
+        Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
+        create with ``proxy_auth_failed``.
+        ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
+        headless Chromium.
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
-                           "profile_id": profile_id}),
+                           "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
+                           "headful": headful, "web_bot_auth": web_bot_auth}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -782,12 +806,14 @@ class AsyncSandbox:
     async def resume(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
     async def stop(self, wait_for_stopped: bool = False,
-                   wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
+                   wait_timeout_ms: Optional[int] = None,
+                   memory: Optional[str] = None) -> dict[str, Any]:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         started = time.time()
         r = cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop",
+            json={"memory": memory} if memory else {},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
@@ -860,6 +886,23 @@ class AsyncSandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return await self._c.sandboxes.update(self.id, auto_resume=enabled)
+    async def create_key(self, name: Optional[str] = None, expires_at: Any = None) -> dict[str, Any]:
+        """Async twin of Sandbox.create_key — see its docstring for semantics."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    async def list_keys(self) -> list[dict[str, Any]]:
+        """Async twin of Sandbox.list_keys."""
+        r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    async def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Async twin of Sandbox.revoke_key."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     async def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Async twin of Sandbox.set_env — see its docstring for semantics."""
         return cast("dict[str, Any]", await self._c.request(
@@ -870,12 +913,12 @@ class AsyncSandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
 
     # ── exec / run-code ──
-    async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+    async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         # Sent as asked; the API clamps an over-budget deadline and reports it
         # on the response (see MAX_EXEC_TIMEOUT_MS).
-        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
+        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec{_resume_query(resume)}",
                                   json={"cmd": cmd, "timeout_ms": timeout_ms},
-                                  timeout=timeout_ms / 1000.0 + 10.0)
+                                  timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         if r.get("error"):
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
@@ -883,21 +926,17 @@ class AsyncSandbox:
                           exit_code=rr.get("exit_code", 0), error=rr.get("error"),
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
-    async def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
-        return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
+    async def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+        return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
     async def run_code(self, code: str, lang: Optional[str] = None,
-                       timeout_ms: int = 30_000) -> ExecResult:
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
-        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
-                                  json=body, timeout=timeout_ms / 1000.0 + 10.0)
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+                       timeout_ms: int = 30_000, resume: bool = False,
+                       context: Optional[str] = None, reset: bool = False) -> ExecResult:
+        """Async twin of Sandbox.run_code — see its docstring for semantics."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
+        r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
+                                  json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
+        return _run_code_result(r)
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
                      ttl_seconds: Optional[int] = None,
@@ -929,6 +968,8 @@ class AsyncSandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
     async def get_network(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
+    async def get_blocked_connections(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network/blocked"))
 
     async def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(

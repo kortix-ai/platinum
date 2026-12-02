@@ -1,5 +1,11 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Added
+- `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
+  desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+
 ## 0.8.0
 
 ### Added

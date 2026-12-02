@@ -36,9 +36,11 @@ const create = defineCommand({
     region: { type: 'string', description: 'Region' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args.headful) body.headful = true;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);

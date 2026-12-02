@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { billedBytes, billMoves, sharedfsQuota } from './sharedfsMeter';
+import { billedBytes, billMoves, registerSharedfsOrg, sharedfsQuota } from './sharedfsMeter';
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -27,5 +27,13 @@ describe('sharedfs meter', () => {
   test('a volume not scanned yet bills its logical bytes', () => {
     expect(billedBytes({ files: 1, bytes: 10 * MIB, stored: 10 * MIB, stored_exact: false, exists: true })).toBe(10 * MIB);
     expect(billedBytes({ files: 2, bytes: 10 * MIB, stored: 4 * MIB, stored_exact: true, exists: true })).toBe(4 * MIB);
+  });
+
+  test('a new volume is registered with its quota, so its first mount enforces it', async () => {
+    const sent: any[] = [];
+    const batch = async (items: any[]) => { sent.push(...items); return { volumes: {}, errors: {} }; };
+    await registerSharedfsOrg('vol_a', 'org_1', 10 * GIB, batch as any);
+    await registerSharedfsOrg('vol_b', 'org_1', undefined, batch as any);
+    expect(sent).toEqual([{ id: 'vol_a', org: 'org_1', max_bytes: 10 * GIB }, { id: 'vol_b', org: 'org_1' }]);
   });
 });

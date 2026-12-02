@@ -1,0 +1,39 @@
+[Unit]
+Description=Platinum shared-volume metadata service on FoundationDB (pt-sharedfs metad -kv fdb)
+# The metad boxes' variant of platinum-sharedfs-metad.service: pt-sharedfs
+# built with -tags fdb (infra/fdb/build-sharedfs-fdb.sh), the store is the
+# box's FoundationDB cluster. docs/internal/sharedfs-fdb-runbook.md.
+After=network-online.target foundationdb.service platinum-fdb-firewall.service
+Wants=network-online.target
+# The chunk cache and the file API's writer cache live on the data disk.
+RequiresMountsFor=/var/platinum/data
+OnFailure=platinum-sharedfs-metad-fdb-alert.service
+
+[Service]
+Type=simple
+# /etc/platinum/sharedfs-metad-fdb.env (mode 0600), rendered by
+# infra/fdb/install-metad.sh from the current metad's env file:
+#   METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster
+#              -listen <ip>:7600 -http <ip>:7601 -files <ip>:7602
+#              -chunks /var/platinum/data/sharedfs/chunks -cache-max <size>
+#              and the current metad's -allow, -durability, -s3-*, -vol-root, -gc-*
+#   SFS_FILES_TOKEN, S3_ACCESS_KEY, S3_SECRET_KEY as the current metad has them
+EnvironmentFile=/etc/platinum/sharedfs-metad-fdb.env
+# metad must not serve this cluster before the store was copied into it
+# (sharedfs metad-kvcopy -apply; runbook, Cutover). A metad on the empty store
+# would answer every volume as empty, and its writes would collide with the
+# copy. The operator creates this file once the copy is verified;
+# infra/fdb/fdb-reset.sh removes it on every box when it wipes the cluster.
+ExecStartPre=/usr/bin/test -f /etc/platinum/sharedfs-metad-fdb.copied
+ExecStart=/usr/local/bin/pt-sharedfs metad $METAD_ARGS
+# metad holds no state of its own: a restart drops its sessions and every
+# client reconnects (to it, or to the next address of PT_SHAREDFS_METAD).
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

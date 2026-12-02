@@ -1,5 +1,5 @@
 ---
-icon: ShieldCheck
+icon: Barricade
 title: Hardening
 description: Lock down a working install before it runs untrusted code or takes real users.
 ---

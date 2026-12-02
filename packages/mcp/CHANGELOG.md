@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `browser_create` takes `headful: true`: a real Chromium window on a virtual 1920x1080 display instead of headless
+  Chromium. Browser rows carry `headful`.
 - Browser tools. `browser_create`, `browser_list`, `browser_get`, `browser_pause`, `browser_resume` and `browser_delete`
   manage Platinum browsers. `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`,
   `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for` and the `browser_tab_*` tools drive one

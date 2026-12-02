@@ -761,6 +761,84 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
+def test_run_code_context_sends_context_and_reads_results():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "stderr": "", "exit_code": 1, "lang": "python", "context": "main",
+            "context_started": True, "results": [{"type": "text/plain", "data": "42"}],
+            "exception": {"name": "NameError", "value": "y", "traceback": "tb"}})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    r = sbx.run_code("x + 1", context="main", reset=True)
+    assert seen[0] == {"code": "x + 1", "timeout_ms": 30000, "context": "main", "reset": True}
+    assert r.results == [{"type": "text/plain", "data": "42"}]
+    assert r.exception["name"] == "NameError"
+    assert r.context_started is True
+    sbx.run_code("print(1)")
+    assert seen[1] == {"code": "print(1)", "timeout_ms": 30000}
+
+
+def test_sandbox_keys_routes():
+    import datetime as _dt
+    seen = []
+    key = {"id": "key_1", "name": "child", "prefix": "pt_live_ab", "scopes": ["sandbox:sbx_1"],
+           "sandbox_id": "sbx_1", "parent_key_id": "key_0",
+           "created_at": "2026-11-28T00:00:00Z", "expires_at": "2026-11-29T00:00:00Z"}
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "POST":
+            return httpx.Response(201, json={**key, "token": "pt_live_ab_cd"})
+        if req.method == "GET":
+            return httpx.Response(200, json={"keys": [key]})
+        return httpx.Response(200, json={"id": "key_1", "revoked": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    when = _dt.datetime(2026, 11, 29, tzinfo=_dt.timezone.utc)
+    assert sbx.create_key("child", expires_at=when)["token"] == "pt_live_ab_cd"
+    assert seen[0] == ("POST", "/v1/sandboxes/sbx_1/keys", {"name": "child", "expires_at": "2026-11-29T00:00:00+00:00"})
+    sbx.create_key()
+    assert seen[1][2] == {}
+    assert [k["id"] for k in sbx.list_keys()] == ["key_1"]
+    assert sbx.revoke_key("key_1") == {"id": "key_1", "revoked": True}
+    assert seen[3][:2] == ("DELETE", "/v1/sandboxes/sbx_1/keys/key_1")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sbx.create_key(expires_at=_dt.datetime(2026, 11, 29))
+
+
+def test_template_stateful_sends_capture_fields():
+    plain = Template.from_alpine_image("3.20").to_spec("plain")
+    assert "capture" not in plain and "capture_condition" not in plain
+    spec = (Template.from_alpine_image("3.20")
+            .entrypoint("sh /app/serve.sh")
+            .stateful({"cmd": "test -f /tmp/ready", "timeoutSec": 300}, {"PROJECT": "p1"})
+            .to_spec("warm"))
+    assert spec["capture"] == "stateful"
+    assert spec["capture_condition"] == {"cmd": "test -f /tmp/ready", "timeoutSec": 300}
+    assert spec["capture_env"] == {"PROJECT": "p1"}
+    bare = Template.from_alpine_image("3.20").stateful().to_spec("warm-now")
+    assert bare["capture"] == "stateful" and "capture_condition" not in bare
+
+    seen = {}
+    def handler(req):
+        if req.method == "POST":
+            seen["path"] = req.url.path
+            seen["body"] = json.loads(req.content)
+            return httpx.Response(202, json={"id": "tpl_w"})
+        if req.url.path == "/v1/templates/tpl_w":
+            return httpx.Response(200, json={"id": "tpl_w", "state": "ready"})
+        return httpx.Response(200, json=[{"id": "tpl_w", "state": "ready"}])
+    (Template.from_alpine_image("3.20")
+     .stateful({"http": {"port": 8000, "path": "/health"}})
+     .build(make_client(handler), "warm-http", wait_ms=60_000))
+    assert seen["path"] == "/v1/templates/from-spec"
+    assert seen["body"]["capture_condition"] == {"http": {"port": 8000, "path": "/health"}}
+
+
+def test_template_stateful_refuses_inline_image():
+    with pytest.raises(ValueError, match="inline image cannot be captured"):
+        Template.from_alpine_image("3.20").stateful().to_image_spec()
+
+
 def test_template_container_runtime_emits_kernel_module_capability():
     spec = (Template.from_node_image("22-bookworm")
             .container_runtime()
@@ -2462,7 +2540,7 @@ def test_browser_profiles_routes_and_bodies():
     dn.browsers.profiles.upload("bpf_1", state)
     dn.browsers.profiles.download("bpf_1")
     dn.browsers.save_profile("brw_1", "bpf_1")
-    dn.browsers.create(profile_id="bpf_1")
+    dn.browsers.create(profile_id="bpf_1", headful=True)
     dn.browsers.profiles.delete("bpf_1")
     assert [(m, p) for m, p, *_ in seen] == [
         ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
@@ -2473,11 +2551,36 @@ def test_browser_profiles_routes_and_bodies():
     assert seen[1][2] == "limit=3"
     assert json.loads(seen[3][3]) == state
     assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
-    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1", "headful": True}
     with pytest.raises(ValidationError) as error:
         dn.browsers.profiles.get("../x")
     assert error.value.code == "invalid_resource_id"
     assert len(seen) == 8
+
+
+def test_browser_create_sends_proxy():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(proxy={"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"})
+    dn.browsers.create(proxy={"type": "managed", "country": "US"})
+    dn.browsers.create(name="n")
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(proxy={"type": "managed", "country": "US"})
+
+    run(go())
+    assert seen == [
+        {"proxy": {"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"}},
+        {"proxy": {"type": "managed", "country": "US"}},
+        {"name": "n"},
+        {"proxy": {"type": "managed", "country": "US"}},
+    ]
 
 
 def test_async_browser_profiles_routes():
@@ -2506,3 +2609,24 @@ def test_async_browser_profiles_routes():
     ]
     assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
+    seen = []
+    body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,
+            "entries": [{"destination": "example.org", "port": 443, "protocol": "tcp", "via": "proxy",
+                         "count": 1, "first_seen": "2026-11-30T00:00:00.000Z", "last_seen": "2026-11-30T00:00:00.000Z"}]}
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as dn:
+        assert Sandbox(dn, "sbx_1").get_blocked_connections() == body
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").get_blocked_connections() == body
+
+    run(scenario())
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2

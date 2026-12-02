@@ -75,6 +75,7 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/billing/events':               'Every charge, oldest first, on a resumable cursor (sandboxes and stored resources)',
   'GET /v1/billing/volume-usage':         'Stored-resource usage: volumes, scratch disks, Worker storage, mount image pins',
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
+  'GET /v1/sandboxes/{id}/network/blocked': 'List the egress the network policy denied (in-memory, per sandbox)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
   'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',
   'GET /v1/sandboxes/{id}/processes':                   'List managed processes (incl. recently exited)',

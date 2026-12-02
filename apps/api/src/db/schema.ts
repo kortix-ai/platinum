@@ -65,6 +65,12 @@ export const apiKeys = pgTable('api_keys', {
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   // Optional expiry — NULL means never expires. Enforced in authenticate().
   expiresAt: timestamp('expires_at', { withTimezone: true }),
+  // Delegated sandbox keys (POST /v1/sandboxes/:id/keys, sandboxKeys.ts): the
+  // sandbox the key is confined to, and the key that minted it (null when a
+  // session or ADMIN_TOKEN did). Revoking a key revokes every key whose
+  // parent_key_id chain leads to it. Both null for every ordinary key.
+  sandboxId: text('sandbox_id'),
+  parentKeyId: text('parent_key_id'),
 }, (t) => ({
   // Bootstrap-register + /vsock-cert ask "does this host already hold a live
   // minted credential?" on a cold path. Partial: only host keys are ever
@@ -1002,6 +1008,9 @@ export const sandboxes = pgTable('sandboxes', {
   // owner brings it back: a caller that tracks its own sandbox state (a stopped
   // row in ITS database) must not find the VM running behind its back.
   autoResume:        boolean('auto_resume').notNull().default(true),
+  // Spend cap for this one sandbox, in micro-dollars over its life (max_cost_usd). null = no cap.
+  // The budget reaper stops a running sandbox once its usage reaches it, and /start refuses with 402.
+  maxCostMicros:     bigint('max_cost_micros', { mode: 'number' }),
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
   // The instant an existing sandbox was atomically claimed for a start-like
   // lifecycle transition.  This is deliberately distinct from user activity
@@ -2538,6 +2547,42 @@ export const hostCasTierHourly = pgTable('host_cas_tier_hourly', {
 // first reports an epoch owns it: the same epoch from another host is ignored.
 // No foreign keys: a final flush can arrive after the sandbox row is gone, and
 // unsettled bytes must outlive it.
+// Cron schedules of one sandbox (POST /v1/sandboxes/:id/schedules,
+// sandboxSchedules.ts, flags.sandbox_schedules). At each due minute the runner
+// starts the sandbox if it is stopped, runs `cmd` as a managed process with a
+// deadline of timeout_s, and stops the sandbox again once the process exits if
+// the run was what started it (stop_after). run_handle is the process the
+// current run owns ('pending' between the claim and the start); a due minute
+// that finds the last run still going is skipped, not queued. lease_until keeps
+// two control-plane instances off the same row while one calls the guest.
+export const sandboxSchedules = pgTable('sandbox_schedules', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  cron: text('cron').notNull(),
+  cmd: jsonb('cmd').$type<string[]>().notNull(),
+  timeoutS: integer('timeout_s').notNull().default(3600),
+  stopAfter: boolean('stop_after').notNull().default(true),
+  enabled: boolean('enabled').notNull().default(true),
+  nextRunAt: timestamp('next_run_at', { withTimezone: true }).notNull(),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  runHandle: text('run_handle'),
+  runStartedAt: timestamp('run_started_at', { withTimezone: true }),
+  runResumed: boolean('run_resumed').notNull().default(false),
+  lastRunAt: timestamp('last_run_at', { withTimezone: true }),
+  lastStatus: text('last_status'),
+  lastExitCode: integer('last_exit_code'),
+  lastDurationMs: integer('last_duration_ms'),
+  lastError: text('last_error'),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  dueIdx: index('sandbox_schedules_due_idx').on(t.nextRunAt).where(sql`${t.enabled} AND ${t.deletedAt} IS NULL`),
+  runningIdx: index('sandbox_schedules_running_idx').on(t.runStartedAt).where(sql`${t.runHandle} IS NOT NULL`),
+  sandboxIdx: index('sandbox_schedules_sandbox_idx').on(t.sandboxId).where(sql`${t.deletedAt} IS NULL`),
+}));
+
 export const sandboxEgressCursor = pgTable('sandbox_egress_cursor', {
   sandboxId: text('sandbox_id').notNull(),
   epoch: text('epoch').notNull(),

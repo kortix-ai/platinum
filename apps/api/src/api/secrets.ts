@@ -662,8 +662,12 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * commands executed by the host in the other order, and the loser's bytes are
  * the ones left installed. Held, the next pusher cannot even read until this
  * one's command has reached a terminal state.
+ *
+ * `opts.stampPending`: on a confirmed apply, clear a PENDING policy's mark
+ * (applied_at: null, written by POST /:id/network on a stopped sandbox) in the
+ * same locked transaction, so the stamp names exactly the bytes confirmed.
  */
-export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }): Promise<boolean> {
+export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }, opts: { stampPending?: boolean } = {}): Promise<boolean> {
   // Capped concurrency around the WHOLE entry — this transaction stays open
   // across a host round trip and asks the pool for a second connection from
   // inside itself (the enqueue below). armWhenRunning fires this per sandbox
@@ -712,6 +716,13 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out
     // argument that makes polling on the open transaction correct.
     const cmd = await waitForCommand(cmdId, waitMs, 25, tx);
     const applied = !!cmd && cmd.status !== 'failed';
+    if (applied && opts.stampPending) {
+      await tx.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET metadata = jsonb_set(${sandboxes.metadata}, '{network,applied_at}', to_jsonb(${new Date().toISOString()}::text))
+         WHERE ${sandboxes.id} = ${sandboxId}
+           AND jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null'`);
+    }
     return applied;
   });
     });
@@ -847,6 +858,31 @@ export function armWhenRunning(sandboxId: string): void {
     }
     console.warn(`[secrets] gave up waiting for ${sandboxId} to boot before arming; the next start will replay the rules`);
   })().catch((e) => console.warn(`[secrets] arm-on-boot for ${sandboxId} failed: ${e?.message ?? e}`));
+}
+
+/**
+ * Fire-and-forget: a sandbox just reported `running` while its stored policy is
+ * PENDING (POST /:id/network wrote it with `applied_at: null` while it was
+ * stopped). Push the stored policy once more and stamp applied_at on the host's
+ * confirm.
+ *
+ * Usually the boot payload already carried this policy (the store and the start
+ * claim serialize on the row) and the push is an idempotent re-apply. It is
+ * what makes the other case correct: a LATE completion of an older start (the
+ * stopped -> running edge in sandboxState.ts), whose payload was enqueued
+ * before the policy was stored. Without the push that box would run the older
+ * policy while the row reports the newer one. A push that does not confirm
+ * leaves the mark in place, so GET /:id/network keeps saying `pending: true`.
+ */
+export function settlePendingPolicy(sandboxId: string): void {
+  (async () => {
+    for (let i = 0; i < 4; i++) {
+      const out = { shed: false };
+      await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS, out, { stampPending: true });
+      if (!out.shed) return;
+      await Bun.sleep(ARM_POLL_MS);
+    }
+  })().catch((e) => console.warn(`[network] pending policy for ${sandboxId} not settled: ${e?.message ?? e}`));
 }
 
 /**

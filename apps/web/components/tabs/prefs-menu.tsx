@@ -73,6 +73,7 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
             <span>Close tab</span><Kbd>⌥W</Kbd>
             <span>Prev / next</span><Kbd>⌥[ ⌥]</Kbd>
             <span>Jump to tab</span><Kbd>⌥1–9</Kbd>
+            <span>Clear terminal</span><Kbd>⌥K</Kbd>
           </div>
         </div>
 

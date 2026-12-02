@@ -13,8 +13,9 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Eraser } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
-import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
+import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, clearPane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Mouse-tracking DECSET/DECRST params. When an app (Claude Code does) enables mouse
@@ -64,6 +65,8 @@ function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   }
   return -1;
 }
+
+const CORNER_BTN = 'border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]';
 
 export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone, user }: Props) {
   const asUser = safeUser(user);
@@ -526,6 +529,16 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     }
   }, [textView]);
 
+  // Clear = screen + scrollback, prompt kept (Cmd+K in a desktop terminal). Under tmux
+  // the screen and its history live in the box, so the clear happens there; a plain
+  // shell (no tmux) has only xterm's own buffer to drop.
+  const clearTerm = () => {
+    const t = termRef.current; if (!t) return;
+    if (sessRef.current && t.buffer?.active?.type === 'alternate') clearPane(sandboxId, sessRef.current, asUser);
+    else { try { t.clear(); } catch {} }
+    t.focus();
+  };
+
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
@@ -550,7 +563,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       // has the mode on (Claude Code does), so a multi-line clipboard doesn't submit
       // the prompt at the first newline.
       paste: (s: string) => { try { termRef.current?.paste(s); } catch { send(s); } },
-      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(), openText,
+      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(), openText, clear: clearTerm,
     });
     return () => unregisterTerm(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -597,13 +610,15 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>
       )}
-      {/* selectable scrollback — one quiet corner affordance (image attach is DnD/⌘V
-          on desktop and the keybar on mobile; a second corner button was clutter) */}
+      {/* two quiet corner affordances: clear, and the selectable scrollback (image
+          attach is DnD/⌘V on desktop and the keybar on mobile) */}
       {ready && textView === null && (
-        <button onClick={openText} title="Scrollback as selectable text — read history, select & copy"
-          className="absolute bottom-2 right-2 z-10 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] opacity-40 transition-opacity hover:opacity-100 hover:text-[var(--tb-fg,#e4e4e7)]">
-          ⌗ text
-        </button>
+        <div className="absolute bottom-2 right-2 z-10 flex gap-1 opacity-40 transition-opacity hover:opacity-100">
+          {status === 'open' && (
+            <button onClick={clearTerm} title="Clear terminal — screen and scrollback (⌥K)" className={CORNER_BTN + ' flex items-center gap-1'}><Eraser size={11} aria-hidden /> clear</button>
+          )}
+          <button onClick={openText} title="Scrollback as selectable text — read history, select & copy" className={CORNER_BTN}>⌗ text</button>
+        </div>
       )}
       {/* text view — native selection on any device; ESC or ✕ closes. Takes FOCUS on
           open so keystrokes (and Esc) can't leak into the live PTY underneath. */}

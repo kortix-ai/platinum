@@ -1,5 +1,5 @@
 ---
-icon: Globe
+icon: Certificate
 title: Domains & TLS
 description: Serve the API, preview URLs and the console over HTTPS with Caddy.
 ---

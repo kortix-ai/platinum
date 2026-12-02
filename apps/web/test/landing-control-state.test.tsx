@@ -1,14 +1,12 @@
 // The landing's choice controls showed their state only as a style, so a screen reader announced every option the
 // same ("2, button") and never which one was on: the pricing calculator's vCPU / RAM / disk pickers (the prices
-// on screen depend on them), the install snippet's CLI / TypeScript / Python switch, and the sticky section bar.
+// on screen depend on them), the install snippet's CLI / TypeScript / Python switch.
 // WCAG 4.1.2 (name, role, value). Rendered here as the server sends them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import Economics from '../app/_landing/economics';
 import InstallCode from '../app/_landing/install-code';
-import ScrollSpyTabs from '../app/_landing/scroll-spy-tabs';
 
 // A button's name as a screen reader reads it: aria-hidden content (the language icons draw "TS" in SVG) left out.
 const buttons = (html: string) => [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
@@ -36,28 +34,4 @@ test('the install snippet switch says which snippet is shown', () => {
   assert.match(html, /role="group" aria-label="Install with"/);
   const tabs = buttons(html).filter((b) => pressed(b.attrs) !== undefined);
   assert.deepEqual(tabs.map((b) => [b.text.trim(), pressed(b.attrs)]), [['CLI', 'true'], ['TypeScript', 'false'], ['Python', 'false']]);
-});
-
-test('the sticky section bar marks the current section, and only it', () => {
-  const html = renderToStaticMarkup(
-    <ScrollSpyTabs tabs={[{ id: 'readme', label: 'README' }, { id: 'pricing', label: 'Pricing' }]} scrollRoot={createRef()} />,
-  );
-  const tabs = buttons(html);
-  assert.deepEqual(tabs.map((b) => b.attrs.includes('aria-current="location"')), [true, false]);
-});
-
-test('a page tab (Docs, Blog) is a link crawlers follow; a section tab stays a button', () => {
-  const html = renderToStaticMarkup(
-    <ScrollSpyTabs
-      tabs={[
-        { id: 'readme', label: 'README' },
-        { id: 'docs', label: 'Docs', href: '/docs' },
-        { id: 'blog', label: 'Blog', href: '/blog', wide: true },
-      ]}
-      scrollRoot={createRef()}
-    />,
-  );
-  assert.match(html, /<a href="\/docs" class="pt-tab pt-frame-r"[^>]*>Docs<\/a>/);
-  assert.match(html, /<a href="\/blog" class="pt-tab pt-frame-r pt-tab-wide"[^>]*>Blog<\/a>/);
-  assert.equal(buttons(html).length, 1, 'only the section tab is a button');
 });

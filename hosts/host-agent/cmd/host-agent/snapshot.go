@@ -974,8 +974,25 @@ func cloneForkRootfs(src, dst string) (int64, error) {
 // command, nil when the control plane sent none. Applied while the TAP is still
 // off the bridge. A parameter, not a lookup: see the note above
 // applyEgressPolicyToTap.
+// cloneImage is a memory image restoreCloneFrom can give a new sandbox: CH's
+// config.json, state.json and memory-ranges in snapDir, and the disk the image
+// belongs to. A stateful template's warm snapshot is one; a stopped sandbox's
+// stop snapshot is the other (memclone.go).
+type cloneImage struct {
+	snapDir  string // config.json, state.json, memory-ranges
+	rootfs   string // the disk as it was when the memory was saved; reflinked per clone
+	bakedMac string // the MAC the guest in the image believes it has
+	bakedIP  string // the IP it believes it has (logs only)
+	// bindBaked lets the clone's bridge port also carry the image's own IP/MAC. A
+	// template's builder VM is gone, so nobody else owns that pair. A stopped
+	// sandbox still owns it and may start again, so its clones never get it.
+	bindBaked bool
+	// thawFS: the image was taken with the guest root filesystem frozen (a stop
+	// snapshot, stop_quiesce.go), so every write in the clone blocks until thawed.
+	thawFS bool
+}
+
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -985,6 +1002,17 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return "", fmt.Errorf("snap meta: %w", err)
 	}
+	return restoreCloneFrom(sandboxID, cloneImage{
+		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
+		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true,
+	}, cpu, ramMb, envVars, egress)
+}
+
+// restoreCloneFrom starts sandboxID from img: memory, processes and disk as the
+// image holds them, on a new IP, MAC and TAP.
+func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
+	tStart := time.Now()
+	snapDir := img.snapDir
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
 	if err != nil {
 		return "", fmt.Errorf("read snap config: %w", err)
@@ -1053,7 +1081,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	chownTreeForCH(snapDir)
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
-	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
+	msClone, err := cloneForkRootfs(img.rootfs, cloneRootfs)
 	if err != nil {
 		cleanupJailIfOurs()
 		return "", err
@@ -1075,7 +1103,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
-	patched, err := patchSnapshotConfig(cfgBytes, meta.GuestMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+	patched, err := patchSnapshotConfig(cfgBytes, img.bakedMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
 	if err != nil {
 		teardownTAP(tapName)
 		releaseIP(ipOct)
@@ -1208,6 +1236,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 	conn.Close()
 	tReady := time.Now()
+	if img.thawFS {
+		// A stop snapshot is taken with the root fs frozen; the stopped sandbox's own
+		// resume thaws it (pause.go), and so must every clone of it.
+		if terr := thawGuestFS(sandboxID); terr != nil {
+			log.Printf("[host-agent] %s restoreCloneFrom: fs_thaw failed (%v); the guest's own %dms watchdog thaws it", sandboxID, terr, stopFreezeHoldMs)
+		}
+	}
 
 	// Clone hygiene, FIRST: every clone of this snapshot resumed the same
 	// kernel CRNG, machine-id and host keys (clone_hygiene.go). Before the TAP
@@ -1272,8 +1307,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 
 	binds := []l2iso.Binding{{IP: newIP, MAC: newMac}}
-	if bakedIP, _, ok := l2iso.MACToIP(meta.GuestMac); ok {
-		binds = append(binds, l2iso.Binding{IP: bakedIP, MAC: meta.GuestMac})
+	if bakedIP, _, ok := l2iso.MACToIP(img.bakedMac); ok && img.bindBaked {
+		binds = append(binds, l2iso.Binding{IP: bakedIP, MAC: img.bakedMac})
 	}
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
@@ -1346,7 +1381,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		tHygiene.Sub(tReady).Milliseconds(),
 		tReconf.Sub(tHygiene).Milliseconds(),
 		msIdentityWait,
-		meta.GuestIP, newIP, tapName,
+		img.bakedIP, newIP, tapName,
 	)
 	return newIP, nil
 }

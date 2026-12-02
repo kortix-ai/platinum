@@ -63,9 +63,7 @@ const nextConfig: NextConfig = {
       // The Referrals page is a dashboard view (app/dashboard/ReferralsTab.tsx); a
       // readable path to it for links and emails.
       { source: "/dashboard/referrals", destination: "/dashboard#referrals", permanent: false },
-      // Prices live in the home page's #pricing section and docs/billing.md; /pricing is how people type it
-      // (it was a 404). Not permanent: a pricing page of its own may come.
-      { source: "/pricing", destination: "/#pricing", permanent: false },
+      // /pricing is a page of its own (app/pricing) since 2026-11-30; the old redirect to /#pricing is gone.
     ];
   },
 

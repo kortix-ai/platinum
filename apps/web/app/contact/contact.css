@@ -1,26 +1,14 @@
 /* /contact inside the site's header and footer (app/_site/site.css), on the landing tokens (--pt-*, --pt-hair) and
-   the /cm action cells (cm.css). Square everywhere like the rest of the site. One column on phones (choices, the
-   form, then self-serve); from 1024 px the choices and self-serve on the left and the form, in one hairline frame,
-   on the right. The form's fields are components/ui (ui.css), which follow the site's theme inside .pt-site. */
-.landing-root .pt-ct-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; }
+   the /cm action cells (cm.css). Square everywhere like the rest of the site. One centred column at every width: the
+   heading, the lead and the call and email choices, then the form card. The form's fields are components/ui (ui.css), which follow the site's theme inside .pt-site. */
+.landing-root .pt-ct-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 48px; max-width: 680px; margin-inline: auto; }
 .landing-root h1.pt-ct-h1 { margin: 0 0 16px; }
 .landing-root .pt-ct-lead { margin: 0 0 28px; max-width: 560px; font-size: 15px; line-height: 1.65; color: var(--pt-300); }
 .landing-root .pt-ct-lead strong { color: var(--pt-100); font-weight: 500; }
 .landing-root .pt-ct-or { margin: 0 0 12px; }
-.landing-root .pt-ct-self .pt-cm-dash { margin-top: 16px; }
 .landing-root .pt-ct-write { border: var(--pt-hair); padding: 24px; }
 .landing-root .pt-ct-h2 { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 500; color: var(--pt-100); }
 .landing-root .pt-ct-write > .pt-ct-help { display: block; margin: 6px 0 22px; }
-@media (min-width: 1024px) {
-  .landing-root .pt-ct-grid {
-    grid-template-columns: minmax(0, 560px) minmax(0, 460px); grid-template-rows: auto 1fr;
-    grid-template-areas: "main write" "self write"; justify-content: space-between; column-gap: 72px; row-gap: 48px; align-items: start;
-  }
-  .landing-root .pt-ct-main { grid-area: main; }
-  .landing-root .pt-ct-write { grid-area: write; padding: 28px; }
-  .landing-root .pt-ct-self { grid-area: self; }
-  .landing-root .pt-ct-grid .pt-ct-h1 { font-size: clamp(32px, 3.1vw, 44px); }
-}
 .landing-root .pt-ct-form { display: grid; gap: 18px; }
 .landing-root .pt-ct-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .landing-root .pt-ct-form .ui-native-select, .landing-root .pt-ct-form .ui-select-wrap { width: 100%; }
@@ -56,3 +44,63 @@
   position: absolute; top: 16px; right: 18px; line-height: 1;
   font-family: var(--font-obel), ui-monospace, monospace; font-size: 14px;
 }
+
+/* The form side as one card: a raised fill and edge that fade out toward the foot, so the card settles into the page
+   instead of ending on a line. Title, a line of help, sentence-case labels over roomy fields, then the legal note on
+   the left and the send button on the right. Square, like the rest of the site. */
+.landing-root.pt-ct {
+  --ct-card: color-mix(in srgb, var(--pt-100) 4%, var(--pt-950));
+  --ct-edge: color-mix(in srgb, var(--pt-100) 11%, transparent);
+  --ct-field: color-mix(in srgb, var(--pt-100) 3%, var(--pt-950));
+}
+[data-pt-theme='light'] .landing-root.pt-ct {
+  --ct-card: color-mix(in srgb, var(--pt-950) 55%, white);
+  --ct-edge: color-mix(in srgb, var(--pt-100) 9%, transparent);
+  --ct-field: color-mix(in srgb, var(--pt-950) 55%, white);
+}
+.landing-root.pt-ct .pt-ct-write { position: relative; isolation: isolate; border: 0; padding: clamp(24px, 4vw, 48px); }
+.landing-root.pt-ct .pt-ct-h2 { font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 20px; letter-spacing: -0.015em; }
+.landing-root.pt-ct .pt-ct-write > .pt-ct-help { margin: 8px 0 32px; font-size: 14.5px; }
+.landing-root.pt-ct .pt-ct-form { gap: 22px; }
+.landing-root.pt-ct .pt-ct-row { gap: 16px; }
+@media (max-width: 520px) { .landing-root.pt-ct .pt-ct-row { grid-template-columns: 1fr; } }
+.landing-root.pt-ct .pt-ct-form .ui-label {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif; text-transform: none; letter-spacing: 0;
+  font-size: 14px; font-weight: 500; color: var(--pt-200);
+}
+.landing-root.pt-ct .pt-ct-form :is(.ui-input, .ui-textarea, .ui-select-trigger) {
+  background: var(--pl-cell-2); box-shadow: none;
+  font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 14.5px; min-height: 44px;
+}
+.landing-root.pt-ct .pt-ct-send { justify-content: space-between; flex-wrap: nowrap; gap: 24px; margin-top: 8px; }
+.landing-root.pt-ct .pt-ct-send .ui-btn { flex-shrink: 0; min-height: 42px; padding-inline: 20px; }
+.landing-root.pt-ct .pt-ct-legal { max-width: 30ch; font-size: 13px; line-height: 1.5; color: var(--pt-400); }
+
+/* /contact on the landing's cell grid (grid.css, .pl-root): two cells, 1 px apart. The cells carry the layout the
+   .pt-ct-grid columns used to; the form's own hairline frame is dropped, its cell is the frame. */
+.landing-root.pt-ct.pl-root .pt-ct-cells { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+.landing-root.pt-ct.pl-root :is(.pt-ct-main, .pt-ct-write) { padding: clamp(28px, 5vw, 64px) var(--pl-px); border: 0; }
+@media (min-width: 1024px) {
+  /* the two cells fill the first screen under the header, so it shows the bar and the whole form, not the footer */
+  .landing-root.pt-ct.pl-root .pt-ct-cells { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: calc(100svh - 62px); }
+  .landing-root.pt-ct.pl-root .pt-ct-write { display: flex; flex-direction: column; justify-content: center; }
+  .landing-root.pt-ct.pl-root .pt-ct-main { display: flex; flex-direction: column; justify-content: flex-end; }
+}
+/* the form's cell: a faint wash of the foreground at 3% at its top that fades out by the middle. Neutral, never
+   the accent (the owner's call, 2026-11-30) */
+.landing-root.pt-ct.pl-root .pt-ct-write {
+  background:
+    radial-gradient(120% 60% at 50% 0%, color-mix(in srgb, var(--pt-100) 3%, transparent) 0%, transparent 70%),
+    var(--pl-cell);
+}
+
+/* Inter throughout, as on the landing: the call and email buttons and the submit button included (the owner's call,
+   2026-11-30). Only code keeps its own face. */
+.landing-root.pt-ct, .landing-root.pt-ct :not(pre, code, pre *, code *, svg, svg *, .pt-brand-link *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pt-ct :is(button, .pt-btn-primary, .pt-btn-secondary) { letter-spacing: 0; text-transform: none; }
+/* the call and email buttons read as sentences: normal case, normal tracking, a heavier first line */
+.landing-root.pt-ct :is(.pt-cm-act-t, .pt-cm-act-s) { text-transform: none; letter-spacing: 0; }
+.landing-root.pt-ct .pt-cm-act-t { font-size: 15px; font-weight: 500; }
+.landing-root.pt-ct .pt-cm-act-s { font-size: 13px; }

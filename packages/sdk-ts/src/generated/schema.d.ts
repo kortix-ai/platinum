@@ -68,6 +68,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/keys/{keyId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdKeysKeyId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes/{handle}": {
         parameters: {
             query?: never;
@@ -79,6 +95,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1SandboxesIdProcessesHandle"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/schedules/{scheduleId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdSchedulesScheduleId"];
         options?: never;
         head?: never;
         patch?: never;
@@ -500,6 +532,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdKeys"];
+        put?: never;
+        post: operations["postV1SandboxesIdKeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/logs": {
         parameters: {
             query?: never;
@@ -508,6 +556,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1SandboxesIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/network/blocked": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdNetworkBlocked"];
         put?: never;
         post?: never;
         delete?: never;
@@ -558,6 +622,22 @@ export interface paths {
         get: operations["getV1SandboxesIdProcessesHandleStream"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdSchedules"];
+        put?: never;
+        post: operations["postV1SandboxesIdSchedules"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1512,6 +1592,96 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @enum {string} */
+        BlockedProtocol: "tcp" | "udp" | "icmp" | "icmpv6" | "dns" | "other";
+        /**
+         * @description proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.
+         * @enum {string}
+         */
+        BlockedVia: "proxy" | "firewall" | "dns";
+        /**
+         * @description Why live is false.
+         * @enum {string}
+         */
+        BlockedReason: "sandbox_not_running" | "host_unsupported";
+        /** @description One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string. */
+        BlockedConnection: {
+            /** @description The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped. */
+            destination: string;
+            /** @description 0 for a protocol without ports (ICMP). */
+            port: number;
+            protocol: components["schemas"]["BlockedProtocol"];
+            via: components["schemas"]["BlockedVia"];
+            count: number;
+            /** Format: date-time */
+            first_seen: string;
+            /** Format: date-time */
+            last_seen: string;
+        };
+        /** @description The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts. */
+        BlockedConnections: {
+            sandbox_id: string;
+            /** @description true when the running sandbox's host answered. false: see reason. */
+            live: boolean;
+            state: string;
+            reason?: components["schemas"]["BlockedReason"];
+            capacity: number;
+            /** @description Entries evicted since the buffer was created. */
+            evicted: number;
+            /** @description false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way. */
+            firewall_recording: boolean;
+            entries: components["schemas"]["BlockedConnection"][];
+        };
+        /**
+         * @description ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
+         * @enum {string}
+         */
+        SandboxScheduleRunStatus: "ok" | "failed" | "timed_out" | "error";
+        SandboxScheduleLastRun: {
+            /** Format: date-time */
+            at: string;
+            status: components["schemas"]["SandboxScheduleRunStatus"];
+            exit_code: number | null;
+            duration_ms: number | null;
+            error: string | null;
+        };
+        /** @description A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped. */
+        SandboxSchedule: {
+            id: string;
+            sandbox_id: string;
+            /** @description Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC. */
+            cron: string;
+            cmd: string[];
+            timeout_s: number;
+            stop_after: boolean;
+            /** Format: date-time */
+            next_run_at: string;
+            /** @description A run of this schedule is in progress. */
+            running: boolean;
+            /** @description The latest finished run (at = when it started); null before the first one finishes. */
+            last_run: components["schemas"]["SandboxScheduleLastRun"] | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /** @description An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it. */
+        SandboxKey: {
+            id: string;
+            name: string;
+            /** @description The leading part of the token, to tell keys apart. */
+            prefix: string;
+            scopes: string[];
+            sandbox_id: string;
+            /** @description The key that minted this one; null when a session did. */
+            parent_key_id: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        /** @description A new sandbox key with its token. The token is returned once, here, and never again. */
+        SandboxKeyMinted: components["schemas"]["SandboxKey"] & {
+            token: string;
+        };
         Browser: {
             /** @description brw_<ulid> */
             id: string;
@@ -1522,12 +1692,54 @@ export interface components {
              */
             status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
+            /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
+            headful: boolean;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description Whether the browser signs its requests (Web Bot Auth). */
+            web_bot_auth: boolean;
             last_error: string | null;
+            /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
+            proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+        };
+        BrowserProxyView: {
+            /** @enum {string} */
+            type: "custom" | "managed";
+            /** @description scheme://host:port of a custom proxy, never with credentials; null for a managed one. */
+            server: string | null;
+            /** @description Whether a username was given. */
+            authenticated: boolean;
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            exit_ip: string | null;
+            /** @description ISO 3166-1 alpha-2 the browser presents as. */
+            country: string | null;
+            /** @description IANA zone the browser runs in. */
+            timezone: string | null;
+            /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
+            locale: string | null;
+        };
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. */
+        BrowserProxy: {
+            /**
+             * @description Optional: a body with `server` is a custom proxy.
+             * @enum {string}
+             */
+            type?: "custom";
+            /** @description http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both. */
+            server: string;
+            username?: string;
+            /** @description Sealed at rest; never returned, logged or echoed in an error. */
+            password?: string;
+            /** @description Exit country. Omitted: the country an exit-IP lookup through the proxy reports. */
+            country?: string;
+        } | {
+            /** @enum {string} */
+            type: "managed";
+            /** @description Exit country, e.g. US. Omitted: any. */
+            country?: string;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -1896,6 +2108,35 @@ export interface components {
             exit_code: number;
             error?: string;
         };
+        /** @description One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64). */
+        CellResult: {
+            type: string;
+            data: string;
+        };
+        /** @description The exception a context cell raised. ContextLost: the interpreter exited during the cell. */
+        CellException: {
+            name: string;
+            value: string;
+            traceback: string;
+        };
+        RunCodeResult: {
+            stdout: string;
+            stderr: string;
+            exit_code: number;
+            error?: string;
+            duration_ms?: number;
+            lang?: string;
+            /** @description With a context: its name. */
+            context?: string;
+            /** @description With a context: the cell's outputs. */
+            results?: components["schemas"]["CellResult"][];
+            /** @description With a context: what the cell raised, or null. */
+            exception?: components["schemas"]["CellException"] | null;
+            /** @description With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot). */
+            context_started?: boolean;
+            /** @description With a context: the cell was interrupted at timeout_ms; the context keeps its state. */
+            timed_out?: boolean;
+        };
         FsEntry: {
             name: string;
             size: number;
@@ -2023,6 +2264,8 @@ export interface components {
             deletedAt?: string | null;
             /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
             autoResume?: boolean;
+            /** @description Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none. */
+            max_cost_usd?: number | null;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved. */
@@ -2165,6 +2408,19 @@ export interface components {
                 id: string;
                 name: string | null;
             }[];
+            /** @description GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image. */
+            mount_summary?: {
+                sandboxes: number;
+                read_only: number;
+                user_count: number;
+                users: {
+                    id: string;
+                    name: string | null;
+                    email: string | null;
+                    image: string | null;
+                    sandboxes: number;
+                }[];
+            };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
@@ -2917,6 +3173,8 @@ export interface operations {
                     name?: string | null;
                     /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. */
                     auto_resume?: boolean;
+                    /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
+                    max_cost_usd?: number | null;
                 };
             };
         };
@@ -3028,6 +3286,39 @@ export interface operations {
             };
         };
     };
+    deleteV1SandboxesIdKeysKeyId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                keyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        revoked: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesIdProcessesHandle: {
         parameters: {
             query?: {
@@ -3084,6 +3375,39 @@ export interface operations {
                     "application/json": {
                         ok: boolean;
                         handle: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SandboxesIdSchedulesScheduleId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                scheduleId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        deleted: boolean;
                     };
                 };
             };
@@ -4163,6 +4487,31 @@ export interface operations {
                     region?: string;
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
+                    fingerprint?: false | {
+                        /** @description ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US. */
+                        country?: string;
+                        /** @description IANA timezone, over the country's. */
+                        timezone?: string;
+                        /** @description BCP 47 locale such as de-DE, over the country's first language. */
+                        locale?: string;
+                        /**
+                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @enum {string}
+                         */
+                        platform?: "linux" | "windows" | "mac";
+                    };
+                    proxy?: components["schemas"]["BrowserProxy"];
+                    /**
+                     * @description Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy.
+                     * @default false
+                     */
+                    headful?: boolean;
+                    /**
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @default false
+                     */
+                    web_bot_auth?: boolean;
                 };
             };
         };
@@ -4565,6 +4914,8 @@ export interface operations {
                      * @default true
                      */
                     auto_resume?: boolean;
+                    /** @description Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend. */
+                    max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
                     metadata?: {
@@ -4792,6 +5143,77 @@ export interface operations {
             };
         };
     };
+    getV1SandboxesIdKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        keys: components["schemas"]["SandboxKey"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * Format: date-time
+                     * @description Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call.
+                     */
+                    expires_at?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxKeyMinted"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesIdLogs: {
         parameters: {
             query?: {
@@ -4821,6 +5243,62 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdNetworkBlocked: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockedConnections"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -4968,6 +5446,85 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdSchedules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        schedules: components["schemas"]["SandboxSchedule"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdSchedules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Five fields (minute hour day-of-month month day-of-week) or an alias (@hourly, @daily, @weekly, @monthly, @yearly), in UTC. */
+                    cron: string;
+                    /** @description Command as argv array, or a string run via sh -c. */
+                    cmd: string | string[];
+                    /**
+                     * @description The run's deadline: the guest kills the process at it and the run is timed_out.
+                     * @default 3600
+                     */
+                    timeout_s?: number;
+                    /**
+                     * @description Stop the sandbox once the run exits, if the run was what started it.
+                     * @default true
+                     */
+                    stop_after?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSchedule"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -6781,10 +7338,15 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description At most 1 MiB; at most 64 KiB with a context. */
                     code: string;
                     /** @enum {string} */
                     lang?: "python" | "bash" | "node" | "sh";
                     timeout_ms?: number;
+                    /** @description Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python). */
+                    context?: string;
+                    /** @description Start the context's interpreter fresh before this cell. */
+                    reset?: boolean;
                 };
             };
         };
@@ -6795,7 +7357,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExecResult"];
+                    "application/json": components["schemas"]["RunCodeResult"];
                 };
             };
             /** @description Unauthorized */

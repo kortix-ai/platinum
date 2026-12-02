@@ -57,11 +57,17 @@ export function rateExhausted(installationId: number, now = Date.now()): void {
 const asInst = async (installationId: number, path: string, opts: { method?: string; body?: any } = {}) =>
   callGitHub(path, await installationToken(installationId), { ...opts, userAgent: UA, onResponse: noteRate(installationId) });
 
+/** The App's own credentials cannot sign a JWT: a deployment fault, not GitHub's answer. */
+export class AppKeyError extends Error {}
+
 function jwt(): string {
   const iss = cfgString(K.RUNNERS_GITHUB_APP_ID);
   const pem = cfgString(K.RUNNERS_GITHUB_APP_PRIVATE_KEY);
   if (!iss || !pem) throw new Error('runner GitHub App not configured (runners.github_app_id / runners.github_app_private_key)');
-  return appJwt(iss, pem);
+  try { return appJwt(iss, pem); }
+  catch (e) {
+    throw new AppKeyError(`the runner GitHub App's private key (runners.github_app_private_key) cannot sign: ${(e as Error).message}`);
+  }
 }
 
 // Installation tokens live an hour; reuse one until a minute before it expires.

@@ -122,10 +122,11 @@ CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum
 ok 'failed POSTs neither fail the unit nor skip a destination'
 
 # Each unit that calls the script must load a file the DSN is written to, or the
-# fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host.
+# fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host,
+# fdb-box.env on a FoundationDB box (infra/fdb/install-fdb-box.sh copies the DSN into it).
 for unit in "$ROOT"/infra/systemd/*-alert.service; do
   grep -Fq 'infra/scripts/onfailure-alert.sh' "$unit" || continue
-  grep -Eq '^EnvironmentFile=-?/etc/platinum(\.env|/host\.env)$' "$unit" \
+  grep -Eq '^EnvironmentFile=-?/etc/platinum(\.env|/host\.env|/fdb-box\.env)$' "$unit" \
     || fail "$(basename "$unit") loads no env file that carries PT_SENTRY_DSN"
 done
 ok 'every failure-alert unit can see the DSN'

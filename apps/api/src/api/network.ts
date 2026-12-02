@@ -259,7 +259,10 @@ export interface NetworkPolicy {
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
  *  (infra/scripts/template-from-docker.sh). Auto-allowed on :53 when domain
  *  filtering is on, otherwise a default-deny policy would break DNS and the
- *  domain allow-list could never resolve anything. */
+ *  domain allow-list could never resolve anything. A host at netPolicyV >= 4
+ *  ignores this under default-deny: it redirects every :53 query to its own
+ *  resolver, which answers allow-listed names only (host-agent egressdns.go).
+ *  It is still sent for older hosts. */
 export const GUEST_RESOLVERS = ['1.1.1.1/32', '8.8.8.8/32'];
 
 export const ALL_TRAFFIC = '0.0.0.0/0';
@@ -599,7 +602,7 @@ function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
  *  see ownedView for why that split is load-bearing rather than cosmetic.
  *  `managed` is READ-ONLY: no endpoint accepts it, and the input schema refuses
  *  the values it contains. */
-export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: NetworkPolicy | null) {
+export function toPublicView(p: NetworkPolicy, appliedAt?: string | null, owned?: NetworkPolicy | null) {
   // Omitted ⇒ the caller has no separate tenant policy to show, which means the
   // policy IS the tenant's (the no-binding case, and the over-cap read-back that
   // reports the stored policy alone). Defaulting to `p` keeps `owned` present and
@@ -1327,4 +1330,71 @@ export function inheritedNetworkMetadata(
   // later attach/detach cycle.
   const { source: _source, ...network } = p as NetworkPolicy & { source?: string };
   return { network };
+}
+
+// ── Blocked connections (GET /v1/sandboxes/:id/network/blocked) ─────────────
+//
+// The host keeps, per sandbox and in memory, the egress its policy denied:
+// proxy refusals by SNI / Host name, firewall drops by destination address,
+// port and protocol (at most 10/s per deny rule, burst 20), and DNS refusals
+// by name. The buffer is cleared when the sandbox's TAP is (re)created and
+// lives in host-agent memory. Aggregated per
+// (destination, port, protocol) with a count and first/last seen, at most
+// BLOCKED_CAPACITY entries (the least recently seen is evicted). The host never
+// sends a URL path, a header, a body or a query string; this projection still
+// cuts every destination at the first character a hostname or address cannot
+// hold, so nothing that slipped through could reach a caller.
+
+/** Entries the host keeps per sandbox (egressblocked.go blockedCapacity). */
+export const BLOCKED_CAPACITY = 200;
+const BLOCKED_PROTOCOLS = new Set(['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other']);
+const BLOCKED_VIA = new Set(['proxy', 'firewall', 'dns']);
+
+export interface BlockedConnection {
+  destination: string;
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+const iso = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+
+/** A hostname or an IPv4/IPv6 literal, lowercased, cut at the first character
+ *  neither can contain, at most 253 characters. Empty when nothing is left. */
+export function blockedDestination(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  const m = /^[a-z0-9._:*-]*/.exec(v.trim().toLowerCase());
+  return (m?.[0] ?? '').slice(0, 253);
+}
+
+/** The host's `sandbox.egress_blocked` result, validated and clamped: unknown
+ *  enum values and unparseable rows are dropped, newest first, capped. */
+export function blockedView(raw: unknown): { capacity: number; evicted: number; firewall_recording: boolean; entries: BlockedConnection[] } {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const out: BlockedConnection[] = [];
+  for (const e of Array.isArray(r.entries) ? r.entries : []) {
+    if (!e || typeof e !== 'object') continue;
+    const x = e as Record<string, unknown>;
+    const destination = blockedDestination(x.destination);
+    const protocol = String(x.protocol);
+    const via = String(x.via);
+    const first = iso(x.first_seen), last = iso(x.last_seen);
+    if (!destination || !BLOCKED_PROTOCOLS.has(protocol) || !BLOCKED_VIA.has(via) || !first || !last) continue;
+    const port = Number.isInteger(x.port) && (x.port as number) >= 0 && (x.port as number) <= 65535 ? x.port as number : 0;
+    const count = Number.isInteger(x.count) && (x.count as number) >= 1 ? x.count as number : 1;
+    out.push({ destination, port, protocol: protocol as BlockedConnection['protocol'], via: via as BlockedConnection['via'], count, first_seen: first, last_seen: last });
+  }
+  out.sort((a, b) => (a.last_seen < b.last_seen ? 1 : a.last_seen > b.last_seen ? -1 : 0));
+  const evicted = Number.isInteger(r.evicted) && (r.evicted as number) >= 0 ? r.evicted as number : 0;
+  // false: the host could not open its firewall log (NFLOG), so drops by
+  // address are still enforced but not recorded. Proxy and DNS refusals are.
+  const firewall_recording = r.firewall !== false;
+  return { capacity: BLOCKED_CAPACITY, evicted, firewall_recording, entries: out.slice(0, BLOCKED_CAPACITY) };
 }

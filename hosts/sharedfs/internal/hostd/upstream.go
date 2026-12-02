@@ -38,6 +38,13 @@ type upstream struct {
 	up   bool
 	addr string
 
+	// evmu orders the event stream against a lost connection: evGen is the
+	// gen whose reader may still append to the ring, cleared by broken
+	// before the redial reads the ring's resume stamp, so a reader of a
+	// lost connection never appends what the next one replays
+	evmu  sync.Mutex
+	evGen int
+
 	pmu      sync.Mutex
 	inflight map[uint64]*fwd
 	nextID   atomic.Uint64
@@ -101,7 +108,7 @@ func (u *upstream) dial(create bool) error {
 	bw := bufio.NewWriterSize(nc, 1<<20)
 	br := bufio.NewReaderSize(nc, 1<<20)
 	h := wire2.Hello{Volume: u.v.name, ClientID: u.cid, Epoch: u.v.s.epoch, Create: create,
-		NoHistory: create && u.v.noHist, Subscribe: u.sub, Mux: true}
+		NoHistory: create && u.v.noHist, Subscribe: u.sub, Mux: true, Store: u.v.storeID()}
 	if u.sub {
 		h.FromStamp = u.v.ring.resumeStamp()
 	}
@@ -128,7 +135,11 @@ func (u *upstream) dial(create bool) error {
 		var em wire.ErrorMsg
 		json.Unmarshal(js, &em)
 		nc.Close()
-		return &helloErr{em.Error}
+		if em.Code == wire2.CodeStoreMismatch {
+			u.ai++ // another metad of the set may serve the right store
+			return &helloErr{"REFUSED STORE (not adopted; retrying): " + em.Error, em.Code}
+		}
+		return &helloErr{em.Error, em.Code}
 	}
 	if typ != wire2.FHelloOK {
 		nc.Close()
@@ -138,6 +149,15 @@ func (u *upstream) dial(create bool) error {
 	if err := json.Unmarshal(js, &ok); err != nil {
 		nc.Close()
 		return err
+	}
+	if ok.Store != "" {
+		if vs := u.v.storeID(); vs != "" && vs != ok.Store {
+			nc.Close()
+			u.ai++
+			return &helloErr{fmt.Sprintf("REFUSED STORE (not adopted; retrying): metad %s serves store %s, this host was served store %s", addr, ok.Store, vs), wire2.CodeStoreMismatch}
+		}
+		st := ok.Store
+		u.v.store.CompareAndSwap(nil, &st)
 	}
 	u.v.setRoot(&ok.Root)
 	u.v.batchMark.Store(ok.BatchMark)
@@ -149,6 +169,9 @@ func (u *upstream) dial(create bool) error {
 	u.gen++
 	gen := u.gen
 	u.up = true
+	u.evmu.Lock()
+	u.evGen = gen
+	u.evmu.Unlock()
 	u.pmu.Lock()
 	var re []uint64
 	for id, f := range u.inflight {
@@ -197,6 +220,9 @@ func (u *upstream) broken(gen int, err error) {
 	log.Printf("hostd upstream %s lost metad=%s: %v", u.cid, u.addr, err)
 	u.nc.Close()
 	u.nc, u.bw, u.up = nil, nil, false
+	u.evmu.Lock()
+	u.evGen = 0
+	u.evmu.Unlock()
 	u.ai++ // try the next metad first
 	u.v.s.st.upLost.Add(1)
 	u.kick()
@@ -264,7 +290,11 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 			}
 			f.g.pushItem(it)
 		case wire2.FEvents:
-			for _, e := range u.v.ring.appendEvents(js, pl) {
+			var evs []wire2.Event
+			if !u.stream(gen, func() { evs = u.v.ring.appendEvents(js, pl) }) {
+				return // the connection was lost: the next one replays the rest
+			}
+			for _, e := range evs {
 				if e.Inode != nil && e.Inode.Ino == wire2.RootIno {
 					u.v.setRoot(e.Inode)
 				}
@@ -272,7 +302,9 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 		case wire2.FResync:
 			var r wire2.Resync
 			json.Unmarshal(js, &r)
-			u.v.ring.appendResync(r.Head)
+			if !u.stream(gen, func() { u.v.ring.appendResync(r.Head) }) {
+				return
+			}
 		case wire2.FRecall:
 			var rc wire2.Recall
 			if json.Unmarshal(js, &rc) == nil {
@@ -285,6 +317,18 @@ func (u *upstream) reader(br *bufio.Reader, gen int) {
 			return
 		}
 	}
+}
+
+// stream runs add (an append to the ring) if connection gen is still the
+// live one; false means it was lost and nothing was appended.
+func (u *upstream) stream(gen int, add func()) bool {
+	u.evmu.Lock()
+	defer u.evmu.Unlock()
+	if gen != u.evGen {
+		return false
+	}
+	add()
+	return true
 }
 
 // send forwards one guest request.

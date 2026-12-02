@@ -5,7 +5,10 @@
 // shared-volume client per volume, so a sandbox with the volume mounted sees
 // them live, as a write from another mount.
 //
-//   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network)
+//   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network), or a
+//                            comma list of every metad that serves -files
+//                            (http://a:7602,http://b:7602): a call goes to
+//                            the first address that answers (failover below)
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
@@ -13,6 +16,7 @@
 //
 // Unset: every call answers 503 sharedfs_files_unavailable.
 
+import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
 import { mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 
@@ -44,16 +48,129 @@ export interface SfsFiles {
 
 export const STAMP_RE = /^[0-9a-f]{20}$/;
 
-type Conf = { url: string; token: string };
-let override: Conf | null = null;
-/** Test seam: point the client at a file API (null = the environment). */
-export function __setSharedfsFilesForTests(c: Conf | null): void { override = c; }
+type Conf = { urls: string[]; token: string };
+let override: { url: string; token: string } | null = null;
+/** Test seam: point the client at a file API, `url` a comma list like the env (null = the environment). */
+export function __setSharedfsFilesForTests(c: { url: string; token: string } | null): void {
+  override = c;
+  downUntil.clear();
+  okAt.clear();
+}
 
 function conf(): Conf | null {
-  if (override) return override;
-  const url = process.env.PT_SHAREDFS_FILES_URL?.trim();
-  const token = process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
-  return url && token ? { url: url.replace(/\/+$/, ''), token } : null;
+  const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
+  const token = override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
+  const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+  return urls.length > 0 && token ? { urls, token } : null;
+}
+
+// ---- failover across the metads of PT_SHAREDFS_FILES_URL -------------------
+//
+// Every metad serves the same store, so any of them answers any call. A call
+// tries the addresses in order, starting with those not marked down, and moves
+// to the next one only while nothing can have reached the first:
+//   - the connect failed (refused, no route, name not found: Bun reports all
+//     as ConnectionRefused), or a TCP probe of the address failed;
+//   - or the call is idempotent (a read, a usage read) and failed any way
+//     before its answer's headers, a timeout included.
+// A write that failed after it may have been sent is never resent here: it
+// answers the usual retryable 503 and the caller's retry goes to the next
+// address, because the failed one is marked down for SFS_DOWN_MS.
+//
+// A powered-off box answers no SYN, so a fetch to it waits for the call's
+// whole timeout. With more than one address, an address with no answer in the
+// last SFS_PROBE_FRESH_MS is first probed with a TCP connect (SFS_PROBE_MS).
+// One address: no probe, no marking; the behaviour is the single-URL one.
+// An answer of any status counts as reached: a metad answering 503 is not
+// skipped (the other one reads the same store).
+export const SFS_DOWN_MS = 30_000;
+export const SFS_PROBE_FRESH_MS = 15_000;
+export const SFS_PROBE_MS = 2_000;
+const downUntil = new Map<string, number>();
+const okAt = new Map<string, number>();
+
+/** The addresses in the order to try: not marked down first, each group in configured order. */
+export function sfsTryOrder(urls: string[], now = Date.now()): string[] {
+  const up = urls.filter((u) => (downUntil.get(u) ?? 0) <= now);
+  return [...up, ...urls.filter((u) => !up.includes(u))];
+}
+
+function tcpReachable(base: string, ms: number): Promise<boolean> {
+  let host: string; let port: number;
+  try {
+    const u = new URL(base);
+    host = u.hostname.replace(/^\[|\]$/g, '');
+    port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  } catch { return Promise.resolve(false); }
+  return new Promise((resolve) => {
+    const sock = createConnection({ host, port });
+    const done = (ok: boolean) => { clearTimeout(t); sock.destroy(); resolve(ok); };
+    const t = setTimeout(() => done(false), ms);
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
+}
+
+function connectFailed(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && ['ConnectionRefused', 'ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'FailedToOpenSocket'].includes(code);
+}
+
+/**
+ * Run `go` against each address in try order until one answers. `canResend`
+ * says whether this call's body can still be sent again (a stream that has
+ * not been read). Throws the last error when no address answered.
+ */
+async function withFailover(c: Conf, idempotent: boolean, canResend: () => boolean, go: (base: string) => Promise<Response>): Promise<Response> {
+  const many = c.urls.length > 1;
+  const order = sfsTryOrder(c.urls);
+  let last: unknown = new Error('no address');
+  for (let i = 0; i < order.length; i++) {
+    const base = order[i]!;
+    const final = i === order.length - 1;
+    if (many && !final && Date.now() - (okAt.get(base) ?? 0) > SFS_PROBE_FRESH_MS && !(await tcpReachable(base, SFS_PROBE_MS))) {
+      downUntil.set(base, Date.now() + SFS_DOWN_MS);
+      console.warn(`[sharedfs-files] ${base} did not accept a connection; trying the next file API address`);
+      continue;
+    }
+    try {
+      const res = await go(base);
+      okAt.set(base, Date.now());
+      downUntil.delete(base);
+      return res;
+    } catch (e) {
+      last = e;
+      if (!many) throw e;
+      downUntil.set(base, Date.now() + SFS_DOWN_MS);
+      if (final || !canResend() || !(connectFailed(e) || idempotent)) throw e;
+      console.warn(`[sharedfs-files] ${base} failed (${(e as Error)?.message ?? e}); trying the next file API address`);
+    }
+  }
+  throw last;
+}
+
+/**
+ * A request body that can be offered to several addresses: each attempt gets
+ * its own stream over one reader of `src`, and the body can be resent while
+ * no attempt has read from it (Bun reads it only once connected).
+ */
+function resendable(src: ReadableStream<Uint8Array>) {
+  const reader = src.getReader();
+  let started = false;
+  return {
+    started: () => started,
+    stream(deadline: { touch(): void }): ReadableStream<Uint8Array> {
+      return new ReadableStream<Uint8Array>({
+        async pull(ctl) {
+          started = true;
+          const { done, value } = await reader.read();
+          if (done) ctl.close(); else { deadline.touch(); ctl.enqueue(value); }
+        },
+        cancel(reason) { if (started) return reader.cancel(reason); },
+      }, { highWaterMark: 0 });
+    },
+    release() { if (!started) reader.cancel().catch(() => {}); },
+  };
 }
 
 export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
@@ -63,7 +180,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
   const c = conf();
   if (!c) return false;
   try {
-    const res = await fetch(`${c.url}/healthz`, { signal: AbortSignal.timeout(ms) });
+    const res = await withFailover(c, true, () => true, (base) => fetch(`${base}/healthz`, { signal: AbortSignal.timeout(ms) }));
     await res.body?.cancel().catch(() => {});
     return res.ok;
   } catch {
@@ -105,13 +222,6 @@ function progressDeadline(ctl: AbortController, ms: number) {
   };
 }
 
-/** `body`, restarting `deadline` at every chunk it hands on. */
-function touching(body: ReadableStream<Uint8Array>, deadline: { touch(): void }): ReadableStream<Uint8Array> {
-  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, ctl) { deadline.touch(); ctl.enqueue(chunk); },
-  }));
-}
-
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: CallInit = {}): Promise<Response> {
   const c = conf();
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
@@ -121,24 +231,31 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   // still goes along for a file API that predates credentials, until every
   // metad runs with "cred" in -allow.
   const cred = mintSharedfsCred(SHAREDFS_CP_HOST, vol, method === 'GET' ? 'ro' : 'rw', SHAREDFS_CALL_CRED_TTL_S);
-  const ctl = new AbortController();
-  const deadline = progressDeadline(ctl, init.timeoutMs ?? 60_000);
-  const body = init.body instanceof ReadableStream ? touching(init.body, deadline) : init.body;
+  const stream = init.body instanceof ReadableStream ? resendable(init.body) : null;
+  // The timer of the attempt that answered (each attempt has its own).
+  const cur: { d: ReturnType<typeof progressDeadline> | null } = { d: null };
   let res: Response;
   try {
-    res = await fetch(`${c.url}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
-      method, body,
-      headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
-      signal: ctl.signal,
-      // a streamed request body
-      ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
-    } as RequestInit);
+    res = await withFailover(c, method === 'GET', () => !stream?.started(), (base) => {
+      const ctl = new AbortController();
+      const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
+      cur.d = attempt;
+      const body = stream ? stream.stream(attempt) : init.body as Uint8Array | undefined;
+      return fetch(`${base}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
+        method, body,
+        headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
+        signal: ctl.signal,
+        // a streamed request body
+        ...(stream ? { duplex: 'half' } : {}),
+      } as RequestInit).catch((e) => { attempt.stop(); throw e; });
+    });
   } catch {
-    deadline.stop();
+    cur.d?.stop();
+    stream?.release();
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
   // A JSON answer is read under the same timer, started again at its headers.
-  if (res.ok && init.streamAnswer) deadline.stop(); else deadline.touch();
+  if (res.ok && init.streamAnswer) cur.d?.stop(); else cur.d?.touch();
   if (res.ok) return res;
   let b: any = null;
   try { b = await res.json(); } catch { /* not json */ }
@@ -204,7 +321,8 @@ async function usageFetch(path: string, init: RequestInit, timeoutMs: number, ex
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service');
   let res: Response;
   try {
-    res = await fetch(`${c.url}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs) });
+    // Both usage calls are idempotent (a read; quotas set to given values), so any failure moves on.
+    res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs) }));
   } catch {
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }

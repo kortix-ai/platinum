@@ -43,7 +43,7 @@ import { GoogleIcon } from '@/components/icons/google';
 import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textarea as UiTextarea } from '@/components/ui/field';
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
-  ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
+  ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Eraser, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
   EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
 } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
@@ -1023,6 +1023,7 @@ const Ico = {
   worker: _ph(Lightning),   // a bolt: something that runs on demand
   ports: _ph(Network),   // expose ports
   shell: _ph(Terminal),
+  eraser: _ph(Eraser),   // clear the terminal
   pause: _ph(Pause),
   resume: _ph(Play),
   fork: _ph(GitFork),
@@ -3954,7 +3955,15 @@ function TerminalPane({ sandbox }) {
 
   return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
     failed ? h('div', { role: 'alert', className: 'px-3 py-2 text-[12px] text-red-400 border-b border-zinc-900 shrink-0' }, 'Terminal failed: ' + failed) : null,
-    h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
+    h('div', { className: 'relative flex-1 min-h-0' },
+      h('div', { ref: containerRef, className: 'h-full p-2 overflow-hidden' }),
+      // Screen + scrollback, prompt line kept — Cmd+K in a desktop terminal.
+      failed ? null : h('button', {
+        title: 'Clear terminal', 'aria-label': 'Clear terminal', onClick: () => { const t = termRef.current; if (t) { t.clear(); t.focus(); } },
+        className: 'absolute top-2 right-2 z-10 flex h-7 w-7 items-center justify-center border opacity-40 hover:opacity-100 transition-opacity '
+          + (theme === 'light' ? 'bg-white border-zinc-200 text-zinc-600' : 'bg-[#101013] border-zinc-800 text-zinc-400'),
+      }, Ico.eraser()),
+    ),
   );
 }
 

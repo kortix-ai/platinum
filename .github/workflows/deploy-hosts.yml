@@ -472,6 +472,25 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' }}
         run: infra/build-host-binaries.sh
 
+      - name: Build pt-sharedfs with FoundationDB (metad boxes, not shipped to hosts)
+        # The metad boxes run pt-sharedfs -tags fdb (infra/fdb/build-sharedfs-fdb.sh,
+        # libfdb_c pinned and sha256-checked). Nothing in this roll installs it:
+        # it is kept as this run's artifact for docs/internal/sharedfs-fdb-runbook.md
+        # (Ship a new metad). A failure here must never hold a host roll.
+        if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' }}
+        continue-on-error: true
+        run: bash infra/fdb/build-sharedfs-fdb.sh
+
+      - name: Keep pt-sharedfs-fdb as an artifact
+        if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' && hashFiles('dist/pt-sharedfs-fdb') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pt-sharedfs-fdb-${{ github.sha }}
+          path: dist/pt-sharedfs-fdb
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Build the patched Cloud Hypervisor (ch=patched)
         # deploy-hosts.sh never replaces CH, so a CH fix had no path to a running
         # fleet (prod 2026-10-16: patches/0005, the uffd unregister-before-close

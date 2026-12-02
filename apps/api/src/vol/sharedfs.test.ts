@@ -1,5 +1,18 @@
 import { describe, expect, test } from 'bun:test';
-import { createFsType, fsTypeOf, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
+import { createFsType, fsTypeOf, guestSharesFromCaps, isGuestLacksShare, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
+
+describe('a guest that cannot mount shares', () => {
+  test('known caps without vol1.nodefs say no; unknown caps do not', () => {
+    expect(guestSharesFromCaps(['proc', 'vol1', 'vol1.sync'])).toBe(false);
+    expect(guestSharesFromCaps(['vol1', 'vol1.nodefs'])).toBe(true);
+    expect(guestSharesFromCaps(null)).toBeNull();
+  });
+  test('its failed attach reads the same from a host with the code and one without', () => {
+    expect(isGuestLacksShare('template_lacks_shared_volume_support', null)).toBe(true);
+    expect(isGuestLacksShare(undefined, 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);
+    expect(isGuestLacksShare(undefined, 'guest vol_share_mount: mount_failed')).toBe(false);
+  });
+});
 
 describe('shared volume type', () => {
   test('absent type: sharedfs, whatever the fleet serves', () => {

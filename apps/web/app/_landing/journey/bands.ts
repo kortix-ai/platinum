@@ -15,7 +15,7 @@ export const LINES = [
   'Atomicity, guaranteed.',           // 4 · atomic lattice (CS term)
   'Contained at the boundary.',       // 5 · quark confinement (KVM = boundary)
   'Nothing left to divide.',          // 6a · Planck foam
-  'Reduced to first principles.',     // 6b · Planck cube (end)
+  'Element 78. Doesn\u2019t react.',   // 6b · the Planck square becomes the Pt tile (end)
 ];
 
 function band(p: number) {

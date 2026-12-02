@@ -15,6 +15,7 @@ import '../cm/[id]/cm.css';
 import '../contact/contact.css';
 import './design-system.css';
 import { SiteShell } from '../_site/site-chrome';
+import Row from '../_landing/row';
 import PtLogo from '@/components/pt-logo';
 import InstallCode from '../_landing/install-code';
 import { highlight } from '../_landing/highlight';
@@ -60,9 +61,9 @@ const SHORT = 'Platinum is the sandbox cloud for AI agents: small, powerful comp
 
 function Section({ id, label, title, lead, children }: { id: string; label: string; title: string; lead?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section id={id} className="pt-ds-sec" aria-labelledby={`${id}-h`}>
+    <section id={id} className="pl-cell pt-ds-sec" aria-labelledby={`${id}-h`}>
       <div className="pt-band"><span className="pt-label">{label}</span></div>
-      <h2 id={`${id}-h`} className="pt-ds-h2">{title}</h2>
+      <h2 id={`${id}-h`} className="pt-ds-h2" data-label={label}>{title}</h2>
       {lead ? <p className="pt-ds-p">{lead}</p> : null}
       {children}
     </section>
@@ -111,9 +112,12 @@ export default async function DesignSystemPage() {
   const fmt = (n: number | undefined) => (n === undefined ? '' : (Math.floor(n * 10) / 10).toFixed(1));   // floor: never round a 4.46 up to a pass
 
   return (
-    <SiteShell className="pt-ds" mainClassName="pt-ds-wrap">
-        <Toc items={SECTIONS} />
+    <SiteShell grid className="pt-ds">
+      <Row bare>
+      <div className="pt-ds-wrap">
+        <div className="pl-cell pt-ds-toc-cell"><Toc items={SECTIONS} /></div>
         <div className="pt-ds-main">
+          <div className="pl-cell pt-ds-intro">
           <h1 className="pt-hero-h1">Brand and design system.</h1>
           <p className="pt-ds-lead">
             The logo, colors, type and components platinum.dev is built from. Download the files, copy the values, and
@@ -138,6 +142,7 @@ export default async function DesignSystemPage() {
             <div><b>Files</b><code>apps/web/scripts/build-brand-*.mjs</code></div>
           </div>
           <p className="pt-ds-tip">Right-click the logo in the header of any page on this site to copy it as SVG or download the kit.</p>
+          </div>
 
           {/* ── LOGO ── */}
           <Section id="logo" label="Logo" title="One mark: a flat square."
@@ -517,7 +522,7 @@ export default async function DesignSystemPage() {
               <li><b>Catalyst lattice</b><span>Landing, band 3 (&ldquo;{LINES[2]}&rdquo;). An open platinum crystal: dark spheres with a violet Fresnel rim, faint bonds, and bright ion streaks through the channels.</span></li>
               <li><b>Atomic lattice</b><span>Landing, band 4 (&ldquo;{LINES[3]}&rdquo;). One hydrogen atom from a single shader on a plane: a noisy radial electron density mapped through the violet ramp, with grain in the density so the speckle is coloured. The shells breathe; the field clears to black around it.</span></li>
               <li><b>Quark confinement</b><span>Landing, band 5 (&ldquo;{LINES[4]}&rdquo;). A 2D physics simulation, head-on: quarks and antiquarks as glossy balls marked u and d, bound by gluon springs into baryons and mesons. A click injects a quark&ndash;antiquark pair; a pair that meets annihilates.</span></li>
-              <li><b>Planck foam and cube</b><span>Landing, band 6 (&ldquo;{LINES[5]}&rdquo;, &ldquo;{LINES[6]}&rdquo;). A 2D foam lattice coarsens to one square, which becomes the front face of a wireframe cube that then turns. An orthographic camera keeps the hand-off seamless.</span></li>
+              <li><b>Planck foam and cube</b><span>Landing, band 6 (&ldquo;{LINES[5]}&rdquo;, &ldquo;{LINES[6]}&rdquo;). A 2D foam lattice coarsens to one square, which becomes the front face of a wireframe cube held head-on. On the landing the platinum element tile (78, Pt, 195.08) lands on that square. An orthographic camera keeps the hand-off seamless.</span></li>
               <li><b>Launch tower</b><span>The sign-in screen. Raw WebGL2, no three.js: a CAD-wireframe tower and stack with PLATINUM stencilled upright on the booster, over one exhaust cloud of 320 puffs rolling on a vortex ring. It lifts off on sign-in. Capped at 30 fps; without float render targets it is skipped.</span></li>
               <li><b>Voxel art</b><span>Features, use cases and the 404. Flat SVG from <code>app/_landing/feature-art.tsx</code>, true isometric cubes in the <code>--vox-*</code> tones; no WebGL.</span></li>
             </ul>
@@ -557,6 +562,8 @@ export default async function DesignSystemPage() {
             </ul>
           </Section>
         </div>
+      </div>
+      </Row>
     </SiteShell>
   );
 }

@@ -49,6 +49,9 @@ let executed: Array<{ via: string; text: string; params: any[] }> = [];
 let enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 /** Ordered trace of the things whose ORDER is the property under test. */
 let trace: string[] = [];
+/** What the conditional store UPDATE (a not-running sandbox) RETURNs: one row
+ *  when the state still allowed it, none when a start claim won the row. */
+let storeRows: Row[] = [{ id: 'sbx_net1' }];
 
 /** Flatten a drizzle sql`` node to text + params.
  *
@@ -120,6 +123,7 @@ function mkHandle(via: string) {
       const r = render(q);
       executed.push({ via, ...r });
       if (/pg_advisory_xact_lock/.test(r.text)) trace.push(`lock:${via}:${r.params[0]}`);
+      if (/^\s*UPDATE\b[\s\S]*RETURNING/.test(r.text)) { trace.push(`store:${via}`); return storeRows; }
       return [];
     },
   };
@@ -212,6 +216,7 @@ const metaUpdate = () => updates.find((u) => u.table === 'sandboxes' && 'metadat
 
 beforeEach(() => {
   selects = {}; reads = []; updates = []; executed = []; enqueued = []; trace = []; audits = [];
+  storeRows = [{ id: ID }];
   applyResult = { status: 'done', result: { v: 2 } };
 });
 
@@ -488,11 +493,12 @@ test('POST /:id/network answers with the applied policy, redacted the same way',
 
 // ── 5. the pre-existing refusals still refuse ───────────────────────────────
 
-test('a stopped sandbox is a 409 and a deleted one a 404, both before any push', async () => {
-  seedSandbox({ state: 'stopped' });
-  const stopped = await req('POST', `/${ID}/network`, { allow_internet_access: false });
-  expect(stopped.status).toBe(409);
-  expect((await jsonOf(stopped)).code).toBe('sandbox_not_running');
+test('a stopping sandbox is a retryable 409 and a deleted one a 404, both before any push', async () => {
+  seedSandbox({ state: 'stopping' });
+  const stopping = await req('POST', `/${ID}/network`, { allow_internet_access: false });
+  expect(stopping.status).toBe(409);
+  expect(await jsonOf(stopping)).toMatchObject({ code: 'sandbox_not_running', state: 'stopping', retryable: true });
+  expect(executed.some((e) => /^\s*UPDATE\b/.test(e.text))).toBe(false);
 
   selects = {}; enqueued = []; updates = [];
   seedSandbox({ deletedAt: new Date() });
@@ -509,4 +515,95 @@ test('a v1 host gets the conservative approximation and the caller is told', asy
   });
   expect(r.status).toBe(200);
   expect((await jsonOf(r)).warning).toContain('has not been upgraded');
+});
+
+// ── 6. a stopped sandbox: stored under the lock, pushed nowhere ─────────────
+
+test('a stopped sandbox stores the policy under the lock with a state-conditional UPDATE, and pushes nothing', async () => {
+  seedSandbox({ state: 'stopped' });
+  const r = await req('POST', `/${ID}/network`, { allow_internet_access: false });
+  const body = await jsonOf(r);
+  expect(r.status, JSON.stringify(body)).toBe(200);
+  expect(body).toMatchObject({ ok: true, pending: true, applied_at: null, allow_internet_access: false });
+  expect(enqueued).toEqual([]);
+  expect(trace).toEqual([`lock:tx:sbx-policy:${ID}`, 'store:tx']);
+  const store = executed.find((e) => /^\s*UPDATE\b/.test(e.text))!;
+  // The state re-check lives IN the write: that is what serializes it with a
+  // start claim on the row lock.
+  expect(store.text).toMatch(/"sandboxes"\."state" IN \(\$\d+, \$\d+, \$\d+\)/);
+  expect(store.params).toEqual(expect.arrayContaining(['stopped', 'archived', 'failed-start']));
+  expect(store.text).toContain('"sandboxes"."deleted_at" IS NULL');
+  expect(store.text).toContain('||');                     // a jsonb merge
+  const written = JSON.parse(store.params.find((p: any) => typeof p === 'string' && p.startsWith('{'))!);
+  expect(written.network.applied_at).toBeNull();
+  expect(written.network.deny).toEqual([ALL_TRAFFIC]);
+});
+
+test('a stopped sandbox whose start claim won the row answers a retryable 409', async () => {
+  seedSandbox({ state: 'stopped' });
+  selects.sandboxes = [[{ id: ID, orgId: ORG, state: 'stopped', hostId: 'host_1', deletedAt: null, metadata: {} }], [{ state: 'starting', deletedAt: null }]];
+  storeRows = [];
+  const r = await req('POST', `/${ID}/network`, { allow_internet_access: false });
+  expect(r.status).toBe(409);
+  expect(await jsonOf(r)).toMatchObject({ code: 'sandbox_not_running', state: 'starting', retryable: true });
+  expect(enqueued).toEqual([]);
+});
+
+test('the legacy /egress-policy surface stores for a stopped sandbox too, with its own shape', async () => {
+  seedSandbox({ state: 'stopped' });
+  const r = await req('POST', `/${ID}/egress-policy`, { mode: 'allow', cidrs: ['10.0.0.0/8'] });
+  expect(r.status).toBe(200);
+  expect(await jsonOf(r)).toEqual({ ok: true, mode: 'allow', cidrs: ['10.0.0.0/8'] });
+  expect(enqueued).toEqual([]);
+});
+
+// ── 7. GET /:id/network/blocked ─────────────────────────────────────────────
+
+test('blocked: a running sandbox asks its host and gets the clamped, newest-first view', async () => {
+  seedSandbox();
+  applyResult = { status: 'done', result: { ok: true, capacity: 200, evicted: 3, firewall: false, entries: [
+    { destination: 'old.example.org', port: 443, protocol: 'tcp', via: 'proxy', count: 2, first_seen: '2026-11-30T00:00:00.123456789Z', last_seen: '2026-11-30T00:00:01.5Z' },
+    { destination: '203.0.113.7', port: 5432, protocol: 'tcp', via: 'firewall', count: 9, first_seen: '2026-11-30T00:00:00.000Z', last_seen: '2026-11-30T00:00:05.000Z' },
+    { destination: 'evil.example/secret?token=1', port: 80, protocol: 'tcp', via: 'proxy', count: 1, first_seen: '2026-11-30T00:00:02.000Z', last_seen: '2026-11-30T00:00:02.000Z' },
+    { destination: 'x.example', port: 53, protocol: 'carrier-pigeon', via: 'dns', count: 1, first_seen: '2026-11-30T00:00:02.000Z', last_seen: '2026-11-30T00:00:02.000Z' },
+  ] } };
+  const r = await req('GET', `/${ID}/network/blocked`);
+  expect(r.status).toBe(200);
+  const body = await jsonOf(r);
+  expect(enqueued).toEqual([{ hostId: 'host_1', sandboxId: ID, op: 'sandbox.egress_blocked', payload: { sandboxId: ID } }]);
+  expect(body).toMatchObject({ sandbox_id: ID, live: true, state: 'running', capacity: 200, evicted: 3, firewall_recording: false });
+  // Go's RFC3339Nano becomes a millisecond ISO string.
+  expect(body.entries.at(-1)).toMatchObject({ first_seen: '2026-11-30T00:00:00.123Z', last_seen: '2026-11-30T00:00:01.500Z' });
+  expect(body.entries.map((e: any) => e.destination)).toEqual(['203.0.113.7', 'evil.example', 'old.example.org']);
+  expect(JSON.stringify(body)).not.toContain('secret');
+  expect(JSON.stringify(body)).not.toContain('token');
+});
+
+test('blocked: a stopped sandbox answers live:false without a host call', async () => {
+  seedSandbox({ state: 'stopped' });
+  const r = await req('GET', `/${ID}/network/blocked`);
+  expect(r.status).toBe(200);
+  expect(await jsonOf(r)).toEqual({ sandbox_id: ID, live: false, state: 'stopped', capacity: 200, evicted: 0, firewall_recording: false, entries: [], reason: 'sandbox_not_running' });
+  expect(enqueued).toEqual([]);
+});
+
+test('blocked: an old host, a timeout and a failure each say what happened', async () => {
+  seedSandbox();
+  applyResult = { status: 'failed', errorMessage: 'unknown op: sandbox.egress_blocked' };
+  let r = await req('GET', `/${ID}/network/blocked`);
+  expect(r.status).toBe(200);
+  expect(await jsonOf(r)).toMatchObject({ live: false, reason: 'host_unsupported', entries: [] });
+
+  seedSandbox(); applyResult = null;
+  r = await req('GET', `/${ID}/network/blocked`);
+  expect(r.status).toBe(504);
+  expect((await jsonOf(r)).code).toBe('blocked_read_timeout');
+
+  seedSandbox(); applyResult = { status: 'failed', errorMessage: 'boom' };
+  r = await req('GET', `/${ID}/network/blocked`);
+  expect(r.status).toBe(502);
+  expect((await jsonOf(r)).code).toBe('blocked_read_failed');
+
+  seedSandbox({ deletedAt: new Date() });
+  expect((await req('GET', `/${ID}/network/blocked`)).status).toBe(404);
 });

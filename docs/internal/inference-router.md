@@ -48,6 +48,7 @@ never take a model down.
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
 | `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
+| `kimi-k3.1-pro-abliterated`, `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-kimik3-abliterated`, `morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
 | transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
 | speech ids | Inworld TTS → Google `gemini-3.8-flash-lite-tts` (pcm 24000 Hz only) |
 
@@ -190,6 +191,10 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   models), `PT_INFERENCE_INWORLD_API_KEY` (Inworld's Basic credential, as the
   Inworld portal shows it), `PT_INFERENCE_GOOGLE_API_KEY` (the screen reader and
   the audio fallback).
+- The abliterated models, for one org only and never by default: add
+  `kimi-k3.1-pro-abliterated` and `deepseek-v4.1-flash-abliterated` to that
+  org's `inferenceModels`. `set` replaces the whole list, so send the org's
+  current grants with them.
 
 ## Add or change a model
 

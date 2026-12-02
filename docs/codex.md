@@ -1,6 +1,7 @@
 ---
-icon: Bot
+icon: OpenAiLogo
 title: Run Codex in a cloud sandbox
+sidebarTitle: Run Codex
 description: Run the Codex CLI headless in a Platinum sandbox, one microVM per task, with the OpenAI key held outside the VM and a stop that keeps the agent running.
 ---
 

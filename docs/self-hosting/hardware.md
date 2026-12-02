@@ -1,5 +1,5 @@
 ---
-icon: Cpu
+icon: Memory
 title: Hardware
 description: What a sandbox host needs, how to check a machine, and how the installer uses its disks.
 ---

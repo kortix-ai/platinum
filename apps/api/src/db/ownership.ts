@@ -186,7 +186,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'host_cas_tier_hourly', 'host_cas_tier_cursor',
   // Network egress metering: reported by this region's hosts for this region's
   // sandboxes, settled into the global ledger through the settlement outbox.
-  'sandbox_egress_cursor', 'sandbox_egress_hourly',
+  'sandbox_egress_cursor', 'sandbox_egress_hourly', 'sandbox_schedules',
   'leader_lease',
 ]);
 

@@ -26,6 +26,7 @@ import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './pee
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
 import { s3Cfg } from './s3';
+import { privateKeyProblem } from './github/client';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
@@ -1005,6 +1006,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.memory_clone': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/fork {memory: true} on a STOPPED sandbox starts new sandboxes from its stop snapshot (host op sandbox.clone with memory: true): processes continue from the stop. OFF by default; same host only.' },
   'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
   'flags.webhook_secret_aad': { type: 'boolean', default: false, category: 'flags', description: 'New webhook signing secrets are stored as format v2, whose AES-GCM associated data binds the ciphertext to its webhook id and org, so a database writer cannot copy one webhook\'s secret into another webhook and have it sign for him (security review; webhookSecret.ts). Every build since this flag existed READS both formats; the flag only switches the WRITER. Turn on only when every control plane that reads the global database (all regions) runs such a build and a rollback past it is no longer needed: an older build cannot open v2 and fails those deliveries with "no usable signing secret". After turning it on, run scripts/backfill-webhook-enc.ts on a control plane to re-encrypt existing rows (idempotent). To roll back past this build afterwards: turn it off, then run the backfill with --downgrade. OFF writes the legacy shape byte for byte.' },
   // ── feature flags. Operator kill-switch: default true == no change.
@@ -1147,6 +1149,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // locking the entire fleet of watermark rows in an admin transaction.
   'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.', internal: true },
   'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.', internal: true },
+  'flags.sandbox_schedules': { type: 'boolean', default: false, category: 'flags', description: 'POST /v1/sandboxes/:id/schedules: cron schedules that start a stopped sandbox, run a command as a managed process and stop it again (sandboxSchedules.ts). OFF = the routes answer 403 schedules_not_enabled and the runner claims nothing.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk per GiB-hour, running and stopped. Projected from billing.mode: always on.', internal: true },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1284,7 +1287,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.enabled': { type: 'boolean', default: true, category: 'runners', description: 'Platinum Runners on this deployment. OFF = /v1/runners answers 404 for everyone, the dashboard hides Runners, the runner webhook is acknowledged but admits no new job (jobs already recorded are still followed to their end so their history closes), and no runner VM is started for one. Read on every request, so flipping it takes effect without a restart.' },
   'runners.github_app_id':            { type: 'string', default: process.env.RUNNERS_GITHUB_APP_ID ?? '',          category: 'runners', description: 'Runners GitHub App id: iss claim for the App JWT that mints installation tokens.' },
   'runners.github_app_slug':          { type: 'string', default: process.env.RUNNERS_GITHUB_APP_SLUG ?? '',        category: 'runners', description: 'Runners GitHub App slug: the install URL github.com/apps/<slug>/installations/new.' },
-  'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
+  'runners.github_app_private_key':   { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_PRIVATE_KEY ?? '', validate: privateKeyProblem, category: 'runners', description: 'Runners GitHub App private key (PEM). Signs the RS256 App JWT.' },
   'runners.github_app_client_id':     { type: 'string', default: process.env.RUNNERS_GITHUB_APP_CLIENT_ID ?? '',     category: 'runners', description: 'Runners GitHub App OAuth client id: exchanges the install redirect\'s code for the installer\'s user token.' },
   'runners.github_app_client_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_CLIENT_SECRET ?? '', category: 'runners', description: 'Runners GitHub App OAuth client secret. Also keys the HMAC on the install flow\'s state.' },
   'runners.max_job_minutes':        { type: 'number', default: 360, min: 5, max: 360, category: 'runners', description: 'Runners: the longest one job may run, in minutes, past which its runner VM is stopped (runners/abuse.ts). One org (or its tier) is set lower with limits.org_overrides[org].runnerMaxJobMinutes or limits.tiers[tier].runnerMaxJobMinutes; never above this. 360 is GitHub\'s own job limit.' },
@@ -1438,7 +1441,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.gc.platform_sweep_max_quarantine': { type: 'number', default: 10000, min: 0, max: 100000000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/gc.ts PLATFORM_SWEEP_MAX_QUARANTINE (10000).', internal: true },
   'vol.root_seed_policy':     { type: 'string', default: 'eager', category: 'volumes', validate: validateRootSeedPolicy, description: 'Retired from the admin page: a stored row is still honoured, else eager. When root-volume seeds are built and retired (vol/rootVolume.ts).', internal: true },
   'vol.root_seed_idle_days':  { type: 'number', default: 7, min: 1, max: 365, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/rootVolume.ts SEED_IDLE_DAYS (7).', internal: true },
-  'vol.sharedfs_writers_per_volume': { type: 'number', default: 10000, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/sharedfs.ts SHAREDFS_WRITERS_PER_VOLUME (10000). Shared volumes (type "sharedfs"): the most live read/write mounts of one volume at once, across the fleet; parked mounts (stopped sandboxes) do not count. A mount past it is refused at once (409 sharedfs_writers_full), never queued; read-only mounts do not count. Measured limits: docs/internal/sharedfs-scaling.md.' , internal: true },
+  'vol.sharedfs_writers_per_volume': { type: 'number', default: 10000, min: 1, max: 100000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/sharedfs.ts SHAREDFS_WRITERS_PER_VOLUME (10000). Shared volumes (type "sharedfs"): the most live read/write mounts of one volume at once, across the fleet; parked mounts (stopped sandboxes) do not count. A mount past it is refused at once (409 sharedfs_writers_full), never queued; read-only mounts do not count. A control plane\'s PT_SHAREDFS_WRITERS_PER_VOLUME overrides it for that control plane only (a per-region cap: this row replicates to every region). Measured limits: docs/internal/sharedfs-scaling.md.' , internal: true },
   'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/prewarm.ts PREWARM_MAX_BYTES (8 GiB).', internal: true },
   'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else config.ts SUBDIR_MAX_BYTES (10 GiB); per-org volSubPathMaxGiB stays.', internal: true },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else vol/mounts.ts SUBIMAGE_SETTLE_MS (500).', internal: true },
@@ -1509,6 +1512,7 @@ export const K = {
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
+  MEMORY_CLONE: 'flags.memory_clone',
   INLINE_GUEST_CONTRACT: 'flags.inline_guest_contract',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   WEBHOOK_SECRET_AAD: 'flags.webhook_secret_aad',
@@ -1668,6 +1672,7 @@ export const K = {
   BILLING_MODE:     'billing.mode',
   BILLING_POLICY_VERSION: 'billing.policy_version',
   BILLING_ENFORCED: 'flags.billing_enforced',
+  SANDBOX_SCHEDULES: 'flags.sandbox_schedules',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',

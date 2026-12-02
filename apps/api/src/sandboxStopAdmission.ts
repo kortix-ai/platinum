@@ -25,8 +25,11 @@ export async function claimAndEnqueueSandboxStop(
     /** Hints for the host, merged into the payload. `guestHung`: the guest is
      *  not answering, so the host skips the guest sync and every freeze, kills
      *  the VM first and saves the disk crash-consistently (a bounded stop
-     *  instead of ~1 min of RPCs to a guest that will not answer). */
-    hints?: { guestHung?: boolean };
+     *  instead of ~1 min of RPCs to a guest that will not answer).
+     *  `discardMemory`: the caller asked for a stop without memory
+     *  (`POST /:id/stop {"memory":"discard"}`): the host syncs the guest, keeps
+     *  the disk and takes no memory image, so the next start cold-boots. */
+    hints?: { guestHung?: boolean; discardMemory?: boolean };
   },
 ): Promise<string | null> {
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
@@ -57,7 +60,8 @@ export async function claimAndEnqueueSandboxStop(
     SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
            jsonb_build_object('sandboxId', c.id)
              || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
-             || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`},
+             || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
+             || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`},
            'pending',
            ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
            ${policy.maxAttempts}

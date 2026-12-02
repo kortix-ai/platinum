@@ -3122,6 +3122,68 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
 }
 
+/** Sandbox states in which an archive has started or finished: its stop is long done, and no VM runs anywhere. */
+const ARCHIVE_SANDBOX_STATES: readonly string[] = ['archiving', 'archived'];
+/** Sandbox states with no VM and no start under way: a mount report cannot describe a running guest. */
+const VMLESS_SANDBOX_STATES: readonly string[] = ['stopped', ...ARCHIVE_SANDBOX_STATES];
+
+/**
+ * The rows of archived sandboxes left in a state that says a device holds
+ * them, parked as onSandboxState('archived') would have: an archived box has
+ * no VM, and its next start re-points every row it holds (unmounted_at NULL)
+ * at head, so a parked row is what an archived box's mount must be (closed,
+ * the start would boot without the volume). They came from a stop's park
+ * that never ran (its completion's follow-up is best-effort), a late mounted
+ * report that revived a parked row, or a lost host that took its parked
+ * rows to lost (markHostMountsLost did, before HOST_LOSABLE_STATES left
+ * them). Read as live, they blocked a drive's move to a shared volume
+ * (driveToShared fence: "mounts not settled") and showed in the volume's
+ * health as a lost device (health.ts).
+ *
+ * Taken: a lost row (its device is gone by definition; the error stays as
+ * the record of what was lost), and a device-held row with nothing unsaved
+ * (dirty_bytes 0) that is neither a root disk nor an exclusive mount. Left: an
+ * unflushed row (its host is still saving it), a held optional mount
+ * (retry_at), and a root or exclusive row still marked device-held or
+ * unsaved: a second generation must never open next to its device, and the
+ * start asks its host first (rootVolume.ts settleStrandedRootMount,
+ * settleStrandedExclusiveMounts). Only rows no report touched for
+ * ARCHIVED_SETTLE, of a box archived at least that long.
+ * The hand migration 2026-11-29-volume-mounts-archived-park.sql runs the same
+ * statement once. Returns the rows parked.
+ */
+export const ARCHIVED_SETTLE = '10 minutes';
+export function parkArchivedMountsSql(limit: number): SQL {
+  return sql`
+    WITH stray AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN sandboxes s ON s.id = m.sandbox_id
+       WHERE m.unmounted_at IS NULL AND s.state = 'archived' AND s.deleted_at IS NULL
+         AND COALESCE(s.archived_at, s.stopped_at, 'epoch'::timestamptz) < now() - ${ARCHIVED_SETTLE}::interval
+         AND m.updated_at < now() - ${ARCHIVED_SETTLE}::interval
+         AND (m.state = 'lost'
+           OR ((m.state IN ('mounted', 'pulling', 'unmounting') OR (m.state = 'pending' AND m.retry_at IS NULL))
+               AND m.mount_path <> '/' AND NOT m.exclusive AND m.dirty_bytes = 0))
+       ORDER BY m.id LIMIT ${limit}
+       FOR NO KEY UPDATE OF m SKIP LOCKED)
+    UPDATE volume_mounts m SET state = 'parked', updated_at = now()
+      FROM stray WHERE m.id = stray.id AND m.unmounted_at IS NULL
+    RETURNING m.id, m.volume_id AS "volumeId"`;
+}
+
+/** Parks the stray rows of archived sandboxes (parkArchivedMountsSql), in batches. */
+export async function parkArchivedSandboxMounts(opts: { batch?: number; maxBatches?: number } = {}): Promise<number> {
+  const batch = opts.batch ?? 1000;
+  let parked = 0;
+  for (let i = 0; i < (opts.maxBatches ?? 20); i++) {
+    const rows = await db.execute(parkArchivedMountsSql(batch)) as Array<{ id: string; volumeId: string }>;
+    parked += rows.length;
+    for (const r of rows) notifyVol(mountKey(r.id));
+    for (const v of new Set(rows.map((r) => r.volumeId))) notifyVol(headKey(v));
+    if (rows.length < batch) break;
+  }
+  return parked;
+}
+
 /**
  * Delete the volumes among these that belonged to a sandbox now gone and that
  * nothing mounts any more (rootVolume.ts reapRootVolumes, the same checks and
@@ -3300,7 +3362,7 @@ export async function reportMount(hostId: string, mountId: string, r: {
 
 async function reportMountOnce(hostId: string, mountId: string, r: Parameters<typeof reportMount>[2], opts: { onlyPending?: boolean } = {}): Promise<boolean | 'moved'> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)`,
-    temporary: sql<boolean>`coalesce(${volumes.temporary}, false)` })
+    sbxState: sandboxes.state, temporary: sql<boolean>`coalesce(${volumes.temporary}, false)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
@@ -3336,6 +3398,14 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
     const { holdAfterHostFailure } = await import('./optionalMounts');
     if (await holdAfterHostFailure(mountId, { code: r.code, error: r.error })) return true;
   }
+  // A mounted report of a parked row whose sandbox is archived (or being
+  // archived) left its host before the stop and landed after it: no VM runs
+  // the mount. Applied, it revived the row, and an archived box then held a
+  // mounted row for good (nothing but its next start moves it).
+  if (r.state === 'mounted' && row.m.state === 'parked' && !row.sbxDeleted && ARCHIVE_SANDBOX_STATES.includes(row.sbxState ?? '')) {
+    console.warn(`[vol] mount ${mountId} on host ${hostId}: ignored a mounted report of a parked row of ${row.sbxState} sandbox ${row.m.sandboxId}`);
+    return true;
+  }
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';
@@ -3343,6 +3413,12 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
   // with it: the volume is its last commit (contract 2.3). A gone sandbox
   // ends the row; a live one keeps it for the next start to remount at head.
   if (r.state === 'lost' && row.sbxDeleted) state = 'unmounted';
+  // A parked row of a sandbox with no VM stays parked, with the report's
+  // error saying what was lost: it is at its last commit and its next start
+  // remounts it at head either way. Taken to lost, nothing brought it back
+  // before that start (markHostMountsLost leaves parked rows for the same
+  // reason, volumeMountState.ts HOST_LOSABLE_STATES).
+  else if (r.state === 'lost' && row.m.state === 'parked' && VMLESS_SANDBOX_STATES.includes(row.sbxState ?? '')) state = 'parked';
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
   // An unflushed report is a failed commit: its data is still on the host.
   // One that says 0 (a host-agent close or stop report that does not carry

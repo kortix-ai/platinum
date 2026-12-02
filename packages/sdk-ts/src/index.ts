@@ -268,6 +268,39 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   return out;
 }
 
+/** One denied egress destination, aggregated per (destination, port,
+ *  protocol). Never carries a URL path, a header, a body or a query string. */
+export interface BlockedConnection {
+  /** The SNI/Host name the proxy refused, the DNS name the resolver refused, or
+   *  the IPv4/IPv6 address the firewall dropped. */
+  destination: string;
+  /** 0 for a protocol without ports (ICMP). */
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  /** proxy: refused by name on :80/:443. firewall: dropped by address.
+   *  dns: a name the policy does not allow. */
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+/** GET /:id/network/blocked: the egress the policy denied, newest first. */
+export interface BlockedConnections {
+  sandbox_id: string;
+  /** true when the running sandbox's host answered; false: see `reason`. */
+  live: boolean;
+  state: string;
+  reason?: 'sandbox_not_running' | 'host_unsupported';
+  /** Entries the host keeps per sandbox (the least recently seen is evicted). */
+  capacity: number;
+  evicted: number;
+  /** false: the host cannot record firewall drops (still enforced). Optional
+   *  only because a control plane older than this field omits it. */
+  firewall_recording?: boolean;
+  entries: BlockedConnection[];
+}
+
 /** Read-back shape of GET /:id/network.
  *
  *  The top level is the policy IN FORCE, which since org-secret bindings can
@@ -283,7 +316,12 @@ export interface NetworkView {
    *  entries; the default registries are not repeated. */
   residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
-  applied_at?: string;
+  /** When the host last confirmed this policy. `null` while it is pending. */
+  applied_at?: string | null;
+  /** true: stored while the sandbox was not running (stopped, archived,
+   *  failed-start); its next start applies it before the guest's first packet.
+   *  Optional only because a control plane older than this field omits it. */
+  pending?: boolean;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
    *  vocabulary it accepts.
    *
@@ -717,6 +755,15 @@ export interface SandboxUpdate {
   auto_resume?: boolean;
 }
 
+/** An API key confined to one sandbox (`Sandbox.createKey()`). */
+export interface SandboxKey {
+  id: string; name: string; prefix: string; scopes: string[]; sandbox_id: string;
+  /** The key that minted this one; null when a session did. */
+  parent_key_id: string | null; created_at: string; expires_at: string;
+}
+/** createKey()'s answer: the key plus its token, returned only once. */
+export interface SandboxKeyMinted extends SandboxKey { token: string }
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -780,6 +827,11 @@ export interface SandboxState {
 
 /** Result of exec/sh/runCode. stdout/stderr are ALWAYS strings — the in-VM
  *  agent omits empty fields on the wire and the SDK normalizes them back. */
+/** One output of a context cell (`runCode(code, { context })`). */
+export interface CellResult { type: string; data: string }
+/** The exception a context cell raised. `ContextLost`: the interpreter exited during the cell. */
+export interface CellException { name: string; value: string; traceback: string }
+
 export class ExecResult {
   constructor(
     public readonly stdout: string,
@@ -796,6 +848,17 @@ export class ExecResult {
     /** True when `timeout_ms` above is a clamped-down version of what this call
      *  asked for. Absent (undefined) whenever the request was honoured as sent. */
     public readonly timeout_ms_clamped?: boolean,
+    /** runCode with `context` only: the cell's outputs (the last expression's value
+     *  as text/plain, plus text/html, text/markdown or image/png when it offers
+     *  them; matplotlib figures as image/png, base64). */
+    public readonly results?: CellResult[],
+    /** runCode with `context` only: the exception the cell raised, or null. */
+    public readonly exception?: CellException | null,
+    /** runCode with `context` only: this call started the context's interpreter,
+     *  so state from earlier calls is gone (first use, `reset`, or a cold boot). */
+    public readonly context_started?: boolean,
+    /** runCode with `context` only: the cell was interrupted at the deadline. */
+    public readonly timed_out?: boolean,
   ) {}
 
   /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
@@ -932,13 +995,56 @@ export interface Browser {
   name: string | null;
   status: BrowserStatus;
   sandbox_id: string | null;
+  /** A real Chromium window on a virtual display (created with `headful: true`). */
+  headful: boolean;
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** Whether the browser signs its requests (Web Bot Auth). */
+  web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
+  /** The browser's proxy, or null. Never carries its username or password. */
+  proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Bring your own proxy. Credentials go beside `server` or inside it
+ *  (`http://user:pass@host:port`), not both. Platinum seals them at rest and never returns them. */
+export interface BrowserCustomProxy {
+  type?: 'custom';
+  /** `http://`, `https://` or `socks5://` host:port. */
+  server: string;
+  username?: string;
+  password?: string;
+  /** ISO 3166-1 alpha-2. The timezone and languages follow it; omitted, they follow the
+   *  country an exit-IP lookup through the proxy reports. */
+  country?: string;
+}
+/** Platinum's residential proxy (the sandbox `network.residential_proxy`): billed per GiB,
+ *  available once the organization has bought credits. */
+export interface BrowserManagedProxy {
+  type: 'managed';
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  country?: string;
+}
+export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
+
+/** What reads show of a browser's proxy. */
+export interface BrowserProxyView {
+  type: 'custom' | 'managed';
+  /** `scheme://host:port`, never with credentials; null for a managed proxy. */
+  server: string | null;
+  /** Whether a username was given. */
+  authenticated: boolean;
+  /** The exit IP the check through the proxy saw at start; null when the lookup did not answer. */
+  exit_ip: string | null;
+  country: string | null;
+  /** IANA zone the browser runs in, e.g. `Europe/Berlin`. */
+  timezone: string | null;
+  /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
+  locale: string | null;
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -961,6 +1067,20 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** The desktop the browser presents, drawn from the profile (else the browser): the same
+   *  machine every time for one profile. `country` picks languages and timezone (give your
+   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+  fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
+  /** Route the browser through a proxy. Its timezone and languages follow the exit country and
+   *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`. */
+  proxy?: BrowserProxy;
+  /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
+   *  set and WebGL, instead of headless. Default false. */
+  headful?: boolean;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
+   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
+  web_bot_auth?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1430,7 +1550,7 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
-  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+  /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
    *  every call 404s while it is off. */
   readonly browsers = {
@@ -1441,6 +1561,10 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
+      if (opts?.proxy !== undefined) body.proxy = opts.proxy;
+      if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1719,6 +1843,13 @@ export interface SandboxInit {
  */
 export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
+// `resume: true` on exec/runCode: the API starts a stopped sandbox before the
+// call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+// server, so the client's deadline grows by that much.
+const RESUME_SLACK_MS = 60_000;
+const resumeQuery = (resume?: boolean) => (resume ? '?resume=true' : '');
+const resumeSlackMs = (resume?: boolean) => (resume ? RESUME_SLACK_MS : 0);
+
 export class Sandbox {
   public readonly id: string;
   /** Display label set at create (or via .rename()), or null if none. */
@@ -1925,6 +2056,26 @@ export class Sandbox {
   async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
     return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
   }
+  /** Mint an API key confined to this sandbox (scope `sandbox:<id>`): it acts on
+   *  this sandbox and its direct children, and creates sandboxes only as its
+   *  children. Called with a key that is itself confined to a sandbox, it works
+   *  only on that sandbox's direct children, so each level of an agent tree
+   *  gets its own, narrower key. Expires in 24 h by default, at most 30 days,
+   *  never after the calling key. `token` is returned only here. */
+  async createKey(opts?: { name?: string; expiresAt?: string | Date }): Promise<SandboxKeyMinted> {
+    const expires_at = opts?.expiresAt instanceof Date ? opts.expiresAt.toISOString() : opts?.expiresAt;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/keys`,
+      { ...(opts?.name ? { name: opts.name } : {}), ...(expires_at ? { expires_at } : {}) });
+  }
+  /** The live keys confined to this sandbox that createKey() minted. */
+  async listKeys(): Promise<SandboxKey[]> {
+    const r = await this.client.request<{ keys: SandboxKey[] }>('GET', `/v1/sandboxes/${this.id}/keys`);
+    return r.keys ?? [];
+  }
+  /** Revoke one of this sandbox's keys, and every key minted from it. */
+  async revokeKey(keyId: string): Promise<{ id: string; revoked: boolean }> {
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/keys/${encodeURIComponent(keyId)}`);
+  }
   /** Whether an inbound request to an exposed port may wake this sandbox while
    *  it is stopped or archived. Off = only start()/resume() bring it back. */
   async setAutoResume(enabled: boolean): Promise<SandboxState> {
@@ -1941,12 +2092,14 @@ export class Sandbox {
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
    *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
    *  A waited stop carries `memory_saved`: false when the host could save only
-   *  the disk (the next start cold-boots it), null when unknown. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
+   *  the disk (the next start cold-boots it), null when unknown.
+   *  `memory: 'discard'` stops without a memory image: the next start
+   *  cold-boots the kept disk, for a box whose memory is the problem. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number; memory?: 'keep' | 'discard' }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, opts?.memory ? { memory: opts.memory } : {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
@@ -2011,19 +2164,21 @@ export class Sandbox {
 
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
-   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
-  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). `resume: true`
+   *  starts a stopped or archived sandbox first (`?resume=true`), instead of
+   *  the API answering 409 sandbox_not_running. */
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
     // API, which says so on the response — refusing it here would break callers
     // whose commands finish well inside the budget anyway.
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/exec`,
+      'POST', `/v1/sandboxes/${this.id}/exec${resumeQuery(opts?.resume)}`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
       // + queued-path hold so the server always answers first. `signal` (if the
       // caller passed one) can cancel the wait independently of the timer.
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
@@ -2031,23 +2186,27 @@ export class Sandbox {
       undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
-  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
+  /** With `context`, it runs in that named Python interpreter, which keeps
+   *  variables, imports and loaded data from one call to the next, and the
+   *  result carries `results` and `exception`. `reset` starts the context
+   *  fresh first. */
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; resume?: boolean; context?: string; reset?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked; see exec() above for why an over-budget value is not
     // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
-    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
-      'POST', `/v1/sandboxes/${this.id}/run-code`,
-      { code, lang: opts?.lang, timeout_ms: timeoutMs },
-      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean; results?: CellResult[]; exception?: CellException | null; context_started?: boolean; timed_out?: boolean }>(
+      'POST', `/v1/sandboxes/${this.id}/run-code${resumeQuery(opts?.resume)}`,
+      { code, lang: opts?.lang, timeout_ms: timeoutMs, context: opts?.context, ...(opts?.reset ? { reset: true } : {}) },
+      { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
-      r.timeout_ms, r.timeout_ms_clamped);
+      r.timeout_ms, r.timeout_ms_clamped, r.results, r.exception, r.context_started, r.timed_out);
   }
 
   // ── networking ──
@@ -2108,9 +2267,17 @@ export class Sandbox {
   async updateNetwork(net: NetworkConfig = {}): Promise<NetworkView & { ok: boolean }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/network`, serializeNetwork(net) ?? {});
   }
-  /** GET /:id/network — the policy currently in force. */
+  /** GET /:id/network — the policy currently in force (or `pending: true`:
+   *  stored while stopped, applied at the next start). */
   async getNetwork(): Promise<NetworkView> {
     return this.client.request('GET', `/v1/sandboxes/${this.id}/network`);
+  }
+  /** GET /:id/network/blocked — the egress this sandbox's policy denied:
+   *  proxy refusals by name, firewall drops by address, DNS refusals by name.
+   *  Held in the host's memory, so a sandbox that is not running answers
+   *  `live: false` with no entries. */
+  async getBlockedConnections(): Promise<BlockedConnections> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/network/blocked`);
   }
   /** POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys. */
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {

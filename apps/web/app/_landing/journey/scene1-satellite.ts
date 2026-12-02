@@ -33,6 +33,8 @@ export class SatelliteScene implements JourneyScene {
   private throatGlow?: THREE.Sprite;
   private chamberGlow?: THREE.Mesh;
   private gridLines: THREE.Line[] = [];
+  private arrays: THREE.Group[] = [];          // the two solar arrays, tilting on their booms (sun tracking)
+  private navLights: THREE.MeshBasicMaterial[] = [];   // wing-tip strobes
   private plumeMat?: THREE.ShaderMaterial;
   private disposables: { dispose(): void }[] = [];
   private rx = 0; private ry = 0;
@@ -101,6 +103,16 @@ export class SatelliteScene implements JourneyScene {
     this.disposables.push(g);
     return new THREE.Line(g, this.lmat(color, op));
   }
+  // a flat cell grid (cols × rows rectangles) in the XY plane: the solar cells, no diagonals
+  private cellGrid(w: number, h: number, cols: number, rows: number, color: number, op: number) {
+    const pts: number[] = [];
+    for (let i = 1; i < cols; i++) { const x = -w / 2 + (w * i) / cols; pts.push(x, -h / 2, 0, x, h / 2, 0); }
+    for (let j = 1; j < rows; j++) { const y = -h / 2 + (h * j) / rows; pts.push(-w / 2, y, 0, w / 2, y, 0); }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    this.disposables.push(g);
+    return new THREE.LineSegments(g, this.lmat(color, op));
+  }
   // a solid wireframe CYLINDER spanning two points (real connector strut)
   private tube(a: THREE.Vector3, b: THREE.Vector3, r: number, color: number, op: number) {
     const dir = new THREE.Vector3().subVectors(b, a);
@@ -151,9 +163,22 @@ export class SatelliteScene implements JourneyScene {
     const top = this.solidBox(0.55, 0.18, 0.7, LINE, 0.8);
     top.position.set(-0.1, 0.71, 0.1);
     g.add(top);
-    const tracker = this.solidBox(0.22, 0.22, 0.22, LINE, 0.85);
-    tracker.position.set(0.35, 0.7, -0.4);
-    g.add(tracker);
+    // star tracker: a mounting block and two baffled cameras looking off-axis, as on a real bus
+    const trackerBase = this.solidBox(0.26, 0.08, 0.2, LINE, 0.85);
+    trackerBase.position.set(0.35, 0.665, -0.4);
+    g.add(trackerBase);
+    for (const dx of [-0.065, 0.065]) {
+      const cam = new THREE.Group();
+      const bodyGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.14, 12, 1, false);
+      cam.add(this.fillMesh(bodyGeo));
+      cam.add(this.edges(new THREE.CylinderGeometry(0.045, 0.045, 0.14, 12, 1, false), LINE, 0.85));
+      const baffle = this.edges(new THREE.CylinderGeometry(0.075, 0.05, 0.1, 12, 1, true), DIM, 0.7);
+      baffle.position.y = 0.12;
+      cam.add(baffle);
+      cam.position.set(0.35 + dx, 0.775, -0.4);
+      cam.rotation.z = dx > 0 ? -0.35 : 0.35;
+      g.add(cam);
+    }
     const louvre = this.edges(new THREE.PlaneGeometry(1.0, 1.0, 6, 1), DIM, 0.4);
     louvre.position.set(0.63, 0, 0);
     louvre.rotation.y = Math.PI / 2;
@@ -204,29 +229,49 @@ export class SatelliteScene implements JourneyScene {
     const segN = 5, segW = 0.74, segH = 1.12, gap = 0.05;
     const yokeLen = 0.5;
     const rootX = 0.625 + yokeLen;
+    // the yoke (fixed) ends in a drive block; the array beyond it turns on the boom axis
     const yoke = this.solidBox(yokeLen, 0.08, 0.08, LINE, 0.8);
     yoke.position.set(dir * (0.625 + yokeLen / 2), 0, 0);
     g.add(yoke);
+    const drive = this.solidBox(0.12, 0.16, 0.16, LINE, 0.85);
+    drive.position.set(dir * (rootX - 0.02), 0, 0);
+    g.add(drive);
+
+    const array = new THREE.Group();
+    array.position.set(dir * rootX, 0, 0);
     const wingLen = segN * (segW + gap);
-    const spar = this.solidBox(wingLen, 0.06, 0.06, LINE, 0.75);
-    spar.position.set(dir * (rootX + wingLen / 2), 0, 0);
-    g.add(spar);
+    const spar = this.solidBox(wingLen, 0.05, 0.05, LINE, 0.75);
+    spar.position.set(dir * (wingLen / 2), 0, 0);
+    array.add(spar);
     for (let i = 0; i < segN; i++) {
-      const cx = dir * (rootX + (segW + gap) * (i + 0.5));
+      const cx = dir * ((segW + gap) * (i + 0.5));
       const panel = new THREE.Group();
       const fill = this.fillMesh(new THREE.PlaneGeometry(segW, segH));
       fill.position.z = -0.004;
       panel.add(fill);
-      const grid = new THREE.LineSegments(
-        new THREE.WireframeGeometry(new THREE.PlaneGeometry(segW, segH, 4, 6)),
-        this.lmat(LINE, 0.34),
-      );
-      this.disposables.push(grid.geometry);
-      panel.add(grid);
-      panel.add(this.edges(new THREE.PlaneGeometry(segW, segH), WHITE, 0.7));
+      // cells: 4 × 8 rectangles, and a second, inset frame (the substrate edge)
+      panel.add(this.cellGrid(segW * 0.92, segH * 0.94, 4, 8, LINE, 0.32));
+      panel.add(this.edges(new THREE.PlaneGeometry(segW * 0.92, segH * 0.94), DIM, 0.55));
+      panel.add(this.edges(new THREE.PlaneGeometry(segW, segH), WHITE, 0.75));
       panel.position.set(cx, 0, 0);
-      g.add(panel);
+      array.add(panel);
+      // a hinge block on the spar between this panel and the next
+      if (i < segN - 1) {
+        const hinge = this.solidBox(0.05, 0.12, 0.09, LINE, 0.8);
+        hinge.position.set(dir * ((segW + gap) * (i + 1)), 0, 0);
+        array.add(hinge);
+      }
     }
+    // a strobe at the wing tip: a small bright square that blinks (update())
+    const tipGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
+    const tipMat = new THREE.MeshBasicMaterial({ color: WHITE, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+    const tip = new THREE.Mesh(tipGeo, tipMat);
+    tip.position.set(dir * (wingLen + 0.04), segH / 2 + 0.04, 0);
+    array.add(tip);
+    this.navLights.push(tipMat);
+    this.disposables.push(tipGeo, tipMat);
+    g.add(array);
+    this.arrays.push(array);
     return g;
   }
 
@@ -249,7 +294,12 @@ export class SatelliteScene implements JourneyScene {
       dish.add(this.strip(pts, LINE, 0.4));
     }
     const focus = 0.42;
-    const feed = this.solidBox(0.1, 0.1, 0.16, LINE, 0.8);
+    // the feed horn at the focus: a cone opening toward the dish
+    const hornGeo = new THREE.CylinderGeometry(0.03, 0.08, 0.16, 14, 1, false);
+    const feed = new THREE.Group();
+    feed.add(this.fillMesh(hornGeo));
+    feed.add(this.edges(new THREE.CylinderGeometry(0.03, 0.08, 0.16, 14, 1, false), LINE, 0.85));
+    feed.rotation.x = -Math.PI / 2;
     feed.position.z = focus;
     dish.add(feed);
     for (let i = 0; i < 3; i++) {
@@ -275,34 +325,26 @@ export class SatelliteScene implements JourneyScene {
 
   private makeAntennae() {
     const g = new THREE.Group();
-    // whip antennas mounted on the SIDE faces (x = ±0.625), angled outward so
-    // they never cross the front "COMPUTE UNIT" text. Base block on the side
-    // face + a real cylinder strut from the bus out to the whip root.
-    // mounted on the FRONT (+Z) face — same side as the COMPUTE UNIT text —
-    // but down at the BOTTOM corners and angled down + out + forward, so they
-    // sit below the text and never cross it. Base block + cylinder strut to the
-    // whip root keep them connected to the body.
-    // a small square base block at each bottom-outer corner of the front face,
-    // with the whip rising straight out of it, splayed OUTWARD so the two
-    // lines clear the centred text. No back strut — the whip touches the base.
-    const fz = 0.78;                     // front face (text side)
-    const whipLen = 1.2;
+    // fasteners: a small square block at each corner of the front (+Z, label) face
+    const fz = 0.78;
+    for (const [x, y] of [[0.5, 0.5], [-0.5, 0.5], [0.5, -0.5], [-0.5, -0.5]] as const) {
+      const bolt = this.solidBox(0.08, 0.08, 0.04, LINE, 0.8);
+      bolt.position.set(x, y, fz);
+      g.add(bolt);
+    }
+    // two whip antennas on the BOTTOM face (y = −0.625), splayed down and out: a root block, the whip, and a
+    // small tip node, so nothing crosses the label and nothing ends in a bare line
+    const whipLen = 1.0, lean = 0.55;
     for (const dir of [1, -1] as const) {
-      const bx = 0.5 * dir;              // outer corner, beside the text column
-      const by = -0.5;                   // bottom of the front face
-      const base = this.solidBox(0.1, 0.1, 0.1, LINE, 0.8);
-      base.position.set(bx, by, fz);
-      g.add(base);
-      const whip = this.edges(new THREE.CylinderGeometry(0.008, 0.008, whipLen, 5), DIM, 0.55);
-      whip.rotation.z = dir * 0.7;       // lean OUT (away from centre/text) + up
-      // place so its lower end sits on the base block
-      whip.position.set(bx + dir * Math.sin(0.7) * whipLen / 2, by + Math.cos(0.7) * whipLen / 2, fz);
-      g.add(whip);
-      // square mount block where the whip meets the body (its upper end), to
-      // match the squares already at the bottom corners.
-      const meet = this.solidBox(0.1, 0.1, 0.1, LINE, 0.8);
-      meet.position.set(bx, by + Math.cos(0.7) * whipLen, fz);
-      g.add(meet);
+      const root = new THREE.Vector3(0.42 * dir, -0.625, -0.45);
+      const end = new THREE.Vector3(root.x + dir * Math.sin(lean) * whipLen, root.y - Math.cos(lean) * whipLen, root.z - 0.25);
+      const block = this.solidBox(0.1, 0.06, 0.1, LINE, 0.8);
+      block.position.copy(root).add(new THREE.Vector3(0, -0.03, 0));
+      g.add(block);
+      g.add(this.tube(root, end, 0.008, DIM, 0.7));
+      const node = this.solidBox(0.045, 0.045, 0.045, LINE, 0.85);
+      node.position.copy(end);
+      g.add(node);
     }
     return g;
   }
@@ -413,6 +455,10 @@ export class SatelliteScene implements JourneyScene {
     });
     this.plumeMat = mat;
     const pts = new THREE.Points(geo, mat);
+    // The vertex shader places every particle; the position buffer is all zeros, so three.js's bounding sphere is
+    // a point at the engine's origin. Once the camera dives into the throat that origin leaves the frustum and the
+    // whole plume was culled: the jet "switched off" exactly as the nozzle filled the frame. Never cull it.
+    pts.frustumCulled = false;
     this.disposables.push(geo, mat);
     return pts;
   }
@@ -444,6 +490,14 @@ export class SatelliteScene implements JourneyScene {
     }
     this.spin.rotation.x = Math.sin(t * 0.35) * 0.04 * (1 - freeze) + 0.08 * freeze;
 
+    // the arrays track the sun: a slow tilt on their booms, settling flat as the camera locks on
+    for (const a of this.arrays) a.rotation.x = Math.sin(t * 0.32) * 0.32 * (1 - freeze);
+    // wing-tip strobes: a short flash every 1.8 s, the two tips half a beat apart
+    this.navLights.forEach((m, i) => {
+      const ph = (t / 1.8 + i * 0.5) % 1;
+      m.opacity = ph < 0.06 ? 0.95 : 0;
+    });
+
     // rotate the rig so the engine throat turns to face the camera as we dive
     // in (the "aim the thruster at you" move) + damped mouse parallax. The
     // engine fires toward -Z; we rotate ~ -120° about Y so its -Z axis swings
@@ -473,12 +527,11 @@ export class SatelliteScene implements JourneyScene {
     this.camera.position.set(this._look.x + 5.0, this._look.y + 3.6, this._look.z + 5.0);
     this.camera.lookAt(this._look);
 
-    // IGNITION: fires the instant the camera LOCKS onto the exhaust (~0.55),
-    // HOLDS at full through the whole engine view, then fast-fades only in the
-    // final sliver (0.9→1.0) — so the jet stays lit until we actually transition
-    // and is gone exactly as the next scene's ions cross-fade in (no overlap of
-    // satellite exhaust with the molecular "ion circles").
-    const ign = smooth(phase, 0.52, 0.66) * (1.0 - smooth(phase, 0.9, 1.0));
+    // IGNITION: fires the instant the camera LOCKS onto the exhaust (~0.55) and HOLDS at full through the whole
+    // engine view. It goes out only in the last 3 % (0.97 → 1.0), when the scene manager's crossfade has already
+    // brought the molecules ~86 % in, so the exhaust and the "ion circles" barely overlap. It used to fade from 0.9,
+    // where the crossfade had hardly begun: the fully zoomed nozzle sat empty and the jet read as switched off.
+    const ign = smooth(phase, 0.52, 0.66) * (1.0 - smooth(phase, 0.97, 1.0));
     this.ignition += (ign - this.ignition) * 0.18;
     // grid circle is HIDDEN when cold (no stray circle at the exhaust) and
     // fades in violet only as the engine ignites.
@@ -490,9 +543,7 @@ export class SatelliteScene implements JourneyScene {
       m.color.setRGB(0.655, 0.545, 0.98); // violet
     }
     if (this.chamberGlow) (this.chamberGlow.material as THREE.MeshBasicMaterial).opacity = this.ignition * 0.05;
-    // plume holds at FULL ignition once lit and never dims at the band end —
-    // the scene's own crossfade carries us into the molecules with the jet
-    // still firing (no abrupt shut-off).
+    // the plume follows ignition: full from lock-on until the last 3 % of the band, under the crossfade
     if (this.plumeMat) { this.plumeMat.uniforms.uTime.value = t; this.plumeMat.uniforms.uIgnite.value = this.ignition; }
   }
 

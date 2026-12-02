@@ -329,12 +329,14 @@ func TestLockRowIsBounded(t *testing.T) {
 	}
 }
 
-// What one client holds across the volume is bounded too: its renew reads
-// and rewrites the lock row of every file it holds a lock on, in a commit
-// group other tenants' volumes share. Past maxLockedInodes files a new one
-// answers ENOLCK; locks it holds still change, other clients keep their own
-// budget, and an unlock makes room again.
+// What one client holds across the volume is bounded too (the rows it keeps,
+// which the end of its lease drops at once). Past maxLockedInodes files a
+// new one answers ENOLCK; locks it holds still change, other clients keep
+// their own budget, and an unlock makes room again. (A lowered bound: fewer
+// files to create.)
 func TestLockedInodesPerClientBounded(t *testing.T) {
+	defer func(n int) { maxLockedInodes = n }(maxLockedInodes)
+	maxLockedInodes = 1024
 	e := newEnv(t, nil)
 	a := e.dial("lv", "A", false, "")
 	b := e.dial("lv", "B", false, "")
@@ -385,7 +387,7 @@ func TestLockedInodesPerClientBounded(t *testing.T) {
 	}
 	r, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		return v.renewLocks(tx, "A", "e1", now, now+int64(time.Minute)), nil
+		return v.renewLocks(tx, "A", "e1", now, now+int64(time.Minute)).files, nil
 	})
 	if err != nil || r.(int) != maxLockedInodes {
 		t.Fatalf("renew extended %v entries (%v), want %d", r, err, maxLockedInodes)
@@ -394,9 +396,14 @@ func TestLockedInodesPerClientBounded(t *testing.T) {
 
 // The client's own entries, summed over its files, are bounded as well: a
 // file's row keeps up to maxLockEnts, and a client spreading that many over
-// every file it may hold would make each renew rewrite megabytes.
+// every file it may hold would keep megabytes of rows. (A lowered bound.)
 func TestLockEntriesPerClientBounded(t *testing.T) {
-	e := newEnv(t, nil)
+	defer func(n int) { maxClientLockEnts = n }(maxClientLockEnts)
+	maxClientLockEnts = 4096
+	// the client never renews: its lease must outlast the 4096 locks (tens
+	// of seconds under -race), or a lock after it lapsed starts a new
+	// generation without the expired entries and the bound is not reached
+	e := newEnv(t, func(c *Config) { c.LeaseTTL = 5 * time.Minute })
 	a := e.dial("lv", "A", false, "")
 	P := wire2.LockPosix
 	perFile := maxClientLockEnts / maxLockEnts
@@ -496,7 +503,7 @@ func TestRenewLocksOneRoundTrip(t *testing.T) {
 	_, _, _, err = e.kv.UpdateHi(func(tx Tx) (any, error) {
 		lt := &lazyTx{Tx: tx}
 		now := time.Now().UnixNano()
-		renewed = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute))
+		renewed = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute)).files
 		trips = lt.trips
 		return nil, nil
 	})

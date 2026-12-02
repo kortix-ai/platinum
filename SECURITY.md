@@ -85,6 +85,19 @@ regardless of how it was built):
   a running guest.
 - Per-sandbox egress policy (nftables chain per TAP) plus an always-on metadata /
   link-local guard chain. Outbound NAT only via the host's `eth0`.
+- **DNS under default-deny** (`hosts/host-agent/cmd/host-agent/egressdns.go`): every
+  `:53` packet (UDP and TCP, any destination) of a sandbox whose policy denies by
+  default is redirected to the host resolver on `10.42.0.1:18053`. It answers an A query
+  only for a name the domain allow-list admits, with public addresses only (or ones inside
+  an explicit address allow), and REFUSES every other name, so DNS carries no data out
+  (no tunnelling). The proxy dials an allow-listed name only at public addresses, from the
+  same 30 s cache. A policy that is not default-deny restricts no name, so its DNS is not
+  redirected.
+- **Fail closed**: a restrictive policy is refused (the start fails, a live
+  `POST /network` answers `500 network_apply_failed`) when anti-spoof does not enforce
+  for the sandbox's TAP (`PT_L2_ISOLATION=audit`, or the anti-spoof sets could not be
+  applied), when nft refuses the chain, or when the proxy or the host resolver cannot
+  listen. A live re-apply that fails part way leaves the chain dropping everything.
 - **Guest-to-host input** (`chain inet platinum_filter pt_guest_in`, input priority `-10`,
   `internal/l2iso/guestinput.go`): anything a guest sends to one of the HOST's own
   addresses is dropped unless it is on a fixed allowlist: established/related replies,
@@ -116,10 +129,14 @@ regardless of how it was built):
 - Anti-spoof is **IPv4 only**. Guest-to-guest IPv6 is covered (the bridge drop is
   ethertype-agnostic), but a guest can still forge an IPv6 link-local source toward the
   host.
-- Anti-spoof **self-disables** whenever a `pt-*` bridge port has no binding (a VM the
-  agent could not re-adopt after a restart). That is deliberate: availability over
-  hardening, loudly logged, and it re-arms on its own. While it is off, a guest can forge
-  a source address to dodge its own egress policy.
+- A `pt-*` bridge port with no binding (a VM the agent could not re-adopt after a
+  restart) is **exempt** from anti-spoof (set `antispoof_exempt`); every bound TAP stays
+  checked, and org secrets are withheld from the host until no port is exempt. The
+  exempt guest can forge a source address, including a neighbour's. The whole chain is
+  emptied only when the set apply itself fails; then new restrictive policies are
+  refused, but a restrictive sandbox already running stays spoofable until the next
+  60 s cycle re-arms. A restart into `PT_L2_ISOLATION=audit` leaves running restrictive
+  sandboxes with their rules but spoofable.
 - Anti-spoof binds the MAC, so a guest that rewrites its own `eth0` MAC or bridges nested
   containers straight onto `eth0` (macvlan) loses connectivity. Such a setup could not
   work anyway: the masquerade only matches `ip saddr 10.42.0.0/16`.
@@ -262,7 +279,7 @@ Still open, by priority:
 - **`PT_SECRETS_KEY` rotation** re-seals webhook secrets only; app secret env, app git tokens, GitHub PATs and cloud-provider credentials stay under the old key.
 - **Org roles**: any member can list and revoke every org API key and manage webhooks.
 - **Fleet trust**: one CP→host bearer (`PT_VSOCK_PROXY_TOKEN`) and one shared, unconstrained trust bundle; root on one host can impersonate others to the CP.
-- **Guest → private networks**: the guard chain blocks metadata, link-local and loopback only; the egress proxy dials as the host and does not refuse the host's own or CGNAT addresses.
+- **Guest → private networks**: the guard chain blocks metadata, link-local and loopback only. The egress proxy dials as the host; it refuses loopback, link-local, CGNAT and the sandbox bridge, and an allow-listed name's non-public answers, but not the host's own public addresses.
 
 ## Cryptographic primitives in use
 

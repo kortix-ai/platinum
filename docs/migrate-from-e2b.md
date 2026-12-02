@@ -1,6 +1,6 @@
 ---
-icon: ArrowRightLeft
 title: Migrate from E2B
+sidebarTitle: From E2B
 description: Map E2B SDK calls to Platinum SDK calls, port E2B templates, and see what behaves differently.
 ---
 

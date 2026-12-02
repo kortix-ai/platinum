@@ -310,13 +310,28 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 
 A hostname rule admits only the names it matches. A redirect to another host is a new connection that needs its own rule. For example, `https://s3.amazonaws.com/` redirects to `aws.amazon.com`, and `https://raw.githubusercontent.com/` redirects to `github.com`. A client that follows redirects reports the blocked hop as a failure of the first URL.
 
-Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. A request made by IP address is filtered by address. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
+Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. A request made by IP address is filtered by address. Traffic on other ports is filtered by address only.
 
 Platinum checks a TLS connection once, by the server name in its first message. Requests inside an admitted connection are not checked again, even for another hostname. A host with a header rule is the exception: each request must name that host. A client using Encrypted Client Hello is checked by the outer name it sends.
 
 Platinum resolves an allowed hostname itself and connects to that result. A sandbox cannot reach a different address by claiming an allowed name.
 
-On ports 80 and 443, a hostname without a rule is allowed when it resolves to an allowed address. Platinum then connects to that address, whichever one the sandbox dialed. A name with several addresses works when any one of them is allowed.
+Under a policy that is not default-deny, a hostname on ports 80 and 443 that an explicit deny refuses is still allowed when it resolves to an allowed address. Platinum then connects to that address. Under default-deny, Platinum never resolves a refused name: that lookup would be a DNS channel out of the sandbox.
+
+### DNS under a default-deny policy
+
+When `denyOut` holds `0.0.0.0/0`, every DNS query the sandbox sends on port 53, UDP or TCP, to any address, is answered by the host's resolver, not by the address the sandbox chose:
+
+- A name that matches a hostname rule (exact, or `*.example.com` for the names under it) gets its IPv4 addresses. Only public addresses are returned, plus addresses inside an explicit address allow. A name that resolves to a private, loopback, link-local or CGNAT address gets no address (no DNS rebinding). The answer's TTL is 30 seconds, and Platinum dials the same cached result when the sandbox connects to that name.
+- Other query types for an allowed name (`AAAA`, `TXT`, `MX`, ...) get an empty answer. IPv6 is refused under a restrictive policy.
+- Every other name gets `REFUSED`, and is listed in [blocked connections](#see-blocked-connections) with `"protocol": "dns"`. A refused name is never sent to any resolver, so DNS cannot carry data out of the sandbox (no DNS tunnelling).
+- A policy with address allows only (`allowOut: ["8.8.8.8"]`, no hostname) resolves no name. Connect to its addresses by IP; that works directly.
+
+A policy without `0.0.0.0/0` in `denyOut` restricts no name, so its DNS goes to the sandbox's own resolvers as before.
+
+### When a policy cannot be enforced
+
+A restrictive policy is refused rather than installed in part. The start fails, or a live update answers `500 network_apply_failed`, when the host cannot enforce it: its source-address anti-spoof is not active for the sandbox's interface, nftables refuses the rules, or the egress proxy or the resolver cannot listen. The previous policy stays in force on a refused live update. See [SECURITY.md](../SECURITY.md) for the host-side details.
 
 ## Combine secrets with network access
 
@@ -362,6 +377,62 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 ```
 
 The policy survives stop and start, and a clone or fork of the sandbox starts with it. Read it back with `GET /v1/sandboxes/$ID/network`.
+
+## Change the policy of a stopped sandbox
+
+`POST /v1/sandboxes/$ID/network` also works when the sandbox is not running. The request is validated the same way. The policy is stored, and the next start applies it to the sandbox's network interface before the guest sends its first packet. The response is the usual policy view with `"pending": true` and `"applied_at": null`. `GET /v1/sandboxes/$ID/network` reports the same until a start applies it. Then `pending` is `false` and `applied_at` is the time the host confirmed it.
+
+```json
+{ "ok": true, "allow_internet_access": false, "allow_out": [], "deny_out": ["0.0.0.0/0"], "applied_at": null, "pending": true, "...": "..." }
+```
+
+| State | `POST /v1/sandboxes/$ID/network` |
+| --- | --- |
+| `running` | Applied by the host, then stored. `200`, `pending: false`. |
+| `stopped`, `archived`, `failed-start` | Stored. `200`, `pending: true`. The next start, resume, unarchive or restore applies it. |
+| `provisioning`, `starting`, `resuming`, `restoring`, `migrating`, `stopping`, `archiving`, `unarchiving` | `409 sandbox_not_running` with `"retryable": true` and the current `state`. Nothing is stored. Repeat the request when the state settles. |
+| deleted | `404 sandbox_not_found`. |
+
+A start and a policy update for the same sandbox are ordered by the database. Either the update is stored first and the start applies it, or the start wins and the update answers `409` with `retryable: true`. An update is never stored without the next boot applying it. The CLI prints `pending: applies at next start` when the policy is stored.
+
+## See blocked connections
+
+`GET /v1/sandboxes/$ID/network/blocked` lists the outbound connections the sandbox's policy denied, newest first. It takes the same credentials as `GET /v1/sandboxes/$ID/network`.
+
+```ts
+const { live, entries } = await sbx.getBlockedConnections();
+```
+
+```python
+r = sbx.get_blocked_connections()
+```
+
+```bash
+pt sandbox network $ID --blocked          # a table
+pt sandbox network $ID --blocked -o json  # the API answer
+```
+
+```json
+{
+  "sandbox_id": "sbx_…", "live": true, "state": "running", "capacity": 200, "evicted": 0, "firewall_recording": true,
+  "entries": [
+    { "destination": "blocked.example", "port": 443, "protocol": "tcp", "via": "proxy", "count": 3,
+      "first_seen": "2026-11-30T10:00:00.000Z", "last_seen": "2026-11-30T10:02:11.000Z" },
+    { "destination": "203.0.113.7", "port": 5432, "protocol": "tcp", "via": "firewall", "count": 12,
+      "first_seen": "2026-11-30T10:00:03.000Z", "last_seen": "2026-11-30T10:01:40.000Z" }
+  ]
+}
+```
+
+What is recorded, per `via`:
+
+- `proxy`: a request the egress proxy refused on port 80 or 443, by its TLS SNI or HTTP `Host` name.
+- `firewall`: a packet the sandbox's firewall dropped, by destination IPv4 or IPv6 address, port and protocol (`tcp`, `udp`, `icmp`, `icmpv6`, `other`). At most 10 records per second per deny rule, with a burst of 20, so a flood cannot load the host. `count` counts the recorded drops, not every dropped packet. `"firewall_recording": false` means this host cannot record firewall drops; they are still enforced.
+- `dns`: a name the host resolver refused because the policy does not allow it (`protocol: "dns"`, `port: 53`). Only a default-deny policy has its DNS answered by the host resolver.
+
+Entries are aggregated per destination, port and protocol, with `count`, `first_seen` and `last_seen`. A sandbox keeps at most 200 entries. When it is full, the least recently seen entry is evicted and `evicted` counts it. Nothing else is recorded: never a URL path, a header, a body or a query string.
+
+The list lives in the memory of the host-agent that runs the sandbox. It is cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts. A sandbox that is not running answers `"live": false, "reason": "sandbox_not_running"` with no entries. A host that predates this feature answers `"live": false, "reason": "host_unsupported"`. `504 blocked_read_timeout` means the host did not answer within 5 seconds.
 
 ## Exit through a residential IP
 
@@ -445,7 +516,7 @@ Check for an application-level response instead. A blocked HTTP request returns 
 
 `setEgressPolicy` filters by CIDR only. It remains supported and maps onto the same enforcement.
 
-Caveat: the egress policy is not a hard security boundary. A malicious process in the sandbox can spoof its source IP to evade the rules.
+Source-address spoofing does not evade the policy on an IPv4 address. The host's anti-spoof rules drop every frame whose source IPv4 or MAC address is not the one its interface was given (see [SECURITY.md](../SECURITY.md), "Cross-tenant traffic on the bridge"). Anti-spoof stays armed for every bound interface; only an unbound port (a VM the agent could not re-adopt) is exempt, and a restrictive policy is refused on an interface that is not covered. Anti-spoof is IPv4 only, and a sandbox with a restrictive policy has its IPv6 refused.
 
 `169.254.0.0/16` (and its IPv6 equivalents) is handled host-wide on the forward path, before any per-sandbox policy is evaluated. Unlike the per-sandbox rules, that guard matches on destination only, so it cannot be evaded by spoofing the source address. Keeping `169.254.169.254/32` in your own policy is harmless and still recommended as defense in depth. Operators can extend the host-wide list with `PT_EGRESS_BLOCK_CIDRS` in `/etc/platinum/host.env` (comma-separated CIDRs): worth adding `168.63.129.16/32` on Azure and `100.100.100.200/32` on Alibaba, since those are ordinary routable addresses the link-local range does not cover.
 

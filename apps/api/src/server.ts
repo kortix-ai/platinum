@@ -15,7 +15,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
-import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
@@ -85,6 +85,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
@@ -1847,6 +1848,13 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
 
+// Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
+// directory verifiers fetch (/.well-known/http-message-signatures-directory),
+// and the sign call a browser's in-guest signer makes with its own per-browser
+// token, checked in the handler (browsers/webBotAuth.ts). Both 404 while
+// PT_WEB_BOT_AUTH_KEYS is unset.
+app.route('/', webBotAuthRoute);
+
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
@@ -3357,7 +3365,11 @@ const port = parseInt(process.env.PORT ?? '3000');
 // crashes the CP loud here — never a silently-degraded follower bound to :3000
 // with dead singletons. import.meta.main so importing this module (tests) never
 // triggers the exit. See db/client.ts preflightDB().
-if (import.meta.main) await preflightDB();
+if (import.meta.main) {
+  await preflightDB();
+  // Only the serving process: a script's idle pools say nothing about requests (db/client.ts).
+  startPoolMonitor();
+}
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
 if (import.meta.main) await reconcileAdminEmails();

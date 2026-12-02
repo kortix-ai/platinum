@@ -18,13 +18,13 @@ const ctrl = (ch: string) => String.fromCharCode(ch.toUpperCase().charCodeAt(0) 
 const KEY_GRID = 'grid grid-cols-[repeat(auto-fit,minmax(40px,1fr))] gap-1 px-1.5 py-1.5';
 
 // Declared outside render (a component defined in render resets its state each tick).
-function KBtn({ label, onTap, muted, wide }: { label: string; onTap: () => void; muted?: boolean; wide?: boolean }) {
+function KBtn({ label, onTap, muted }: { label: string; onTap: () => void; muted?: boolean }) {
   return (
     <button
       onMouseDown={(e) => e.preventDefault()}
       onClick={onTap}
       className={'flex h-8 min-w-0 items-center justify-center border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-1 text-[12px] active:bg-[var(--tb-hover,#ffffff22)] '
-        + (wide ? 'col-span-2 ' : '') + (muted ? 'text-[var(--tb-dim,#a1a1aa)]' : 'text-[var(--tb-fg,#e4e4e7)]')}
+        + (muted ? 'text-[var(--tb-dim,#a1a1aa)]' : 'text-[var(--tb-fg,#e4e4e7)]')}
     >{label}</button>
   );
 }
@@ -67,10 +67,10 @@ export function MobileKeybar({ activeSession }: { activeSession: string | null }
         {/* selectable-text scrollback — THE mobile way to select part of the screen */}
         <KBtn label="sel" onTap={() => { t()?.openText(); }} muted />
         <KBtn label="copy" onTap={() => { t()?.copy(); }} muted />
+        <KBtn label="clear" onTap={() => { t()?.clear(); }} muted />
         <KBtn label="paste" onTap={paste} muted />
-        {/* double-wide: the longest label, and 15 keys + this one = 16 units fills the
-            8-column row a 360-402px phone lays out — no orphan cell at the end */}
-        <KBtn label="＋img" onTap={() => fileRef.current?.click()} muted wide />
+        {/* 16 keys fill the 8-column row a 360-402px phone lays out — no orphan cell */}
+        <KBtn label="＋img" onTap={() => fileRef.current?.click()} muted />
       </div>
       {/* no `capture` — it forces the CAMERA and makes existing screenshots unreachable;
           bare accept=image/* offers Photo Library / Take Photo / Choose File */}

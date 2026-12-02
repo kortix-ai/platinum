@@ -1,0 +1,19 @@
+[Unit]
+Description=Platinum FoundationDB box firewall (FDB and metad ports from the private network only)
+# /etc/platinum/fdb-firewall.nft is rendered by infra/fdb/install-fdb-box.sh.
+# It is its own table (inet platinum_fdb), so the distribution's
+# nftables.conf and any other ruleset on the box are left as they are. Loaded
+# after nftables.service (whose `flush ruleset` would drop it) and before
+# fdbserver or metad listen.
+After=nftables.service
+Before=foundationdb.service platinum-sharedfs-metad-fdb.service network-pre.target
+Wants=network-pre.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/platinum/fdb-firewall.nft
+
+[Install]
+WantedBy=multi-user.target

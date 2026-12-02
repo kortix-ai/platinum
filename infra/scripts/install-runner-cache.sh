@@ -8,6 +8,10 @@
 #   install-runner-cache.sh --refresh    deps + unit + restart (a host roll, deploy-hosts.sh)
 #   install-runner-cache.sh --firewall   the host input rule only (the unit's ExecStartPre)
 #
+# With PT_REGISTRY_MIRROR=1 an install also sets up the Docker Hub mirror for
+# the same VMs (install-registry-mirror.sh, 10.42.0.1:5000); a refresh
+# refreshes it wherever it is enabled.
+#
 # Install needs, in the environment or already in /etc/platinum/runner-cache.env:
 #   PT_RUNNER_CACHE_JWKS_URL (+ _JWT_ISSUER, _JWT_AUDIENCE)  how a runtime token is verified
 # A missing URL key is generated once. The control plane URL and this host's
@@ -107,17 +111,32 @@ unit() {
   "$SYSTEMCTL" daemon-reload
 }
 
+# The Docker Hub mirror beside the cache (install-registry-mirror.sh): opt-in
+# with PT_REGISTRY_MIRROR=1 at install; a refresh refreshes it where it is enabled.
+MIRROR_SCRIPT="$REPO_DIR/infra/scripts/install-registry-mirror.sh"
+registry_mirror() {
+  case "$1" in
+    install) [ "${PT_REGISTRY_MIRROR:-0}" = 1 ] || return 0
+             log "PT_REGISTRY_MIRROR=1: installing the Docker Hub mirror"
+             bash "$MIRROR_SCRIPT" ;;
+    refresh) "$SYSTEMCTL" is-enabled --quiet platinum-registry-mirror.service 2>/dev/null || return 0
+             bash "$MIRROR_SCRIPT" --refresh ;;
+  esac
+}
+
 case "$MODE" in
   --firewall) firewall ;;
   --refresh)
     deps; unit
     "$SYSTEMCTL" reset-failed platinum-runner-cache 2>/dev/null || true
     "$SYSTEMCTL" restart platinum-runner-cache
-    log "refreshed and restarted" ;;
+    log "refreshed and restarted"
+    registry_mirror refresh ;;
   install)
     deps; env_file; guest_ports; unit
     "$SYSTEMCTL" enable platinum-runner-cache
     "$SYSTEMCTL" restart platinum-runner-cache
-    log "installed; health: curl -s http://10.42.0.1:$PORT/healthz" ;;
+    log "installed; health: curl -s http://10.42.0.1:$PORT/healthz"
+    registry_mirror install ;;
   *) echo "usage: install-runner-cache.sh [--refresh|--firewall]" >&2; exit 2 ;;
 esac
