@@ -48,27 +48,28 @@ test('POST /v1/sandboxes publishes every field CreateBody takes, and none it dro
   expect({ missing, ignored }).toEqual({ missing: [], ignored: [] });
 });
 
-test('PATCH /v1/volumes/{v} publishes name, sync_mode and durability, none required', () => {
+test('PATCH /v1/volumes/{v} publishes name, sync_mode, durability and retention, none required', () => {
   const volumes = src('api/volumes.ts');
   const at = volumes.indexOf(".patch('/:v',");
   expect(at, 'found the PATCH /v1/volumes/:v handler').toBeGreaterThan(-1);
   const handler = volumes.slice(at, volumes.indexOf('\n  }))', at));
   const read = [...handler.matchAll(/body\.(\w+) === undefined/g)].map((m) => m[1]);
-  expect(read.sort()).toEqual(['durability', 'name', 'sync_mode']);
+  expect(read.sort()).toEqual(['durability', 'name', 'retention', 'sync_mode']);
   const { fields, required } = published('PATCH /v1/volumes/{v}');
-  expect(fields).toEqual(['durability', 'name', 'sync_mode']);
+  expect(fields).toEqual(['durability', 'name', 'retention', 'sync_mode']);
   expect(required).toEqual([]);
 });
 
-test('POST and PUT /v1/volumes publish sync_mode, which both handlers read unless the org has one sync mode', () => {
+test('POST and PUT /v1/volumes publish sync_mode, which both handlers read unless the org has one sync mode, and retention', () => {
   const volumes = src('api/volumes.ts');
   expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
   expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
   expect(volumes).toContain('oneSyncMode(auth.orgId)');
   // Naming a mode also asks POST for a block volume.
   expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
-  expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'source', 'sync_mode', 'temporary', 'type']);
-  expect(published('PUT /v1/volumes/{v}').fields).toEqual(['sync_mode']);
+  expect(volumes.match(/parseRetention\(body\.retention\)/g)?.length).toBe(2);
+  expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'retention', 'source', 'sync_mode', 'temporary', 'type']);
+  expect(published('PUT /v1/volumes/{v}').fields).toEqual(['retention', 'sync_mode']);
 });
 
 test('POST /v1/sandboxes/{id}/network and the create network field publish what NetworkInputZ takes', () => {
