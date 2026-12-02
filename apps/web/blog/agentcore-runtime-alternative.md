@@ -76,3 +76,5 @@ The count goes on from 6 to 9 with the same pid: the loop was frozen while stopp
 
 - Choose **AgentCore Runtime** for AWS IAM and VPC integration, managed agent protocols and consumption billing during model or tool waits. Use its session storage when files are the state you need to retain.
 - Choose **Platinum** when your application needs explicit sandbox control and the same running processes after a stop. Use managed processes, inspect the saved-state fields and handle disk-only restarts.
+
+Related: [Stop keeps memory: pause an agent sandbox mid-task](/blog/stop-keeps-memory), [Agent Substrate on Kubernetes, or a hosted microVM API](/blog/agent-substrate), [Docker Sandboxes alternative: a sandbox with no session cap](/blog/docker-sandboxes-alternative).

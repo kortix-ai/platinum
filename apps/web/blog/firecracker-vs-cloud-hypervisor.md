@@ -67,3 +67,5 @@ A monitor's boot time is not your agent's wait. A create can include placement, 
 - **Building your own function runner with fixed resource shapes:** Firecracker. The small device model, jailer and snapshots are a focused base.
 - **Operating cloud VMs that need hotplug:** Cloud Hypervisor.
 - **Buying a sandbox service:** ask what survives stop, what survives fork, what can change live, and what happens when recovery falls back to a fresh boot. See [agent sandboxes compared](/docs/compare/agent-sandboxes), and the [E2B](/docs/compare/e2b-alternative) and [Daytona](/docs/compare/daytona-alternative) pages.
+
+Related: [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork), [Stop keeps memory: pause an agent sandbox mid-task](/blog/stop-keeps-memory), [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives).

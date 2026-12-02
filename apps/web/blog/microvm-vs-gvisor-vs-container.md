@@ -39,4 +39,6 @@ Do not use a shared host kernel as your sole boundary for mutually untrusted ten
 
 Platinum and [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox) offer managed KVM-based isolation: Platinum runs [one isolated microVM per sandbox](/docs/sandboxes) using [Cloud Hypervisor on KVM](/docs/compare/agent-sandboxes); Vercel uses [Firecracker, which uses KVM](https://firecracker-microvm.github.io/). Vercel documents a separate Firecracker microVM, filesystem and network per sandbox. These services avoid operating the VM fleet yourself.
 
+Related: [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives), [Code execution sandbox for AI agents: a developer guide](/blog/code-execution-sandbox-ai-agents), [Agent Substrate on Kubernetes, or a hosted microVM API](/blog/agent-substrate).
+
 Sources, checked November 2026: Docker Engine security, gVisor architecture and security model, Firecracker, Cloud Hypervisor, Vercel Sandbox, and the linked Platinum docs.

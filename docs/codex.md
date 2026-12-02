@@ -111,3 +111,5 @@ See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
 - [Run Claude Code in a cloud sandbox](claude-code.md)
 - [Develop inside a sandbox](dev-sandbox.md)
 - [Secrets](secrets.md) and [Networking](networking.md)
+- [Background agents](/blog/background-agents-infrastructure): many coding agents in parallel, one sandbox each
+- [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents): run model-written code safely

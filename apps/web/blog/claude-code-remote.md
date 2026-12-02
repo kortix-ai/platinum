@@ -60,4 +60,6 @@ A stopped sandbox bills disk only. When a start reports `restore: "disk_only"`, 
 
 Use a remote session when you want to watch and steer Claude Code. For one task per sandbox with no terminal, run it headless as in [Run Claude Code in a cloud sandbox](/docs/claude-code).
 
+Related: [Run background agents in separate cloud VMs](/blog/background-agents-infrastructure), [Docker Sandboxes alternative: a sandbox with no session cap](/blog/docker-sandboxes-alternative), [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork).
+
 Sources, checked November 2026: [processes](/docs/processes), [networking](/docs/networking#expose-a-raw-tcp-port), [sandboxes](/docs/sandboxes). Run 2026-11-19 on Platinum's development environment with Claude Code 2.1.328.
