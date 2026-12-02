@@ -9832,7 +9832,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Block volumes: why, recorded as the commit's message."
+              "description": "Block volumes: why, recorded as the commit's message. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           },
           {

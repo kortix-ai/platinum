@@ -2435,7 +2435,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none.' }),
     q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
     q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
-    q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message.' }),
+    q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
   ],
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
