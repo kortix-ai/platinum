@@ -1849,10 +1849,11 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 app.get('/v1/apps/github/callback', handleGithubCallback);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
-// directory verifiers fetch (/.well-known/http-message-signatures-directory),
-// and the sign call a browser's in-guest signer makes with its own per-browser
-// token, checked in the handler (browsers/webBotAuth.ts). Both 404 while
-// PT_WEB_BOT_AUTH_KEYS is unset.
+// directories verifiers fetch (the platform's at
+// /.well-known/http-message-signatures-directory, 404 while PT_WEB_BOT_AUTH_KEYS
+// is unset; an org's own at /v1/web-bot-auth/directories/<wbd_id>), and the sign
+// call a browser's in-guest signer makes with its own per-browser token, checked
+// in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered

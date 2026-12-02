@@ -270,6 +270,7 @@ pw = p.chromium.connect_over_cdp(browser["cdp_url"])
 | `save_profile(browser_id, profile_id)` | Overwrite a saved profile with this running browser's cookies and localStorage |
 | `profiles.create(name)` / `profiles.list(limit=, offset=)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
 | `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | Replace or read the state as Playwright `storageState` JSON |
+| `signing_keys.create(name=, signature_agent=, private_key=)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=)` / `signing_keys.delete(key_id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create(web_bot_auth={"key_id": ...})` signs with one |
 
 ## Templates
 

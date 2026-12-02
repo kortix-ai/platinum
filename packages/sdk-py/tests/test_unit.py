@@ -2583,6 +2583,64 @@ def test_browser_create_sends_proxy():
     ]
 
 
+KID = "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U"
+
+
+def _signing_key_calls(seen):
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/signing-keys"), ("POST", "/v1/browsers/signing-keys"), ("GET", "/v1/browsers/signing-keys"),
+        ("GET", f"/v1/browsers/signing-keys/{KID}"), ("POST", f"/v1/browsers/signing-keys/{KID}/rotate"),
+        ("POST", "/v1/browsers"), ("DELETE", f"/v1/browsers/signing-keys/{KID}"),
+    ]
+    assert json.loads(seen[0][2]) == {}
+    assert json.loads(seen[1][2]) == {"name": "agent", "signature_agent": "https://bots.example", "private_key": {"kty": "OKP", "crv": "Ed25519", "d": "dd"}}
+    assert json.loads(seen[4][2]) == {"overlap_seconds": 3600}
+    assert json.loads(seen[5][2]) == {"web_bot_auth": {"key_id": KID}}
+
+
+def test_browser_signing_keys_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    with make_client(handler) as dn:
+        dn.browsers.signing_keys.create()
+        dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                        private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+        dn.browsers.signing_keys.list()
+        dn.browsers.signing_keys.get(KID)
+        dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+        dn.browsers.create(web_bot_auth={"key_id": KID})
+        dn.browsers.signing_keys.delete(KID)
+        with pytest.raises(ValidationError):
+            dn.browsers.signing_keys.get("../x")
+    _signing_key_calls(seen)
+
+
+def test_async_browser_signing_keys_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.signing_keys.create()
+            await dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                                  private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+            await dn.browsers.signing_keys.list()
+            await dn.browsers.signing_keys.get(KID)
+            await dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+            await dn.browsers.create(web_bot_auth={"key_id": KID})
+            await dn.browsers.signing_keys.delete(KID)
+
+    run(go())
+    _signing_key_calls(seen)
+
+
 def test_async_browser_profiles_routes():
     seen = []
 

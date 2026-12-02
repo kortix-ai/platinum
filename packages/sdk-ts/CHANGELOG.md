@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
+  uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
+  `web_bot_auth_key_id`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 

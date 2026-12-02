@@ -267,6 +267,7 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
 | `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
+| `signingKeys.create({ name?, signature_agent?, private_key? })` / `signingKeys.list()` / `signingKeys.get(id)` / `signingKeys.rotate(id, { overlap_seconds? })` / `signingKeys.delete(id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create({ web_bot_auth: { key_id } })` signs with one |
 
 ## Templates
 
