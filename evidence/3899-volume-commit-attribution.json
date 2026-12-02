@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-commit-attribution",
+  "pr": 3899,
+  "commit": "af9d40daf471523052ea3d195e89f4c81122b854",
+  "claim": "A block-volume write, upload or restore can name on_behalf_of {kind, id, label} and a message; the commit stores both and history returns them: 0 -> 3 of 3 named writes.",
+  "metrics": [
+    {
+      "name": "named writes (single-file PUT, upload, restore) whose commit returns the sent on_behalf_of and message",
+      "unit": "writes",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://...@127.0.0.1:55631/platinum_test bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate); before = merge base c615c7dd5e8c with only this test file added, after = af9d40daf471"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/commitAttribution.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH for the stand-in TLS gateway): 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "merge base c615c7dd5e8c with only this test file added: 0 pass, 7 fail. A plain write lacked on_behalf_of null and message null; a malformed value answered 200, not 400; a shared volume answered 503, not 422 sharedfs_unsupported"
+    },
+    {
+      "id": "apps/api/src/vol/commitAttribution.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.test.ts: 4 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_attribution.py::volume.attribution.write_upload_restore",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "af9d40daf471523052ea3d195e89f4c81122b854",
+      "result": "pass",
+      "detail": "Tests run 46901264736: api-unit, api-int, test-guards, sdk, cli, mcp, edge, web-unit and infra-sh success; checks codegen, drift, shadow-db, immutability, api-typecheck, api-coverage, route-coverage, build and sdk-py-typecheck success",
+      "source": "gh run view 46901264736 --repo kortix-ai/platinum --json jobs; gh pr checks 3899 --repo kortix-ai/platinum"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval on Platinum Development",
+      "why": "the PR is not merged by its author; the reviewer runs the PUT, history and restore calls from the PR body on Development after the merge deploys migration 0217"
+    },
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from a developer machine; the release's own giga run on the load lane runs the new check at promotion"
+    }
+  ],
+  "rollback": "git revert of this PR. Migration 0217 only adds two nullable columns; the reverted code does not read them, so they stay unused. Callers that send the fields get the old behavior: the query parameters and body keys are ignored.",
+  "links": [
+    "docs/volumes.md",
+    "verify/giga/checks_volume_attribution.py",
+    "apps/api/drizzle/migrations/0217_volume_commit_attribution.sql"
+  ]
+}
