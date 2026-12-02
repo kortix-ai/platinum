@@ -620,10 +620,16 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
  *
  * The commit records one on_behalf_of and message pair, never a mix: the
  * commit call's pair when it names either one (a field it leaves out is
- * then null), else the pair its plan named. The answer carries the pair
- * the commit was recorded with. A repeated call of a committed upload
- * changes nothing and answers the first commit with its recorded pair, so
- * a caller that sent another pair sees that it was not used.
+ * then null), else the pair its plan named.
+ *
+ * The answer carries the pair of the commit it names in commit_id, read from
+ * that commit's row on every outcome and never taken from this call:
+ *  - the commit this call landed: the pair above;
+ *  - a commit another call of the same upload landed first (a repeated call,
+ *    or one in flight at the same time): that call's pair, so a caller that
+ *    sent another pair sees that it was not used;
+ *  - nothing changed: no commit is recorded, and the pair is that of the
+ *    commit left alone (the upload's base).
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
@@ -675,10 +681,16 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     ? { ...author, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null }
     : { ...author, onBehalfOf: it?.onBehalfOf ?? null, message: it?.message ?? null };
   const res = await mutate(vol, said, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
-  // A commit that changed nothing is the head it left alone, with that
-  // commit's own pair; any other is the one just recorded with `said`.
-  const rec = res.commit_id === built.commit.commitId ? null : await commitById(res.commit_id);
-  return { ...res, files: Number(built.files ?? 0), ...(rec ? recordedPair(rec) : { on_behalf_of: said.onBehalfOf, message: said.message }) };
+  // The pair comes from the row of the commit the answer names, never from
+  // `said`: submitCommit answers a commit that another call of this upload
+  // landed first with that commit's id, and it was recorded with the other
+  // call's pair. A commit that changed nothing is the commit it left alone.
+  const rec = await commitById(res.commit_id);
+  // The row was written, or read as the base, a moment ago: it is missing
+  // only when it was deleted in between. The call then fails rather than
+  // answer with a pair that no row holds.
+  if (!rec) throw new VolConflict(503, 'unavailable', 'the commit this upload answers with is missing', { commit_id: res.commit_id });
+  return { ...res, files: Number(built.files ?? 0), ...recordedPair(rec) };
 }
 
 /** The on_behalf_of and message a commit was recorded with, as the API names them. */

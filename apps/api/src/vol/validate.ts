@@ -157,6 +157,16 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 // override or isolate (U+202A-U+202E, U+2066-U+2069), which can make one
 // name read as another, and no line or paragraph separator (U+2028, U+2029).
 const NAME_FORMAT = /[\u202A-\u202E\u2066-\u2069\u2028\u2029]/;
+// A value must show its reader something: at least one code point that is
+// not invisible. Invisible is every control, format, unassigned, private-use
+// and surrogate code point (general category C), every separator (Z), and
+// five that are a letter or a symbol by category and blank by design: the
+// Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 and the blank braille
+// pattern U+2800. A zero-width space, a word joiner or a soft hyphen alone
+// is blank, as spaces alone are. Beside a visible character they stay
+// allowed: names and emoji use the direction marks (U+200E, U+200F, U+061C)
+// and the joiners (U+200C, U+200D).
+const VISIBLE = /[^\p{C}\p{Z}\u115F\u1160\u3164\uFFA0\u2800]/u;
 
 type FieldRule = { control: RegExp; name: boolean };
 const NAME: FieldRule = { control: CONTROL, name: true };
@@ -171,10 +181,8 @@ function textField(v: unknown, field: string, max: number, rule: FieldRule): str
   if (n < 1 || n > max) throw bad(`${field} must be 1 to ${max} characters`);
   if (rule.control.test(v)) throw bad(`${field} must not contain control characters`);
   if (LONE_SURROGATE.test(v)) throw bad(`${field} must be valid Unicode text`);
-  if (rule.name) {
-    if (!v.trim()) throw bad(`${field} must not be blank`);
-    if (NAME_FORMAT.test(v)) throw bad(`${field} must not contain bidirectional controls or line separators`);
-  }
+  if (!VISIBLE.test(v)) throw bad(`${field} must not be blank`);
+  if (rule.name && NAME_FORMAT.test(v)) throw bad(`${field} must not contain bidirectional controls or line separators`);
   return v;
 }
 
@@ -192,7 +200,7 @@ export function parseOnBehalfOf(v: unknown, name = 'on_behalf_of'): OnBehalfOf |
   };
 }
 
-/** `message` in a JSON body or a query: absent/null, or 1 to 2,000 characters (lines and tabs allowed). */
+/** `message` in a JSON body or a query: absent/null, or 1 to 2,000 characters, not blank (lines and tabs allowed). */
 export function parseMessage(v: unknown): string | null {
   if (v === undefined || v === null) return null;
   return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE);

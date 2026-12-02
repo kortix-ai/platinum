@@ -248,7 +248,8 @@ export interface VolumeCommit {
   author: { kind: 'sandbox' | 'api_key' | 'user' | 'system' | string; id: string | null; mount_id?: string | null };
   /** Who `author` wrote this commit for, as a REST write, upload, copy, move, removal, new folder or restore named it
    *  (`on_behalf_of`); null when none was named. Stored as the caller sent it, beside `author`, never in its place.
-   *  A merge commit carries its side commits' pair when all carry the same one, else null. Always null on a shared volume. */
+   *  A merge commit carries its side commits' pair when all carry the same one, else null. Null on a shared volume's own
+   *  commits; a volume moved from block to shared keeps the pair on its earlier block commits. */
   on_behalf_of?: { kind: string; id: string; label: string } | null;
   /** Why, as the same request named it (`message`); null when none was named. */
   message?: string | null;

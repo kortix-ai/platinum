@@ -1351,7 +1351,10 @@ export const volumesRoute = new Hono<Env>()
       const up = await planUpload(vol, plan, { attribution: said });
       const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), up.upload_id));
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
-      return c.json({ ...withoutExtra(r), path: `/${path}` }, 201);
+      // Like a file write, copy, move or removal, the answer names the commit
+      // and does not repeat its on_behalf_of and message: history returns them.
+      const { extra: _extra, on_behalf_of: _onBehalfOf, message: _message, ...res } = r;
+      return c.json({ ...res, path: `/${path}` }, 201);
     } finally {
       release();
     }

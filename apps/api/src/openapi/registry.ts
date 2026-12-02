@@ -936,7 +936,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   OnBehalfOf: {
     type: 'object',
-    description: 'Who the authenticated caller wrote a commit for, in the caller\'s own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029).',
+    description: 'Who the authenticated caller wrote a commit for, in the caller\'s own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.',
     properties: {
       kind: { type: 'string', minLength: 1, maxLength: 32, description: 'e.g. user, agent, system.' },
       id: { type: 'string', minLength: 1, maxLength: 128, description: 'An opaque id in the caller\'s system.' },
@@ -955,8 +955,8 @@ export const COMPONENTS: Record<string, JSON> = {
       parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
       merged_from: { type: 'array', items: { type: 'string' } },
       author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
-      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Always null on a shared volume, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, drive-to-shared).' },
-      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Always null on a shared volume.' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume\'s own commits, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.' },
+      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume\'s own commits; the earlier block commits of a volume moved from block to shared keep theirs.' },
       created_at: { type: 'string' },
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
@@ -1435,7 +1435,7 @@ const onBehalfOfField: JSON = {
 };
 const messageField: JSON = {
   type: ['string', 'null'], minLength: 1, maxLength: 2000,
-  description: 'Why, recorded as the commit\'s message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was.',
+  description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the commit it left alone.',
 };
 const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
 const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
@@ -1572,7 +1572,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
-    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} A repeated commit of an upload that committed records nothing new: it answers the first commit, with the pair that commit was recorded with. ${SMALL_BODY}`,
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} A commit call of an upload that another call committed, earlier or at the same time, records nothing new: it answers that commit, with the pair that commit was recorded with. ${SMALL_BODY}`,
     properties: { on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
@@ -2344,8 +2344,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     '200': { allOf: [ref('CommitResult'), { type: 'object', properties: {
       files: { type: 'integer' },
-      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'The pair the commit named by commit_id was recorded with: on a repeated commit, the first call\'s, whatever this call sent.' },
-      message: { type: ['string', 'null'], description: 'Paired with on_behalf_of.' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit another call of the same upload landed first (a repeated call, or one in flight at the same time): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
+      message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
@@ -2392,10 +2392,10 @@ const putFileMode = q('mode', 'string', false, {
 // PUT files/content and DELETE files carry on_behalf_of and message in the
 // query: the PUT's body is the file, a DELETE has none.
 const ATTRIBUTION_QUERY: JSON[] = [
-  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none.' }),
+  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets.' }),
   q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
   q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
-  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
+  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
