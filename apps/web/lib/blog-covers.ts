@@ -13,6 +13,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'agentcore-runtime-alternative': { art: 'pause', label: 'Agent runtimes' },
   'ai-agent-security-sandbox': { art: 'isolate', label: 'Security' },
   'background-agents-infrastructure': { art: 'evaluations', label: 'Background agents' },
+  'cheapest-sandbox-for-ai-agents': { art: 'scale', label: 'Pricing' },
   'claude-code-remote': { art: 'coding-agents', label: 'Claude Code' },
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
