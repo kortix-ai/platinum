@@ -147,19 +147,28 @@ test('Copy as cURL: the same body, with the password read from the environment',
   assert.deepEqual(JSON.parse(sh.stdout), b);
 });
 
-// The copies of the API's lists and limits must match apps/api: a new platform, country or field
-// there fails here until the panel offers it.
+// Create fields the API has (or is about to have, in open PRs) that the panel deliberately does not
+// offer yet. A field the API adds that is neither in the panel nor here fails the test below.
+const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access']);
+
+// The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
+// API refuses (a field, platform or country it does not have), and every create field the API has is
+// either in the panel or named in NOT_IN_PANEL_YET. The API may list more countries than the panel.
 test('the panel follows the API contract on main', () => {
   const fp = read('../../api/src/browsers/fingerprint.ts');
   const platforms = /export const PLATFORMS: readonly Platform\[\] = \[([^\]]*)\]/.exec(fp)![1];
   assert.deepEqual([...PLATFORMS], [...platforms.matchAll(/'(\w+)'/g)].map((m) => m[1]));
   const table = fp.slice(fp.indexOf('const COUNTRIES: Record<string, Locale> = {'), fp.indexOf('export const SUPPORTED_COUNTRIES'));
-  assert.deepEqual([...SUPPORTED_COUNTRIES], [...table.matchAll(/^\s{2}([A-Z]{2}): \{/gm)].map((m) => m[1]));
+  const apiCountries = new Set([...table.matchAll(/^\s{2}([A-Z]{2}): \{/gm)].map((m) => m[1]));
+  assert.deepEqual([...SUPPORTED_COUNTRIES].filter((c) => !apiCountries.has(c)), [], 'every panel country is one the API supports');
 
   const api = read('../../api/src/api/browsers.ts');
   const create = api.slice(api.indexOf('const CreateBody = z.object({'), api.indexOf('}).strict();', api.indexOf('const CreateBody')));
   const createKeys = [...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
-  assert.deepEqual(Object.keys(body(FULL)).sort(), createKeys, 'every CreateBody field is settable from the panel');
+  const panelKeys = Object.keys(body(FULL)).sort();
+  assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
+    'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');
   assert.match(create, new RegExp(`idle_timeout_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(0\\)\\.max\\(${IDLE_MAX}\\)`));
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));
   const fpKeys = [...fpBody.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
