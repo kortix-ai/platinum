@@ -17,6 +17,7 @@ import { isAbsolute, join } from 'node:path';
 // its sources. test/docs-seo.test.ts keeps the keys equal to the sitemap's marketing URLs.
 export const ROUTE_SOURCES = {
   '/': ['apps/web/app/page.tsx', 'apps/web/app/_landing'],
+  '/pricing': ['apps/web/app/pricing'],
   '/contact': ['apps/web/app/contact'],
   '/design-system': ['apps/web/app/design-system'],
   '/docs': ['apps/web/app/docs/(guides)/index-page.tsx'],

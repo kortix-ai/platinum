@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -735,6 +736,69 @@ func TestPtGuardKillsTheHeaviestTabWhenANewTabIsThePick(t *testing.T) {
 	}
 }
 
+// A browser's tabs stalled under a full memory stall, beside the image's
+// once-a-second loop whose fresh sleep is still paging itself in: the sleep
+// is the only process that grows (512 KiB), and it is no hog. The pick falls
+// to the biggest, the heaviest tab is killed, and nothing is slowed. Before,
+// the sleep was slowed and the stall went on (release gate
+// browsers.large_screenshot, 2026-11-30: "slowed sleep (pid 1108), which
+// holds 0.0 GB", and the capture hung 90 s).
+func TestPtGuardDoesNotPickASleepPagingIn(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "80", "node", "70", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	proc(t, root, "96", "sleep", "70", 32, "0", "600")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n80\n90\n91\n92\n93\n96\n")
+	nap(t, root, decayAfterKill+`; echo "900000 $((32 + (n + 1) * 128)) 10 1 0 0 0" > $R/proc/96/statm`)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+		t.Errorf("pt-hog holds %q: something was slowed", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "sleep") || strings.Contains(ev, "slowed") {
+		t.Errorf("events touch the sleep or slowed something:\n%s", ev)
+	}
+}
+
+// A headful browser in the shape its supervisor runs it: beside Chromium, the
+// display server it draws on (Xvfb, the biggest process here and unmarked)
+// and the window manager. The display is never the pick: slowing it stalls
+// every tab and killing it takes the browser down. The browser's heaviest tab
+// is killed instead, and nothing is slowed.
+func TestPtGuardNeverPicksTheDisplayOfAHeadfulBrowser(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "75", "Xvfb", "70", 307200, "0", "700")
+	proc(t, root, "76", "openbox", "70", 2560, "0", "666")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n75\n76\n90\n91\n92\n93\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=1"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+		t.Errorf("pt-hog holds %q: something was slowed", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "Xvfb") || strings.Contains(ev, "openbox") {
+		t.Errorf("events touch the display:\n%s", ev)
+	}
+}
+
 // A pick that is the only process of its program (a runaway python3 under a
 // shell) finds nothing to climb to: it is slowed as ever, and a browser it
 // did not start is never touched.
@@ -908,5 +972,131 @@ exec sleep "$1"
 	}
 	if ev := readFile(t, root, "run/pt/events"); !strings.Contains(ev, "slowed eslint (pid 88)") {
 		t.Errorf("the growing second hog was not picked:\n%s", ev)
+	}
+}
+
+// member writes a fake process of process group pgid: its comm, stat (parent,
+// group), resident size and oom_score_adj.
+func member(t *testing.T, root, pid, comm, ppid, pgid string, pages int, adj string) {
+	t.Helper()
+	writeFile(t, root, "proc/"+pid+"/comm", comm+"\n")
+	writeFile(t, root, "proc/"+pid+"/stat", pid+" ("+comm+") S "+ppid+" "+pgid+" "+pgid+" 0 -1\n")
+	writeFile(t, root, "proc/"+pid+"/statm", fmt.Sprintf("900000 %d 10 1 0 0 0\n", pages))
+	writeFile(t, root, "proc/"+pid+"/oom_score_adj", adj+"\n")
+	writeFile(t, root, "proc/"+pid+"/oom_score", "500\n")
+}
+
+// Many middling processes of one command (a script that starts 40 CLIs in the
+// background, prod 2026-11-28) fill the box together, and no single one is
+// the hog: slowing or killing one at a time never ends the stall. The guard
+// takes the command's whole process group: slowed, paused, then every process
+// in it killed, never its shell, and never the processes of another group (a
+// daemon and its model process, smaller together).
+func TestPtGuardStopsAWholeCommandGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	member(t, root, "214", "bash", "1", "214", 1000, "0")
+	member(t, root, "260", "kortix-agent", "214", "214", 153600, "0") // 600 MB
+	member(t, root, "336", "claude", "260", "214", 76800, "0")        // 300 MB
+	member(t, root, "700", "bash", "260", "700", 1000, "0")
+	work := "214\n260\n336\n700\n"
+	for i := 0; i < 6; i++ {
+		pid := fmt.Sprint(701 + i)
+		member(t, root, pid, "kortix", "700", "700", 262144, "0") // 1 GiB each
+		work += pid + "\n"
+	}
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+
+	killed := strings.Fields(strings.ReplaceAll(readFile(t, root, "run/pt/killed"), "KILL", ""))
+	sort.Strings(killed)
+	if want := []string{"701", "702", "703", "704", "705", "706"}; strings.Join(killed, " ") != strings.Join(want, " ") {
+		t.Errorf("killed %v, want the 6 processes of the command group (701-706)", killed)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed the 6 processes of kortix's group (pgid 700), which hold 6.4 GB together",
+		"stopped the 6 processes of kortix's group (pgid 700, 6.4 GB) so the box stays usable",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
+	}
+	if strings.Contains(ev, "claude") || strings.Contains(ev, "kortix-agent") {
+		t.Errorf("another group was named:\n%s", ev)
+	}
+}
+
+// A group whose processes mark themselves to go first (a browser's tabs) is
+// left to the tab rule, never taken whole; a group that holds less than twice
+// the single pick is not the hog either: the pick alone is, as before.
+func TestPtGuardTakesNoMarkedOrSmallGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	// node (77) holds 30 GB alone in memRoot. A marked group of 3 x 15 GB and
+	// an unmarked group of 2 x 20 GB (40 GB < 2 x 30 GB) beside it.
+	member(t, root, "800", "sh", "1", "800", 1000, "0")
+	member(t, root, "801", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "802", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "803", "chromium", "800", "800", 3932160, "300")
+	member(t, root, "900", "sh", "1", "900", 1000, "0")
+	member(t, root, "901", "python3", "900", "900", 5242880, "0")
+	member(t, root, "902", "python3", "900", "900", 5242880, "0")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n88\n800\n801\n802\n803\n900\n901\n902\n")
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 77" {
+		t.Errorf("killed %q, want only node (77)", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "group") {
+		t.Errorf("a group was taken:\n%s", ev)
+	}
+}
+
+// A group that is still working fills the box again as soon as it is thawed:
+// paused, the stall is gone; released, it is back (the lane, 2026-12-01: 243
+// processes of one command were slowed, paused and released, and the ladder
+// would only ever pause them again). Caught again after a release, the group
+// is stopped at once.
+func TestPtGuardStopsAGroupThatFillsTheBoxAgain(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	member(t, root, "214", "bash", "1", "214", 1000, "0")
+	member(t, root, "260", "kortix-agent", "214", "214", 153600, "0")
+	member(t, root, "700", "bash", "260", "700", 1000, "0")
+	work := "214\n260\n700\n"
+	for i := 0; i < 6; i++ {
+		pid := fmt.Sprint(701 + i)
+		member(t, root, pid, "kortix", "700", "700", 262144, "0")
+		work += pid + "\n"
+	}
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", work)
+	writeFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.freeze", "0\n")
+	// Stalled while the group runs, calm while it is paused, calm once it is
+	// gone. The fake cgroup.procs keeps only the last pid written, so each tick
+	// puts the real membership back, as the kernel keeps it across moves.
+	nap(t, root, `if [ -e $R/run/pt/killed ] || [ "$(cat $R/sys/fs/cgroup/pt-hog/cgroup.freeze 2>/dev/null)" = 1 ]; then avg=0; else avg=60 inc=600000; fi
+printf '214\n260\n700\n701\n702\n703\n704\n705\n706\n' > $R/sys/fs/cgroup/pt-work/cgroup.procs`)
+	runGuard(t, root, "PT_GUARD_TICKS=12", "PT_GUARD_MEM_ON_SECS=1", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=30", "PT_GUARD_MEM_OFF_SECS=2")
+
+	killed := strings.Fields(strings.ReplaceAll(readFile(t, root, "run/pt/killed"), "KILL", ""))
+	sort.Strings(killed)
+	if want := []string{"701", "702", "703", "704", "705", "706"}; strings.Join(killed, " ") != strings.Join(want, " ") {
+		t.Errorf("killed %v, want the 6 processes of the command group once (701-706)", killed)
+	}
+	ev := readFile(t, root, "run/pt/events")
+	for _, want := range []string{
+		"slowed the 6 processes of kortix's group (pgid 700)",
+		"runs at full speed again",
+		"stopped the 6 processes of kortix's group (pgid 700, 6.4 GB), which filled it again after a pause",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events lack %q:\n%s", want, ev)
+		}
 	}
 }

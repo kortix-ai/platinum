@@ -1,6 +1,7 @@
 ---
-icon: Bot
+icon: Plug
 title: AI agents
+sidebarTitle: "MCP server & skill"
 description: Connect a tool-calling agent to Platinum with the MCP server, the agent skill, llms.txt, or OpenAPI.
 ---
 

@@ -1,6 +1,5 @@
 ---
 title: Google ADK
-icon: Bot
 description: Give a Google Agent Development Kit (ADK) agent tools that run shell commands, Python code and file operations in a Platinum microVM.
 ---
 

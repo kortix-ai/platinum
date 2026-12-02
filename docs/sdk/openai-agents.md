@@ -1,6 +1,5 @@
 ---
 title: OpenAI Agents SDK
-icon: Bot
 description: Run OpenAI Agents SDK sandbox agents in Platinum microVMs, with keys held outside the VM and a stop that keeps the agent's processes.
 ---
 

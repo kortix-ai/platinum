@@ -17,6 +17,123 @@
       }
     },
     "schemas": {
+      "BlockedProtocol": {
+        "type": "string",
+        "enum": [
+          "tcp",
+          "udp",
+          "icmp",
+          "icmpv6",
+          "dns",
+          "other"
+        ]
+      },
+      "BlockedVia": {
+        "type": "string",
+        "enum": [
+          "proxy",
+          "firewall",
+          "dns"
+        ],
+        "description": "proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow."
+      },
+      "BlockedReason": {
+        "type": "string",
+        "enum": [
+          "sandbox_not_running",
+          "host_unsupported"
+        ],
+        "description": "Why live is false."
+      },
+      "BlockedConnection": {
+        "type": "object",
+        "description": "One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.",
+        "properties": {
+          "destination": {
+            "type": "string",
+            "maxLength": 253,
+            "description": "The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped."
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "0 for a protocol without ports (ICMP)."
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/BlockedProtocol"
+          },
+          "via": {
+            "$ref": "#/components/schemas/BlockedVia"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "first_seen": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "destination",
+          "port",
+          "protocol",
+          "via",
+          "count",
+          "first_seen",
+          "last_seen"
+        ]
+      },
+      "BlockedConnections": {
+        "type": "object",
+        "description": "The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          },
+          "live": {
+            "type": "boolean",
+            "description": "true when the running sandbox's host answered. false: see reason."
+          },
+          "state": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/BlockedReason"
+          },
+          "capacity": {
+            "type": "integer"
+          },
+          "evicted": {
+            "type": "integer",
+            "description": "Entries evicted since the buffer was created."
+          },
+          "firewall_recording": {
+            "type": "boolean",
+            "description": "false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BlockedConnection"
+            }
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "live",
+          "state",
+          "capacity",
+          "evicted",
+          "firewall_recording",
+          "entries"
+        ]
+      },
       "SandboxScheduleRunStatus": {
         "type": "string",
         "enum": [
@@ -230,6 +347,10 @@
               "null"
             ]
           },
+          "headful": {
+            "type": "boolean",
+            "description": "A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium."
+          },
           "region": {
             "type": [
               "string",
@@ -241,11 +362,26 @@
             "minimum": 0,
             "description": "0 = never paused for idleness. A CDP session does not count as activity."
           },
+          "web_bot_auth": {
+            "type": "boolean",
+            "description": "Whether the browser signs its requests (Web Bot Auth)."
+          },
           "last_error": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "proxy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProxyView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The proxy the browser runs behind, or null. Never carries its username or password."
           },
           "created_at": {
             "type": "string"
@@ -259,12 +395,136 @@
           "name",
           "status",
           "sandbox_id",
+          "headful",
           "region",
           "idle_timeout_minutes",
+          "web_bot_auth",
           "last_error",
           "created_at",
           "updated_at"
         ]
+      },
+      "BrowserProxyView": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "custom",
+              "managed"
+            ]
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "scheme://host:port of a custom proxy, never with credentials; null for a managed one."
+          },
+          "authenticated": {
+            "type": "boolean",
+            "description": "Whether a username was given."
+          },
+          "exit_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer."
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ISO 3166-1 alpha-2 the browser presents as."
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IANA zone the browser runs in."
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language)."
+          }
+        },
+        "required": [
+          "type",
+          "server",
+          "authenticated",
+          "exit_ip",
+          "country",
+          "timezone",
+          "locale"
+        ]
+      },
+      "BrowserProxy": {
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "BrowserCustomProxy",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "custom"
+                ],
+                "description": "Optional: a body with `server` is a custom proxy."
+              },
+              "server": {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both."
+              },
+              "username": {
+                "type": "string",
+                "maxLength": 255
+              },
+              "password": {
+                "type": "string",
+                "maxLength": 255,
+                "description": "Sealed at rest; never returned, logged or echoed in an error."
+              },
+              "country": {
+                "type": "string",
+                "pattern": "^[A-Za-z]{2}$",
+                "description": "Exit country. Omitted: the country an exit-IP lookup through the proxy reports."
+              }
+            },
+            "required": [
+              "server"
+            ]
+          },
+          {
+            "type": "object",
+            "title": "BrowserManagedProxy",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "managed"
+                ]
+              },
+              "country": {
+                "type": "string",
+                "pattern": "^[A-Za-z]{2}$",
+                "description": "Exit country, e.g. US. Omitted: any."
+              }
+            },
+            "required": [
+              "type"
+            ]
+          }
+        ],
+        "description": "A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null."
       },
       "BrowserCdpUrl": {
         "type": "object",
@@ -6692,6 +6952,59 @@
                   "profile_id": {
                     "type": "string",
                     "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned."
+                  },
+                  "fingerprint": {
+                    "description": "The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.",
+                    "oneOf": [
+                      {
+                        "type": "boolean",
+                        "enum": [
+                          false
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "country": {
+                            "type": "string",
+                            "minLength": 2,
+                            "maxLength": 2,
+                            "description": "ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US."
+                          },
+                          "timezone": {
+                            "type": "string",
+                            "description": "IANA timezone, over the country's."
+                          },
+                          "locale": {
+                            "type": "string",
+                            "description": "BCP 47 locale such as de-DE, over the country's first language."
+                          },
+                          "platform": {
+                            "type": "string",
+                            "enum": [
+                              "linux",
+                              "windows",
+                              "mac"
+                            ],
+                            "description": "Default linux: the browser's real OS, so its fonts and network stack agree with it."
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "proxy": {
+                    "$ref": "#/components/schemas/BrowserProxy"
+                  },
+                  "headful": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy."
+                  },
+                  "web_bot_auth": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key."
                   }
                 }
               }
@@ -7948,6 +8261,71 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/network/blocked": {
+      "get": {
+        "operationId": "getV1SandboxesIdNetworkBlocked",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlockedConnections"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -11079,7 +11457,7 @@
                     "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
                   }
                 },
-                "description": "Replaces the whole policy: {} clears every rule. The wrapped create form {\"network\": {...}, \"allow_internet_access\": false} is accepted too."
+                "description": "Replaces the whole policy: {} clears every rule. The wrapped create form {\"network\": {...}, \"allow_internet_access\": false} is accepted too. On a running sandbox the host applies it before the response. On a stopped, archived or failed-start sandbox it is stored and answered with pending: true and applied_at: null; the next start applies it before the guest's first packet. Any other state answers 409 sandbox_not_running with retryable: true."
               }
             }
           }

@@ -1,6 +1,7 @@
 ---
-icon: Container
+icon: Package
 title: Run Docker in a sandbox
+sidebarTitle: Run Docker
 description: Run Docker and Compose in a Platinum sandbox, a real dockerd in its own microVM with no --privileged and no host socket, and a stop that keeps containers running.
 ---
 

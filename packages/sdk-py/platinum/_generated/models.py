@@ -6,7 +6,61 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
+from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
+                      conint, constr)
+
+
+class BlockedProtocol(Enum):
+    tcp = 'tcp'
+    udp = 'udp'
+    icmp = 'icmp'
+    icmpv6 = 'icmpv6'
+    dns = 'dns'
+    other = 'other'
+
+
+class BlockedVia(Enum):
+    """
+    proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.
+    """
+    proxy = 'proxy'
+    firewall = 'firewall'
+    dns = 'dns'
+
+
+class BlockedReason(Enum):
+    """
+    Why live is false.
+    """
+    sandbox_not_running = 'sandbox_not_running'
+    host_unsupported = 'host_unsupported'
+
+
+class BlockedConnection(BaseModel):
+    """
+    One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.
+    """
+    destination: constr(max_length=253) = Field(..., description='The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.')
+    port: conint(ge=0, le=65535) = Field(..., description='0 for a protocol without ports (ICMP).')
+    protocol: BlockedProtocol
+    via: BlockedVia
+    count: conint(ge=1)
+    first_seen: AwareDatetime
+    last_seen: AwareDatetime
+
+
+class BlockedConnections(BaseModel):
+    """
+    The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.
+    """
+    sandbox_id: str
+    live: bool = Field(..., description="true when the running sandbox's host answered. false: see reason.")
+    state: str
+    reason: BlockedReason | None = None
+    capacity: int
+    evicted: int = Field(..., description='Entries evicted since the buffer was created.')
+    firewall_recording: bool = Field(..., description='false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.')
+    entries: list[BlockedConnection]
 
 
 class SandboxScheduleRunStatus(Enum):
@@ -78,26 +132,64 @@ class Status(Enum):
     deleted = 'deleted'
 
 
-class Browser(BaseModel):
-    id: str = Field(..., description='brw_<ulid>')
-    name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
-    sandbox_id: str | None
-    region: str | None
-    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
-    last_error: str | None
-    created_at: str
-    updated_at: str
+class Type(Enum):
+    custom = 'custom'
+    managed = 'managed'
+
+
+class BrowserProxyView(BaseModel):
+    type: Type
+    server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
+    authenticated: bool = Field(..., description='Whether a username was given.')
+    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.')
+    country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
+    timezone: str | None = Field(..., description='IANA zone the browser runs in.')
+    locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+
+
+class Type1(Enum):
+    """
+    Optional: a body with `server` is a custom proxy.
+    """
+    custom = 'custom'
+
+
+class BrowserProxy1(BaseModel):
+    """
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    type: Type1 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
+    server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
+    username: constr(max_length=255) | None = None
+    password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country. Omitted: the country an exit-IP lookup through the proxy reports.')
+
+
+class Type2(Enum):
+    managed = 'managed'
+
+
+class BrowserProxy2(BaseModel):
+    """
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    type: Type2
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
+
+
+class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
 
 
 class BrowserCdpUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
     expires_at: str
-
-
-class BrowserWithCdpUrl(Browser):
-    cdp_url: str
-    cdp_url_expires_at: str
 
 
 class BrowserProfile(BaseModel):
@@ -624,7 +716,7 @@ class State(Enum):
     deleted = 'deleted'
 
 
-class Type(Enum):
+class Type3(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
 
@@ -668,7 +760,7 @@ class Kind(Enum):
     volume = 'volume'
 
 
-class Type1(Enum):
+class Type4(Enum):
     """
     How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
     """
@@ -815,7 +907,7 @@ class LegacyVolume(BaseModel):
     created_at: str | None
 
 
-class Type2(Enum):
+class Type5(Enum):
     file = 'file'
     dir = 'dir'
     symlink = 'symlink'
@@ -823,7 +915,7 @@ class Type2(Enum):
 
 
 class VolumeDiffSide(BaseModel):
-    type: Type2
+    type: Type5
     size: int
     mode: int = Field(..., description='Permission bits (mode & 07777).')
     mtime: int = Field(..., description='Unix milliseconds.')
@@ -840,14 +932,14 @@ class VolumeDiffChange(BaseModel):
     status: Status1
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
-    type: Type2
+    type: Type5
     before: VolumeDiffSide | None
     after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
-    type: Type2
+    type: Type5
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
 
@@ -1100,7 +1192,7 @@ class Folder(BaseModel):
     mountable: bool | None
 
 
-class Type5(Enum):
+class Type8(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
     """
@@ -1124,7 +1216,7 @@ class VolumeFolderUsage(BaseModel):
     """
     path: str
     commit_id: str
-    type: Type5 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    type: Type8 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
     bytes: int = Field(..., description='A lower bound when complete is false.')
     files: int
     dirs: int
@@ -1361,6 +1453,26 @@ class SandboxSecrets(BaseModel):
     secrets: list[AttachedSecret]
 
 
+class Browser(BaseModel):
+    id: str = Field(..., description='brw_<ulid>')
+    name: str | None
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
+    sandbox_id: str | None
+    headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
+    region: str | None
+    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    last_error: str | None
+    proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
+    created_at: str
+    updated_at: str
+
+
+class BrowserWithCdpUrl(Browser):
+    cdp_url: str
+    cdp_url_expires_at: str
+
+
 class RootDisk(BaseModel):
     """
     Whether a sandbox that boots from a volume is saving its disk.
@@ -1414,7 +1526,7 @@ class Volume(BaseModel):
     id: str = Field(..., description='vol_<ulid>')
     name: str
     kind: Kind
-    type: Type1 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
+    type: Type4 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
@@ -1449,7 +1561,7 @@ class SandboxState(BaseModel):
     templateId: str | None = None
     hostId: str | None = None
     state: State
-    type: Type | None = None
+    type: Type3 | None = None
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None

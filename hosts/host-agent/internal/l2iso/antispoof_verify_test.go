@@ -63,7 +63,8 @@ func TestVerifyAntispoofRequiresTheEtherTypeAllowlistFirst(t *testing.T) {
 		want  string
 	}{
 		{"disarmed (empty)", nil, "holds 0 rules"},
-		{"an older agent's five rules", enforce[1:], "holds 5 rules"},
+		{"no allowlist", enforce[1:], "holds 6 rules"},
+		{"an older agent's chain, without the exempt-port accept", append([]string{enforce[0]}, enforce[2:]...), "holds 6 rules"},
 		{"six rules, none of them the allowlist", append([]string{plain}, enforce[1:]...), "EtherType allowlist"},
 		{"the allowlist second", append([]string{plain, enforce[0]}, enforce[2:]...), "not the first rule"},
 		{"the allowlist twice", append([]string{enforce[0], enforce[0]}, enforce[2:]...), "EtherType allowlist"},

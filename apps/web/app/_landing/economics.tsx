@@ -174,27 +174,37 @@ export default function Economics() {
   const max = Math.max(...rows.map((r) => r.cost)) || 1;
   const pt = rows[0].cost;
 
+  // Two cells of the landing grid (grid.css .pl-price): the spec and fleet on the left, the comparison on the right.
   return (
-    <div style={{ maxWidth: 880 }}>
-      <div className="pt-frame">
+    <div className="pl-price">
+      <div className="pl-cell pl-price-in">
         {/* spec — one sandbox */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-7 gap-y-6 px-6 py-6 pt-frame-b">
+        <div className="pl-price-group">
           <Picker label="vCPU" unit="" opts={CPU_OPTS} value={cpu} onChange={setCpu} />
           <Picker label="RAM" unit="GB" opts={RAM_OPTS} value={ram} onChange={setRam} />
           <Picker label="Disk" unit="GB" opts={DISK_OPTS} value={disk} onChange={setDisk} />
         </div>
 
         {/* fleet */}
-        <div className="grid sm:grid-cols-2 gap-x-12 gap-y-7 px-6 py-6 pt-frame-b">
+        <div className="pl-price-group">
           <Slider label="Concurrent sandboxes" value={count} min={1} max={500} onChange={setCount} fmt={(v) => (v >= 500 ? '500+' : v.toLocaleString())} />
           <Slider label="Hours / month · each" value={hours} min={1} max={730} onChange={setHours} fmt={(v) => (v >= 730 ? 'always-on' : v + ' h')} />
         </div>
 
+        <div className="pl-price-rates text-[12px]" style={{ color: 'var(--pt-400)' }}>
+          Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0324</span> / vCPU·hr
+          · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GiB RAM·hr
+          · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0526</span> / GB disk·mo
+          · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.04</span> / GiB egress
+        </div>
+      </div>
+
+      <div className="pl-cell pl-price-out">
         {/* live comparison — the only place competitor names appear */}
-        <div className="px-6 py-7 space-y-3.5">
+        <div className="space-y-3.5">
           {rows.map((r) => (
             <div key={r.name} className="pt-econ-row flex items-center gap-4">
-              <div className="pt-econ-name w-[124px] shrink-0 text-[13px]" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-300)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
+              <div className="pt-econ-name w-[124px] shrink-0 text-[14px]" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-300)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
                 {r.url ? (
                   <a href={r.url} target="_blank" rel="noopener noreferrer" className="pt-econ-link" title={`${r.name} pricing`}>
                     {r.name}<span className="pt-econ-ext" aria-hidden>↗</span>
@@ -203,10 +213,10 @@ export default function Economics() {
                   r.name
                 )}
               </div>
-              <div className="pt-econ-bar flex-1 h-7 relative" style={{ background: 'var(--pt-900)', boxShadow: 'inset 0 0 0 1px var(--pt-800)' }}>
+              <div className="pt-econ-bar flex-1 h-8 relative" style={{ background: 'var(--pt-900)', boxShadow: 'inset 0 0 0 1px var(--pt-800)' }}>
                 <div className="h-full" style={{
                   width: Math.max((r.cost / max) * 100, 0.5) + '%',
-                  background: r.hero ? 'linear-gradient(90deg, var(--pt-100), var(--pt-400))' : 'var(--pt-700)',
+                  background: r.hero ? 'var(--pt-accent)' : 'var(--pt-700)',
                   transition: 'width .12s ease-out',
                 }} />
                 {/* pt-400, not pt-500: the longest bar's multiple sits on its pt-700 fill, where pt-500 read 4.43:1 in the
@@ -215,17 +225,11 @@ export default function Economics() {
                   {`${(r.cost / pt).toFixed(1)}×`}
                 </div>
               </div>
-              <div className="pt-econ-cost shrink-0 text-right text-[14px] tabular-nums" style={{ minWidth: 96, color: r.hero ? 'var(--pt-100)' : 'var(--pt-200)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
-                {money(r.cost)}<span style={{ color: 'var(--pt-500)', fontSize: 10 }}>/mo</span>
+              <div className="pt-econ-cost shrink-0 text-right text-[19px] tabular-nums" style={{ minWidth: 118, letterSpacing: '-0.02em', color: r.hero ? 'var(--pt-accent)' : 'var(--pt-200)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
+                {money(r.cost)}<span style={{ color: 'var(--pt-500)', fontSize: 12, letterSpacing: 0 }}>/mo</span>
               </div>
             </div>
           ))}
-          <div className="pt-3 text-[11.5px]" style={{ color: 'var(--pt-400)' }}>
-            Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0324</span> / vCPU·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GiB RAM·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0526</span> / GB disk·mo
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.04</span> / GiB egress
-          </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
             Published list prices · verified Nov 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·
             AWS = Lambda MicroVMs · Vercel &amp; Cloudflare active-CPU at full util · Cloudflare = Containers · Fly = Sprites · base fees &amp; credits excluded ·

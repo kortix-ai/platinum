@@ -158,20 +158,23 @@ func TestXtenantPriorityBeatsMetadataGuard(t *testing.T) {
 
 func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	enforce := AntispoofRules(ModeEnforce)
-	if len(enforce) != 6 {
-		t.Fatalf("expected 6 enforce rules, got %d", len(enforce))
+	if len(enforce) != 7 {
+		t.Fatalf("expected 7 enforce rules, got %d", len(enforce))
 	}
-	for _, r := range enforce {
+	if enforce[1] != "iifname @"+SetAntispoofExempt+" accept" || AntispoofRules(ModeAudit)[1] != enforce[1] {
+		t.Fatalf("rule 2 must be the exempt-port accept in both modes: %q", enforce[1])
+	}
+	for _, r := range append([]string{enforce[0]}, enforce[2:]...) {
 		// The EtherType allowlist's comment follows its verdict.
 		if body, _, _ := strings.Cut(r, " comment "); !strings.HasSuffix(body, " drop") {
 			t.Fatalf("enforce rule does not drop: %q", r)
 		}
 	}
 	audit := AntispoofRules(ModeAudit)
-	if len(audit) != 6 {
-		t.Fatalf("expected 6 audit rules, got %d", len(audit))
+	if len(audit) != 7 {
+		t.Fatalf("expected 7 audit rules, got %d", len(audit))
 	}
-	for _, r := range audit {
+	for _, r := range append([]string{audit[0]}, audit[2:]...) {
 		if strings.Contains(r, "drop") {
 			t.Fatalf("audit rule must count only: %q", r)
 		}
@@ -183,8 +186,14 @@ func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	if !strings.HasPrefix(script, "flush chain bridge pt_l2_v1 antispoof\n") {
 		t.Fatalf("anti-spoof apply must flush first, in the same transaction:\n%s", script)
 	}
-	if strings.Count(script, "add rule") != 6 {
-		t.Fatalf("expected 6 rules in the anti-spoof transaction:\n%s", script)
+	if strings.Count(script, "add rule") != 7 {
+		t.Fatalf("expected 7 rules in the anti-spoof transaction:\n%s", script)
+	}
+	if !strings.Contains(script, "flush set bridge pt_l2_v1 antispoof_exempt\n") || strings.Contains(script, "add element bridge pt_l2_v1 antispoof_exempt") {
+		t.Fatalf("an arm with no uncovered port must leave the exempt set empty:\n%s", script)
+	}
+	if got := AntispoofScript(ModeEnforce, "pt-tap-7", "pt-clo-9"); !strings.Contains(got, `add element bridge pt_l2_v1 antispoof_exempt { "pt-tap-7", "pt-clo-9" }`) {
+		t.Fatalf("uncovered ports must be the exempt set's only elements:\n%s", got)
 	}
 }
 
@@ -595,8 +604,8 @@ func TestAntispoofStillBindsEveryTap(t *testing.T) {
 	// Peering lets two named TAPs talk; it must not let either impersonate a
 	// third. Anti-spoof is unchanged and still binds each TAP to its IP and MAC.
 	rules := AntispoofRules(ModeEnforce)
-	if len(rules) != 6 {
-		t.Fatalf("expected 6 anti-spoof rules, got %d", len(rules))
+	if len(rules) != 7 {
+		t.Fatalf("expected 7 anti-spoof rules, got %d", len(rules))
 	}
 	joined := strings.Join(rules, "\n")
 	for _, want := range []string{"ip saddr != @" + SetTapIP, "arp saddr ip != @" + SetTapIP, "ether saddr != @" + SetTapMAC,

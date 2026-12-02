@@ -5,15 +5,38 @@
 // to this file only.
 
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
+import { PROXY_FORWARDER_JS } from './proxyGuest';
+import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
 /** Tags are commit SHAs and can move, so the pin is the digest (the index of tag af957dc; amd64 only). */
 const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b049656f62663b1517a48347781f8f1069c19aa399236faff2443';
+
+/** The headful variant's image: the same upstream commit (af957dc) as BROWSER_IMAGE, so the same
+ *  Chromium build, plus an X server (Xvfb), a window manager (openbox) and a desktop's font set
+ *  (about thirty font packages against the headless image's four). amd64 only. */
+const HEADFUL_IMAGE = 'docker.io/onkernel/chromium-headful@sha256:de0a4992b546f880ce13a1aa58235be11b9e1185133fde5ec790b8fad0de0559';
+
+/** A browser is headless (the default) or headful: a real Chromium window on a virtual display. */
+export type BrowserKind = 'headless' | 'headful';
 
 /** The CDP endpoint clients reach through the edge. The only port exposed, and only privately. */
 export const BROWSER_PORT = 3000;
 
 /** Inside the default org caps. */
 export const BROWSER_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
+/** The headful browser's sandbox: the same, measured to fit. The display costs about 80 MiB:
+ *  Xvfb about 66 MiB PSS (its 1920x1080x24 framebuffer included) and openbox 10 MiB, with
+ *  Chromium's own processes about the same as headless (Linux, 8 vCPU, same flags, same
+ *  Chromium; idle 321 MiB against 235 MiB, three news pages 500 against 463, 2026-11-29). A
+ *  bigger size would also put headful past the default per-sandbox RAM cap (2048 MiB,
+ *  limits.org_max_ram_mb), so a free org could not create one. */
+export const HEADFUL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
+
+/** The headful browser's screen: what screen.width/height, colorDepth and devicePixelRatio read. */
+export const HEADFUL_SCREEN = { width: 1920, height: 1080, depth: 24, dpi: 96 } as const;
 
 /** Chromium's profile, on the sandbox root disk so a pause keeps it. The in-guest profile
  *  capture reads its localStorage database (profiles.ts). */
@@ -25,23 +48,42 @@ const HOME_DIR = '/var/lib/platinum-browser';
 /** Chromium's own DevTools port. Bound to 127.0.0.1 by Chromium; profile capture and load use it. */
 const CHROMIUM_CDP_PORT = 9222;
 const RUN_DIR = '/run/pt-browser';
+/** Per-browser launch settings, written by the control plane (browsers/proxy.ts) and read by the
+ *  supervisor at each Chromium start. Root's, on the root disk so a pause or a cold boot keeps it:
+ *  `flags` (more Chromium flags, one line), `env` (TZ= and LANG= for Chromium, one line), `upstream.json` (the proxy
+ *  forwarder's config with the upstream's credentials, owned by `nobody` alone). */
+export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
+/** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
+export const PROXY_FORWARDER_PORT = 18120;
+export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
+/** Web Bot Auth (webBotAuthGuest.ts): root's directory on the root disk, so a browser
+ *  signs again after a cold resume; the create writes its config there. */
+const WBA_DIR = '/var/lib/platinum-wba';
+export const WBA_CONFIG = `${WBA_DIR}/config.json`;
+const WBA_READY = `${RUN_DIR}/wba-ready`;
 const APP_LOG = '/var/log/pt-app.log';
 
 /**
- * The image's headless defaults (its wrapper's flag list at the pinned commit), less nothing:
- * they carry its stealth settings (no AutomationControlled, hover and pointer types of a
- * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, a desktop
- * window, and media that may autoplay with sound (as before).
+ * The image's headless defaults (its wrapper's flag list at the pinned commit), less three that
+ * no desktop Chrome looks like: --disable-notifications (it removes window.Notification itself),
+ * and --disable-software-rasterizer without --enable-unsafe-swiftshader (together: no WebGL at
+ * all; with SwiftShader allowed, WebGL renders on the CPU, and only on pages that ask for it).
+ * They carry its stealth settings (no AutomationControlled, hover and pointer types of a
+ * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, media that may
+ * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
+ * microphone, camera and speaker any desktop has (unlabelled until a page is granted them, which
+ * a headless browser never is). The window, screen, languages and UA come from the fingerprint
+ * (FINGERPRINT_FLAGS).
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
  * (browsers.fence records whether the guest allows them).
  */
-const CHROMIUM_FLAGS = [
+export const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
-  '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
+  '--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--enable-unsafe-swiftshader',
   '--disable-background-networking', '--disable-component-update',
-  '--accept-lang=en-US,en', '--allow-pre-commit-input',
+  '--allow-pre-commit-input',
   '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
   '--crash-dumps-dir=/tmp/chromium-dumps', '--disable-back-forward-cache', '--disable-background-timer-throttling',
   '--disable-backgrounding-occluded-windows', '--disable-blink-features=AutomationControlled', '--disable-breakpad',
@@ -52,9 +94,9 @@ const CHROMIUM_FLAGS = [
     + 'DialMediaRouteProvider,ExtensionManifestV2Disabled,GlobalMediaControls,HttpsUpgrades,ImprovedCookieControls,'
     + 'LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
   '--disable-field-trial-config', '--disable-gcm-registration', '--disable-gpu', '--disable-gpu-compositing',
-  '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-notifications', '--disable-popup-blocking',
+  '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
-  '--disable-software-rasterizer', '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
+  '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
   '--enable-use-zoom-for-dsf=false', '--export-tagged-pdf', '--force-color-profile=srgb',
   '--hide-crash-restore-bubble', '--hide-scrollbars', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
@@ -63,55 +105,47 @@ const CHROMIUM_FLAGS = [
 ];
 
 /**
- * The CDP proxy on BROWSER_PORT, run by node from the image. Chromium's DevTools server stays
- * on 127.0.0.1 and accepts a WebSocket only at /devtools/browser/<id>, with a Host of an IP or
- * localhost; a client's URL is the edge's host with any path. Each upgrade is answered by
- * opening that path on Chromium (its id read from Chromium's own /json/version)
- * and joining the two sockets byte for byte: no frame is parsed, so a message of any size
- * passes. Only the WebSocket headers go on; Origin is dropped, so Chromium needs no
- * --remote-allow-origins and its own port refuses every page in the browser.
+ * The headful browser's flags: the headless list without what makes it headless and what a
+ * desktop Chromium never has. No --headless, an X11 window instead of the headless platform,
+ * and scrollbars kept (a desktop Chromium's take 15 px of the viewport; none at all is a tell).
+ * The window is maximized by the window manager, so outerWidth/outerHeight are the screen's;
+ * with --window-size beside it Chromium mapped a 1919x1079 window that was never maximized
+ * (rig, 2026-11-29), so it has none.
  *
- * An upgrade that carries an Origin from inside the guest is refused: that is a page in this
- * very browser (on 127.0.0.1 or the guest's own address) reaching for its controls. Clients
- * without a browser send none, and the edge's connection comes from the host, so the
- * dashboard's live view (which does send one) is let through. Anything that is not an
- * upgrade answers 404, and an upgrade that is not a WebSocket handshake (no `Upgrade: websocket`
- * or no Sec-WebSocket-Key) answers 400: this is the only listener reachable from outside the guest.
+ * WebGL: SwiftShader (CPU) serves WebGL and WebGL2, as in the headless list (which already
+ * carries --enable-unsafe-swiftshader and no --disable-software-rasterizer). The GPU process runs unsandboxed like every other Chromium
+ * process here (--no-sandbox); the boundary stays the VM.
  */
-const CDP_PROXY_JS = String.raw`
-const http = require('http'), net = require('net');
-const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
-const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
-// The browser target's path, as Chromium names it on /json/version; null while it does not answer.
-const browserPath = () => new Promise((resolve) => {
-  const g = http.get({ host: '127.0.0.1', port: ${CHROMIUM_CDP_PORT}, path: '/json/version', timeout: 5000 }, (r) => {
-    let b = ''; r.setEncoding('utf8'); r.on('data', (d) => { b += d; });
-    r.on('end', () => { try { const m = /^ws:\/\/[^/]+(\/devtools\/browser\/[\w-]+)$/.exec(JSON.parse(b).webSocketDebuggerUrl); resolve(m ? m[1] : null); } catch { resolve(null); } });
-  });
-  g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
-});
-const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
-srv.on('upgrade', async (q, c, head) => {
-  c.on('error', () => {});
-  if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
-  if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  const path = await browserPath();
-  if (!path) return refuse(c, '503 Service Unavailable');
-  let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:${CHROMIUM_CDP_PORT}\r\n';
-  for (let i = 0; i < q.rawHeaders.length; i += 2) if (keep.has(q.rawHeaders[i].toLowerCase())) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
-  const u = net.connect(${CHROMIUM_CDP_PORT}, '127.0.0.1');
-  const end = () => { u.destroy(); c.destroy(); };
-  u.on('error', end); u.on('close', end); c.on('close', end);
-  u.on('connect', () => {
-    u.setNoDelay(true); c.setNoDelay(true);
-    u.write(req + '\r\n');
-    if (head && head.length) u.write(head);
-    u.pipe(c); c.pipe(u);
-  });
-});
-srv.listen(${BROWSER_PORT}, '0.0.0.0');
-`;
+const HEADFUL_DROPPED = new Set(['--headless=new', '--ozone-platform=headless', '--hide-scrollbars']);
+export const HEADFUL_FLAGS = [
+  ...CHROMIUM_FLAGS.filter((f) => !HEADFUL_DROPPED.has(f)),
+  '--ozone-platform=x11', '--start-maximized',
+];
+
+/**
+ * The fingerprint's switches, from the sandbox env a create passes (fingerprint.ts
+ * fingerprintEnv), each expanded by the guest's sh inside double quotes, so a value is one
+ * argument and is never evaluated. Without them (a create of an older API), Chromium gets the
+ * defaults it had before fingerprints: a 1920x1080 window and en-US.
+ */
+const FINGERPRINT_IDENTITY_FLAGS = [
+  '"--accept-lang=${PT_BROWSER_ACCEPT_LANG:-en-US,en}"',
+  '${PT_BROWSER_LANG:+"--lang=$PT_BROWSER_LANG"}', '${PT_BROWSER_UA:+"--user-agent=$PT_BROWSER_UA"}',
+];
+export const FINGERPRINT_FLAGS = [
+  '"--window-size=${PT_BROWSER_WINDOW:-1920,1080}"', ...FINGERPRINT_IDENTITY_FLAGS,
+  '${PT_BROWSER_SCREEN:+"--screen-info=$PT_BROWSER_SCREEN"}',
+].join(' ');
+/** Headful: the screen is the display's (HEADFUL_SCREEN) and the window manager maximizes the
+ *  window, so neither --window-size nor the headless-only --screen-info goes in; the rest does. */
+export const HEADFUL_FINGERPRINT_FLAGS = FINGERPRINT_IDENTITY_FLAGS.join(' ');
+
+/** The guest-side programs (guest/, each file says what it does): the CDP proxy on BROWSER_PORT,
+ *  the only listener reachable from outside the guest, and the init script it injects. The
+ *  supervisor writes both into the run directory; the proxy loads the script from beside itself. */
+const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
+const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
+const STEALTH_JS = guestFile('stealth.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
  *  client asks. websocat is in the image: a static binary, a few ms of CPU per ask. */
@@ -187,15 +221,144 @@ const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
   find /etc/ssl/certs -xtype l -delete
 fi`;
 
+/** The image's managed Chromium policy blocks notifications and geolocation for every site
+ *  (DefaultNotificationsSetting and DefaultGeolocationSetting 2): Notification.permission reads
+ *  "denied" before a page ever asks, which is how a headless browser looks. Both lines go at
+ *  boot, so a site sees the "default" and "prompt" a desktop Chrome starts with (a headless
+ *  prompt is never answered, so nothing is granted). Each key is on a line of its own between
+ *  others, so the file stays valid JSON; the rest of the policy is left as it is. */
+const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
+const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
+
+/** The X display the headful browser draws on, its socket directory, and what waits for it. */
+const X_DISPLAY = ':1';
+const X_SOCKETS = '/tmp/.X11-unix';
+/** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. */
+const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
+
+/**
+ * The headful browser's display: Xvfb (a framebuffer X server: no GPU, no input devices, no
+ * listening port, only its socket in the guest) and openbox, the window manager, so Chromium's
+ * window is maximized and focused as on a desktop (with none, a page reads document.hasFocus()
+ * false). Both as the browser user, each restarted on its own when it exits; a lost display
+ * takes Chromium with it, and Chromium's loop waits for the display before starting it again.
+ * The socket directory is made afresh by root (a symlink left there is removed, not followed).
+ */
+const HEADFUL_DISPLAY = `X=${X_SOCKETS}
+rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
+(while :; do
+  ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
+  echo "[pt-browser] the display server exited ($?); starting it again"
+  rm -f $X/X1 /tmp/.X1-lock
+  sleep 0.5
+done) &
+(while :; do
+  until [ -S $X/X1 ]; do sleep 0.1; done
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable
+  echo "[pt-browser] the window manager exited ($?); starting it again"
+  sleep 0.5
+done) &
+`;
+
+/** The guest files go into the template's entrypoint, which templates.ts caps at 16384
+ *  characters: as JavaScript without comments or whitespace (the same code), all in one JSON
+ *  object, brotli-compressed and base64, which the image's node unpacks into the run directory. */
+// `minify` is a Transpiler option bun-types does not list yet.
+type TranspilerOpts = ConstructorParameters<typeof Bun.Transpiler>[0];
+const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: false } } as TranspilerOpts);
+/** The same with local names shortened too, for the programs node runs (never the page script,
+ *  whose function names a page can read). */
+const shrinker = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: true } } as TranspilerOpts);
+/** Every guest file the supervisor writes into the run directory, in one packed JSON object
+ *  that the image's node unpacks: one stream compresses across the files. */
+const guestBundle = (flags: readonly string[]) => brotliCompressSync(JSON.stringify({
+  'chromium.flags': flags.join(' '),
+  'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
+  'stealth.cjs': minifier.transformSync(STEALTH_JS),
+  'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
+  'watch.sh': WATCH_SH,
+  'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
+}), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
+/** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
+export function guestFiles(supervisor: string): Record<string, string> {
+  const m = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| node -e /m.exec(supervisor);
+  if (!m) throw new Error('no guest files in the supervisor');
+  return JSON.parse(brotliDecompressSync(Buffer.from(m[1], 'base64')).toString('utf8'));
+}
+// The minifier gives a module that names __dirname or __filename an empty one of its own.
+for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT]) {
+  if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
+}
+// Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
+for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+
+/** Set in the capture builder's environment only (BROWSER_RECIPE.capture_env). */
+const CAPTURE_ENV = 'PT_BROWSER_CAPTURE';
+/** Written once the builder is ready to be captured: the template's capture condition. */
+const CAPTURE_READY = `${RUN_DIR}/warm`;
+/** Passed by every browser create (envFor). On a restore the host writes the create's env into
+ *  PT_ENV_FILE after it has reseeded the guest's kernel random pool, so seeing it there is the
+ *  captured guest's signal that it is a browser of its own now. The builder never has it. */
+const START_ENV = 'PT_BROWSER_START';
+const PT_ENV_FILE = '/etc/pt-env';
+/** The FIFO a captured guest also waits on; any probe (cdpProbeCmd, proxyListeningCmd) writes
+ *  to it, so a host that did not write the env (an older agent) still starts the browser on the
+ *  first probe. */
+const CAPTURE_GO = `${RUN_DIR}/go`;
+const RELEASE_HOLD = `[ -p ${CAPTURE_GO} ] && timeout 1 sh -c 'echo >${CAPTURE_GO}'; `;
+/** A throwaway Chromium's profile in the builder, never the customer's (the later switch wins). */
+const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
+
+/**
+ * The capture builder never hands out its Chromium. A memory image is restored into every
+ * browser made from it, and whatever ran at capture resumes with the same in-process random
+ * state in each copy: the kernel's pool is reseeded on restore (host clone hygiene), Chromium's
+ * own generators are not. On the rig, 3 browsers restored from one image that still held
+ * Chromium returned the same crypto.getRandomValues() bytes and Math.random() values in a new
+ * tab (2026-11-24).
+ *
+ * So the builder runs Chromium once with a throwaway profile, only to fault its files into the
+ * page cache the image keeps, kills it, says it is ready, and waits, before the CDP proxy or
+ * Chromium starts. The image is taken there. A restored browser goes on as soon as the host has
+ * written the create's START_ENV into PT_ENV_FILE (the last step of the restore, after the
+ * reseed), or a probe writes CAPTURE_GO, whichever is first. The builder's environment has none
+ * of the create's, and the fingerprint is in the create's (fingerprint.ts fingerprintEnv, read by
+ * Chromium's switches and by the CDP proxy at its start), so the PT_BROWSER_ lines of
+ * PT_ENV_FILE are exported first, each as a literal value; the proxy and Chromium then start as
+ * on a cold boot. A cold boot (no image on the host, or a failed restore) has no CAPTURE_ENV and
+ * starts both at once.
+ */
+const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
+  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
+  ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+  c=$! i=0
+  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+  kill -9 $c
+  for d in /proc/[0-9]*; do
+    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
+  done
+  rm -rf ${WARM_PROFILE}
+  mkfifo ${CAPTURE_GO}
+  : >${CAPTURE_READY}
+  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+  rm -f ${CAPTURE_GO}
+  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
+  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+fi
+`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
- * which a headless CDP browser needs). Two things run, both as the image's unprivileged user:
+ * which a headless CDP browser needs). Two things run as the image's unprivileged user, and one as root:
  *
  * - Chromium, restarted within a second of exiting. What is left of an earlier one is killed
  *   and its profile lock removed first. Open tabs are lost either way.
  * - The CDP proxy (CDP_PROXY_JS), restarted on its own: it holds no state, so its restart
  *   costs no tab.
+ * - For a browser created with web_bot_auth, once the create has written its config: the
+ *   request signer (webBotAuthGuest.ts), as root so Chromium's user cannot read the config,
+ *   restarted on its own. It exits when Chromium does and follows the new one.
  *
  * A Chromium or proxy that is alive but no longer answers (stopped, wedged, held by the
  * memory guard) never exits, so a watch beside each Chromium asks what a client asks every
@@ -208,25 +371,41 @@ fi`;
  * 3.2 s), so only a browser that stopped answering is restarted. While memory "full" pressure is
  * at WATCH_HOLD_MEM_FULL or over the watch does not ask (WATCH_SH): the memory guard acts on that
  * (it kills the heaviest tab), and a restart would close every client's connection and every tab.
- * The loops are shells, which the guard never picks.
+ * The loops are shells, which the guard never picks; nor does it pick the headful browser's
+ * display server or window manager (pt-guard.sh spared), so the display outlives a tab's kill.
  *
  * Root writes only into paths the browser user cannot have redirected: the run directory is made
  * afresh and stays root's (the proxy only reads from it), a symlink put where the profile goes is
  * removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
+ * The headful browser's adds its display (HEADFUL_DISPLAY) and starts Chromium on it.
+ *
+ * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
+ * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
+ * restarted on its own when it exits). A browser without them starts as before. They come after
+ * the fingerprint's switches and TZ, so they win; a browser with a fingerprint gets none for its
+ * languages or timezone (service.ts setUpProxy), only the proxy's own.
  */
-export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
-R=${RUN_DIR}
+function supervisor(flags: readonly string[], fingerprintFlags: string, display: boolean, capture: boolean): string {
+  return `exec >>${APP_LOG} 2>&1
+R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
+${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
-mkdir -p ${PROFILE_DIR} $R || exit 1
-echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
-echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
+[ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
+mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
+chmod 711 $L
+chmod 700 ${WBA_DIR}
+echo ${guestBundle(flags)} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
 (while :; do
+  if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
+  sleep 1
+done) &
+${capture ? CAPTURE_HOLD : ''}${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -236,7 +415,17 @@ while :; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -f ${PROFILE_DIR}/Singleton*
-  ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
+  if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
+    (while :; do
+      setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json
+      echo "[pt-browser] the proxy forwarder exited ($?); starting it again"
+      sleep 0.5
+    done) &
+    fw=$!
+  fi
+  x=; [ -f $L/flags ] && x=$(cat $L/flags)
+  e=; [ -f $L/env ] && e=$(cat $L/env)
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
@@ -245,6 +434,11 @@ while :; do
   kill $w 2>/dev/null
   sleep 1
 done`;
+}
+
+export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false, true);
+/** The headful browser's: the same, plus its display, and Chromium drawing on it. */
+export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true, false);
 
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
@@ -258,6 +452,12 @@ const BROWSER_RECIPE = {
   default_ram_mb: BROWSER_SANDBOX.ram_mb,
   default_disk_gb: BROWSER_SANDBOX.disk_gb,
   size_mb: 4096,
+  // Stateful: each host boots the template once and keeps that VM's memory once it is held
+  // before the CDP proxy and Chromium (CAPTURE_HOLD); a create restores it instead of booting.
+  // The headful template stays a cold boot.
+  capture: 'stateful',
+  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 
 /** Every browser template's name starts with one of these, whatever its recipe: the current
@@ -265,12 +465,13 @@ const BROWSER_RECIPE = {
  *  is built (service.ts readyTemplateId). */
 export const BROWSER_TEMPLATE_PREFIXES = ['browser-', 'steel-browser-'] as const;
 
-/** The per-sandbox env a create passes for a template of this name. The current image takes
- *  none: everything is in its recipe. The previous image, whose ready template serves creates
+/** The per-sandbox env a create passes for a template of this name, besides the fingerprint's.
+ *  The current images take only START_ENV, which releases a browser restored from the template's
+ *  image (CAPTURE_HOLD); everything else is in the recipe. The previous image, whose ready template serves creates
  *  while the current one builds, read its profile path, extra flags and dropped flags from env;
  *  without them its profile would live in /tmp and its session recorder would load. */
 export function envFor(templateName: string): Record<string, string> | undefined {
-  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return undefined;
+  if (!templateName.startsWith(BROWSER_TEMPLATE_PREFIXES[1])) return { [START_ENV]: '1' };
   const recorder = '/app/api/extensions/recorder';
   return {
     CHROME_USER_DATA_DIR: PROFILE_DIR,
@@ -286,6 +487,38 @@ export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.
 
 /** Body for POST /v1/templates/from-image (global, admin only). */
 export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
+
+/** The headful template: its own image and supervisor, the same sandbox shape. Bigger than the
+ *  headless one by the image (2.67 GB unpacked against 2.21 GB). */
+const HEADFUL_RECIPE = {
+  image: HEADFUL_IMAGE,
+  entrypoint: forDoubleQuotes(HEADFUL_SUPERVISOR),
+  default_cpu: HEADFUL_SANDBOX.cpu,
+  default_ram_mb: HEADFUL_SANDBOX.ram_mb,
+  default_disk_gb: HEADFUL_SANDBOX.disk_gb,
+  size_mb: 5120,
+} as const;
+
+/** Every headful template's name starts with this. It matches none of BROWSER_TEMPLATE_PREFIXES
+ *  (a LIKE 'browser-%' never sees it), so a headful template never serves a headless create as
+ *  its "previous" template, nor the other way round. */
+export const HEADFUL_TEMPLATE_PREFIXES = ['headful-browser-'] as const;
+
+export const HEADFUL_TEMPLATE = `${HEADFUL_TEMPLATE_PREFIXES[0]}${HEADFUL_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
+  createHash('sha256').update(JSON.stringify(HEADFUL_RECIPE)).digest('hex').slice(0, 8)}`;
+
+export const HEADFUL_TEMPLATE_BUILD = { global: true, name: HEADFUL_TEMPLATE, ...HEADFUL_RECIPE } as const;
+
+/** Everything a create of one kind needs: the template it runs on, the names an earlier recipe
+ *  of that kind had, the build body, and the sandbox size. */
+export const BROWSER_KINDS = {
+  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, sandbox: BROWSER_SANDBOX },
+  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, sandbox: HEADFUL_SANDBOX },
+} as const satisfies Record<BrowserKind, unknown>;
+
+/** The kind a browser is, read off its sandbox's template name. */
+export const kindOfTemplate = (name: string | null | undefined): BrowserKind =>
+  name?.startsWith(HEADFUL_TEMPLATE_PREFIXES[0]) ? 'headful' : 'headless';
 
 /** One look, no waiting: does a CDP client get through right now? What a read of a
  *  running browser asks the guest (browsers/service.ts checkedView). */
@@ -312,7 +545,7 @@ export const CDP_PROBE_INTERVAL_MS = 250;
 export function cdpProbeCmd(waitS: number): string[] {
   const s = Math.max(1, Math.ceil(waitS));
   return ['sh', '-c',
-    `exec node -e "const end=Date.now()+${s * 1000};`
+    RELEASE_HOLD + `exec node -e "const end=Date.now()+${s * 1000};`
     + 'const f=()=>{let done=0;'
     + `const w=new WebSocket('ws://127.0.0.1:${BROWSER_PORT}/');`
     + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
@@ -323,7 +556,24 @@ export function cdpProbeCmd(waitS: number): string[] {
     + 'w.onerror=w.onclose=()=>fin()};f()"'];
 }
 
+/** A browser restored from the template's image: releases the hold, then waits until the CDP
+ *  proxy listens on BROWSER_PORT (its LISTEN row in /proc/net/tcp), up to `waitS`; exits 1 if it
+ *  does not. Chromium may still be starting then: the proxy holds an upgrade until it answers. */
+export function proxyListeningCmd(waitS: number): string[] {
+  const n = Math.max(1, Math.ceil(waitS * 50));
+  const port = BROWSER_PORT.toString(16).toUpperCase().padStart(4, '0');
+  return ['sh', '-c', RELEASE_HOLD
+    + `i=0; while [ $i -lt ${n} ]; do grep -q ':${port} 00000000:0000 0A ' /proc/net/tcp && exit 0; i=$((i + 1)); sleep 0.02; done; exit 1`];
+}
+
 /** A probe answered when it exited 0 and printed the browser's version object. */
+/** For a create with web_bot_auth, after the config is written: waits until the signer
+ *  intercepts (it looks for the config every second), up to `waitS`. Exits 1 if it does not. */
+export function wbaReadyCmd(waitS: number): string[] {
+  const n = Math.max(1, Math.ceil(waitS * 10));
+  return ['sh', '-c', `i=0; while [ $i -lt ${n} ]; do [ -f ${WBA_READY} ] && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1`];
+}
+
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {
   return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }

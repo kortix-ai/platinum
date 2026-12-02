@@ -268,6 +268,39 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   return out;
 }
 
+/** One denied egress destination, aggregated per (destination, port,
+ *  protocol). Never carries a URL path, a header, a body or a query string. */
+export interface BlockedConnection {
+  /** The SNI/Host name the proxy refused, the DNS name the resolver refused, or
+   *  the IPv4/IPv6 address the firewall dropped. */
+  destination: string;
+  /** 0 for a protocol without ports (ICMP). */
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  /** proxy: refused by name on :80/:443. firewall: dropped by address.
+   *  dns: a name the policy does not allow. */
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+/** GET /:id/network/blocked: the egress the policy denied, newest first. */
+export interface BlockedConnections {
+  sandbox_id: string;
+  /** true when the running sandbox's host answered; false: see `reason`. */
+  live: boolean;
+  state: string;
+  reason?: 'sandbox_not_running' | 'host_unsupported';
+  /** Entries the host keeps per sandbox (the least recently seen is evicted). */
+  capacity: number;
+  evicted: number;
+  /** false: the host cannot record firewall drops (still enforced). Optional
+   *  only because a control plane older than this field omits it. */
+  firewall_recording?: boolean;
+  entries: BlockedConnection[];
+}
+
 /** Read-back shape of GET /:id/network.
  *
  *  The top level is the policy IN FORCE, which since org-secret bindings can
@@ -283,7 +316,12 @@ export interface NetworkView {
    *  entries; the default registries are not repeated. */
   residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
-  applied_at?: string;
+  /** When the host last confirmed this policy. `null` while it is pending. */
+  applied_at?: string | null;
+  /** true: stored while the sandbox was not running (stopped, archived,
+   *  failed-start); its next start applies it before the guest's first packet.
+   *  Optional only because a control plane older than this field omits it. */
+  pending?: boolean;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
    *  vocabulary it accepts.
    *
@@ -957,13 +995,56 @@ export interface Browser {
   name: string | null;
   status: BrowserStatus;
   sandbox_id: string | null;
+  /** A real Chromium window on a virtual display (created with `headful: true`). */
+  headful: boolean;
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** Whether the browser signs its requests (Web Bot Auth). */
+  web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
+  /** The browser's proxy, or null. Never carries its username or password. */
+  proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Bring your own proxy. Credentials go beside `server` or inside it
+ *  (`http://user:pass@host:port`), not both. Platinum seals them at rest and never returns them. */
+export interface BrowserCustomProxy {
+  type?: 'custom';
+  /** `http://`, `https://` or `socks5://` host:port. */
+  server: string;
+  username?: string;
+  password?: string;
+  /** ISO 3166-1 alpha-2. The timezone and languages follow it; omitted, they follow the
+   *  country an exit-IP lookup through the proxy reports. */
+  country?: string;
+}
+/** Platinum's residential proxy (the sandbox `network.residential_proxy`): billed per GiB,
+ *  available once the organization has bought credits. */
+export interface BrowserManagedProxy {
+  type: 'managed';
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  country?: string;
+}
+export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
+
+/** What reads show of a browser's proxy. */
+export interface BrowserProxyView {
+  type: 'custom' | 'managed';
+  /** `scheme://host:port`, never with credentials; null for a managed proxy. */
+  server: string | null;
+  /** Whether a username was given. */
+  authenticated: boolean;
+  /** The exit IP the check through the proxy saw at start; null when the lookup did not answer. */
+  exit_ip: string | null;
+  country: string | null;
+  /** IANA zone the browser runs in, e.g. `Europe/Berlin`. */
+  timezone: string | null;
+  /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
+  locale: string | null;
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -986,6 +1067,21 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** The desktop the browser presents, drawn from the profile (else the browser): the same
+   *  machine every time for one profile. `country` picks languages and timezone (give your
+   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+  fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
+  /** Route the browser through a proxy. Its timezone and languages follow the exit country and
+   *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
+   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. */
+  proxy?: BrowserProxy;
+  /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
+   *  set and WebGL, instead of headless. Default false. */
+  headful?: boolean;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
+   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
+  web_bot_auth?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1455,7 +1551,7 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
-  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+  /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
    *  every call 404s while it is off. */
   readonly browsers = {
@@ -1466,6 +1562,10 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
+      if (opts?.proxy !== undefined) body.proxy = opts.proxy;
+      if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
@@ -1993,12 +2093,14 @@ export class Sandbox {
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
    *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
    *  A waited stop carries `memory_saved`: false when the host could save only
-   *  the disk (the next start cold-boots it), null when unknown. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
+   *  the disk (the next start cold-boots it), null when unknown.
+   *  `memory: 'discard'` stops without a memory image: the next start
+   *  cold-boots the kept disk, for a box whose memory is the problem. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number; memory?: 'keep' | 'discard' }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, opts?.memory ? { memory: opts.memory } : {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
@@ -2166,9 +2268,17 @@ export class Sandbox {
   async updateNetwork(net: NetworkConfig = {}): Promise<NetworkView & { ok: boolean }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/network`, serializeNetwork(net) ?? {});
   }
-  /** GET /:id/network — the policy currently in force. */
+  /** GET /:id/network — the policy currently in force (or `pending: true`:
+   *  stored while stopped, applied at the next start). */
   async getNetwork(): Promise<NetworkView> {
     return this.client.request('GET', `/v1/sandboxes/${this.id}/network`);
+  }
+  /** GET /:id/network/blocked — the egress this sandbox's policy denied:
+   *  proxy refusals by name, firewall drops by address, DNS refusals by name.
+   *  Held in the host's memory, so a sandbox that is not running answers
+   *  `live: false` with no entries. */
+  async getBlockedConnections(): Promise<BlockedConnections> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/network/blocked`);
   }
   /** POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys. */
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {

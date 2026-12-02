@@ -1,6 +1,7 @@
 ---
 icon: Braces
 title: Build a Python code interpreter
+sidebarTitle: Build a code interpreter
 description: Give a model a Python interpreter in its own microVM. Variables persist between calls, and an idle interpreter sleeps and wakes with them intact.
 ---
 

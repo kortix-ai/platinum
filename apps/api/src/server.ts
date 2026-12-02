@@ -85,6 +85,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
+import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
@@ -1846,6 +1847,13 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
+
+// Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
+// directory verifiers fetch (/.well-known/http-message-signatures-directory),
+// and the sign call a browser's in-guest signer makes with its own per-browser
+// token, checked in the handler (browsers/webBotAuth.ts). Both 404 while
+// PT_WEB_BOT_AUTH_KEYS is unset.
+app.route('/', webBotAuthRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake

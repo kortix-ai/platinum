@@ -2,5 +2,11 @@
   "title": "Architecture",
   "icon": "Network",
   "defaultOpen": false,
-  "pages": ["index", "components", "sandbox-lifecycle", "networking", "storage", "security"]
+  "pages": [
+    "components",
+    "sandbox-lifecycle",
+    "networking",
+    "storage",
+    "security"
+  ]
 }

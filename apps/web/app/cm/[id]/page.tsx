@@ -15,6 +15,7 @@ import { after } from 'next/server';
 import { cache } from 'react';
 import Image from 'next/image';
 import '../../_landing/landing.css';
+import '../../_landing/grid.css';
 import './cm.css';
 import BrandMenu from '@/components/brand-menu';
 import InstallCode from '../../_landing/install-code';
@@ -72,16 +73,16 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
   ) as Record<Tab, string>;
 
   return (
-    <div className="landing-root pt-cm">
+    <div className="landing-root pl-root pt-cm">
       <header className="pt-cm-top">
         <BrandMenu style={{ color: 'var(--pt-100)' }} />
       </header>
       <main className="pt-cm-col">
-        <div className="pt-band">
-          <span className="pt-label">For {link.label}</span>
-        </div>
         <div className="pt-cm-grid">
           <div className="pt-cm-main">
+            <div className="pt-band">
+              <span className="pt-label">For {link.label}</span>
+            </div>
             <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
               {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
             </h1>

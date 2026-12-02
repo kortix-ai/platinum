@@ -1,5 +1,5 @@
 ---
-icon: Hammer
+icon: Toolbox
 title: Building templates
 description: Register the default template for every organization, and build your own from container images.
 ---

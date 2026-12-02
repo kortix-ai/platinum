@@ -63,305 +63,613 @@
   color-scheme: dark;
 }
 
+/* ── the landing's cell grid, for the docs (owner call, 2026-11-30) ──────────────────────────────────────────────
+   Same idea as app/_landing/grid.css: the page is a lighter ground, and every region on it (the sidebar, the
+   article, "On this page", the automation note) is a card with 8 px rounded corners, 1 px from its neighbours.
+   The cards are the only rounded things; everything inside them stays square. Inter is the only face except code
+   (pre, code, kbd). Section names are `// name` eyebrows, the slashes in the accent. */
+:root {
+  --pt-docs-gap: hsl(240 7% 86%);
+  --pt-docs-cell: var(--color-fd-background);
+  --pt-docs-cell-2: hsl(240 10% 99%);
+  --pt-docs-line: hsl(234 8% 86%);
+  --pt-docs-r: 8px;
+  --pt-docs-sans: var(--font-inter, ui-sans-serif), system-ui, sans-serif;
+  --pt-docs-mono: var(--font-obel, ui-monospace), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.dark {
+  --pt-docs-gap: hsl(240 5% 14%);
+  --pt-docs-cell-2: hsl(240 7% 7%);
+  --pt-docs-line: hsl(240 6% 15%);
+}
+
 /* ── chassis ── */
 .pt-docs-root {
   font-family: var(--font-inter, ui-sans-serif), system-ui, sans-serif;
-  background: var(--color-fd-background);
+  background: var(--pt-docs-gap);
   color: var(--color-fd-foreground);
   min-height: 100vh;
-  font-feature-settings: 'ss01';
+  -webkit-font-smoothing: antialiased;
 }
 
-/* machined edges — everything square. Fumadocs mounts its popovers (the Guides / API Reference switcher, the
- * search dialog, menus) in portals at <body>, outside .pt-docs-root, so those layers are named here too. */
+/* square inside the cards. Fumadocs mounts its popovers (the Guides / API Reference switcher, the search dialog,
+ * menus) in portals at <body>, outside .pt-docs-root, so those layers are named here too. */
 .pt-docs-root, .pt-docs-root *, .pt-docs-root *::before, .pt-docs-root *::after,
 [data-radix-popper-content-wrapper], [data-radix-popper-content-wrapper] *,
 [role='dialog'], [role='dialog'] *, [role='menu'], [role='listbox'] {
   border-radius: 0 !important;
 }
 
-/* headings + chrome speak mono; body reads in Inter */
-.pt-docs-root :is(h1, h2, h3, h4) {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  letter-spacing: 0.01em;
+/* one face: Inter everywhere, code keeps the mono */
+.pt-docs-root :is(h1, h2, h3, h4, h5, h6, p, a, li, span, button, input, label, th, td, aside, nav, div) {
+  font-family: var(--pt-docs-sans);
 }
+.pt-docs-root :is(pre, code, kbd, samp), .pt-docs-root :is(pre, code) * {
+  font-family: var(--pt-docs-mono);
+}
+
+/* ── the cards ── */
+/* the grid's ground shows between the cards */
+.pt-docs-root #nd-docs-layout { background: var(--pt-docs-gap); }
+/* sidebar: one card down the left, 1 px short of the article */
 .pt-docs-root #nd-sidebar {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.8125rem;
+  background: var(--pt-docs-cell);
+  border: 0;
+  box-shadow: none;
+  font-size: 0.875rem;
+  /* One width, open or folded, 1 px short of the article (Fumadocs stretches it with w-full). */
+  width: calc(var(--fd-sidebar-width) - 1px);
+  /* Opening and folding are instant: the article reflows in one step, with no columns sliding and text rewrapping
+     on the way. Only the folded sidebar's hover peek moves: it slides in from the window's edge on a quick
+     ease-out and back out on the same, a drawer over the page. */
+  transition: none;
 }
-/* engraved section folders in the sidebar */
-.pt-docs-root #nd-sidebar [data-radix-collection-item] > span,
-.pt-docs-root #nd-sidebar p {
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  font-size: 0.6875rem;
+.pt-docs-root #nd-sidebar[data-collapsed='true'] { transition: translate 200ms cubic-bezier(0.23, 1, 0.32, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .pt-docs-root #nd-sidebar[data-collapsed='true'] { transition: none; }
 }
-
-/* ── brand ── */
-
-/* ── metallic display text ── */
-.pt-metal-text {
-  background: linear-gradient(
-    180deg,
-    var(--pt-metal-a) 0%,
-    color-mix(in oklab, var(--pt-metal-a) 45%, var(--pt-metal-b)) 55%,
-    var(--pt-metal-b) 100%
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-/* ── /docs landing ── */
-/* These two pages (index-page, api-index) are designed pages, not DocsPage, so
-   they must claim the layout's main cell themselves — fumadocs' own container
-   carries [grid-area:main]. Without it the <main> auto-places into the first
-   free cell (the sidebar area) and the header gets pushed off-screen on
-   phones, where the sidebar column collapses. */
-.pt-index {
-  grid-area: main;
-  width: 100%;
-  max-width: 64rem;
-  margin: 0 auto;
-  padding: 3.5rem 1.5rem 6rem;
-}
-.pt-index-hero { margin-bottom: 3.25rem; }
-
-/* The automation note (layout.tsx) is a direct child of #nd-docs-layout too, the same trap as .pt-index above.
-   From md up fumadocs hides its header (md:hidden), and the note sits in that empty header cell, a strip above
-   the page. Below md the header holds that cell, so the note auto-placed into the zero-width sidebar column,
-   which grew to fit it: on every phone up to 393 px (iPhone SE/13, Pixel 5, Galaxy S8, prod 2026-11-15) the
-   column took 108 px and the header's search and menu buttons ended at x = 366 and 398, past the screen edge,
-   so the docs menu could not be opened. Below md it takes a row of its own under the page. */
-.pt-docs-root .pt-docs-automation { grid-area: header; }
-@media (max-width: 47.99rem) {
-  .pt-docs-root .pt-docs-automation { grid-area: auto; grid-column: main; grid-row: 4; }
-}
-
-.pt-index-eyebrow {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.6875rem;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
+/* folded away, the sidebar peeks out on hover as a card of its own over the page, with no shadow */
+.pt-docs-root #nd-sidebar[data-collapsed='true'] { border-radius: var(--pt-docs-r) !important; border: 1px solid var(--pt-docs-line); }
+/* the sidebar and search buttons left on screen while the sidebar is folded: two ghost buttons, no panel behind
+   them (no fill, border or shadow); a button shows a quiet fill only under the pointer */
+.pt-docs-root [data-sidebar-panel] {
+  /* on the same line as the open sidebar's top row (the buttons' centre is the logo row's centre, 32.8 px down),
+     with the same gap to the window's left edge as to its top */
+  top: calc(var(--fd-docs-row-3, 0px) + 17.8px);
+  inset-inline-start: 17.8px;
+  box-shadow: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  gap: 2px;
   color: var(--color-fd-muted-foreground);
-  margin-bottom: 1.1rem;
 }
-.pt-index-eyebrow::before {
+.pt-docs-root [data-sidebar-panel] > button {
+  width: 2rem;
+  height: 2rem;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .pt-docs-root [data-sidebar-panel] > button:hover { background: var(--pt-docs-cell-2); color: var(--color-fd-foreground); }
+}
+.pt-docs-root :is(#nd-sidebar, #nd-page, #nd-toc, #nd-subnav, .pt-index) {
+  border-radius: var(--pt-docs-r) !important;
+}
+/* the article: one card, from under the automation note to the foot of the page */
+.pt-docs-root #nd-page {
+  background: var(--pt-docs-cell);
+  max-width: none;
+  min-height: 100dvh;
+}
+/* Three cards and nothing else: the sidebar on the left, the article in the middle, "On this page" on the right.
+   Fumadocs centres a fixed-width page between two empty columns, which left blank space beside the sidebar; here
+   those outer columns are 0 and the article's card takes every pixel between the sidebar and "On this page". Its
+   text keeps a reading width (--pt-content-w) and sits centred in the card. Below md the sidebar and "On this page"
+   columns are 0 already, so this is the phone layout too. No transition: folding the sidebar reflows in one step. */
+.pt-docs-root #nd-docs-layout {
+  --pt-content-w: 52rem;
+  grid-template-columns: 0px var(--fd-sidebar-col) minmax(0, 1fr) var(--fd-toc-width) 0px !important;
+  transition: none !important;
+}
+/* The article is taller than the screen, so its own rounded corners scroll away. Its top and bottom padding are
+   two sticky strips instead (no padding on the card itself): each paints the ground into two corners, the top one
+   stuck to the window's top edge and the bottom one to its bottom edge, so the card always shows rounded corners
+   against the window. Being the padding, they sit on the card's edges in every browser (a sticky box stays inside
+   its parent's content box, so negative margins put it wrong in Firefox). Transparent apart from the corners, and
+   they catch no clicks. */
+.pt-docs-root :is(#nd-page, .pt-index)::before, .pt-docs-root :is(#nd-page, .pt-index)::after {
   content: '';
-  display: inline-block;
-  width: 0.5em; height: 0.5em;
-  margin-right: 0.8em;
-  background: var(--pt-accent);
-  vertical-align: 6%;
+  position: sticky;
+  z-index: 20;
+  display: block;
+  flex: none;
+  margin-inline: calc(-1 * var(--pt-page-px, 0px));
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-size: var(--pt-docs-r) var(--pt-docs-r);
 }
-.pt-index-title {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: clamp(1.6rem, 3.4vw, 2.4rem);
-  line-height: 1.22;
-  font-weight: 600;
-  margin: 0 0 1.1rem;
+.pt-docs-root :is(#nd-page, .pt-index)::before {
+  top: 0;
+  background-image:
+    radial-gradient(circle at 100% 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)),
+    radial-gradient(circle at 0 100%, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r));
+  background-position: left top, right top;
 }
-.pt-index-lede {
-  max-width: 42rem;
+.pt-docs-root :is(#nd-page, .pt-index)::after {
+  bottom: 0;
+  background-image:
+    radial-gradient(circle at 100% 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r)),
+    radial-gradient(circle at 0 0, transparent calc(var(--pt-docs-r) - 0.5px), var(--pt-docs-gap) var(--pt-docs-r));
+  background-position: left bottom, right bottom;
+}
+/* the article: the strips are its top and bottom padding (less the 1rem gap Fumadocs keeps between its children) */
+.pt-docs-root #nd-page::before, .pt-docs-root #nd-page::after { height: calc(var(--pt-page-py) - 1rem); }
+/* the /docs and /docs/api card: the strips are its top and bottom padding, as on the article */
+.pt-docs-root .pt-index::before, .pt-docs-root .pt-index::after { height: var(--pt-page-py); max-width: none; }
+
+/* "On this page": a card down the right */
+.pt-docs-root #nd-toc {
+  background: var(--pt-docs-cell);
+  margin-inline-start: 1px;
+  width: calc(var(--fd-toc-width) - 1px);
+  padding: 3.25rem 1.25rem 1rem 1.25rem;
+}
+/* phones and tablets: the bar on top and the "On this page" strip are cards too */
+.pt-docs-root #nd-subnav { background: var(--pt-docs-cell); border: 0; margin-bottom: 1px; }
+.pt-docs-root [class*='[grid-area:toc-popover]'] > header { background: var(--pt-docs-cell); border: 0; }
+
+@media (max-width: 47.99rem) {
+  .pt-docs-root #nd-page { min-height: 0; }
+  /* a 6 px gutter of ground on each side of every card, as on the landing */
+  .pt-docs-root :is(#nd-page, .pt-index, #nd-subnav) { margin-inline: 6px; width: auto; }
+  .pt-docs-root [class*='[grid-area:toc-popover]'] > header { margin-inline: 6px; margin-top: 1px; }
+}
+
+/* ── sidebar ── */
+.pt-docs-root #nd-sidebar > div:first-child { padding: 1.25rem 1rem 0.75rem; gap: 0.875rem; }
+/* search: a quiet field with its shortcut */
+.pt-docs-root button[data-search-full] {
+  height: 2.25rem;
+  padding: 0 0.5rem 0 0.75rem;
+  gap: 0.5rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
   color: var(--color-fd-muted-foreground);
-  font-size: 0.975rem;
-  line-height: 1.65;
+  font-size: 0.875rem;
+  transition: border-color 150ms ease, color 150ms ease;
+}
+.pt-docs-root button[data-search-full] svg { width: 0.95rem; height: 0.95rem; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-docs-root button[data-search-full]:hover {
+    border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--pt-docs-line));
+    color: var(--color-fd-foreground);
+  }
+}
+.pt-docs-root button[data-search-full] kbd {
+  min-width: 1.25rem;
+  height: 1.25rem;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 0.25rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell);
+  font-family: var(--pt-docs-sans);
+  font-size: 0.6875rem;
+  line-height: 1;
+  color: var(--color-fd-muted-foreground);
+}
+/* the Guides / API Reference switcher */
+.pt-docs-root #nd-sidebar [aria-haspopup] {
+  border-color: var(--pt-docs-line);
+  background: transparent;
+}
+/* a group's name is a `// name` eyebrow (only the tree's own group names, not the text of the switcher above it) */
+.pt-docs-root #nd-sidebar [data-radix-scroll-area-viewport] p {
+  margin-top: 1.5rem;
+  padding-inline: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--color-fd-muted-foreground);
+}
+.pt-docs-root #nd-sidebar [data-radix-scroll-area-viewport] p::before { content: '//'; color: var(--pt-accent); margin-inline-end: 0.15rem; }
+/* links: quiet until hovered; the current page is full strength on a lighter row with its icon in the accent */
+.pt-docs-root #nd-sidebar a[data-active] {
+  padding: 0.4rem 0.5rem;
+  font-size: 0.875rem;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .pt-docs-root #nd-sidebar a[data-active='false']:hover { color: var(--color-fd-foreground); background: var(--pt-docs-cell-2); }
+}
+.pt-docs-root #nd-sidebar a[data-active='true'] {
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-foreground) 6%, transparent);
+  font-weight: 500;
+}
+.pt-docs-root #nd-sidebar a[data-active='true'] svg { color: var(--pt-accent); }
+/* the foot: a hairline, then the theme control */
+.pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; gap: 0.25rem; }
+/* the automation policy, one quiet line at the foot of the sidebar */
+.pt-foot-note { margin: 0.25rem 0 0; font-size: 0.75rem; line-height: 1.5; color: var(--color-fd-muted-foreground); text-wrap: pretty; }
+.pt-foot-note a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .pt-foot-note a:hover { color: var(--color-fd-foreground); } }
+
+/* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
+   32 px icon buttons; the current theme is filled */
+.pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.pt-theme-seg { display: inline-flex; gap: 2px; }
+.pt-theme-row :is(.pt-theme-seg button, .pt-foot-x) {
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.pt-theme-seg button[aria-checked='true'] {
+  color: var(--color-fd-foreground);
+  background: var(--pt-docs-cell-2);
+  border-color: var(--pt-docs-line);
+}
+@media (hover: hover) and (pointer: fine) {
+  .pt-theme-row :is(.pt-theme-seg button[aria-checked='false'], .pt-foot-x):hover { color: var(--color-fd-foreground); }
 }
 
-/* start-here row */
-.pt-index-start {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  background: var(--color-fd-border);
-  border: 1px solid var(--color-fd-border);
-  margin-bottom: 3.5rem;
+/* ── article ── */
+.pt-docs-root #nd-page {
+  --pt-page-px: clamp(1.25rem, 3.4vw, 3rem);
+  --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
+  padding: 0 var(--pt-page-px);
 }
-@media (max-width: 720px) { .pt-index-start { grid-template-columns: 1fr; } }
+/* the reading column: --pt-content-w wide, centred in the card */
+.pt-docs-root #nd-page > :not(script) { width: 100%; max-width: var(--pt-content-w); margin-inline: auto; }
+/* sidebar folded: the reading column is centred on the window, not on the card, so it does not drift left when
+   "On this page" takes the right-hand side (folded, the card starts at the window's left edge) */
+.pt-docs-root #nd-docs-layout[data-sidebar-collapsed='true'] #nd-page > :not(script) {
+  /* never so far right that the column runs past the card */
+  margin-inline: max(0px, min(calc(50vw - var(--pt-content-w) / 2 - var(--pt-page-px)), calc(100% - var(--pt-content-w)))) auto;
+}
+/* API reference pages (no "On this page") lay the playground and the code sample side by side: a wider column */
+.pt-docs-root #nd-docs-layout:not(:has(#nd-toc)) { --pt-content-w: 76rem; }
+/* the page's section, over its title: `// Sandboxes` */
+.pt-docs-eyebrow {
+  display: block;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: -0.25rem;
+}
+.pt-docs-eyebrow::before, .pt-eyebrow-slash::before { content: '// '; color: var(--pt-accent); }
+.pt-docs-root #nd-page > h1 {
+  font-size: clamp(1.75rem, 3vw, 2.25rem);
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+.pt-docs-root #nd-page > h1 + p {
+  margin-bottom: 0.5rem;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.pt-docs-root .prose :is(h2, h3, h4) {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  scroll-margin-top: 5rem;
+}
+.pt-docs-root .prose h2 { font-size: 1.375rem; }
+.pt-docs-root .prose h3 { font-size: 1.0625rem; }
 
-/* section label with rule */
-.pt-index-section { margin-bottom: 2.75rem; }
-.pt-index-label {
+/* ── "Last updated <date>" under a guide's title (components/last-updated.tsx) ──
+   A quiet Inter line in the muted tone, in both finishes (muted-foreground is 5.3:1 on showroom paper, 6.2:1 on
+   night shift). Plain inline text that wraps, so a 320 px screen never scrolls sideways. */
+.pt-updated {
+  font-family: var(--pt-docs-sans);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--color-fd-muted-foreground);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ── page actions (copy for LLM / open in) ── */
+.pt-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0 0 1.25rem;
+}
+.pt-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
+  color: var(--color-fd-foreground);
+  font: 500 0.8125rem/1 var(--pt-docs-sans);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.pt-action-btn svg { color: var(--color-fd-muted-foreground); flex-shrink: 0; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-action-btn:hover { border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--pt-docs-line)); }
+}
+.pt-action-btn[aria-expanded='true'] .pt-action-caret { transform: rotate(180deg); }
+.pt-action-caret { transition: transform 150ms ease; }
+.pt-action-menu { position: relative; }
+.pt-action-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  min-width: 12rem;
+  padding: 0.25rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--color-fd-popover);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.28);
+  transform-origin: top left;
+  animation: pt-pop-in 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+@keyframes pt-pop-in { from { opacity: 0; transform: scale(0.97) translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) { .pt-action-pop { animation: none; } }
+.pt-action-pop a {
   display: flex;
   align-items: center;
-  gap: 1rem;
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.6875rem;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
+  gap: 0.625rem;
+  padding: 0.5rem 0.625rem;
+  font-size: 0.8125rem;
+  color: var(--color-fd-foreground);
+  text-decoration: none;
+}
+.pt-action-pop a:hover { background: var(--pt-docs-cell-2); }
+.pt-action-mark { width: 16px; height: 16px; flex-shrink: 0; color: var(--color-fd-muted-foreground); }
+.pt-action-mark-openai {
+  background: var(--color-fd-foreground);
+  -webkit-mask: url('/landing/agents/openai.svg') center / contain no-repeat;
+  mask: url('/landing/agents/openai.svg') center / contain no-repeat;
+}
+
+/* ── prose ── */
+.pt-docs-root .prose {
+  --tw-prose-body: var(--color-fd-foreground);
+  font-size: 0.9375rem;
+  line-height: 1.7;
+}
+.pt-docs-root .prose :not(pre) > code {
+  font-size: 0.85em;
+  padding: 0.1em 0.35em;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
+}
+/* fenced code blocks read at body size in the mono face, not Fumadocs' shrunk preset default (~0.8125rem) */
+.pt-docs-root .prose pre code,
+.pt-docs-root figure[data-rehype-pretty-code-figure] pre code,
+.pt-docs-root pre.shiki code {
+  font-size: 0.875rem;
+  line-height: 1.7;
+}
+.pt-docs-root figure.shiki { border-color: var(--pt-docs-line); box-shadow: none; }
+/* code tabs (TypeScript · Python · Shell · cURL): one frame, the current tab marked by an underline that never
+   moves anything */
+.pt-docs-root .prose [role='tablist'] { border-bottom: 1px solid var(--pt-docs-line); gap: 0.25rem; }
+.pt-docs-root .prose [role='tab'] {
+  padding: 0.625rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
   color: var(--color-fd-muted-foreground);
-  margin-bottom: 1rem;
+  transition: color 120ms ease;
 }
-.pt-index-rule { flex: 1; height: 1px; background: var(--color-fd-border); }
-
-.pt-index-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-  gap: 0.75rem;
+.pt-docs-root .prose [role='tab'][data-state='active'], .pt-docs-root .prose [role='tab'][aria-selected='true'] {
+  color: var(--color-fd-foreground);
+  box-shadow: inset 0 -2px 0 var(--pt-accent);
+}
+.pt-docs-root .prose :is(div:has(> [role='tablist'])) { border-color: var(--pt-docs-line); }
+/* Table headers follow the docs theme. The global `th` bar in globals.css is keyed to `.pt-light` (the dashboard's
+   light class); the docs light toggle sets fumadocs' own class instead, so without this the header stays dark on a
+   light page. Theme it through the fd tokens so both finishes read right. */
+.pt-docs-root .prose th {
+  background: var(--pt-docs-cell-2);
+  color: var(--color-fd-muted-foreground);
+  border-bottom: 1px solid var(--pt-docs-line);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.pt-docs-root .prose td { border-bottom: 1px solid var(--pt-docs-line); }
+.pt-docs-root .prose :is(table, .pt-table-scroll) { border-color: var(--pt-docs-line); }
+/* blockquotes and callouts: a quiet tinted panel */
+.pt-docs-root .prose blockquote {
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
+  padding: 0.75rem 1rem;
+  font-style: normal;
+  quotes: none;
+}
+.pt-docs-root .prose blockquote p::before, .pt-docs-root .prose blockquote p::after { content: none; }
+/* previous / next at the foot of a page: two quiet rows split by a hairline, each a small muted "Previous" or "Next"
+   over the page's title. Fumadocs' own blurb under the title (cut off mid-sentence) and its chevrons are hidden. */
+.pt-docs-root #nd-page > div:last-child:has(> a) {
+  gap: 0;
+  margin-top: 2.5rem;
+  border-top: 1px solid var(--pt-docs-line);
+}
+.pt-docs-root #nd-page > div:last-child > a {
+  gap: 0.25rem;
+  padding: 1.25rem 0.25rem;
+  border: 0;
+  background: transparent;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+  transition: color 120ms ease;
+}
+.pt-docs-root #nd-page > div:last-child > a + a { border-inline-start: 1px solid var(--pt-docs-line); }
+.pt-docs-root #nd-page > div:last-child > a > p { display: none; }
+.pt-docs-root #nd-page > div:last-child > a svg { display: none; }
+.pt-docs-root #nd-page > div:last-child > a > div { display: block; }
+.pt-docs-root #nd-page > div:last-child > a > div > p { margin: 0; }
+.pt-docs-root #nd-page > div:last-child > a::before {
+  content: 'Previous';
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--color-fd-muted-foreground);
+}
+.pt-docs-root #nd-page > div:last-child > a.text-end::before { content: 'Next'; }
+.pt-docs-root #nd-page > div:last-child > a + a { padding-inline-start: 1.5rem; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-docs-root #nd-page > div:last-child > a:hover { background: transparent; color: var(--pt-accent); }
+}
+/* narrow, Fumadocs stacks the two (its own @max-lg container rule): the hairline runs across between them */
+@container (max-width: 32rem) {
+  .pt-docs-root #nd-page > div:last-child > a + a { border-inline-start: 0; border-top: 1px solid var(--pt-docs-line); padding-inline-start: 0.25rem; }
 }
 
-/* ── cards: hairline plates with corner ticks ── */
+/* playground: the send button speaks the same face as every other button */
+.pt-docs-root button[type='submit'] { font-weight: 500; letter-spacing: 0; text-transform: none; }
+
+/* ── "On this page" (components/docs-toc.tsx): one rail that curves in under a sub-heading and back out ── */
+.pt-toc-title { margin: 0 0 0.25rem; font-size: 0.875rem; color: var(--color-fd-muted-foreground); }
+.pt-toc-title::before { content: '// '; color: var(--pt-accent); }
+.pt-toc-items { position: relative; display: flex; flex-direction: column; }
+.pt-toc-rail { position: absolute; top: 0; inset-inline-start: 0; overflow: visible; pointer-events: none; }
+.pt-toc-rail path { fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pt-toc-rail-base { stroke: var(--pt-docs-line); }
+.pt-toc-rail-on { stroke: var(--pt-accent); transition: clip-path 220ms cubic-bezier(0.23, 1, 0.32, 1); }
+@media (prefers-reduced-motion: reduce) { .pt-toc-rail-on { transition: none; } }
+.pt-toc-link {
+  position: relative;
+  padding-block: 0.3rem;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  transition: color 120ms ease;
+}
+.pt-toc-link:hover { color: var(--color-fd-foreground); }
+.pt-toc-link[data-active='true'] { color: var(--color-fd-foreground); }
+
+/* ── /docs and /docs/api: one card, like a guide page, with plain link cards inside ── */
+/* These two pages (index-page, api-index) are not DocsPage, so they must claim the layout's main cell themselves
+   (fumadocs' own container carries [grid-area:main]). Without it the <main> auto-places into the first free cell
+   (the sidebar area) and the header gets pushed off-screen on phones, where the sidebar column collapses. */
+.pt-index {
+  grid-area: main;
+  --pt-page-px: clamp(1.25rem, 3.4vw, 3rem);
+  --pt-page-py: clamp(1.75rem, 4vw, 3.5rem);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 100dvh;
+  padding: 0 var(--pt-page-px);
+  background: var(--pt-docs-cell);
+}
+.pt-index > * { width: 100%; max-width: 68rem; margin-inline: auto; }
+.pt-index-hero { padding-block: 0.75rem 2.5rem; }
+.pt-index-eyebrow { font-size: 1rem; line-height: 1.5rem; color: var(--color-fd-muted-foreground); }
+.pt-index-eyebrow::before { content: '// '; color: var(--pt-accent); }
+.pt-index-title {
+  margin: 1rem 0 0;
+  font-size: clamp(1.875rem, 3.6vw, 2.5rem);
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+  color: var(--color-fd-muted-foreground);
+}
+.pt-index-title strong { font-weight: 600; color: var(--color-fd-foreground); }
+.pt-index-lede {
+  margin: 1.25rem 0 0;
+  max-width: 40rem;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: pretty;
+}
+/* a plain grid of link cards, 12 px apart */
+.pt-index-row { display: grid; gap: 0.75rem; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
+@media (max-width: 1100px) { .pt-index-row { --cols: 2; } }
+@media (max-width: 640px) { .pt-index-row { --cols: 1; } }
+.pt-index-section { margin-top: 2.75rem; }
+.pt-index-head { padding-bottom: 0.875rem; }
+.pt-index-head h2 { margin: 0; font-size: 1rem; font-weight: 500; color: var(--color-fd-muted-foreground); display: flex; gap: 0.5rem; align-items: baseline; }
+.pt-index-head h2::before { content: '//'; color: var(--pt-accent); }
+.pt-api-count { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); font-variant-numeric: tabular-nums; }
+/* a link card: a hairline box with a title, one line, and on the start row an arrow that brightens on hover (it never moves) */
 .pt-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  padding: 1.1rem 1.15rem 1.05rem;
-  background: var(--color-fd-card);
-  border: 1px solid var(--color-fd-border);
-  text-decoration: none;
+  gap: 0.375rem;
+  padding: 1.25rem;
+  border: 1px solid var(--pt-docs-line);
+  background: transparent;
   color: inherit;
-  transition: border-color 150ms ease-out, background-color 150ms ease-out;
+  text-decoration: none;
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
-.pt-index-start .pt-card { border: 0; }
-/* Hover is one quiet step in place: the plate lifts a tone, the border, ticks and arrow
-   brighten toward the text. No movement (a lifted card opened a seam in the 1px-gap
-   start grid) and no violet: the accent stays on the index numbers. Pointers only, so a
-   tap on a phone does not leave the card stuck lit. */
-@media (hover: hover) {
-  .pt-card:hover {
-    border-color: color-mix(in oklab, var(--color-fd-foreground) 22%, var(--color-fd-border));
-    background-color: var(--color-fd-muted);
-  }
-  .pt-card:hover::before,
-  .pt-card:hover::after { border-color: color-mix(in oklab, var(--color-fd-foreground) 55%, transparent); }
-  .pt-card:hover .pt-card-arrow { transform: translateX(2px); color: var(--color-fd-foreground); }
+.pt-card-start { padding-block: 1.375rem; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-card:hover { background: var(--pt-docs-cell-2); border-color: color-mix(in oklab, var(--color-fd-foreground) 22%, var(--pt-docs-line)); }
+  .pt-card:hover .pt-card-arrow { color: var(--color-fd-foreground); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .pt-card:hover .pt-card-arrow { transform: none; }
-}
-/* corner ticks (top-left + bottom-right), engraved into the plate */
-.pt-card::before,
-.pt-card::after {
-  content: '';
-  position: absolute;
-  width: 7px; height: 7px;
-  border: 0 solid var(--pt-tick);
-  transition: border-color 150ms ease-out;
-  pointer-events: none;
-}
-.pt-card::before { top: 5px; left: 5px; border-top-width: 1px; border-left-width: 1px; }
-.pt-card::after { bottom: 5px; right: 5px; border-bottom-width: 1px; border-right-width: 1px; }
-
-.pt-card-k {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.6875rem;
-  letter-spacing: 0.18em;
-  color: var(--pt-accent);
-  margin-bottom: 0.35rem;
-}
-.pt-card-title {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-weight: 600;
-  font-size: 0.925rem;
-}
-.pt-card-desc {
-  font-size: 0.8125rem;
-  line-height: 1.5;
-  color: var(--color-fd-muted-foreground);
-}
+.pt-card-title { font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); padding-inline-end: 1.5rem; }
+.pt-card-desc { font-size: 0.875rem; line-height: 1.55; color: var(--color-fd-muted-foreground); }
 .pt-card-arrow {
   position: absolute;
-  right: 1rem; top: 1rem;
-  font-family: var(--font-obel, ui-monospace), monospace;
+  top: 1.375rem;
+  right: 1.25rem;
   color: var(--color-fd-muted-foreground);
-  transition: transform 150ms ease-out, color 150ms ease-out;
+  transition: color 150ms ease;
 }
 
-/* ── prose refinements ── */
-.pt-docs-root .prose {
-  --tw-prose-body: var(--color-fd-foreground);
-  font-size: 0.95rem;
-  line-height: 1.7;
-}
-.pt-docs-root .prose code {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.85em;
-}
-/* fenced code blocks — read at body size in the mono face, not Fumadocs'
-   shrunk preset default (~0.8125rem). Inline `code` above stays at 0.85em. */
-.pt-docs-root .prose pre,
-.pt-docs-root figure[data-rehype-pretty-code-figure] pre,
-.pt-docs-root pre.shiki {
-  font-family: var(--font-obel, ui-monospace), monospace;
-}
-.pt-docs-root .prose pre code,
-.pt-docs-root figure[data-rehype-pretty-code-figure] pre code,
-.pt-docs-root pre.shiki code {
-  font-size: 0.9rem;   /* ≈13.5px — visually matches the 0.95rem sans body */
-  line-height: 1.7;    /* matches prose leading */
-}
-.pt-docs-root .prose :is(h2, h3) {
-  scroll-margin-top: 5rem;
-}
-/* Table headers follow the docs theme. The global `th` bar in globals.css is
-   keyed to `.pt-light` (the dashboard's light class); the docs light toggle
-   sets fumadocs' own class instead, so without this the header stays dark on a
-   light page. Theme it through the fd tokens so both finishes read right. */
-.pt-docs-root .prose th {
-  background: var(--color-fd-muted);
-  color: var(--color-fd-muted-foreground);
-  border-bottom: 1px solid var(--color-fd-border);
-  letter-spacing: 0.06em;
-}
-.pt-docs-root .prose td { border-bottom: 1px solid var(--color-fd-border); }
-/* blockquotes as machined callouts */
-.pt-docs-root .prose blockquote {
-  border-left: 2px solid var(--pt-accent);
-  background: color-mix(in oklab, var(--pt-accent) 5%, var(--color-fd-card));
-  padding: 0.75rem 1rem;
-  font-style: normal;
-}
-
-/* playground: the send button carries the accent */
-.pt-docs-root button[type='submit'] {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-/* ── API index: operation rows + method chips ── */
-.pt-api-count {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  color: var(--color-fd-muted-foreground);
-}
-.pt-api-list {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--color-fd-border);
-  background: var(--color-fd-card);
-}
+/* ── API index: a section per resource, a row per operation ── */
+.pt-api-cell { margin-top: 2.75rem; }
+.pt-api-list { display: flex; flex-direction: column; border-bottom: 1px solid var(--pt-docs-line); }
 .pt-api-row {
   display: flex;
   align-items: center;
-  gap: 0.9rem;
-  padding: 0.6rem 0.9rem;
+  gap: 0.875rem;
+  padding: 0.625rem 0.5rem;
+  border-top: 1px solid var(--pt-docs-line);
+  color: var(--color-fd-foreground);
   text-decoration: none;
-  color: inherit;
-  border-bottom: 1px solid var(--color-fd-border);
-  font-size: 0.85rem;
-  transition: background 120ms ease;
+  font-size: 0.875rem;
+  transition: background-color 120ms ease;
 }
-.pt-api-row:last-child { border-bottom: 0; }
-.pt-api-row:hover { background: color-mix(in oklab, var(--pt-accent) 5%, var(--color-fd-card)); }
-.pt-api-title { font-family: var(--font-obel, ui-monospace), monospace; }
-
+@media (hover: hover) and (pointer: fine) { .pt-api-row:hover { background: var(--pt-docs-cell-2); } }
+.pt-api-title { font-weight: 500; }
 .pt-method {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.1em;
-  min-width: 5.4em;
+  letter-spacing: 0.04em;
+  min-width: 4.25rem;
   text-align: center;
-  padding: 0.22em 0.4em;
+  padding: 0.2em 0.4em;
   flex-shrink: 0;
   border: 1px solid;
+  font-variant-numeric: tabular-nums;
 }
-.pt-method-get    { color: #34d399; border-color: color-mix(in oklab, #34d399 45%, transparent); }
-.pt-method-post   { color: #60a5fa; border-color: color-mix(in oklab, #60a5fa 45%, transparent); }
-.pt-method-put    { color: #fbbf24; border-color: color-mix(in oklab, #fbbf24 45%, transparent); }
-.pt-method-patch  { color: #f472b6; border-color: color-mix(in oklab, #f472b6 45%, transparent); }
-.pt-method-delete { color: #f87171; border-color: color-mix(in oklab, #f87171 45%, transparent); }
+.pt-method-get    { color: #34d399; border-color: color-mix(in oklab, #34d399 40%, transparent); }
+.pt-method-post   { color: #60a5fa; border-color: color-mix(in oklab, #60a5fa 40%, transparent); }
+.pt-method-put    { color: #fbbf24; border-color: color-mix(in oklab, #fbbf24 40%, transparent); }
+.pt-method-patch  { color: #f472b6; border-color: color-mix(in oklab, #f472b6 40%, transparent); }
+.pt-method-delete { color: #f87171; border-color: color-mix(in oklab, #f87171 40%, transparent); }
 :root:not(.dark) .pt-method-get    { color: #047857; }
 :root:not(.dark) .pt-method-post   { color: #1d4ed8; }
 :root:not(.dark) .pt-method-put    { color: #b45309; }
@@ -377,137 +685,37 @@
 :root:not(.dark) .pt-docs-root .font-mono.text-orange-600 { color: #9a3412; }
 :root:not(.dark) .pt-docs-root .font-mono.text-red-600    { color: #b91c1c; }
 
-/* thin machined scrollbars */
+/* thin scrollbars */
 .pt-docs-root ::-webkit-scrollbar { width: 8px; height: 8px; }
-.pt-docs-root ::-webkit-scrollbar-thumb { background: var(--color-fd-border); }
+.pt-docs-root ::-webkit-scrollbar-thumb { background: var(--pt-docs-line); }
 .pt-docs-root ::-webkit-scrollbar-thumb:hover { background: var(--color-fd-muted-foreground); }
 .pt-docs-root ::-webkit-scrollbar-track { background: transparent; }
 
-/* ── "Last updated <date>" under a guide's title (components/last-updated.tsx) ──
-   The engraved mono label of the docs index (.pt-index-label): Obel Mono 11px, tracked uppercase, muted, in both
-   finishes (muted-foreground is 5.3:1 on showroom paper, 6.2:1 on night shift). Plain inline text that wraps,
-   so a 320 px screen never scrolls sideways. */
-.pt-updated {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.6875rem;
-  line-height: 1.6;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-  color: var(--color-fd-muted-foreground);
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-/* ── page actions (copy for LLM / open in Claude / edit) ── */
-.pt-actions {
-  display: flex;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  align-items: center;
-  margin: 0.25rem 0 1.5rem;
-}
-.pt-action-btn {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.72rem;
-  letter-spacing: 0.04em;
-  padding: 0.36rem 0.7rem;
-  border: 1px solid var(--color-fd-border);
-  background: var(--color-fd-card);
-  color: var(--color-fd-foreground);
-  cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-.pt-action-btn:hover {
-  border-color: color-mix(in oklab, var(--pt-accent) 50%, var(--color-fd-border));
-  background: color-mix(in oklab, var(--pt-accent) 6%, var(--color-fd-card));
-}
-.pt-action-ghost { text-decoration: none; }
-.pt-action-menu { position: relative; }
-.pt-action-caret::after { content: ' ▾'; opacity: 0.6; }
-.pt-action-pop {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 40;
-  min-width: 12rem;
-  border: 1px solid var(--color-fd-border);
-  background: var(--color-fd-popover);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
-}
-.pt-action-pop a {
-  display: block;
-  padding: 0.5rem 0.75rem;
-  font-size: 0.8rem;
-  color: var(--color-fd-foreground);
-  text-decoration: none;
-}
-.pt-action-pop a:hover { background: color-mix(in oklab, var(--pt-accent) 8%, var(--color-fd-popover)); }
-
-/* ── "On this page" TOC: one straight rail with a moving purple marker ──
-   Fumadocs draws a per-item SVG rail that jogs right for nested headings.
-   Hide those SVGs and flatten every item to one indent, so a per-item
-   ::before stacks into one continuous straight rail — every segment shares
-   the same x, so it can never bend. The active heading's segment thickens to
-   the platinum accent, so scrolling slides a purple marker down a neat line. */
-/* Hide fumadocs' native rail AND its active thumb: the per-item rail svgs,
-   the absolutely-positioned clip-path thumb svg, and the primary-coloured dot
-   (near-white in dark mode). Our purple ::before rail replaces all of it. The
-   header's icon is position:static, so `svg.absolute` leaves it alone. */
-.pt-docs-root #nd-toc svg.absolute,
-.pt-docs-root #nd-toc [class*='bg-fd-primary'] {
-  display: none !important;
-}
-.pt-docs-root #nd-toc a {
-  padding-inline-start: 18px !important;
-  position: relative;
-}
-.pt-docs-root #nd-toc a::before {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 7px;
-  width: 1px;
-  /* the whole rail is a faint platinum purple, so it always reads as one line */
-  background: color-mix(in oklab, var(--pt-accent) 28%, transparent);
-  transition: background 180ms ease, width 180ms ease, inset-inline-start 180ms ease;
-}
-.pt-docs-root #nd-toc a[data-active='true']::before {
-  /* the active heading brightens the marker to full purple and thickens it,
-     so scrolling slides a bright marker down the straight line */
-  width: 2px;
-  inset-inline-start: 6px;
-  background: var(--pt-accent);
-}
+/* ── search dialog (a portal at <body>): Inter, hairlines ── */
+[role='dialog'] :is(input, button, a, p, span, div) { font-family: var(--pt-docs-sans); }
+[role='dialog'] :is(code, kbd) { font-family: var(--pt-docs-mono); }
 
 /* ── Ask-AI ── */
 .pt-ai-fab {
   position: fixed;
-  right: 1.4rem;
-  bottom: 1.4rem;
+  right: 1.25rem;
+  bottom: 1.25rem;
   z-index: 60;
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.78rem;
-  letter-spacing: 0.06em;
-  padding: 0.6rem 0.95rem;
-  border: 1px solid color-mix(in oklab, var(--pt-accent) 40%, var(--color-fd-border));
-  background: var(--color-fd-card);
+  height: 2.5rem;
+  padding: 0 1rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell);
   color: var(--color-fd-foreground);
+  font: 500 0.875rem/1 var(--pt-docs-sans);
   cursor: pointer;
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
-  transition: transform 120ms ease, border-color 120ms ease;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.22);
+  transition: border-color 120ms ease;
 }
-.pt-ai-fab:hover { transform: translateY(-1px); border-color: var(--pt-accent); }
-.pt-ai-fab-dot {
-  width: 0.5rem;
-  height: 0.5rem;
-  background: var(--pt-accent);
-  box-shadow: 0 0 8px var(--pt-accent);
-  animation: pt-ai-pulse 2s ease-in-out infinite;
-}
-@keyframes pt-ai-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+@media (hover: hover) and (pointer: fine) { .pt-ai-fab:hover { border-color: color-mix(in oklab, var(--color-fd-foreground) 30%, var(--pt-docs-line)); } }
+.pt-ai-fab-dot { width: 0.5rem; height: 0.5rem; background: var(--pt-accent); }
 
 .pt-ai-overlay {
   position: fixed;
@@ -517,7 +725,7 @@
   display: flex;
   align-items: flex-end;
   justify-content: flex-end;
-  padding: 1.4rem;
+  padding: 1.25rem;
 }
 .pt-ai-panel {
   display: flex;
@@ -525,138 +733,79 @@
   width: min(29rem, 100%);
   height: min(34rem, 80vh);
   background: var(--color-fd-popover);
-  border: 1px solid var(--color-fd-border);
+  border: 1px solid var(--pt-docs-line);
   box-shadow: 0 20px 60px rgb(0 0 0 / 0.4);
+  font-family: var(--pt-docs-sans);
 }
 .pt-ai-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0.75rem 1rem;
-  border-bottom: 1px solid var(--color-fd-border);
+  border-bottom: 1px solid var(--pt-docs-line);
 }
-.pt-ai-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.8rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
+.pt-ai-title { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.875rem; font-weight: 500; }
 .pt-ai-x { background: none; border: none; color: var(--color-fd-muted-foreground); cursor: pointer; font-size: 0.9rem; }
 .pt-ai-body { flex: 1; overflow-y: auto; padding: 1rem; display: flex; flex-direction: column; gap: 0.75rem; }
-.pt-ai-empty { color: var(--color-fd-muted-foreground); font-size: 0.85rem; }
+.pt-ai-empty { color: var(--color-fd-muted-foreground); font-size: 0.875rem; }
 .pt-ai-sugg { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.9rem; }
 .pt-ai-sugg button {
   text-align: left;
-  padding: 0.5rem 0.7rem;
-  border: 1px solid var(--color-fd-border);
-  background: var(--color-fd-card);
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--pt-docs-line);
+  background: var(--pt-docs-cell-2);
   color: var(--color-fd-foreground);
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
   cursor: pointer;
 }
-.pt-ai-sugg button:hover { border-color: var(--pt-accent); }
-.pt-ai-msg { font-size: 0.86rem; line-height: 1.6; white-space: pre-wrap; }
+.pt-ai-sugg button:hover { border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--pt-docs-line)); }
+.pt-ai-msg { font-size: 0.875rem; line-height: 1.6; white-space: pre-wrap; }
 .pt-ai-user {
   align-self: flex-end;
   max-width: 85%;
   padding: 0.5rem 0.75rem;
-  background: color-mix(in oklab, var(--pt-accent) 14%, var(--color-fd-card));
-  border: 1px solid color-mix(in oklab, var(--pt-accent) 30%, var(--color-fd-border));
+  background: var(--pt-docs-cell-2);
+  border: 1px solid var(--pt-docs-line);
 }
 .pt-ai-assistant { align-self: flex-start; max-width: 92%; color: var(--color-fd-foreground); }
 .pt-ai-cursor { display: inline-block; width: 0.5rem; height: 1rem; background: var(--pt-accent); animation: pt-ai-pulse 1s infinite; vertical-align: text-bottom; }
-.pt-ai-err { color: #f87171; font-size: 0.8rem; border: 1px solid color-mix(in oklab, #f87171 40%, transparent); padding: 0.5rem 0.7rem; }
-.pt-ai-input { display: flex; gap: 0.5rem; padding: 0.75rem; border-top: 1px solid var(--color-fd-border); }
+@keyframes pt-ai-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+.pt-ai-err { color: #f87171; font-size: 0.8125rem; border: 1px solid color-mix(in oklab, #f87171 40%, transparent); padding: 0.5rem 0.75rem; }
+.pt-ai-input { display: flex; gap: 0.5rem; padding: 0.75rem; border-top: 1px solid var(--pt-docs-line); }
 .pt-ai-input input {
   flex: 1;
+  height: 2.25rem;
   background: var(--color-fd-background);
-  border: 1px solid var(--color-fd-border);
+  border: 1px solid var(--pt-docs-line);
   color: var(--color-fd-foreground);
-  padding: 0.5rem 0.7rem;
-  font-size: 0.85rem;
+  padding: 0 0.75rem;
+  font-size: 0.875rem;
   font-family: inherit;
 }
 .pt-ai-input input:focus { outline: none; border-color: var(--pt-accent); }
 .pt-ai-input button {
-  font-family: var(--font-obel, ui-monospace), monospace;
-  font-size: 0.75rem;
+  font: 500 0.8125rem/1 var(--pt-docs-sans);
   padding: 0 0.9rem;
-  border: 1px solid var(--pt-accent);
-  background: color-mix(in oklab, var(--pt-accent) 16%, var(--color-fd-card));
-  color: var(--color-fd-foreground);
+  border: 1px solid var(--color-fd-foreground);
+  background: var(--color-fd-foreground);
+  color: var(--color-fd-background);
   cursor: pointer;
 }
 .pt-ai-input button:disabled { opacity: 0.5; cursor: default; }
 
-/* Theme switch relocated to the top-right of the docs (default sits in the
-   sidebar footer — disabled via themeSwitch.enabled=false in the layout). */
-.pt-theme-corner {
-  position: fixed;
-  /* Sit in the header row; drop below the beta banner while it's shown. */
-  top: calc(var(--fd-banner-height, 0px) + 0.55rem);
-  right: 1rem;
-  z-index: 60;
-}
-/* Square, sharp edges only — matches the platinum finish (no pill/rounding). */
-.pt-theme-corner,
-.pt-theme-corner * {
-  border-radius: 0 !important;
-}
-.pt-theme-corner > * {
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
-}
-/* Phones: the mobile subnav puts search + sidebar-menu at the right edge, and
-   a fixed corner switch covers both (the menu becomes untappable). Below md
-   the switch lives inline in the subnav instead — nav.children in layout.tsx. */
-@media (max-width: 767px) {
-  .pt-theme-corner { display: none; }
-}
-.pt-nav-theme {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding-inline-end: 0.25rem;
-}
-/* nav.children also renders in the sidebar header row (desktop + the mobile
-   drawer). Desktop keeps the corner switch, so only the subnav copy shows. */
-.pt-docs-root #nd-sidebar .pt-nav-theme,
-.pt-docs-root #nd-sidebar-mobile .pt-nav-theme {
-  display: none;
-}
-
 /* Mermaid diagrams (components/mermaid.tsx) — keep them inside the column. */
-.pt-mermaid {
-  margin: 1.25rem 0;
-  overflow-x: auto;
-}
-.pt-mermaid svg {
-  max-width: 100%;
-  height: auto;
-}
+.pt-mermaid { margin: 1.25rem 0; overflow-x: auto; }
+.pt-mermaid svg { max-width: 100%; height: auto; }
 
-/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region; show where focus is. */
-.pt-docs-root .pt-table-scroll:focus-visible {
-  outline: 2px solid var(--color-fd-ring);
-  outline-offset: 2px;
-}
+/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region: it takes the docs' focus
+   ring (the last block of this file). */
 
-/* Expandable long tables (lib/remark-expandable-tables + ExpandableTable).
-   Collapsed by default: clip to a peek height so the last row fades + blurs
-   out, with a centered down-chevron to expand. Themed via the fd tokens for
+/* Expandable long tables (lib/remark-expandable-tables + ExpandableTable). Collapsed by default: clip to a peek
+   height so the last row fades + blurs out, with a centered down-chevron to expand. Themed via the fd tokens for
    both the night and showroom finishes. */
-.pt-xtable {
-  position: relative;
-}
-.pt-xtable-clip {
-  position: relative;
-}
-.pt-xtable.is-collapsed .pt-xtable-clip {
-  max-height: 20rem;
-  overflow: hidden;
-}
+.pt-xtable { position: relative; }
+.pt-xtable-clip { position: relative; }
+.pt-xtable.is-collapsed .pt-xtable-clip { max-height: 20rem; overflow: hidden; }
 /* Fade + slight blur over the last visible row while collapsed. */
 .pt-xtable.is-collapsed .pt-xtable-clip::after {
   content: '';
@@ -666,13 +815,12 @@
   bottom: 0;
   height: 5rem;
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--color-fd-background) 92%);
+  background: linear-gradient(to bottom, transparent, var(--pt-docs-cell) 92%);
   -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
   -webkit-mask-image: linear-gradient(to bottom, transparent, #000 65%);
   mask-image: linear-gradient(to bottom, transparent, #000 65%);
 }
-/* Centered chevron toggle. */
 .pt-xtable-toggle {
   display: flex;
   align-items: center;
@@ -687,9 +835,7 @@
   cursor: pointer;
   transition: color 0.15s ease;
 }
-.pt-xtable-toggle:hover {
-  color: var(--color-fd-foreground);
-}
+.pt-xtable-toggle:hover { color: var(--color-fd-foreground); }
 .pt-xtable-chev {
   width: 0.6rem;
   height: 0.6rem;
@@ -698,6 +844,35 @@
   transform: translateY(-0.15em) rotate(45deg); /* points down */
   transition: transform 0.2s ease;
 }
-.pt-xtable.is-open .pt-xtable-chev {
-  transform: translateY(0.1em) rotate(-135deg); /* points up */
+.pt-xtable.is-open .pt-xtable-chev { transform: translateY(0.1em) rotate(-135deg); /* points up */ }
+/* the blank cards that close a row (index-page.tsx) disappear where the row reflows to fewer columns */
+
+/* ── keyboard focus, one look everywhere (WCAG 2.4.7) ─────────────────────────────────────────────────────────────
+   The dashboard's focus (app/dashboard/shell.css, --ui-focus in components/ui/ui.css): a 1 px accent edge plus a
+   3 px halo of the accent at 15 %, on every interactive thing in the docs, the sidebar, the article, "On this page",
+   the menus and the search dialog. Keyboard focus only (:focus-visible), so a click never draws it. Placed last so it
+   wins over every rule above. */
+:root { --pt-docs-ring: color-mix(in srgb, var(--pt-accent) 15%, transparent); }
+.dark { --pt-docs-ring: color-mix(in srgb, var(--pt-accent) 22%, transparent); }
+.pt-docs-root :is(a[href], button, summary, input, textarea, select, [role='tab'], [role='button'], [role='menuitem'], [role='option'], [role='radio'], [tabindex]:not([tabindex='-1'])):focus-visible,
+[role='dialog'] :is(a[href], button, input, [role='option'], [tabindex]:not([tabindex='-1'])):focus-visible,
+.pt-action-pop a:focus-visible {
+  outline: none;
+  border-color: var(--pt-accent);
+  box-shadow: 0 0 0 1px var(--pt-accent), 0 0 0 4px var(--pt-docs-ring);
 }
+/* Things that sit edge to edge or inside a clipping, scrolling or masked box (the sidebar list, "On this page", tabs,
+   the menu, list rows, the pager, the cards on /docs, a code block) take the same ring drawn inside, so nothing
+   clips it and no neighbour covers it. */
+.pt-docs-root :is(#nd-sidebar a, #nd-sidebar button, #nd-toc a, [role='tab'], [role='radio'], .pt-api-row, .pt-card, #nd-page > div:last-child > a, pre, figure [tabindex]):focus-visible,
+.pt-action-pop a:focus-visible,
+[role='dialog'] :is([role='option'], a[href]):focus-visible {
+  box-shadow: inset 0 0 0 1px var(--pt-accent), inset 0 0 0 4px var(--pt-docs-ring);
+}
+/* Windows high contrast drops box-shadow: keep a real outline there */
+@media (forced-colors: active) {
+  .pt-docs-root :focus-visible, [role='dialog'] :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
+/* A table wider than its column is a focusable region (components/scroll-table.tsx): the ring above, plus a
+   transparent outline that forced-colors mode paints in the system colour. */
+.pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid transparent !important; outline-offset: 2px; }

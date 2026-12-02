@@ -1,5 +1,5 @@
 ---
-icon: SquareTerminal
+icon: TerminalWindow
 title: CLI
 description: The pt command. Manage sandboxes, templates, volumes, apps, and webhooks from your terminal.
 ---

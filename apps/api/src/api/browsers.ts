@@ -6,23 +6,46 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { profileLoader } from '../browsers/profiles';
+import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
+import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
+import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+
+// The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
+// the saved profile (or the browser) so a profile always comes back as the same machine. The
+// country picks the languages and the timezone (give the proxy's exit country); timezone and
+// locale override it. `false`: Chromium as it is, for a client that brings its own.
+const FingerprintBody = z.union([z.literal(false), z.object({
+  country: z.string().length(2).refine((c) => SUPPORTED_COUNTRIES.includes(c.toUpperCase()), { message: `one of ${SUPPORTED_COUNTRIES.join(', ')}` }).optional(),
+  timezone: z.string().min(1).max(64).optional(),
+  locale: z.string().min(2).max(35).optional(),
+  platform: z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]).optional(),
+}).strict()]);
 
 const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  fingerprint: FingerprintBody.optional(),
+  // Its credentials are never echoed: not in a read, a log, an audit row or an error.
+  proxy: ProxyInput.optional(),
+  // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
+  headful: z.boolean().optional(),
+  // Sign every request the browser sends (browsers/webBotAuth.ts).
+  web_bot_auth: z.boolean().optional(),
 }).strict();
+
+const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -74,11 +97,22 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
+    // region this control plane does not serve goes there whole, with the caller's own
+    // credential, before anything is made here. The in-process sandbox create cannot forward it:
+    // its request carries no Authorization and a dispatcher-local URL, so the hop reached the
+    // other region as an unauthenticated POST / and every such create failed.
+    if (parsed.data.region) {
+      const regional = await regionalCreate(c, parsed.data.region);
+      if (regional) return regional;
+    }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
       const { profile_id, ...input } = parsed.data;
+      // A proxy this installation cannot serve is refused before anything is made.
+      if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
@@ -94,15 +128,18 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(await listBrowsers(c.get('auth'), limit, offset));
   })
 
-  // Operator path for the pinned global template: admins only, and the
-  // templates route it drives refuses a global build to anyone else as well.
+  // Operator path for the pinned global template (the headful one with
+  // {"headful": true}): admins only, and the templates route it drives refuses
+  // a global build to anyone else as well.
   .post('/template', async (c) => {
     const auth = c.get('auth');
     if (auth.role !== 'admin') {
       await audit(c, 'browser.template_build', on(null, false));
       return c.json({ error: 'admin only', code: 'forbidden' }, 403);
     }
-    const out = await buildTemplate(auth);
+    const parsed = TemplateBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })

@@ -2540,7 +2540,7 @@ def test_browser_profiles_routes_and_bodies():
     dn.browsers.profiles.upload("bpf_1", state)
     dn.browsers.profiles.download("bpf_1")
     dn.browsers.save_profile("brw_1", "bpf_1")
-    dn.browsers.create(profile_id="bpf_1")
+    dn.browsers.create(profile_id="bpf_1", headful=True)
     dn.browsers.profiles.delete("bpf_1")
     assert [(m, p) for m, p, *_ in seen] == [
         ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
@@ -2551,11 +2551,36 @@ def test_browser_profiles_routes_and_bodies():
     assert seen[1][2] == "limit=3"
     assert json.loads(seen[3][3]) == state
     assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
-    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1", "headful": True}
     with pytest.raises(ValidationError) as error:
         dn.browsers.profiles.get("../x")
     assert error.value.code == "invalid_resource_id"
     assert len(seen) == 8
+
+
+def test_browser_create_sends_proxy():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(proxy={"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"})
+    dn.browsers.create(proxy={"type": "managed", "country": "US"})
+    dn.browsers.create(name="n")
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(proxy={"type": "managed", "country": "US"})
+
+    run(go())
+    assert seen == [
+        {"proxy": {"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"}},
+        {"proxy": {"type": "managed", "country": "US"}},
+        {"name": "n"},
+        {"proxy": {"type": "managed", "country": "US"}},
+    ]
 
 
 def test_async_browser_profiles_routes():
@@ -2584,3 +2609,24 @@ def test_async_browser_profiles_routes():
     ]
     assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
+    seen = []
+    body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,
+            "entries": [{"destination": "example.org", "port": 443, "protocol": "tcp", "via": "proxy",
+                         "count": 1, "first_seen": "2026-11-30T00:00:00.000Z", "last_seen": "2026-11-30T00:00:00.000Z"}]}
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as dn:
+        assert Sandbox(dn, "sbx_1").get_blocked_connections() == body
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").get_blocked_connections() == body
+
+    run(scenario())
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2

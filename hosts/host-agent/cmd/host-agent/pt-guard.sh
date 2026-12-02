@@ -62,7 +62,8 @@
 #              MEM_ON_SECS (10), the work process growing fastest (else the
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
 #              new allocations waits on its own reclaim. Never PID 1, the
-#              control path or an interactive shell.
+#              control path, an interactive shell, or a display server or
+#              window manager (a headful browser's: see spared).
 #   marked     but when the pick, or a process it started (its tree), is marked
 #              to go first (oom_score_adj over 0, as a browser marks each tab's
 #              renderer) and holds more than HOG_HIGH, the marked one the kernel
@@ -82,10 +83,23 @@
 #              holds the stall from before the kill): the trigger fires at
 #              their end if every task stalled MEM_ON % of them; after that
 #              window the trigger is avg10's again, counted from zero.
+#   group      but when one process group (a command and what it started in
+#              the background) holds at least twice the pick, resident and
+#              swapped together, the group is the hog: many middling processes
+#              of one command fill a box with no single one to blame (prod
+#              2026-11-28: one script started 40 CLIs at ~100 MB each on 4 GB,
+#              and slowing or killing one at a time never ended the stall).
+#              Every process of the group the guard may touch moves to pt-hog,
+#              and the last line kills them all, never the group's shell. A
+#              group caught again after a release is still working (paused, the
+#              stall goes; thawed, it is back): it is killed at once. Only
+#              groups of two or more such processes count, and never one with a
+#              process marked to go first (the tab rule below owns those).
 #   freeze     still under pressure MEM_FREEZE_SECS (20) later: pt-hog is
 #              frozen (cgroup.freeze), so it takes nothing more.
 #   last line  still under pressure MEM_KILL_SECS (40) after that: the biggest
-#              process in pt-hog alone is killed (SIGKILL), the rest thawed.
+#              process in pt-hog alone is killed (SIGKILL), the rest thawed; a
+#              group hog loses every process of the group instead.
 #   release    once pressure stays under MEM_OFF % (5) for MEM_OFF_SECS (30),
 #              pt-hog is thawed and its processes go back to pt-work.
 #   again      a hog that is gone (it exited, or was killed) while the pressure
@@ -306,11 +320,16 @@ mem_read() {
 }
 
 # spared <comm>: never moved, frozen or killed for memory: the control path,
-# init and an interactive shell (the one the user would fix things from).
+# init, an interactive shell (the one the user would fix things from), and a
+# display server and window manager: a headful browser draws on them, so
+# slowing one stalls every tab and killing one takes the whole browser down,
+# where the guard means to cost it one tab. Their memory follows the screen
+# and the windows drawn on it, which the browser's own processes hold.
 spared() {
 	control_comm "$1" && return 0
 	case "$1" in
 	bash|zsh|fish|sh|dash|ksh|tcsh|login|su|sudo|tmux|tmux:*|screen|mosh-server|sshd-session|systemd*|init|dbus-daemon) return 0 ;;
+	Xvfb|Xorg|openbox) return 0 ;;
 	esac
 	return 1
 }
@@ -323,7 +342,14 @@ rss() {
 }
 
 # pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
-# fastest over 1 s, or the biggest when none grew. "0" when none qualifies.
+# fastest over 1 s, or the biggest when none grew by GROW_MIN. "0" when none
+# qualifies. GROW_MIN (2 MiB, more than a one-shot command such as sleep holds
+# in all) keeps out a process merely paging itself in: under a full stall the
+# processes that fill the box cannot grow, and a loop's fresh sleep, caught
+# loading its libc, was the fastest grower. It was slowed, the stall went on,
+# and a browser's capture hung 90 s with nothing killed (release gate
+# browsers.large_screenshot, 2026-11-30 and 2026-12-02).
+GROW_MIN=2097152
 pick_hog() {
 	best=0 bp= bc= big=0 gp= gc=
 	while read -r p; do
@@ -339,7 +365,7 @@ pick_hog() {
 		r=$(rss "$p")
 		eval "a=\${r0_$p:-$r}"
 		d=$((r - a))
-		[ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
+		[ "$d" -ge "$GROW_MIN" ] && [ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
 		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
 	done < "$CG/pt-work/cgroup.procs"
 	if [ -n "$bp" ]; then echo "$bp $bc $br $best"
@@ -450,6 +476,82 @@ hog_release() {
 	while read -r p; do
 		echo "$p" > "$CG/pt-work/cgroup.procs" 2>/dev/null
 	done < "$CG/pt-hog/cgroup.procs"
+}
+
+# held_v <pid>: held's bytes in H, without a subshell (group_pick reads every
+# work process).
+held_v() {
+	hv=0 hs=0
+	while read -r k v _; do
+		case "$k" in VmRSS:) hv=$v ;; VmSwap:) hs=$v ;; esac
+	done 2>/dev/null < "$R/proc/$1/status"
+	if [ "$hv" = 0 ] && [ "$hs" = 0 ]; then
+		r=0
+		read -r _ r _ 2>/dev/null < "$R/proc/$1/statm" || r=0
+		H=$((${r:-0} * 4096))
+	else
+		H=$(((hv + hs) * 1024))
+	fi
+}
+
+# pgid_of <pid>: its process group in PG ("" when unreadable).
+pgid_of() {
+	PG=
+	l=
+	read -r l 2>/dev/null < "$R/proc/$1/stat" || return 0
+	set -- ${l##*) }
+	case "${3:-}" in ''|0|1|*[!0-9]*) ;; *) PG=$3 ;; esac
+}
+
+# group_pick: "<pgid> <bytes> <count> <comm>" of the process group in pt-work
+# whose processes together hold the most (resident and swapped). Only groups of
+# two or more processes the guard may touch count, and never one with a process
+# marked to go first (a browser's tabs: the tab rule owns those). "0" when there
+# is none. The comm is the first one seen, its first word.
+group_pick() {
+	gl= bp=0 bb=0 bn=0 bc=
+	while read -r p; do
+		[ "$p" = 1 ] && continue
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+		spared "$c" && continue
+		pgid_of "$p"
+		[ -n "$PG" ] || continue
+		ma=0
+		read -r ma 2>/dev/null < "$R/proc/$p/oom_score_adj"
+		held_v "$p"
+		eval "s=\${gs_$PG:-}"
+		if [ -z "$s" ]; then
+			gl="$gl $PG" s=0 c=${c%% *}
+			eval "gn_$PG=0 gm_$PG=0 gc_$PG=\$c"
+		fi
+		eval "gs_$PG=\$((s + H)) gn_$PG=\$((gn_$PG + 1))"
+		[ "${ma:-0}" -gt 0 ] 2>/dev/null && eval "gm_$PG=1"
+	done < "$CG/pt-work/cgroup.procs"
+	for g in $gl; do
+		eval "s=\$gs_$g n=\$gn_$g mk=\$gm_$g c=\$gc_$g"
+		[ "$n" -ge 2 ] && [ "$mk" = 0 ] && [ "$s" -gt "$bb" ] && { bp=$g bb=$s bn=$n bc=$c; }
+		unset "gs_$g" "gn_$g" "gm_$g" "gc_$g"
+	done
+	if [ "$bp" != 0 ]; then echo "$bp $bb $bn $bc"; else echo 0; fi
+}
+
+# group_procs <pgid>: the processes of that group the guard may touch, in pt-work
+# or pt-hog, one per line, each once (a move between the two can be read in both).
+group_procs() {
+	seen=" "
+	for f in "$CG/pt-work/cgroup.procs" "$CG/pt-hog/cgroup.procs"; do
+		while read -r p; do
+			[ "$p" = 1 ] && continue
+			case "$seen" in *" $p "*) continue ;; esac
+			seen="$seen$p "
+			c=
+			read -r c 2>/dev/null < "$R/proc/$p/comm" || continue
+			spared "$c" && continue
+			pgid_of "$p"
+			[ "$PG" = "$1" ] && echo "$p"
+		done < "$f"
+	done
 }
 
 # killp <signal> <pid>: on a fake root (tests) only noted, never sent, and a
@@ -629,7 +731,7 @@ echo $$ > "$G/guard.pid"
 hog_release
 disk_sample > /dev/null
 on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
-mon=0 moff=0 mt=0 mstate= hog= lasthog= again= shed=
+mon=0 moff=0 mt=0 mstate= hog= hogpg= lasthog= again= shed=
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
@@ -661,7 +763,7 @@ while :; do
 		# After a hog went with the pressure still on: only a process growing
 		# as a hog does (64 MiB in a second) is one.
 		[ -n "$again" ] && [ "${4:-0}" -lt 67108864 ] && set -- 0
-		tab=0
+		tab=0 gpg=
 		if [ "${1:-0}" -gt 1 ]; then
 			pk="$*" hp=$1 hc=$2
 			set -- $(marked_under "$hp")
@@ -696,9 +798,49 @@ while :; do
 			fi
 		fi
 		if [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
+			# GROUP: many middling processes of one command (a script that
+			# started 40 CLIs in the background, prod 2026-11-28) fill the box
+			# together, and no one of them is the hog: slowing or killing one at
+			# a time never ends the stall. When a process group holds at least
+			# twice what the pick does, the whole group is the hog.
+			pk="$*"
+			held_v "$1"
+			set -- $(group_pick)
+			if [ "${1:-0}" -gt 1 ] && [ "${2:-0}" -ge $((H * 2)) ]; then
+				gpg=$1 gbytes=$2 gn=$3 gcomm=$4
+				set -- $pk
+			else
+				gpg=
+				set -- $pk
+			fi
+		fi
+		if [ "$tab" = 0 ] && [ -n "$gpg" ] && [ "pg:$gpg" = "$lasthog" ]; then
+			# The same group again, after a pause and a release: its processes
+			# are still working (paused, the stall was gone; thawed, it is back),
+			# so pausing it once more only repeats the cycle. It is stopped.
+			kn=0 kbytes=0
+			for p in $(group_procs "$gpg"); do
+				held_v "$p"
+				killp KILL "$p"
+				kn=$((kn + 1)) kbytes=$((kbytes + H))
+			done
+			tell "the box is short of memory again (stalled ${m}%); stopped the $kn processes of $gcomm's group (pgid $gpg, $(gb "$kbytes")), which filled it again after a pause. Nothing else was stopped."
+			lasthog= mon=0 again=1
+		elif [ "$tab" = 0 ] && [ -n "$gpg" ]; then
+			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
+			for p in $(group_procs "$gpg"); do
+				echo "$p" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
+			done
+			hog="the $gn processes of $gcomm's group (pgid $gpg)"
+			hogpg=$gpg
+			mstate=throttled mt=0
+			tell "the box is short of memory (stalled ${m}% for ${mon}s); slowed $hog, which hold $(gb "$gbytes") together, so the shell and agent stay responsive."
+			lasthog=pg:$gpg
+		elif [ "$tab" = 0 ] && [ "${1:-0}" -gt 1 ]; then
 			echo "$HOG_HIGH" > "$CG/pt-hog/memory.high" 2>/dev/null
 			echo "$1" > "$CG/pt-hog/cgroup.procs" 2>/dev/null
 			hog="$2 (pid $1)"
+			hogpg=
 			mstate=throttled mt=0
 			if [ "$1" = "$lasthog" ]; then
 				# Released once already and at it again: paused at once.
@@ -715,13 +857,13 @@ while :; do
 	elif [ -n "$mstate" ] && [ "$moff" -ge "$MEM_OFF_SECS" ]; then
 		hog_release
 		say "memory is back (stalled under ${MEM_OFF}% for ${MEM_OFF_SECS}s); $hog runs at full speed again."
-		mstate= mt=0 hog=
+		mstate= mt=0 hog= hogpg=
 	elif [ -n "$mstate" ] && ! hog_alive; then
 		# The hog is gone (it exited, or was killed) and the pressure is not:
 		# start over, under the full trigger, instead of pausing an empty group.
 		echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
 		echo max > "$CG/pt-hog/memory.high" 2>/dev/null
-		mstate= mt=0 hog= mon=0 again=1
+		mstate= mt=0 hog= hogpg= mon=0 again=1
 	elif [ -n "$mstate" ] && [ "$m" -ge "$MEM_ON" ]; then
 		mt=$((mt + 1))
 		if [ "$mstate" = throttled ] && [ "$mt" -ge "$MEM_FREEZE_SECS" ]; then
@@ -736,10 +878,21 @@ while :; do
 			mstate=frozen mt=0
 			tell "the box is still short of memory (${m}%); paused $hog so the rest keeps running. It resumes once memory frees up."
 		elif [ "$mstate" = frozen ] && [ "$MEM_KILL_SECS" -gt 0 ] && [ "$mt" -ge "$MEM_KILL_SECS" ]; then
-			set -- $(hog_biggest)
-			if [ "${1:-0}" -gt 1 ]; then
-				killp KILL "$1"
-				tell "the box stayed out of memory (${m}%) with $hog paused; stopped $2 (pid $1, $(gb "$3")) so the box stays usable. Nothing else was stopped."
+			if [ -n "$hogpg" ]; then
+				# The group was the hog: every process of it goes, never its shell.
+				kn=0 kbytes=0
+				for p in $(group_procs "$hogpg"); do
+					held_v "$p"
+					killp KILL "$p"
+					kn=$((kn + 1)) kbytes=$((kbytes + H))
+				done
+				[ "$kn" -gt 0 ] && tell "the box stayed out of memory (${m}%) with $hog paused; stopped the $kn processes of $gcomm's group (pgid $hogpg, $(gb "$kbytes")) so the box stays usable. Nothing else was stopped."
+			else
+				set -- $(hog_biggest)
+				if [ "${1:-0}" -gt 1 ]; then
+					killp KILL "$1"
+					tell "the box stayed out of memory (${m}%) with $hog paused; stopped $2 (pid $1, $(gb "$3")) so the box stays usable. Nothing else was stopped."
+				fi
 			fi
 			echo 0 > "$CG/pt-hog/cgroup.freeze" 2>/dev/null
 			mstate=throttled mt=0

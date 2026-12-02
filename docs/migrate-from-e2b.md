@@ -1,10 +1,12 @@
 ---
-icon: ArrowRightLeft
 title: Migrate from E2B
+sidebarTitle: From E2B
 description: Map E2B SDK calls to Platinum SDK calls, port E2B templates, and see what behaves differently.
 ---
 
 Platinum runs untrusted and AI-generated code in isolated sandboxes. This page maps E2B SDK calls to Platinum SDK calls, so you can port code that uses `e2b` or `@e2b/code-interpreter`. It is for engineers who know the E2B SDK and are new to Platinum.
+
+To keep your E2B code instead, point the E2B SDK at Platinum with two environment variables. See [E2B SDK compatibility](sdk/e2b.md).
 
 ## Install the SDK
 

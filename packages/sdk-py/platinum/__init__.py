@@ -1297,13 +1297,32 @@ class _Browsers:
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
-               profile_id: Optional[str] = None) -> dict[str, Any]:
+               profile_id: Optional[str] = None,
+               fingerprint: Union[dict[str, Any], bool, None] = None,
+               proxy: Optional[dict[str, Any]] = None,
+               headful: Optional[bool] = None,
+               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
-        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
+        browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
+
+        ``proxy`` routes the browser through a proxy: bring your own with
+        ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
+        (http, https or socks5; credentials may instead ride in the URL), or Platinum's
+        residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
+        languages follow the exit country (with a fingerprint on, its ``country`` defaults to
+        the proxy's) and WebRTC never sends UDP around the proxy.
+        Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
+        create with ``proxy_auth_failed``.
+        ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
+        headless Chromium.
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
-                           "profile_id": profile_id}),
+                           "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
+                           "headful": headful, "web_bot_auth": web_bot_auth}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -1641,17 +1660,20 @@ class Sandbox:
         self.delete()
 
     def stop(self, wait_for_stopped: bool = False,
-             wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
+             wait_timeout_ms: Optional[int] = None,
+             memory: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/stop — stop the VM, keep identity + disk (restart later
         with .start()). ``wait_for_stopped`` holds the response server-side
         until the host confirms. The server caps that hold at 60s; past it the
         SDK polls until ``stopped`` or ``wait_timeout_ms``, then raises
-        PlatinumTimeoutError."""
+        PlatinumTimeoutError. ``memory="discard"`` stops without a memory
+        image: the next start cold-boots the kept disk."""
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         started = time.time()
         r = cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop",
+            json={"memory": memory} if memory else {},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
@@ -1817,8 +1839,18 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
 
     def get_network(self) -> dict[str, Any]:
-        """GET /:id/network — the policy currently in force."""
+        """GET /:id/network — the policy currently in force. ``pending: True``
+        means it was stored while the sandbox was not running and the next start
+        applies it before the guest's first packet."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
+
+    def get_blocked_connections(self) -> dict[str, Any]:
+        """GET /:id/network/blocked — the egress this sandbox's policy denied
+        (proxy refusals by name, firewall drops by address, DNS refusals by
+        name), newest first. Each entry: destination, port, protocol, via,
+        count, first_seen, last_seen. Held in the host's memory: a sandbox that
+        is not running answers ``live: False`` with no entries."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network/blocked"))
 
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""

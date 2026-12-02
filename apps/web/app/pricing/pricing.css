@@ -1,0 +1,14 @@
+/* /pricing on the landing's cell grid (grid.css): the landing's pricing section on its own. Inter throughout, as on
+   the landing; code keeps its own face. */
+
+.landing-root.pr-page, .landing-root.pr-page :not(pre, code, pre *, code *, svg, svg *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pr-page .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
+/* the page's first cell: a touch more room above the heading than a section head gets */
+.landing-root.pr-page .pr-head { padding-top: clamp(48px, 7vw, 96px); }
+/* the pricing row fills the screen under the header, so the call to action starts below the fold; the calculator's
+   cells grow to take the extra height (the owner's call, 2026-11-30) */
+.landing-root.pr-page #pricing { min-height: calc(100svh - 61px); }
+.landing-root.pr-page #pricing > .pl-main > :last-child { flex: 1 1 auto; }
+.landing-root.pr-page #pricing .pl-price-out { justify-content: center; }

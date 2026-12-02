@@ -13,6 +13,7 @@ const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { loadConfig } = await import('../config');
 const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { runSharedfsRetention, sfsHistory } = await import('./sharedfsHistory');
+const { sfsFiles } = await import('./sharedfsFiles');
 
 const pg = intPg();
 let orgId = '';
@@ -90,12 +91,17 @@ t('a shared volume has history: commit, tags, files at a version, restore, fork'
   expect((await a.request(`/v1/volumes/${vol.id}/files?path=/d&recursive=true`, { method: 'DELETE' })).status).toBe(200);
   const c2 = await (await a.request(`/v1/volumes/${vol.id}/commit`, json({}))).json() as any;
 
-  // history: newest first, each with its parent, tags on the commit
+  // history: newest first, each with its parent, tags on the commit; each
+  // files API write is a commit of its own, as on a block volume
   const h = await (await a.request(`/v1/volumes/${vol.id}/commits`)).json() as any;
-  expect(h.commits.map((x: any) => x.id)).toEqual([c2.commit_id, c1.commit_id]);
-  expect(h.commits[0].parent_id).toBe(c1.commit_id);
-  expect(h.commits[1].tags).toEqual(['v1']);
-  expect(h.commits[0].kind).toBe('api');
+  const ids = h.commits.map((x: any) => x.id);
+  expect(ids.length).toBe(7); // 2 writes, c1, 3 writes, c2
+  expect(ids[0]).toBe(c2.commit_id);
+  expect(ids[4]).toBe(c1.commit_id);
+  expect(h.commits[0].parent_id).toBe(ids[1]);
+  expect(h.commits[4].tags).toEqual(['v1']);
+  expect(h.commits.map((x: any) => x.kind)).toEqual(['api', 'api', 'api', 'api', 'api', 'api', 'api']);
+  expect(h.commits[1].stats).toMatchObject({ changed_paths: 0, deleted_paths: 1 }); // the folder's removal
   expect((await (await a.request(`/v1/volumes/${vol.id}/commits/v1`)).json() as any).id).toBe(c1.commit_id);
   expect((await a.request(`/v1/volumes/${vol.id}/commits/nope`)).status).toBe(404);
 
@@ -130,6 +136,8 @@ t('a shared volume has history: commit, tags, files at a version, restore, fork'
   expect((await a.request(`/v1/volumes/${vol.id}/tags/v1`, { method: 'DELETE' })).status).toBe(404);
 
   // the retention pass takes an automatic commit of a changed volume, once
+  // (a change no commit names: a mount's write, not a files API one)
+  await sfsFiles.put(vol.id, '/mount-write.txt', new TextEncoder().encode('m'), { mkdirs: true, size: 1 });
   const before = (await sfsHistory.snapshots(vol.id)).snapshots.length;
   await runSharedfsRetention();
   const mid = (await sfsHistory.snapshots(vol.id)).snapshots;
@@ -165,7 +173,7 @@ t('a shared volume answers sizes, head commit and commit ids as a block volume d
   expect(by[c2.commit_id]).toMatchObject({ logical_bytes: 2_000_001, file_count: 3 });
   expect(by[w2.commit_id]).toMatchObject({ logical_bytes: 2_000_000, file_count: 2, tags: ['w2'] });
   expect(by[c1.commit_id]).toMatchObject({ logical_bytes: 1_500_000, file_count: 2 });
-  expect(by[w1.stamp]).toMatchObject({ kind: 'sync', logical_bytes: 1_500_000, file_count: 2 });
+  expect(by[w1.stamp]).toMatchObject({ kind: 'api', logical_bytes: 1_500_000, file_count: 2 }); // the write's own commit
   expect((await (await a.request(`/v1/volumes/${vol.id}/commits/w2`)).json() as any).logical_bytes).toBe(2_000_000);
 
   // the head commit, in the block fields; head_stamp stays
@@ -217,3 +225,61 @@ t('a fork of a shared volume where metad requires credentials', async () => {
     orgId = first;
   }
 }, 120_000);
+
+// A drive's memory-page history, as its client reads it: save a page, save
+// it again, and list its history at once. The client lists the newest 100
+// commits, stats the page at each (a missing page is a 404) and collapses
+// runs of one version; it reads and restores the page at a listed commit.
+t('a page saved twice lists both saves at once, reads and restores at each', async () => {
+  // an org of its own (the volume count limit)
+  const first = orgId;
+  orgId = await makeOrg(pg);
+  try { await pageHistory(); } finally {
+    await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
+    await pg`DELETE FROM volume_org_usage WHERE org_id = ${orgId}`;
+    await cleanupOrg(pg, orgId);
+    orgId = first;
+  }
+}, 120_000);
+
+async function pageHistory() {
+  const a = await app();
+  const vol = await (await a.request('/v1/volumes', json({ name: 'shared-page-history', type: 'sharedfs' }))).json() as any;
+  const page = '/mykortix/decisions/pricing.md';
+  const putQ = (path: string, body: string, q = '', headers: Record<string, string> = {}) =>
+    a.request(`/v1/volumes/${vol.id}/files/content?path=${encodeURIComponent(path)}${q}`, { method: 'PUT', body, headers: { 'content-length': String(Buffer.byteLength(body)), ...headers } });
+  // a probe page made and removed, and a file already in the folder
+  expect((await putQ('/mykortix/root-probe.md', 'probe', '&overwrite=false')).status).toBe(201);
+  expect((await a.request(`/v1/volumes/${vol.id}/files?path=/mykortix/root-probe.md`, { method: 'DELETE' })).status).toBe(200);
+  expect((await putQ('/mykortix/launch-plan.md', '# Launch plan\n')).status).toBe(201);
+  // create, then edit against the version it read
+  expect((await putQ(page, '# Pricing\n\nWe charge $49 per seat.\n', '&overwrite=false')).status).toBe(201);
+  const st = await (await a.request(`/v1/volumes/${vol.id}/files/stat?path=${page}`)).json() as any;
+  expect((await putQ(page, '# Pricing\n\nWe charge $59 per seat.\n', '', { 'if-match': `"${st.version}"` })).status).toBe(201);
+
+  // at once: the history
+  const h = await (await a.request(`/v1/volumes/${vol.id}/commits?limit=100`)).json() as any;
+  expect(h.commits.length).toBe(5);
+  const runs: Array<{ commit: string; version: string | null }> = [];
+  for (const c of h.commits) {
+    const r = await a.request(`/v1/volumes/${vol.id}/files/stat?path=${page}&at=${c.id}`);
+    expect([200, 404]).toContain(r.status);
+    const version = r.status === 200 ? (await r.json() as any).version as string : null;
+    const last = runs[runs.length - 1];
+    if (last && last.version === version) last.commit = c.id; else runs.push({ commit: c.id, version });
+  }
+  expect(runs.map((r) => r.version === null)).toEqual([false, false, true]);
+  const text = async (at: string) => (await a.request(`/v1/volumes/${vol.id}/files/content?path=${page}&at=${at}`)).text();
+  expect(await text(runs[0]!.commit)).toBe('# Pricing\n\nWe charge $59 per seat.\n');
+  expect(await text(runs[1]!.commit)).toBe('# Pricing\n\nWe charge $49 per seat.\n');
+  // the folder's versions count each change: the probe's removal deleted one path
+  expect(h.commits.map((c: any) => [c.stats.changed_paths, c.stats.deleted_paths])).toEqual([[1, 0], [1, 0], [1, 0], [0, 1], [1, 0]]);
+
+  // restore the page to its first save: a new commit, the edit still listed
+  const r = await a.request(`/v1/volumes/${vol.id}/restore`, json({ to: runs[1]!.commit, path: page }));
+  expect(r.status).toBe(200);
+  expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=${page}`)).text()).toBe('# Pricing\n\nWe charge $49 per seat.\n');
+  const h2 = await (await a.request(`/v1/volumes/${vol.id}/commits?limit=100`)).json() as any;
+  expect(h2.commits[0].kind).toBe('restore');
+  expect(h2.commits.map((c: any) => c.id)).toContain(runs[0]!.commit);
+}

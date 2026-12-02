@@ -137,32 +137,29 @@ t('a converted drive lists its block history after its shared commits, pages acr
   trees.set(blk[1]!, new Map([['a.txt', { body: 'block one', mtime: mt(2) }], ['d/b.txt', { body: 'b'.repeat(70_000), mtime: mt(2) }]]));
   trees.set(blk[2]!, new Map([['a.txt', { body: 'block two', mtime: mt(1) }], ['d/b.txt', { body: 'b'.repeat(70_000), mtime: mt(2) }]]));
 
-  // new versions after the move: a files API write, versioned once it settles
+  // new versions after the move: each files API write is one as it lands,
+  // as a block write is a commit, so the settle pass has none left to make
   __resetCheckpointsForTests();
   const deps = { batch: sfsMeterBatch, history: sfsHistory, live: async () => [] as string[], changes: sfsChanges };
   expect((await put(a, vol.id, '/a.txt', 'one')).status).toBe(201);
-  const t0 = Date.now();
-  expect((await runSharedfsCheckpoints(t0, deps)).versioned).toBe(0); // first sight: not settled yet
-  expect((await runSharedfsCheckpoints(t0 + 11_000, deps)).versioned).toBe(1); // still for 10 s: a version
-  expect((await runSharedfsCheckpoints(t0 + 22_000, deps)).versioned).toBe(0); // nothing new
   expect((await put(a, vol.id, '/a.txt', 'two')).status).toBe(201);
   expect((await put(a, vol.id, '/c.txt', 'new')).status).toBe(201);
-  await runSharedfsCheckpoints(t0 + 23_000, deps);
-  expect((await runSharedfsCheckpoints(t0 + 34_000, deps)).versioned).toBe(1);
+  const t0 = Date.now();
+  await runSharedfsCheckpoints(t0, deps);
+  expect((await runSharedfsCheckpoints(t0 + 11_000, deps)).versioned).toBe(0);
 
   // one timeline: shared (newest first), then the block commits
   const h = await (await a.request(`/v1/volumes/${vol.id}/commits?limit=100`)).json() as any;
   const ids = h.commits.map((c: any) => c.id);
-  expect(ids.length).toBe(5);
-  expect(ids.slice(2)).toEqual([blk[2], blk[1], blk[0]]);
+  expect(ids.length).toBe(6);
+  expect(ids.slice(3)).toEqual([blk[2], blk[1], blk[0]]);
   expect(ids[0]).toMatch(/^[0-9a-f]{20}$/);
-  expect(h.commits[1].parent_id).toBe(blk[2]); // the oldest shared commit follows the drive's last
-  expect(h.commits[0].kind).toBe('api');
-  // each version counts what it changed since the one before (CompanyOS's "changes")
-  expect(h.commits[1].stats).toMatchObject({ changed_paths: 1, deleted_paths: 0 }); // a.txt made
-  expect(h.commits[0].stats).toMatchObject({ changed_paths: 2, deleted_paths: 0 }); // a.txt edited, c.txt made
+  expect(h.commits[2].parent_id).toBe(blk[2]); // the oldest shared commit follows the drive's last
+  expect(h.commits.slice(0, 3).map((c: any) => c.kind)).toEqual(['api', 'api', 'api']);
+  // each version counts what it changed (CompanyOS's "changes")
+  for (const c of h.commits.slice(0, 3)) expect(c.stats).toMatchObject({ changed_paths: 1, deleted_paths: 0 });
   expect(h.commits[0].author.kind).toBe('api_key'); // CompanyOS: an edit by the drive
-  expect(h.commits[3].kind).toBe('merge');
+  expect(h.commits[4].kind).toBe('merge');
   const times = h.commits.map((c: any) => Date.parse(c.created_at));
   expect([...times].sort((x, y) => y - x)).toEqual(times); // newest first throughout
   expect(h.next_cursor).toBeNull();
@@ -184,7 +181,7 @@ t('a converted drive lists its block history after its shared commits, pages acr
   expect(c1.parent_id).toBe(blk[0]);
   expect((await a.request(`/v1/volumes/${vol.id}/commits/${newCommitId()}`)).status).toBe(404);
   // a shared commit's look-up names the drive's head as the oldest one's parent
-  expect((await (await a.request(`/v1/volumes/${vol.id}/commits/${ids[1]}`)).json() as any).parent_id).toBe(blk[2]);
+  expect((await (await a.request(`/v1/volumes/${vol.id}/commits/${ids[2]}`)).json() as any).parent_id).toBe(blk[2]);
 
   // GET /v1/volumes/:v names the head stamp, which moves with each write
   const g1 = await (await a.request(`/v1/volumes/${vol.id}`)).json() as any;
@@ -196,8 +193,9 @@ t('a converted drive lists its block history after its shared commits, pages acr
   expect((await a.request(`/v1/volumes/${vol.id}/files?path=/moved.txt`, { method: 'DELETE' })).status).toBe(200);
 
   // the shared commits read as before
-  expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[1]}`)).text()).toBe('one');
-  expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[0]}`)).text()).toBe('two');
+  expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[2]}`)).text()).toBe('one');
+  expect(await (await a.request(`/v1/volumes/${vol.id}/files/content?path=/a.txt&at=${ids[1]}`)).text()).toBe('two');
+  expect((await a.request(`/v1/volumes/${vol.id}/files/stat?path=/c.txt&at=${ids[1]}`)).status).toBe(404);
 
   // the block commits read as they did on the drive: list, stat and content at an old id
   const l1 = await (await a.request(`/v1/volumes/${vol.id}/files?path=/&recursive=true&at=${blk[1]}`)).json() as any;
@@ -240,8 +238,8 @@ t('a volume made shared has no block history: its list is its shared commits alo
   await put(a, vol.id, '/x', 'x');
   await a.request(`/v1/volumes/${vol.id}/commit`, json({}));
   const h = await (await a.request(`/v1/volumes/${vol.id}/commits`)).json() as any;
-  expect(h.commits.length).toBe(1);
-  expect(h.commits[0].parent_id).toBeNull();
+  expect(h.commits.length).toBe(2); // the write, then the commit
+  expect(h.commits[1].parent_id).toBeNull();
   expect((await a.request(`/v1/volumes/${vol.id}/commits/${newCommitId()}`)).status).toBe(404);
 }, 60_000);
 

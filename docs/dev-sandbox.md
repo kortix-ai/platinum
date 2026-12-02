@@ -1,5 +1,5 @@
 ---
-icon: Terminal
+icon: Laptop
 title: Develop inside a sandbox
 description: Turn a sandbox into a persistent development machine with an agent inside it that can spawn its own child sandboxes.
 ---

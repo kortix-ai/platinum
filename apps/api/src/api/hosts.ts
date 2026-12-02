@@ -3834,7 +3834,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let sandboxStateUpdateCausallyOwned = false;
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
-    let appliedStateRow: { state: string; createMounts?: unknown } | undefined;
+    let appliedStateRow: { state: string; createMounts?: unknown; pendingPolicy?: boolean } | undefined;
     // The metadata.last_start / last_stop record the transition UPDATE wrote, handed
     // to the waiters with the state (sandboxEvents.ts) so /start and /stop need not
     // read it back. Reset with each `upd`, so a retried transaction carries its own.
@@ -4494,6 +4494,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
           .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+            // A policy stored while the box was stopped (POST /:id/network,
+            // applied_at: null) is settled once it is running: below, after COMMIT.
+            pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
             // Carried host mount reports were applied before this transaction.
             // Reuse its snapshot and flight, never the preboot command payload.
             ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
@@ -4547,6 +4550,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // notifySandbox: a beat that lands on another control plane still sees the
     // change within PEER_GROUP_CACHE_MS, so this only ever shortens the wait.
     if (appliedStateRow && lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
+    // The boot that carried a pending policy is confirmed (or a late completion
+    // of an older boot landed): re-push the stored policy and stamp applied_at.
+    // Off the completion path; a pending row is rare and the push is idempotent.
+    if (appliedStateRow?.state === 'running' && appliedStateRow.pendingPolicy && changedSandboxId) {
+      void import('./secrets').then((m) => m.settlePendingPolicy(changedSandboxId));
+    }
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support);

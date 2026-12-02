@@ -1,7 +1,7 @@
 import { defineCommand } from 'citty';
 import { readFileSync, openSync, fchmodSync, writeSync, closeSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
 
 const COLS: Column[] = [
@@ -19,12 +19,21 @@ function printCdp(ctx: { output: string }, r: any): void {
   process.stdout.write(String(r.cdp_url) + '\n');
 }
 
+/** A table is one page: say on stderr when there are more rows, and the flag that shows them.
+ *  JSON output carries `total` and `has_more` itself. */
+function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
+  if (ctx.output !== 'table' || !r?.has_more || !Array.isArray(r.rows)) return;
+  const next = (Number.parseInt(offset ?? '0', 10) || 0) + r.rows.length;
+  note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
+}
+
 const list = defineCommand({
   meta: { name: 'list', description: 'List browsers.' },
   args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.get('/v1/browsers', { limit: args.limit, offset: args.offset });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
+    morePages(ctx, r, args.offset);
   }),
 });
 const create = defineCommand({
@@ -36,9 +45,11 @@ const create = defineCommand({
     region: { type: 'string', description: 'Region' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args.headful) body.headful = true;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
@@ -112,6 +123,7 @@ const profileList = defineCommand({
   run: handler(async (ctx, args) => {
     const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit, offset: args.offset });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, PROFILE_COLS);
+    morePages(ctx, r, args.offset);
   }),
 });
 const profileGet = defineCommand({

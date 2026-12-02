@@ -1,14 +1,14 @@
-"""The home page's WebGL scenes wait until the reader nears them.
+"""The home page fetches three.js only after it is up, never in the scripts it loads up front.
 
-On a phone the journey pane is the last thing on the home page (6,646 px down at 390x844). Until 2026-11-15 the
-page fetched the 146 KB three.js chunk and the 72 KB shader chunk on load anyway: 377 KB of script before a
-scroll, 157 KB without them. WebGLOnly (apps/web/app/_landing/webgl-only.tsx) now renders its scene only once an
-IntersectionObserver with rootMargin "150% 0px" sees the box, and the dynamic imports fetch their chunks only
-then.
+Until 2026-11-15 the page fetched the 146 KB three.js chunk and the 72 KB shader chunk on load: 377 KB of script
+before a scroll, 157 KB without them. Then the WebGL scenes sat far down the page, so they waited for an
+IntersectionObserver. Since the 2026-11-30 redesign the WebGL scene is the hero, on screen at load, so waiting for
+it to come near means nothing. What still matters is that three.js is not in the page's first scripts: the hero
+(cube-field-mount.tsx) is a client-only dynamic import, and cube-field.tsx imports three inside its effect, so the
+page renders and responds before three.js downloads.
 
-A browser is not needed to see it: the scripts the served page loads up front are the code that decides. This
-check fetches them and requires the observer with that margin, so a deployment that loads the scenes eagerly
-again (prod before this change: no such observer) fails.
+A browser is not needed to see it: this check fetches every script the served page loads up front and refuses any
+that carries three.js's renderer (WebGLRenderer). A deployment that bundles three.js into the first load fails.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ import checks_web_brand as brand
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-NEAR_MARGIN = "150% 0px"
+# A string only three.js's renderer carries, kept by every minifier (it is a class name in the error text too).
+THREE_MARK = "WebGLRenderer"
 
 
 def page_scripts(body: str) -> list[str]:
@@ -33,14 +34,14 @@ def page_scripts(body: str) -> list[str]:
     return out
 
 
-def defers(js: str) -> bool:
-    """The minified WebGLOnly: an IntersectionObserver whose options carry the near margin."""
-    return "IntersectionObserver" in js and re.search(r'rootMargin\s*:\s*["\']' + re.escape(NEAR_MARGIN) + r'["\']', js) is not None
+def carries_three(js: str) -> bool:
+    """The chunk holds three.js (its renderer)."""
+    return THREE_MARK in js
 
 
 @check("web.home_defers_webgl", "web", kind="correctness", cost="light")
 def web_home_defers_webgl(ctx):
-    """The home page mounts its WebGL scenes (three.js, the shader) only when their box nears the viewport."""
+    """The home page keeps three.js out of the scripts it loads up front: the hero fetches it after the page is up."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
         with web._local_origin() as local:
@@ -59,16 +60,16 @@ def _assert_defers(ctx, origin: str):
     scripts = page_scripts(body)
     if len(scripts) < 3:
         raise Fail(f"the home page loads {len(scripts)} Next chunks up front, wanted the app's (3+)")
-    found = None
+    eager = []
     for src in scripts:
         scode, _, js, _ = web._fetch(urllib.parse.urljoin(url, src))
         if scode != 200:
             raise Fail(f"home page script {src} -> {scode}")
-        if defers(js):
-            found = src
-            break
+        if carries_three(js):
+            eager.append(src)
     ctx.metric("home_upfront_scripts", len(scripts))
+    ctx.metric("home_upfront_three_chunks", len(eager))
     ctx.metric("home_defers_check_ms", round((time.perf_counter() - t0) * 1000.0, 1))
-    if not found:
-        raise Fail(f"none of the {len(scripts)} scripts the home page loads up front waits for the WebGL box to come "
-                   f"near (IntersectionObserver, rootMargin {NEAR_MARGIN!r}): a phone fetches three.js on load")
+    if eager:
+        raise Fail(f"three.js ({THREE_MARK}) is in the scripts the home page loads up front: {eager[:3]}; "
+                   f"a phone fetches it before the page is up")

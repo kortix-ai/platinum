@@ -1,6 +1,7 @@
 ---
 icon: Camera
 title: Snapshots & persistence
+sidebarTitle: "Snapshots & forks"
 description: Snapshot, restore, clone and fork a running Platinum sandbox, back it up, and see exactly what each operation keeps.
 ---
 
