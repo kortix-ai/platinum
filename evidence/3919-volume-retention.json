@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "494e928ad49317f4576b8e83efff60577600b7b1",
+  "commit": "66a8dbd9f533957838b9c347bf4650d87549e161",
   "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 56,
       "n": 56,
       "where": "local",
-      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 494e928ad493: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
+      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 66a8dbd9f533: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
     },
     {
       "name": "a named merge commit older than 1 h, outside the newest 50, kept by a retention run",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 494e928ad493: kept (52 of 53), the unnamed one still expires"
+      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 66a8dbd9f533: kept (52 of 53), the unnamed one still expires"
     }
   ],
   "tests": [
@@ -100,7 +100,7 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "494e928ad49317f4576b8e83efff60577600b7b1",
+      "commit": "66a8dbd9f533957838b9c347bf4650d87549e161",
       "result": "pass",
       "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against this head: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
       "source": "scratch probe, not in the repo, run with ROOT set to the apps/api folder of each tree; DATABASE_URL on a local postgres:16 container; the probe deletes its rows after the run. The committed tests volumeRetention.int.test.ts and gc.test.ts assert the same outcomes"
