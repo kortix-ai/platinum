@@ -440,6 +440,29 @@ dbTest('a custom proxy: the browser starts on it, and no read, list or row shows
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
+dbTest('the identity follows an exit in Thailand or Kazakhstan, outside the first 33 countries', async () => {
+  await setFlag(true);
+  try {
+    // Kazakhstan is in the fingerprint's table only: the lookup's zone still comes through.
+    for (const [cc, zone, lang] of [['TH', 'Asia/Bangkok', 'th'], ['KZ', 'Asia/Aqtobe', 'ru']]) {
+      bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+      proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '203.0.113.8', country: cc, timezone: zone } });
+      const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: 'http://p.example:3128' } });
+      expect(r.status).toBe(201);
+      expect(r.body.proxy).toMatchObject({ country: cc, timezone: zone, locale: `${lang}-${cc}` });
+      const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+      expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp '
+        + `--disable-quic --lang=${lang}-${cc} --accept-lang=${lang}-${cc},${lang},en-US,en`);
+      expect(wrote('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=${lang}_${cc}.UTF-8`);
+      const followed = JSON.parse(Buffer.from(wrote('/pt-browser-launch/fp')!.body!.trim(), 'base64').toString());
+      expect(followed).toEqual(fingerprintFor(r.body.id, { country: cc, timezone: zone }));
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  }
+}, 30_000);
+
 dbTest('a fingerprint that names its place keeps it behind a proxy that exits elsewhere', async () => {
   await setFlag(true);
   bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;

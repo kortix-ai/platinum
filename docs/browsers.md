@@ -387,6 +387,12 @@ otherwise. So every browser you start from one profile is the same machine.
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
 | `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
 
+The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
+of the EU and EEA. Each country leads with its main language, then English. Its timezones are
+weighted by population. The data comes from Unicode CLDR, the IANA tz database and GeoNames. A
+`country` outside the list is a 400 whose message lists every supported code. Behind a proxy that
+exits outside it, the fingerprint stays as drawn: a US desktop unless you named a place.
+
 ```bash
 curl -X POST https://api.platinum.dev/v1/browsers \
   -H "Authorization: Bearer $PLATINUM_API_KEY" \
