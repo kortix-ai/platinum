@@ -1435,7 +1435,7 @@ const onBehalfOfField: JSON = {
 };
 const messageField: JSON = {
   type: ['string', 'null'], minLength: 1, maxLength: 2000,
-  description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the commit it left alone.',
+  description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message.',
 };
 const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
 const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
