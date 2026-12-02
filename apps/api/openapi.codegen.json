@@ -12965,8 +12965,31 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "OK"
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A block volume's answer. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded.",
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/CommitResult"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "files": {
+                          "type": "integer"
+                        },
+                        "path": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

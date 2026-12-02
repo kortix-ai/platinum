@@ -15,7 +15,8 @@
 //   - an upload commit's answer carries the pair of the commit it names, read
 //     from that commit's row: also when another call of the same upload landed
 //     the commit first, and when nothing changed;
-//   - no other write's answer carries them (history does).
+//   - no other write's answer carries them (history does), and the OpenAPI
+//     registry declares a new folder's answer as the route gives it.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -44,6 +45,7 @@ const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
 const { loadConfig } = await import('../config');
 const { __setVolCopyImpl } = await import('./s3');
+const { COMPONENTS, RESPONSES } = await import('../openapi/registry');
 
 const GIB = 1024 ** 3;
 const hex = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -362,6 +364,14 @@ dbTest('a new folder answers with the commit result, files and path, and no pair
   expect(Object.keys(answer).sort()).toEqual(['commit_id', 'duration_ms', 'files', 'head_commit_id', 'outcome', 'overwritten', 'overwritten_count', 'path', 'skipped']);
   expect(answer).toMatchObject({ outcome: 'fast', path: '/shape' });
   expect((await newest(a)).one).toMatchObject({ id: answer.commit_id, on_behalf_of: AGENT, message: 'Make a folder' });
+  // The OpenAPI registry declares this answer: its status, and its keys as
+  // the CommitResult fields plus the two named beside them. No pair.
+  const declared = RESPONSES['POST /v1/volumes/{v}/files/folder'] ?? {};
+  expect(Object.keys(declared)).toEqual([String(r.status)]);
+  const [commitResult, beside] = (declared['201'] as any).allOf;
+  expect(commitResult).toEqual({ $ref: '#/components/schemas/CommitResult' });
+  const declaredKeys = [...Object.keys((COMPONENTS.CommitResult as any).properties), ...Object.keys(beside.properties)];
+  expect(declaredKeys.sort()).toEqual(Object.keys(answer).sort());
 });
 
 dbTest('copy, move, removal and a new folder record on_behalf_of and message too', async () => {

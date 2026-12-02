@@ -2350,6 +2350,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
   'POST /v1/volumes/{v}/files/move': { '200': ref('CommitResult') },
+  'POST /v1/volumes/{v}/files/folder': {
+    '201': {
+      description: 'A block volume\'s answer. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded.',
+      allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }],
+    },
+  },
   'DELETE /v1/volumes/{v}/files': { '200': ref('CommitResult') },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },

@@ -8003,11 +8003,16 @@ export interface operations {
         };
         responses: {
             /** @description OK */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["CommitResult"] & {
+                        files?: number;
+                        path?: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {
