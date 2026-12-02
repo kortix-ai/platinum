@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-commit-attribution",
   "pr": 3899,
-  "commit": "192407e763a5fdf0315be778e8a084376f6c3d75",
+  "commit": "dcd1ee05f7e1c7d53f22229a05a7911d4eb97415",
   "claim": "Every API write to a block volume can name on_behalf_of {kind, id, label} and a message, and history returns both: 0 -> 7 of 7 named writes, and 0 -> 1 of 1 write that waited for a merge.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 7,
       "n": 7,
       "where": "local",
-      "source": "scratch probe, not in the repo (setup of commitAttribution.int.test.ts: stand-in gateway, Postgres 16): each of the 7 writes sent with on_behalf_of and message through its route, then its commit read with GET /commits/:id and GET /commits. before = merge base c615c7dd5e8c: the 7 writes answered 2xx and 0 commits carried the fields; after = 192407e763a5: 7 of 7. cd apps/api && bun test src/vol/commitAttribution.int.test.ts asserts the same 7 writes"
+      "source": "scratch probe, not in the repo (setup of commitAttribution.int.test.ts: stand-in gateway, Postgres 16): each of the 7 writes sent with on_behalf_of and message through its route, then its commit read with GET /commits/:id and GET /commits. before = merge base c615c7dd5e8c: the 7 writes answered 2xx and 0 commits carried the fields; after = dcd1ee05f7e1: 7 of 7. cd apps/api && bun test src/vol/commitAttribution.int.test.ts asserts the same 7 writes"
     },
     {
       "name": "a named write that lost the race to head: head history shows its on_behalf_of and message",
@@ -21,16 +21,16 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "same scratch probe: a PUT moves the head, submitCommit on the old base with a pair answers queued, then dispatchMerge, completeMerge and GET /commits?limit=1. before = merge base c615c7dd5e8c: the merge commit had no fields; after = 192407e763a5: the merge commit carries the pair. The committed test 'a write that lost the race to head' asserts it"
+      "source": "same scratch probe: a PUT moves the head, submitCommit on the old base with a pair answers queued, then dispatchMerge, completeMerge and GET /commits?limit=1. before = merge base c615c7dd5e8c: the merge commit had no fields; after = dcd1ee05f7e1: the merge commit carries the pair. The committed test 'a write that lost the race to head' asserts it"
     },
     {
       "name": "time to refuse a 96 Mi-unit message (median of 5)",
       "unit": "ms",
       "before": 104.039,
-      "after": 0.001,
+      "after": 0.002,
       "n": 5,
       "where": "local",
-      "source": "scratch probe, not in the repo: attributionFromBody({message: 'x'.repeat(96 * 1024 * 1024)}) timed 5 times in one bun 1.4.3 process, the first of 3 processes on each commit; before = 1b20259f121b, the branch commit before the length check: [102.568, 104.647, 104.039, 5672.69, 62.822] ms, rss 3233 MB; after = 192407e763a5: [0.112, 0.004, 0.001, 0.001, 0.001] ms, rss 167 MB"
+      "source": "scratch probe, not in the repo: attributionFromBody({message: 'x'.repeat(96 * 1024 * 1024)}) timed 5 times in one bun 1.4.3 process, the first of 3 processes on each commit; before = 1b20259f121b, the branch commit before the length check: [102.568, 104.647, 104.039, 5672.69, 62.822] ms, rss 3233 MB; after = dcd1ee05f7e1: [0.156, 0.005, 0.002, 0.001, 0.001] ms, rss 166 MB"
     }
   ],
   "tests": [
@@ -53,7 +53,7 @@
     {
       "id": "verify/giga/checks_volume_attribution.py::volume.attribution.write_upload_restore",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane: NOT RUN when this file was committed (on the earlier head 23032debed99b its status read 'pending: queued on the load lane', set 2026-12-02 15:51Z). check.py accepts only result pass; the Tests gate refuses the merge until that status is success",
+      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane: NOT RUN when this file was committed (on the earlier head fe8e2ebbb669 its status read 'pending: queued on the load lane', set 2026-12-02 17:26Z). check.py accepts only result pass; the Tests gate refuses the merge until that status is success",
       "result": "pass",
       "fails_without_change": false
     }
@@ -63,7 +63,7 @@
       "kind": "ci",
       "commit": "1b20259f121b29bbe80fd33a51780ba7e14d5109",
       "result": "pass",
-      "detail": "Tests run 46905477027 on an earlier commit of this branch, 5 commits before the measured one: success on changes, feature-evidence, test-guards, api-unit, api-int, sdk, cli, mcp, mastra, infra-sh; skipped: edge, web-unit, native-runtime, runner-cache, go, go-volimg, go-volfs-trixie; gate: failure, and its verdict step names 1 cause, the dynamic test queued on the load lane",
+      "detail": "Tests run 46905477027 on an earlier commit of this branch, 7 commits before the measured one: success on changes, feature-evidence, test-guards, api-unit, api-int, sdk, cli, mcp, mastra, infra-sh; skipped: edge, web-unit, native-runtime, runner-cache, go, go-volimg, go-volfs-trixie; gate: failure, and its verdict step names 1 cause, the dynamic test queued on the load lane",
       "source": "gh run view 46905477027 --repo kortix-ai/platinum --json jobs; gh run view 46905477027 --repo kortix-ai/platinum --job 143554910033 --log (the verdict step)"
     }
   ],
@@ -74,7 +74,7 @@
     },
     {
       "what": "a Tests run on the measured commit",
-      "why": "none existed when this file was committed. The last head with a Tests run is 23032debed99b (run 46919336626: sdk cancelled at its 10-minute limit, gate failure). Head 6dad1de3fd3a, pushed 2026-12-02 17:02Z, had 0 workflow runs at 17:18Z, during a GitHub Actions incident opened 16:26Z"
+      "why": "none existed when this file was committed. The last Tests run is on 23032debed99b (run 46919336626: sdk cancelled at its 10-minute limit, gate failure). Heads 6dad1de3fd3a (pushed 2026-12-02 17:02Z) and fe8e2ebbb669 (17:23Z) had 0 workflow runs at 17:53Z, in a GitHub Actions incident opened 16:26Z"
     },
     {
       "what": "live-dev eval on Platinum Development",
@@ -91,6 +91,10 @@
     {
       "what": "the 503 answer of an upload commit whose commit row cannot be read",
       "why": "no committed test reaches it: the row is read right after it is written. A scratch run that made commitById answer null for that 1 id saw 503 unavailable with no pair, the commit on the head with the sent pair, and a repeated call answer 200 with the recorded pair"
+    },
+    {
+      "what": "outcome noop from the real gateway",
+      "why": "the int test reaches noop through its stand-in gateway, which answers the base's image and index. A scratch run of the gateway's Go code on a real ext4 image (pt-volfs, libext2fs 1.47.2, linux/arm64) saw 0 of 12 file calls return their base's image, equal bytes and a folder that exists among them"
     }
   ],
   "rollback": "git revert of this PR. Migration 0217 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
