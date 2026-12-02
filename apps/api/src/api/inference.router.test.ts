@@ -273,7 +273,7 @@ test('Bedrock cache writes cost $1.375 per 1M: what Bedrock reported for an 18,4
 test('/models lists Amazon Ergo: 1M context, text only, thinking always on, $1.50 / $0.04 / $3.75', async () => {
   const j = await (await app.request('/v1/inference/models')).json() as any;
   expect(j.data.find((m: any) => m.id === 'ergo-1.0')).toMatchObject({ name: 'Amazon Ergo', owned_by: 'platinum',
-    context_length: 1_000_000, max_output_tokens: 131_072, pricing: { input: 1.5, cached_input: 0.04, output: 3.75 },
+    context_length: 1_000_000, max_output_tokens: 65_536, pricing: { input: 1.5, cached_input: 0.04, output: 3.75 },
     modalities: { input: ['text'], output: ['text'] }, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'], zdr: true, data_collection: 'deny' });
 });
 

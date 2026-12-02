@@ -53,6 +53,38 @@
       "n": 1,
       "where": "local",
       "source": "python3 bedrock_probe.py cache, 2026-12-02: run 1 cache_write_tokens 18,418 cached 0; runs 2-3 cache_write_tokens 0 cached 18,418"
+    },
+    {
+      "name": "Bedrock Ergo burst: 120 concurrent ~48k-token requests at max_tokens 131,072",
+      "unit": "HTTP 429s",
+      "after": 41,
+      "n": 120,
+      "where": "local",
+      "source": "python3 burst.py 120 60000 131072 against Bedrock us-east-2 us.amazon.ergo-1.0 with Development's key, 2026-12-02: 79 x 200 (3,836,365 input tokens), 41 x 429 'Too many tokens, please wait before trying again.'"
+    },
+    {
+      "name": "Bedrock Ergo burst: the same 120 requests at max_tokens 4,096",
+      "unit": "HTTP 429s",
+      "after": 0,
+      "n": 120,
+      "where": "local",
+      "source": "python3 burst.py 120 60000 4096, 70 s after the previous burst, 2026-12-02: 120 x 200, 5,827,365 input tokens"
+    },
+    {
+      "name": "Bedrock Ergo burst: 250 concurrent requests on one cached 48k-token prefix",
+      "unit": "HTTP 503s",
+      "after": 140,
+      "n": 250,
+      "where": "local",
+      "source": "python3 burst_cached.py 250 60000 4096, 2026-12-02: 110 x 200, 140 x 503 'The server had an error while processing your request'"
+    },
+    {
+      "name": "kimi-k3.1-pro peak minute on Production, last 7 days",
+      "unit": "tokens/min",
+      "before": 8897162,
+      "n": 3782,
+      "where": "prod",
+      "source": "read-only SELECT on inference_requests, 2026-12-02: per-minute sums for model kimi-k3.1-pro over 7 days; peak 8,897,162 tokens and 54 requests in one minute, p99 2,649,170 tokens and 36 requests"
     }
   ],
   "tests": [
@@ -99,8 +131,8 @@
       "why": "the change is the inference catalog and the stream relay; the gate is run at the staging promotion"
     },
     {
-      "what": "Bedrock quota for Ergo",
-      "why": "AWS lists no Ergo quota in Service Quotas for us-east-2 or us-east-1 on 2026-12-02; 30 concurrent requests met no 429"
+      "what": "whether Bedrock counts cached prompt tokens against the Ergo token limit",
+      "why": "the cached burst met 503s (AWS capacity) before 429s, so it could not separate the two; AWS publishes no Ergo quota in Service Quotas and the account has no support plan to ask"
     }
   ],
   "rollback": "git revert this PR's merge commit: kimi-k3.1-pro returns to /v1/inference/models, ergo-1.0 leaves, and Kortix picks up the lineup within its 5 min refresh; PT_INFERENCE_BEDROCK_API_KEY can stay (unused)",

@@ -154,7 +154,14 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     id: 'ergo-1.0',
     name: 'Amazon Ergo',
     contextLength: 1_000_000,
-    maxOutputTokens: 131_072,
+    // Bedrock counts a request's max_tokens against the account's per-minute
+    // token limit when it starts, and Kortix asks for the whole limit listed
+    // here. 2026-12-02, us.amazon.ergo-1.0: 120 concurrent 48k-token requests
+    // at max_tokens 131,072 met 41 429s after about 14.2M tokens; at 4,096 all
+    // 120 passed. Kimi's peak minute on prod (8.9M tokens, 54 requests) fits
+    // under that limit at 65,536 (about 12.4M) and not at 131,072 (about 16M).
+    // The longest Ergo answer measured, reasoning included, was 27,378 tokens.
+    maxOutputTokens: 65_536,
     vision: false,
     reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     price: price(1.5, 0.04, 3.75),
