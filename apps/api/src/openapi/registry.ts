@@ -388,7 +388,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       commit_id: { type: 'string' }, sub_paths: { type: 'array', items: { type: 'string' } },
       last_used_at: { type: 'string', format: 'date-time' }, pinned_until: { type: 'string', format: 'date-time' },
-      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when retention alone would have expired this commit.' },
+      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when the volume\'s retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.' },
     },
     required: ['commit_id', 'sub_paths', 'last_used_at', 'pinned_until', 'logical_bytes', 'beyond_retention'],
   },
@@ -791,6 +791,20 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['id', 'name', 'state'],
   },
   // ── Volumes v1 ──
+  VolumeRetention: {
+    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400).',
+    oneOf: [
+      { type: 'object', additionalProperties: false, required: ['mode'], properties: {
+        mode: { type: 'string', const: 'never_expire' },
+        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'The volume\'s stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting.' },
+      } },
+      { type: 'object', additionalProperties: false, required: ['mode', 'days', 'keep_last'], properties: {
+        mode: { type: 'string', const: 'window' },
+        days: { type: 'integer', minimum: 1, maximum: 3650, description: 'Every commit younger than this many days is kept (the head\'s thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).' },
+        keep_last: { type: 'integer', minimum: 1, maximum: 100000, description: 'The newest this many head commits are kept, however old.' },
+      } },
+    ],
+  },
   Volume: {
     type: 'object',
     description: 'A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.',
@@ -817,6 +831,7 @@ export const COMPONENTS: Record<string, JSON> = {
         users: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] }, email: { type: ['string', 'null'] }, image: { type: ['string', 'null'] }, sandboxes: { type: 'integer' } }, required: ['id', 'name', 'email', 'image', 'sandboxes'] } },
       }, required: ['sandboxes', 'read_only', 'user_count', 'users'] },
       source: { oneOf: [ref('VolumeSource'), { type: 'null' }], description: 'The connected bucket, when one is.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention (PATCH); null: the default policy.' },
       durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
       durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
       durability_fallback_reason: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.' },
@@ -1061,7 +1076,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
-      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".' },
+      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit "stored_bytes".' },
       sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
@@ -1519,24 +1534,26 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
       source: ref('VolumeSourceInput'),
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400.' },
     },
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has.',
-    properties: { sync_mode: syncMode },
+    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: one that differs from an existing volume\'s is a 409 retention_mismatch; omit it (or send null) to open whatever exists.',
+    properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
   'POST /v1/volumes/sources/test': { type: 'object', properties: { source: ref('VolumeSourceInput') }, required: ['source'] },
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400.',
+    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited (volume.update, with the old and the new setting) and applies at the next retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
       sync_mode: syncMode,
       durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise).' },
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },

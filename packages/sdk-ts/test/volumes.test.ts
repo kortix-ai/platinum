@@ -491,3 +491,29 @@ describe('volume type', () => {
     expect(seen).toEqual([{ name: 'data' }, { name: 'data', type: 'sharedfs' }, { name: 'data', type: 'block', sync_mode: 'git' }]);
   });
 });
+
+describe('volume retention', () => {
+  test('create and open send retention only when given, setRetention PATCHes it (null too), and it reads back', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      seen.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname, body });
+      return json(201, { ...VOL, retention: body && 'retention' in body ? body.retention : null });
+    }) as typeof fetch });
+    const forever = { mode: 'never_expire' as const, max_stored_bytes: 2 * 1024 ** 3 };
+    expect((await pt.volumes.create('data', { retention: forever })).data.retention).toEqual(forever);
+    expect((await pt.volumes.create('data')).data.retention).toBeNull();
+    await pt.volumes.open('cfg', { retention: { mode: 'window', days: 30, keep_last: 200 } });
+    await pt.volumes.open('cfg');
+    expect((await pt.volumes.setRetention('cfg', null)).data.retention).toBeNull();
+    await pt.volumes.setRetention('cfg', { mode: 'never_expire' });
+    expect(seen).toEqual([
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data', retention: forever } },
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data' } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: { retention: { mode: 'window', days: 30, keep_last: 200 } } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: {} },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: null } },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: { mode: 'never_expire' } } },
+    ]);
+  });
+});

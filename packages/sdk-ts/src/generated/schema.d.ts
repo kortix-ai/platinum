@@ -1956,7 +1956,7 @@ export interface components {
             /** Format: date-time */
             pinned_until: string;
             logical_bytes: number;
-            /** @description True when retention alone would have expired this commit. */
+            /** @description True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire. */
             beyond_retention: boolean;
         };
         /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
@@ -2388,6 +2388,20 @@ export interface components {
             version?: string;
             state: string;
         };
+        /** @description A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is max_stored_bytes, else limits.vol_never_expire_stored_bytes (400 GiB by default), never more than that setting, instead of size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next retention run (hourly): from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400). */
+        VolumeRetention: {
+            /** @constant */
+            mode: "never_expire";
+            /** @description The volume's stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: that setting. */
+            max_stored_bytes?: number | null;
+        } | {
+            /** @constant */
+            mode: "window";
+            /** @description Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message). */
+            days: number;
+            /** @description The newest this many head commits are kept, however old. */
+            keep_last: number;
+        };
         /** @description A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed. */
         Volume: {
             /** @description vol_<ulid> */
@@ -2439,6 +2453,8 @@ export interface components {
             };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
+            /** @description The volume's own history retention (PATCH); null: the default policy. */
+            retention?: components["schemas"]["VolumeRetention"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
             durability?: string;
             /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
@@ -2756,7 +2772,7 @@ export interface components {
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
-            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor, or for a volume whose retention is never_expire its max_stored_bytes, else limits.vol_never_expire_stored_bytes. Past it: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
             /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
@@ -3824,6 +3840,8 @@ export interface operations {
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
+                    /** @description For a create: the volume's own history retention. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -3927,6 +3945,8 @@ export interface operations {
                      * @enum {string}
                      */
                     durability?: "async" | "fsync";
+                    /** @description The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise). */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -5839,6 +5859,8 @@ export interface operations {
                     /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
                     region?: string;
                     source?: components["schemas"]["VolumeSourceInput"];
+                    /** @description The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };

@@ -269,7 +269,37 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 - **Restore** adds a new version that matches the one you name. Nothing is lost. On a shared volume, every mount sees it live, and you can restore one path with `"path": "/config"`.
 - **Fork** shares the source's data instead of copying it, so a big volume forks as easily as a small one.
 - **Shared volumes** take a commit on their own every 10 minutes when something changed. Call `vol.commit()` to take one now.
-- **Retention.** History keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. Tags are kept until you remove them, so tag anything you want to keep longer.
+- **Retention.** By default, history keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. A write through the API, a restore, a fork and any commit that names `on_behalf_of` or `message` are never thinned. Tags are kept until you remove them, so tag anything you want to keep longer. A block volume can keep every commit, or keep a window of its own: see [Keep every version](#keep-every-version).
+
+### Keep every version
+
+A block volume takes its own `retention`, at create or by `PATCH`:
+
+| `retention` | What history keeps |
+|---|---|
+| absent or `null` | The default: the newest 50 commits and every commit of the last 7 days, thinned after an hour. |
+| `{"mode": "never_expire"}` | Every commit, for the life of the volume. Nothing expires and nothing is thinned. |
+| `{"mode": "window", "days": D, "keep_last": K}` | The default rule with your numbers: the newest `K` commits and every commit of the last `D` days. `D` is 1 to 3,650, `K` is 1 to 100,000. |
+
+```ts
+const cfg = await client.volumes.create("config", { retention: { mode: "never_expire" } });
+await client.volumes.setRetention("config", { mode: "window", days: 90, keep_last: 1000 });
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "config", "type": "block", "retention": {"mode": "never_expire"}}'
+curl -X PATCH "$PT_API_URL/v1/volumes/config" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"retention": {"mode": "window", "days": 90, "keep_last": 1000}}'
+```
+
+- **Reads.** Every volume read returns `retention`: the create, `GET`, the list, an open and `PATCH`. `null` is the default.
+- **Open by name.** `PUT /v1/volumes/{name}` with `retention` creates a missing volume with it. An open never changes an existing volume's setting: one that names a different `retention` is a `409 retention_mismatch`, as a different `sync_mode` is. Leave it out, or send `null`, to open whatever exists.
+- **A bad value** (another mode, a number out of bounds, a key the mode does not take) is a `400 bad_request` that names the rule, and nothing is created or changed.
+- **Stored-bytes budget.** A volume that keeps history stores more than its size. A default or window volume may store 4 times its size, history included. A `never_expire` volume has its own budget instead: `{"mode": "never_expire", "max_stored_bytes": N}`, from 1 GiB up to the platform's ceiling (400 GiB unless your operator changed it), or that ceiling when you leave it out. `GET /v1/volumes/{v}` returns the budget in `limits.stored_bytes`. Past it, a write or an upload plan is a `403 quota_exceeded` with `limit: "stored_bytes"` and `retention: "never_expire"`: raise `max_stored_bytes`, or set a window. Your organization's stored-bytes budget applies on top, unchanged. Every save is a new version, a save of identical bytes too, so the budget is what bounds a never-ending history.
+- **Billing.** A `never_expire` volume is billed for everything it stores, all of its history included.
+- **Changing it.** A `PATCH` takes effect at the next retention run. The run is hourly. When the new setting keeps less (from `never_expire` to a window or `null`, or a shorter window), that run deletes the history outside the new setting. It is never refused for that, so tag every commit you want to keep first. Back to `never_expire`, the run keeps every commit still stored, which includes a commit expired in the last 48 hours. Each change writes a `volume.update` audit event with the old and the new setting.
+- **Unchanged by it.** Tags, the 48-hour wait before an expired commit's data is deleted, the folder images that keep a mounted `sub_path`'s commit for 7 days after its last use, and the daily storage sweep work the same on every volume. A fork starts with the default `retention`.
+- **Shared volumes** keep their history on the default policy: their metadata service keeps it, not the retention run above. A create with `"type": "sharedfs"` and a `retention`, or a `PATCH` that sets one on a shared volume, is a `400 bad_request`. A create that names `retention` and no type makes a block volume. `PATCH` with `"retention": null` is accepted on a shared volume.
 
 ### Record who a change is for, and why
 
@@ -293,7 +323,7 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 - **Uploads.** `on_behalf_of` and `message` are one pair, never mixed. Name it in the plan or in the commit. When the commit call names either field, its pair replaces the plan's whole, and a field it leaves out is `null`. When it names neither, the plan's pair is recorded. The commit's answer carries the pair of the commit it names in `commit_id`, read from that commit and never taken from the call. The commit body is optional: an empty body is `{}`, and any other body must be a JSON object (`400` otherwise).
 - **A repeated upload commit.** Committing an upload that already committed (a retry whose answer was lost) changes nothing: it answers the first commit with the pair that commit was recorded with. Two commit calls of one upload that run at the same time record the pair of one of them, and both answer with that pair. Compare the answer with the pair you sent to see whether yours was used.
 - **`outcome: "noop"`** means the call made no commit, so it recorded no pair. A file write, an upload, a copy, a move, a removal or a new folder answers it only when its result is byte for byte the commit it started from. `commit_id` then names that commit: the head, or, when another write moved the head after an upload was planned, the commit the upload was planned on. An upload commit's answer then carries that commit's `on_behalf_of` and `message`, not the ones the call sent. Writing what the volume already holds is not a no-op. With overwrite on (the default of `PUT files/content`, `overwrite: true` in an upload plan), bytes equal to the stored file replace it: the write makes a commit, records the pair it was given and lists the file in `overwritten`. A new folder that already exists makes a commit too. A sandbox mount's commit does answer `noop` when the mount has nothing new to save, and it takes neither field.
-- **A write that waits for a merge.** When another write moves the head while yours is built, yours lands as a side commit and a merge commit brings it onto the head (`outcome: "queued"`, or the merge's outcome). The merge commit carries the pair of the side commits it merged when every one of them carries the same pair (one side commit always does), and none (`null`, `null`) when they differ. Each side commit keeps its own pair: list it with `GET /commits?include_side=true`, or read it by its id. Retention thins a merge commit as it thins a sandbox's commits (a write that landed straight on the head, a restore and a fork are not thinned): once the merge commit is older than 1 hour and is not among the newest 50 commits on the head, `GET /commits` keeps it, and the pair on it, only when it is the newest of the thinned commits in its 10-minute window or something holds it, such as a tag. A side commit is not thinned: `include_side=true` lists it with its pair for the history window, 7 days by default.
+- **A write that waits for a merge.** When another write moves the head while yours is built, yours lands as a side commit and a merge commit brings it onto the head (`outcome: "queued"`, or the merge's outcome). The merge commit carries the pair of the side commits it merged when every one of them carries the same pair (one side commit always does), and none (`null`, `null`) when they differ. Each side commit keeps its own pair: list it with `GET /commits?include_side=true`, or read it by its id. A merge commit that carries a pair is not thinned, as a write that landed straight on the head is not: it stays in `GET /commits` with its pair for the volume's whole history window, 7 days by default (for ever on a `never_expire` volume). A merge commit without a pair is thinned like a sandbox's commits: once older than 1 hour and not among the newest 50 commits on the head, it stays only when it is the newest of the thinned commits in its 10-minute window or something holds it, such as a tag. A side commit is not thinned: `include_side=true` lists it with its pair for the history window.
 - **Writes that record none.** A fork, a sandbox mount's commit, a bucket source's sync, a write through the S3 API, and the internal rewinds and drive-to-shared moves record `null` for both: none of them takes the fields.
 - **Without them** a commit has `"on_behalf_of": null` and `"message": null`.
 - **Shared volumes** keep no commit record for them: a write, move, removal, new folder or restore that names either one is refused with `422 sharedfs_unsupported`. A shared volume's own commits return both as `null`. A volume that was moved from block to shared keeps its earlier block commits in its history, after the shared ones, and each of those returns the pair it was recorded with.
@@ -374,6 +404,7 @@ A sync is a copy, not a mirror, and moves at most 10,000 objects and 10 GiB per 
 | Volumes per organization | 3 | Unlimited |
 | Size of one volume | 10 GiB | 1 TiB |
 | Stored data per organization, history included | 120 GiB | 2,000 GiB and up |
+| Stored data of one volume, history included | 4 x its size; a `never_expire` volume: its `max_stored_bytes`, up to 400 GiB | the same |
 | Read/write mounts of one shared volume | Thousands | Thousands |
 | Block volume mounts per sandbox | 8 | 8 |
 | Mounts per sandbox, any type | 64 | 64 |
@@ -392,6 +423,7 @@ A full volume behaves like a full disk inside the sandbox. Read your organizatio
 | `sharedfs_writers_full` | 409 | The shared volume is at its writer limit. Mount read-only or retry later. |
 | `sharedfs_unavailable` | 503 | Shared volumes are unavailable right now. Retry, or create a block volume. |
 | `sharedfs_unsupported` | 422 | The call is block-only (pull, `upload`, `copy`, `on_behalf_of` and `message`). |
+| `retention_mismatch` | 409 | An open named a `retention` other than the existing volume's. Change it with `PATCH`, or open without it. |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names which one. |
 | `template_lacks_volume_support` | 409 | The template is too old. Build a new one. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |

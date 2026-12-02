@@ -8,6 +8,10 @@
 - `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload, copy, move,
   removal, new folder or restore was made for and why, as the request named them (null otherwise). The SDK's own file
   and restore calls do not send them yet.
+- `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
+  `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
+  and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
+  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it.
 
 ## 0.10.1
 

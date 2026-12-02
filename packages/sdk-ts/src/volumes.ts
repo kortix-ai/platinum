@@ -36,6 +36,20 @@ export type SyncMode = 'drive' | 'git';
  */
 export type VolumeType = 'sharedfs' | 'block';
 
+/**
+ * A block volume's own history retention, in place of the default policy (the
+ * newest 50 commits and every commit of the last 7 days, thinned to one per 10
+ * minutes once older than an hour).
+ * - `never_expire`: no commit ever expires or is thinned. The volume's
+ *   stored-bytes budget is `max_stored_bytes` (1 GiB up to the operator's
+ *   ceiling, 400 GiB by default), else that ceiling, instead of 4 x its size.
+ * - `window`: the default rule with these numbers (`days` 1-3650, `keep_last` 1-100000).
+ * A shared volume takes none (400).
+ */
+export type VolumeRetention =
+  | { mode: 'never_expire'; max_stored_bytes?: number | null }
+  | { mode: 'window'; days: number; keep_last: number };
+
 export interface VolumeData {
   id: string;
   name: string;
@@ -60,6 +74,8 @@ export interface VolumeData {
    * control planes.
    */
   durability?: 'async' | 'fsync';
+  /** The volume's own history retention; null: the default policy. Set at create or with `setRetention`. Absent from older control planes. */
+  retention?: VolumeRetention | null;
   /**
    * GET and PATCH of one volume: what `durability` gets on the live writable
    * mounts. `'fsync'` when every one runs `'peer'`, `'async'` when any runs
@@ -1570,11 +1586,13 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
-  async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. `retention` is the new volume's history retention; an open never changes it, and an existing volume with another one is a 409 `retention_mismatch`: change it with `setRetention`. */
+  async open(name: string, opts?: { syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
-    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, {
+      ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.retention ? { retention: opts.retention } : {}),
+    }));
   }
 
   /**
@@ -1584,11 +1602,13 @@ export class Volumes {
    * Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
+   * With `retention`, the volume keeps its history by that rule (block only: it asks for a block volume).
    */
-  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
+  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput; retention?: VolumeRetention }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
       name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      ...(opts?.retention ? { retention: opts.retention } : {}),
     }));
   }
 
@@ -1600,6 +1620,14 @@ export class Volumes {
   /** Switch a volume between `drive` and `git`. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
+  }
+
+  /**
+   * Change a block volume's history retention; null goes back to the default policy. It applies at the
+   * next retention run (hourly): from `never_expire` to a window, that run deletes the history outside it.
+   */
+  async setRetention(nameOrId: string, retention: VolumeRetention | null): Promise<Volume> {
+    return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { retention }));
   }
 
   async get(nameOrId: string): Promise<Volume> {
