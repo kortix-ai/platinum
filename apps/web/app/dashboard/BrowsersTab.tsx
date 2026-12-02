@@ -30,6 +30,7 @@ import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
 import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
+import { PAGE_STEP, fetchUpTo, moreLabel, nextStep } from './browser-list';
 
 const h = React.createElement as any;
 
@@ -714,17 +715,20 @@ export function BrowsersTab({ api, me, ui }) {
   const [showNew, setShowNew] = useState(false);
   const [openId, setOpenId] = useState(null);
   const [pending, setPending] = useState({});   // id -> 'pausing…' | 'resuming…' | 'deleting…'
+  // The newest `want` browsers, read page by page (browser-list.ts); `total` is every one.
+  const [want, setWant] = useState(PAGE_STEP);
+  const [total, setTotal] = useState(0);
 
   const reload = useCallback(() => setTick((x) => x + 1), []);
 
   useEffect(() => {
     let cancelled = false;
-    api.get('/v1/browsers?limit=100', { quiet: true })
-      .then((r) => { if (!cancelled) { setRows(r?.rows || []); setErr(''); } })
+    fetchUpTo((url) => api.get(url, { quiet: true }), '/v1/browsers', want)
+      .then((r) => { if (!cancelled) { setRows(r.rows); setTotal(r.total); setErr(''); } })
       .catch((e) => { if (!cancelled) setErr(reportPageError(e, errText(e))); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [api, tick]);
+  }, [api, tick, want]);
 
   // Poll while any row is in flight.
   useEffect(() => {
@@ -794,6 +798,12 @@ export function BrowsersTab({ api, me, ui }) {
                         h(IconBtn, { icon: 'trash', label: 'delete', danger: true, disabled: busy === 'deleting…', onClick: () => act(b, 'delete') }),
                       ));
                   })))),
+
+    // A list longer than what is shown says so, and how to see more.
+    !err && moreLabel(rows.length, total) && h('div', { className: 'flex items-center justify-between mt-3 text-[12px] text-zinc-500' },
+      h('span', null, moreLabel(rows.length, total) + ' · newest first'),
+      h(Button, { variant: 'ghost', size: 'sm', onClick: () => setWant((w) => w + nextStep(rows.length, total)) },
+        `Show ${nextStep(rows.length, total)} more`)),
 
     showNew && h(NewBrowserModal, { api, ui, onClose: () => setShowNew(false),
       onCreated: () => { setShowNew(false); reload(); } }),
