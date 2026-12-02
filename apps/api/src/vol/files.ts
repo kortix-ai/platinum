@@ -618,8 +618,12 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
  * `opts.baseId`: the commit must land with that commit as its parent, on
  * the head (head_moved otherwise, and nothing changes), never merged.
  *
- * The commit records the author's on_behalf_of and message; each one the
- * commit call left out is the one its plan named.
+ * The commit records one on_behalf_of and message pair, never a mix: the
+ * commit call's pair when it names either one (a field it leaves out is
+ * then null), else the pair its plan named. The answer carries the pair
+ * the commit was recorded with. A repeated call of a committed upload
+ * changes nothing and answers the first commit with its recorded pair, so
+ * a caller that sent another pair sees that it was not used.
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
@@ -634,6 +638,7 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
         commit_id: c.id, outcome: c.onHead ? 'fast' as const : 'queued' as const, head_commit_id: (await headOf(vol)).id,
         // The file count is the gateway's, not recorded: left out.
         overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 0, extra: null as MutationResult | null, files: undefined as number | undefined,
+        ...recordedPair(c),
       };
     }
   }
@@ -665,9 +670,20 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     if (it) await finishIntent(it.id, 'released').catch(() => {});
     throw headMoved(vol);
   }
-  const said = { ...author, onBehalfOf: author.onBehalfOf ?? it?.onBehalfOf ?? null, message: author.message ?? it?.message ?? null };
+  const named = (author.onBehalfOf ?? null) !== null || (author.message ?? null) !== null;
+  const said = named
+    ? { ...author, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null }
+    : { ...author, onBehalfOf: it?.onBehalfOf ?? null, message: it?.message ?? null };
   const res = await mutate(vol, said, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
-  return { ...res, files: Number(built.files ?? 0) };
+  // A commit that changed nothing is the head it left alone, with that
+  // commit's own pair; any other is the one just recorded with `said`.
+  const rec = res.commit_id === built.commit.commitId ? null : await commitById(res.commit_id);
+  return { ...res, files: Number(built.files ?? 0), ...(rec ? recordedPair(rec) : { on_behalf_of: said.onBehalfOf, message: said.message }) };
+}
+
+/** The on_behalf_of and message a commit was recorded with, as the API names them. */
+function recordedPair(c: CommitRecord): { on_behalf_of: OnBehalfOf | null; message: string | null } {
+  return { on_behalf_of: (c.onBehalfOf as OnBehalfOf | null) ?? null, message: c.message ?? null };
 }
 
 const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;

@@ -44,3 +44,15 @@ test('absent and null read as nothing said; the query form takes the three parts
   expect(attributionFromQuery(q({ on_behalf_of_kind: 'agent', on_behalf_of_id: 'agt_1', on_behalf_of_label: 'Config agent', message: 'm' })))
     .toEqual({ onBehalfOf: WHO, message: 'm' });
 });
+
+test('an over-long value is refused by its length before it is split into characters', () => {
+  // 96 Mi UTF-16 units: split into code points it cost the control plane's
+  // one thread hundreds of milliseconds and gigabytes before the refusal.
+  const huge = 'x'.repeat(96 * 1024 * 1024);
+  const t0 = performance.now();
+  expect(() => attributionFromBody({ message: huge })).toThrow('message must be 1 to 2000 characters');
+  expect(() => attributionFromBody({ on_behalf_of: { kind: 'user', id: 'u', label: huge } })).toThrow('on_behalf_of.label must be 1 to 200 characters');
+  expect(performance.now() - t0).toBeLessThan(100);
+  // At the limit in code points, past it in UTF-16 units: 2,000 emoji are 4,000 units.
+  expect(attributionFromBody({ message: '\u{1F600}'.repeat(2000) }).message).toHaveLength(4000);
+});

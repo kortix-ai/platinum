@@ -1396,6 +1396,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/folder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVFilesFolder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/move": {
         parameters: {
             query?: never;
@@ -2553,7 +2569,7 @@ export interface components {
             path: string;
             reason: string;
         };
-        /** @description Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters. */
+        /** @description Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). */
         OnBehalfOf: {
             /** @description e.g. user, agent, system. */
             kind: string;
@@ -2578,9 +2594,9 @@ export interface components {
                 id?: string | null;
                 mount_id?: string | null;
             };
-            /** @description Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume. */
+            /** @description Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Always null on a shared volume, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). */
             on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
-            /** @description Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume. */
+            /** @description Why, paired with on_behalf_of: same sources and the same merge rule. Always null on a shared volume. */
             message?: string | null;
             created_at: string;
             logical_bytes?: number;
@@ -3986,6 +4002,10 @@ export interface operations {
             query: {
                 path: string;
                 recursive?: boolean;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: never;
             path: {
@@ -6277,9 +6297,9 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
-                    /** @description Recorded on the upload's commit unless the commit call names its own. */
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
-                    /** @description Recorded on the upload's commit unless the commit call names its own. */
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     message?: string | null;
                 };
             };
@@ -7930,6 +7950,10 @@ export interface operations {
                     dst: string;
                     recursive?: boolean;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was. */
+                    message?: string | null;
                 };
             };
         };
@@ -7942,6 +7966,48 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommitResult"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesFolder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The folder, created with any missing parents. */
+                    path: string;
+                    /** @description Shared volumes: the folder's mode. */
+                    mode?: number;
+                    /** @description Shared volumes: its modification time, unix ms. */
+                    mtime_ms?: number;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was. */
+                    message?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
@@ -7967,6 +8033,10 @@ export interface operations {
                     src: string;
                     dst: string;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was. */
+                    message?: string | null;
                 };
             };
         };
@@ -8002,9 +8072,9 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
-                    /** @description Why, recorded as the commit's message. No control characters except newline and tab. */
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was. */
                     message?: string | null;
                 };
             };
@@ -8018,6 +8088,10 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommitResult"] & {
                         files?: number;
+                        /** @description The pair the commit named by commit_id was recorded with: on a repeated commit, the first call's, whatever this call sent. */
+                        on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                        /** @description Paired with on_behalf_of. */
+                        message?: string | null;
                     };
                 };
             };
@@ -8110,9 +8184,9 @@ export interface operations {
                 "application/json": {
                     /** @description A commit id or tag. */
                     to: string;
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
-                    /** @description Why, recorded as the commit's message. No control characters except newline and tab. */
+                    /** @description Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was. */
                     message?: string | null;
                 };
             };

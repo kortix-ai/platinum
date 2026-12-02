@@ -960,7 +960,7 @@ class PathReport(BaseModel):
 
 class OnBehalfOf(BaseModel):
     """
-    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters.
+    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029).
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -998,8 +998,8 @@ class VolumeCommit(BaseModel):
     base_id: str | None = None
     merged_from: list[str] | None = None
     author: Author | None = None
-    on_behalf_of: OnBehalfOf | None = Field(None, description='Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume.')
-    message: str | None = Field(None, description='Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume.')
+    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Always null on a shared volume, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared).")
+    message: str | None = Field(None, description='Why, paired with on_behalf_of: same sources and the same merge rule. Always null on a shared volume.')
     created_at: str
     logical_bytes: int | None = None
     file_count: int | None = None

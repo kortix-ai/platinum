@@ -5,6 +5,7 @@
 
 import { COMMIT_ID_RE } from './paths';
 import { VolConflict } from './commits';
+import { readTextCapped } from '../jsonBodyCap';
 
 const bad = (m: string) => new VolConflict(400, 'bad_request', m);
 
@@ -70,19 +71,15 @@ export async function jsonObjectBody(req: { text(): Promise<string> }, opts: { a
 }
 
 /**
- * The body of a route that used to read none (POST files/upload/{id}/commit):
- * a JSON object is returned; anything else (empty, not JSON, not an object)
- * reads as {}, exactly as it was ignored before the route took fields.
+ * Largest body a route whose JSON holds only short fields reads (restore, an
+ * upload's commit, copy, move, a new folder): on_behalf_of and message fit
+ * many times over (2,000 + 360 code points, at most 4 UTF-8 bytes each). Read
+ * through readTextCapped, so a larger body is a 413 before it is buffered.
  */
-export async function optionalJsonObject(req: { text(): Promise<string> }): Promise<Record<string, any>> {
-  const text = await req.text().catch(() => '');
-  if (!text.trim()) return {};
-  try {
-    const v: unknown = JSON.parse(text);
-    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, any>;
-  } catch { /* not JSON: ignored, as before */ }
-  return {};
-}
+export const SMALL_JSON_BODY_MAX_BYTES = 64 * 1024;
+
+/** A request whose body is read through readTextCapped(SMALL_JSON_BODY_MAX_BYTES). */
+export const cappedText = (raw: Request) => ({ text: () => readTextCapped(raw, SMALL_JSON_BODY_MAX_BYTES) });
 
 /**
  * A `Range` header the gateway can answer: one `bytes=a-b`, `bytes=a-` or
@@ -150,19 +147,34 @@ export type Attribution = { onBehalfOf: OnBehalfOf | null; message: string | nul
 /** Unicode code points each field may hold. */
 export const ATTRIBUTION_LIMITS = { kind: 32, id: 128, label: 200, message: 2000 } as const;
 
-// Every control character (C0, DEL, C1). A message may span lines: \n and \t
-// stay allowed there, nowhere else. A lone surrogate is not text Postgres
-// can store.
+// Every control character (C0 with \r, DEL, C1). A message may span lines:
+// \n and \t stay allowed there, nowhere else. A lone surrogate is not text
+// Postgres can store.
 const CONTROL = /\p{Cc}/u;
 const MESSAGE_CONTROL = /[^\P{Cc}\n\t]/u;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+// kind, id and label are one line a UI shows as a name: no bidi embedding,
+// override or isolate (U+202A-U+202E, U+2066-U+2069), which can make one
+// name read as another, and no line or paragraph separator (U+2028, U+2029).
+const NAME_FORMAT = /[\u202A-\u202E\u2066-\u2069\u2028\u2029]/;
 
-function textField(v: unknown, name: string, max: number, control: RegExp): string {
-  if (typeof v !== 'string') throw bad(`${name} must be a string`);
+type FieldRule = { control: RegExp; name: boolean };
+const NAME: FieldRule = { control: CONTROL, name: true };
+const MESSAGE: FieldRule = { control: MESSAGE_CONTROL, name: false };
+
+function textField(v: unknown, field: string, max: number, rule: FieldRule): string {
+  if (typeof v !== 'string') throw bad(`${field} must be a string`);
+  // UTF-16 units first: a code point is 1 or 2 of them, so a string over
+  // 2 * max units is over max code points, refused before it is spread.
+  if (v.length > 2 * max) throw bad(`${field} must be 1 to ${max} characters`);
   const n = [...v].length;
-  if (n < 1 || n > max) throw bad(`${name} must be 1 to ${max} characters`);
-  if (control.test(v)) throw bad(`${name} must not contain control characters`);
-  if (LONE_SURROGATE.test(v)) throw bad(`${name} must be valid Unicode text`);
+  if (n < 1 || n > max) throw bad(`${field} must be 1 to ${max} characters`);
+  if (rule.control.test(v)) throw bad(`${field} must not contain control characters`);
+  if (LONE_SURROGATE.test(v)) throw bad(`${field} must be valid Unicode text`);
+  if (rule.name) {
+    if (!v.trim()) throw bad(`${field} must not be blank`);
+    if (NAME_FORMAT.test(v)) throw bad(`${field} must not contain bidirectional controls or line separators`);
+  }
   return v;
 }
 
@@ -174,16 +186,16 @@ export function parseOnBehalfOf(v: unknown, name = 'on_behalf_of'): OnBehalfOf |
   const extra = Object.keys(o).filter((k) => k !== 'kind' && k !== 'id' && k !== 'label');
   if (extra.length) throw bad(`${name} takes only kind, id and label, not ${extra.map((k) => JSON.stringify(k)).join(', ')}`);
   return {
-    kind: textField(o.kind, `${name}.kind`, ATTRIBUTION_LIMITS.kind, CONTROL),
-    id: textField(o.id, `${name}.id`, ATTRIBUTION_LIMITS.id, CONTROL),
-    label: textField(o.label, `${name}.label`, ATTRIBUTION_LIMITS.label, CONTROL),
+    kind: textField(o.kind, `${name}.kind`, ATTRIBUTION_LIMITS.kind, NAME),
+    id: textField(o.id, `${name}.id`, ATTRIBUTION_LIMITS.id, NAME),
+    label: textField(o.label, `${name}.label`, ATTRIBUTION_LIMITS.label, NAME),
   };
 }
 
 /** `message` in a JSON body or a query: absent/null, or 1 to 2,000 characters (lines and tabs allowed). */
 export function parseMessage(v: unknown): string | null {
   if (v === undefined || v === null) return null;
-  return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE_CONTROL);
+  return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE);
 }
 
 /** `on_behalf_of` and `message` from a JSON request body. */
@@ -202,9 +214,9 @@ export function attributionFromQuery(query: (name: string) => string | undefined
   if (given !== 0 && given !== 3) throw bad('on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label go together: send all three or none');
   return {
     onBehalfOf: given ? {
-      kind: textField(parts.kind, 'on_behalf_of_kind', ATTRIBUTION_LIMITS.kind, CONTROL),
-      id: textField(parts.id, 'on_behalf_of_id', ATTRIBUTION_LIMITS.id, CONTROL),
-      label: textField(parts.label, 'on_behalf_of_label', ATTRIBUTION_LIMITS.label, CONTROL),
+      kind: textField(parts.kind, 'on_behalf_of_kind', ATTRIBUTION_LIMITS.kind, NAME),
+      id: textField(parts.id, 'on_behalf_of_id', ATTRIBUTION_LIMITS.id, NAME),
+      label: textField(parts.label, 'on_behalf_of_label', ATTRIBUTION_LIMITS.label, NAME),
     } : null,
     message: parseMessage(query('message')),
   };

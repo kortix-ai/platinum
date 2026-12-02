@@ -3342,7 +3342,7 @@
       },
       "OnBehalfOf": {
         "type": "object",
-        "description": "Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. No control characters.",
+        "description": "Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029).",
         "properties": {
           "kind": {
             "type": "string",
@@ -3450,14 +3450,14 @@
                 "type": "null"
               }
             ],
-            "description": "Who the author wrote this commit for, as the write, upload or restore named it; null when it named none. Always null on a shared volume."
+            "description": "Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Always null on a shared volume, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared)."
           },
           "message": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why, as the write, upload or restore named it; null when it named none. Always null on a shared volume."
+            "description": "Why, paired with on_behalf_of: same sources and the same merge rule. Always null on a shared volume."
           },
           "created_at": {
             "type": "string"
@@ -6173,6 +6173,50 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "on_behalf_of_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none."
+            }
+          },
+          {
+            "name": "on_behalf_of_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Block volumes: on_behalf_of.id on the commit."
+            }
+          },
+          {
+            "name": "on_behalf_of_label",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Block volumes: on_behalf_of.label on the commit."
+            }
+          },
+          {
+            "name": "message",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "description": "Block volumes: why, recorded as the commit's message. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           }
         ],
@@ -10123,7 +10167,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Recorded on the upload's commit unless the commit call names its own."
+                    "description": "Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair."
                   },
                   "message": {
                     "type": [
@@ -10132,7 +10176,7 @@
                     ],
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Recorded on the upload's commit unless the commit call names its own."
+                    "description": "Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair."
                   }
                 }
               }
@@ -12790,6 +12834,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "src": {
                     "type": "string"
@@ -12802,6 +12847,26 @@
                   },
                   "overwrite": {
                     "type": "boolean"
+                  },
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was."
                   }
                 },
                 "required": [
@@ -12834,6 +12899,81 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/folder": {
+      "post": {
+        "operationId": "postV1VolumesVFilesFolder",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it).",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "The folder, created with any missing parents."
+                  },
+                  "mode": {
+                    "type": "integer",
+                    "description": "Shared volumes: the folder's mode."
+                  },
+                  "mtime_ms": {
+                    "type": "integer",
+                    "description": "Shared volumes: its modification time, unix ms."
+                  },
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was."
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/files/move": {
       "post": {
         "operationId": "postV1VolumesVFilesMove",
@@ -12852,6 +12992,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "src": {
                     "type": "string"
@@ -12861,6 +13002,26 @@
                   },
                   "overwrite": {
                     "type": "boolean"
+                  },
+                  "on_behalf_of": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/OnBehalfOf"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was."
                   }
                 },
                 "required": [
@@ -12919,7 +13080,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Optional. Each field left out is the one the plan named. A body that is not a JSON object is ignored.",
+                "description": "Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. A repeated commit of an upload that committed records nothing new: it answers the first commit, with the pair that commit was recorded with. The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "on_behalf_of": {
                     "oneOf": [
@@ -12930,7 +13091,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -12939,7 +13100,7 @@
                     ],
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Why, recorded as the commit's message. No control characters except newline and tab."
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was."
                   }
                 }
               }
@@ -12966,6 +13127,24 @@
                       "properties": {
                         "files": {
                           "type": "integer"
+                        },
+                        "on_behalf_of": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/OnBehalfOf"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "The pair the commit named by commit_id was recorded with: on a repeated commit, the first call's, whatever this call sent."
+                        },
+                        "message": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Paired with on_behalf_of."
                         }
                       }
                     }
@@ -13089,6 +13268,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "to": {
                     "type": "string",
@@ -13103,7 +13283,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -13112,7 +13292,7 @@
                     ],
                     "minLength": 1,
                     "maxLength": 2000,
-                    "description": "Why, recorded as the commit's message. No control characters except newline and tab."
+                    "description": "Why, recorded as the commit's message. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that changes nothing records no commit and no message: its answer names the head commit as it was."
                   }
                 },
                 "required": [

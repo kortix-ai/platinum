@@ -5,9 +5,9 @@
 ### Added
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
-- `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload commit or restore
-  was made for and why, as the request named them (null otherwise). The SDK's own write, upload and restore calls do not
-  send them yet.
+- `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload, copy, move,
+  removal, new folder or restore was made for and why, as the request named them (null otherwise). The SDK's own file
+  and restore calls do not send them yet.
 
 ## 0.10.1
 

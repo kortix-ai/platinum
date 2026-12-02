@@ -67,6 +67,12 @@ const gateway = Bun.serve({
       plans.set(uploadId, { base: b.base, commitId: b.commitId });
       return Response.json({ uploadId, missing: [], expiresAt: new Date(Date.now() + 600_000).toISOString() });
     }
+    // Copy, move, removal and folder creation (a mkdirs is an upload).
+    if (u.pathname === '/v1/vol-gw/mutate' && req.method === 'POST') {
+      const b = await req.json() as { commitId: string };
+      writes++;
+      return Response.json(built(b.commitId));
+    }
     const m = /^\/v1\/vol-gw\/uploads\/([^/]+)\/commit$/.exec(u.pathname);
     if (m && req.method === 'POST') {
       const p = plans.get(decodeURIComponent(m[1]!));
@@ -128,7 +134,10 @@ afterAll(async () => {
 async function app() {
   const { Hono } = await import('hono');
   const { volumesRoute } = await import('../api/volumes');
+  const { apiOnError } = await import('../apiOnError');
   const a = new Hono();
+  // As server.ts mounts it: an over-cap body (JsonBodyTooLargeError) is its 413.
+  a.onError(apiOnError);
   a.use('*', async (c: any, next: any) => { c.set('auth', { orgId, apiKeyId: KEY_ID, userId: 'usr_attribution', role: 'org', scopes: ['*'] }); await next(); });
   a.route('/v1/volumes', volumesRoute);
   return a;
@@ -212,11 +221,142 @@ dbTest('an upload commit records what its plan named; the commit call can name i
   // Named at commit time only.
   expect(await upload({}, { on_behalf_of: ALICE, message: 'Commit message' }))
     .toMatchObject({ author: API_KEY_AUTHOR, on_behalf_of: ALICE, message: 'Commit message' });
-  // Both: each field the commit names wins, the other comes from the plan.
+  // Both: the pair is one unit. A commit call that names either field
+  // replaces the plan's pair whole; the field it leaves out is null.
   expect(await upload({ on_behalf_of: AGENT, message: 'Plan message' }, { message: 'Commit message' }))
-    .toMatchObject({ on_behalf_of: AGENT, message: 'Commit message' });
-  // Neither, and a commit body that is not JSON: ignored, as before.
-  expect(await upload({}, 'not json')).toMatchObject({ author: API_KEY_AUTHOR, on_behalf_of: null, message: null });
+    .toMatchObject({ on_behalf_of: null, message: 'Commit message' });
+  expect(await upload({ on_behalf_of: AGENT, message: 'Agent sync' }, { on_behalf_of: ALICE, message: null }))
+    .toMatchObject({ on_behalf_of: ALICE, message: null });
+  // A commit call that names neither (null is leaving it out) keeps the plan's pair.
+  expect(await upload({ on_behalf_of: AGENT, message: 'Agent sync' }, { on_behalf_of: null, message: null }))
+    .toMatchObject({ on_behalf_of: AGENT, message: 'Agent sync' });
+  // Neither anywhere, with the {} clients send today.
+  expect(await upload({}, {})).toMatchObject({ author: API_KEY_AUTHOR, on_behalf_of: null, message: null });
+});
+
+dbTest('an upload commit body that is not a JSON object is a 400, and the upload stays uncommitted', async () => {
+  const a = await app();
+  const p = await json(await post(a, `/v1/volumes/${volId}/files/upload`, planBody({})));
+  const before = await head();
+  for (const body of ['{"on_behalf_of":{"kind":"user","id":"u1","label":"A"},"message":"why",}', 'not json', '[]', '"x"']) {
+    const c = await post(a, `/v1/volumes/${volId}/files/upload/${p.upload_id}/commit`, body);
+    expect(c.status).toBe(400);
+    expect((await json(c)).code).toBe('bad_request');
+  }
+  expect(await head()).toBe(before);
+  // The same upload then commits with a body that is one.
+  const ok = await post(a, `/v1/volumes/${volId}/files/upload/${p.upload_id}/commit`, { on_behalf_of: ALICE, message: 'why' });
+  expect(ok.status).toBe(200);
+  expect(await json(ok)).toMatchObject({ outcome: 'fast', on_behalf_of: ALICE, message: 'why' });
+});
+
+dbTest('a repeated commit of an upload keeps the first pair and answers it, so a caller sees its own pair was not used', async () => {
+  const a = await app();
+  const p = await json(await post(a, `/v1/volumes/${volId}/files/upload`, planBody({ on_behalf_of: AGENT, message: 'Plan message' })));
+  const first = await json(await post(a, `/v1/volumes/${volId}/files/upload/${p.upload_id}/commit`, {}));
+  expect(first).toMatchObject({ outcome: 'fast', on_behalf_of: AGENT, message: 'Plan message' });
+  const w = writes;
+  const again = await post(a, `/v1/volumes/${volId}/files/upload/${p.upload_id}/commit`, { on_behalf_of: ALICE, message: 'second call' });
+  expect(again.status).toBe(200);
+  expect(await json(again)).toMatchObject({ commit_id: first.commit_id, on_behalf_of: AGENT, message: 'Plan message' });
+  expect(writes).toBe(w);
+  const [row] = await pg`SELECT on_behalf_of, message FROM volume_commits WHERE id = ${first.commit_id}`;
+  expect(row).toEqual({ on_behalf_of: AGENT, message: 'Plan message' });
+});
+
+dbTest('copy, move, removal and a new folder record on_behalf_of and message too', async () => {
+  const a = await app();
+  const said = { on_behalf_of: AGENT, message: 'Tidy the config' };
+  const q = { on_behalf_of_kind: AGENT.kind, on_behalf_of_id: AGENT.id, on_behalf_of_label: AGENT.label, message: 'Tidy the config' };
+  expect((await put(a, '/tidy.txt')).status).toBe(201);
+  const calls: Array<[string, () => Promise<Response>]> = [
+    ['copy', () => post(a, `/v1/volumes/${volId}/files/copy`, { src: '/tidy.txt', dst: '/tidy-copy.txt', ...said })],
+    ['move', () => post(a, `/v1/volumes/${volId}/files/move`, { src: '/tidy-copy.txt', dst: '/tidy-moved.txt', ...said })],
+    ['folder', () => post(a, `/v1/volumes/${volId}/files/folder`, { path: '/agents', ...said })],
+    ['remove', () => a.request(`/v1/volumes/${volId}/files?${new URLSearchParams({ path: '/tidy-moved.txt', ...q })}`, { method: 'DELETE' })],
+  ];
+  for (const [what, call] of calls) {
+    const r = await call();
+    expect([what, r.status]).toEqual([what, what === 'folder' ? 201 : 200]);
+    const { commit_id } = await json(r);
+    const { listed, one } = await newest(a);
+    expect(listed.id).toBe(commit_id);
+    for (const c of [listed, one]) expect([what, c.author, c.on_behalf_of, c.message]).toEqual([what, API_KEY_AUTHOR, AGENT, 'Tidy the config']);
+  }
+  // Without the fields: null, as before.
+  const plain = await a.request(`/v1/volumes/${volId}/files?${new URLSearchParams({ path: '/tidy.txt' })}`, { method: 'DELETE' });
+  expect(plain.status).toBe(200);
+  expect((await newest(a)).one).toMatchObject({ on_behalf_of: null, message: null });
+  // A partial or bad value is a 400 there too, and writes nothing.
+  const before = await head();
+  const bad = await a.request(`/v1/volumes/${volId}/files?${new URLSearchParams({ path: '/agents', message: 'Remove it', on_behalf_of_kind: 'user' })}`, { method: 'DELETE' });
+  expect(bad.status).toBe(400);
+  expect((await post(a, `/v1/volumes/${volId}/files/move`, { src: '/agents', dst: '/x', message: '' })).status).toBe(400);
+  expect((await post(a, `/v1/volumes/${volId}/files/copy`, { src: '/agents', dst: '/x', on_behalf_of: { ...ALICE, extra: 1 } })).status).toBe(400);
+  expect((await post(a, `/v1/volumes/${volId}/files/folder`, { path: '/y', message: 'a\u0007b' })).status).toBe(400);
+  expect(await head()).toBe(before);
+});
+
+dbTest('a write that lost the race to head: the merge commit carries its pair when every side commit carries the same one', async () => {
+  const a = await app();
+  const { submitCommit, completeMerge, dispatchMerge } = await import('./commits');
+  const side = async (base: string, onBehalfOf: typeof ALICE | null, message: string | null) => {
+    const id = newCommitId();
+    const r = await submitCommit({ volumeId: volId, commitId: id, baseCommitId: base, hostId, imageSha: hex(`img-${id}`), indexSha: hex(`idx-${id}`),
+      sizeBytes: 10 * GIB, logicalBytes: 0, fileCount: 0, authorKind: 'api_key', authorId: KEY_ID, headKind: 'api', onBehalfOf, message });
+    expect(r.outcome).toBe('queued');
+    return id;
+  };
+  /** Moves head with a plain write, queues side commits based before it, and lands them as one merge. */
+  const race = async (pairs: Array<[typeof ALICE | null, string | null]>) => {
+    const base = await head();
+    expect((await put(a, '/race.txt')).status).toBe(201);
+    const ids: string[] = [];
+    for (const [o, m] of pairs) ids.push(await side(base, o, m));
+    await pg`UPDATE volume_merge_jobs SET state = 'pending', command_id = NULL WHERE volume_id = ${volId} AND state = 'running'`;
+    await dispatchMerge(volId);
+    const running = await pg`SELECT id, command_id FROM volume_merge_jobs WHERE volume_id = ${volId} AND state = 'running' ORDER BY seq`;
+    expect(running.length).toBe(ids.length);
+    const mergeId = newCommitId();
+    await completeMerge(hostId, { commandId: running[0]!.command_id, headCommitId: await head(), commitId: mergeId,
+      imageSha: hex(`img-${mergeId}`), indexSha: hex(`idx-${mergeId}`), sizeBytes: 10 * GIB, logicalBytes: 0, fileCount: 0,
+      jobs: running.map((j: any) => ({ jobId: j.id })) });
+    const { listed, one } = await newest(a);
+    expect(listed.id).toBe(mergeId);
+    expect(one.merged_from).toEqual(ids);
+    return { listed, one, ids };
+  };
+  // One side commit: head shows who and why.
+  const solo = await race([[ALICE, 'Queued behind another write']]);
+  for (const c of [solo.listed, solo.one]) expect([c.kind, c.author.kind, c.on_behalf_of, c.message]).toEqual(['merge', 'system', ALICE, 'Queued behind another write']);
+  // Several with the same pair: the same.
+  const same = await race([[AGENT, 'Agent sync'], [AGENT, 'Agent sync']]);
+  expect([same.one.on_behalf_of, same.one.message]).toEqual([AGENT, 'Agent sync']);
+  // Different pairs (or one with none): the merge commit carries none, and each side commit keeps its own.
+  const mixed = await race([[ALICE, 'One'], [AGENT, 'Two'], [null, null]]);
+  expect([mixed.one.on_behalf_of, mixed.one.message]).toEqual([null, null]);
+  const page = await json(await a.request(`/v1/volumes/${volId}/commits?limit=10&include_side=true`));
+  const byId = new Map(page.commits.map((c: any) => [c.id, c]));
+  expect(mixed.ids.map((id) => [(byId.get(id) as any)?.on_behalf_of, (byId.get(id) as any)?.message]))
+    .toEqual([[ALICE, 'One'], [AGENT, 'Two'], [null, null]]);
+});
+
+dbTest('a body past 64 KiB on restore, an upload commit, copy, move or a new folder is a 413 before it is parsed', async () => {
+  const a = await app();
+  const big = { message: 'm'.repeat(100 * 1024) };
+  const before = await head();
+  for (const [path, body] of [
+    [`/v1/volumes/${volId}/restore`, { to: initId, ...big }],
+    [`/v1/volumes/${volId}/files/upload/vu_never_planned/commit`, big],
+    [`/v1/volumes/${volId}/files/copy`, { src: '/a', dst: '/b', ...big }],
+    [`/v1/volumes/${volId}/files/move`, { src: '/a', dst: '/b', ...big }],
+    [`/v1/volumes/${volId}/files/folder`, { path: '/f', ...big }],
+  ] as Array<[string, unknown]>) {
+    const r = await post(a, path, body);
+    expect([path, r.status]).toEqual([path, 413]);
+    expect(await json(r)).toMatchObject({ code: 'payload_too_large', max_bytes: 64 * 1024 });
+  }
+  expect(await head()).toBe(before);
 });
 
 dbTest('a restore records on_behalf_of and message on its restore commit, and null without them', async () => {
@@ -248,6 +388,12 @@ dbTest('malformed values are a 400 bad_request and write nothing', async () => {
     [{ on_behalf_of: { ...ALICE, label: long(201) } }, /on_behalf_of\.label must be 1 to 200 characters/],
     [{ on_behalf_of: { ...ALICE, label: 'a\nb' } }, /on_behalf_of\.label must not contain control characters/],
     [{ on_behalf_of: { ...ALICE, id: 42 } }, /on_behalf_of\.id must be a string/],
+    [{ on_behalf_of: { ...ALICE, label: '   ' } }, /on_behalf_of\.label must not be blank/],
+    [{ on_behalf_of: { ...ALICE, kind: ' ' } }, /on_behalf_of\.kind must not be blank/],
+    [{ on_behalf_of: { ...ALICE, label: 'Admin\u202Eresu' } }, /on_behalf_of\.label must not contain bidirectional controls or line separators/],
+    [{ on_behalf_of: { ...ALICE, id: 'u\u2066x' } }, /on_behalf_of\.id must not contain bidirectional controls/],
+    [{ on_behalf_of: { ...ALICE, label: 'a\u2028b' } }, /on_behalf_of\.label must not contain bidirectional controls or line separators/],
+    [{ on_behalf_of: { ...ALICE, label: 'a\u2029b' } }, /line separators/],
     [{ message: long(2001) }, /message must be 1 to 2000 characters/],
     [{ message: '' }, /message must be 1 to 2000 characters/],
     [{ message: 'a\u0000b' }, /message must not contain control characters/],
@@ -275,6 +421,10 @@ dbTest('malformed values are a 400 bad_request and write nothing', async () => {
     [{ on_behalf_of_kind: 'user', on_behalf_of_id: 'u', on_behalf_of_label: 'a\tb' }, /on_behalf_of_label must not contain control characters/],
     [{ message: long(2001) }, /message must be 1 to 2000 characters/],
     [{ message: '' }, /message must be 1 to 2000 characters/],
+    [{ message: 'line one\r\nline two' }, /message must not contain control characters/],
+    [{ on_behalf_of_kind: ' ', on_behalf_of_id: ' ', on_behalf_of_label: '   ' }, /on_behalf_of_kind must not be blank/],
+    [{ on_behalf_of_kind: 'user', on_behalf_of_id: 'u', on_behalf_of_label: 'Admin\u202Eresu' }, /on_behalf_of_label must not contain bidirectional controls/],
+    [{ on_behalf_of_kind: 'user', on_behalf_of_id: 'u', on_behalf_of_label: 'a\u2028b' }, /on_behalf_of_label must not contain bidirectional controls or line separators/],
   ];
   for (const [query, why] of badQueries) {
     const r = await put(a, '/never.txt', query);
@@ -301,6 +451,15 @@ dbTest('a shared volume refuses on_behalf_of and message with 422 sharedfs_unsup
   const r = await post(a, `/v1/volumes/${sharedId}/restore`, { to: 'head', on_behalf_of: ALICE });
   expect(r.status).toBe(422);
   expect((await json(r)).code).toBe('sharedfs_unsupported');
+  // Move, removal and a new folder refuse them the same way (copy refuses every shared volume).
+  for (const r of [
+    await post(a, `/v1/volumes/${sharedId}/files/move`, { src: '/a', dst: '/b', message: 'why' }),
+    await post(a, `/v1/volumes/${sharedId}/files/folder`, { path: '/f', on_behalf_of: ALICE }),
+    await a.request(`/v1/volumes/${sharedId}/files?${new URLSearchParams({ path: '/a.txt', message: 'why' })}`, { method: 'DELETE' }),
+  ]) {
+    expect(r.status).toBe(422);
+    expect((await json(r)).code).toBe('sharedfs_unsupported');
+  }
   // A malformed value is still the 400, on either type.
   expect((await post(a, `/v1/volumes/${sharedId}/restore`, { to: 'head', message: '' })).status).toBe(400);
 });

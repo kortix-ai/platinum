@@ -273,7 +273,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 ### Record who a change is for, and why
 
-On a block volume, a file write, an upload and a restore can name who the change is for (`on_behalf_of`) and why (`message`).
+On a block volume, every API write can name who the change is for (`on_behalf_of`) and why (`message`): a file write, an upload, a copy, a move, a removal, a new folder and a restore.
 
 ```curl
 curl -X PUT "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&on_behalf_of_kind=user&on_behalf_of_id=u_123&on_behalf_of_label=Example%20User&message=Turn%20on%20debug" \
@@ -286,12 +286,17 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 ```
 
 - **Stored on the commit.** Both are optional. `history` and the single commit read return them. The commit's `author` is still the API key or user that called: `on_behalf_of` is added next to it and never replaces it.
-- **Fields.** `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000 characters. Platinum stores the values as you send them and does not interpret them. Control characters are refused, except a newline or a tab in `message`. A bad value is a `400` and nothing is written.
-- **Where they go.** A JSON body takes `on_behalf_of` and `message` (an upload plan, an upload commit, a restore). `PUT files/content` takes them as query parameters, because its body is the file: `on_behalf_of_kind`, `on_behalf_of_id` and `on_behalf_of_label` together, and `message`.
-- **Long messages.** The URL of a request, encoded, must stay under 16 KiB, or the request is refused with `431`. A 2,000-character message of 3-byte characters (CJK, for example) encodes to 18,000 bytes. Send long messages in the JSON body of an upload instead.
-- **Uploads.** Name them in the plan, in the commit, or in both. For each field, the commit's value wins and the plan's value fills in when the commit leaves it out.
+- **Fields.** `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000 characters. Characters are Unicode code points. Platinum stores the values as you send them and does not interpret them. A bad value is a `400 bad_request` and nothing is written.
+- **Characters.** Control characters are refused everywhere, a carriage return (`\r`) included. Only `message` may hold a newline or a tab. `kind`, `id` and `label` must not be blank (only spaces), and must not hold a bidirectional control (U+202A to U+202E, U+2066 to U+2069) or a line or paragraph separator (U+2028, U+2029): each one is shown as a name on one line.
+- **Where they go.** A JSON body takes `on_behalf_of` and `message`: an upload plan, an upload commit, `files/copy`, `files/move`, `files/folder` and `restore`. `PUT files/content` and `DELETE files` take them as query parameters: `on_behalf_of_kind`, `on_behalf_of_id` and `on_behalf_of_label` together, and `message`. `null` is the same as leaving a field out.
+- **Long messages.** The URL of a request, encoded, must stay under 16 KiB, or the request is refused with `431`. A 2,000-character message of 3-byte characters (CJK, for example) encodes to 18,000 bytes. Send a long message in the JSON body of an upload instead. The JSON bodies of an upload commit, copy, move, a new folder and a restore are read up to 64 KiB (`413 payload_too_large` past it).
+- **Uploads.** `on_behalf_of` and `message` are one pair, never mixed. Name it in the plan or in the commit. When the commit call names either field, its pair replaces the plan's whole, and a field it leaves out is `null`. When it names neither, the plan's pair is recorded. The commit's answer carries the pair the commit was recorded with. The commit body is optional: an empty body is `{}`, and any other body must be a JSON object (`400` otherwise).
+- **A repeated upload commit.** Committing an upload that already committed (a retry whose answer was lost) changes nothing: it answers the first commit with the pair that commit was recorded with. Compare it with the pair you sent to see whether yours was used.
+- **A write that changes nothing** (the same bytes again, for example) makes no commit and records no pair. It answers `outcome: "noop"` with the id of the head commit it left alone.
+- **A write that waits for a merge.** When another write moves the head while yours is built, yours lands as a side commit and a merge commit brings it onto the head (`outcome: "queued"`, or the merge's outcome). The merge commit carries the pair of the side commits it merged when every one of them carries the same pair (one side commit always does), and none (`null`, `null`) when they differ. Each side commit keeps its own pair: list it with `GET /commits?include_side=true`, or read it by its id. A side commit is kept for the history window, 7 days by default.
+- **Writes that record none.** A fork, a sandbox mount's commit, a bucket source's sync, a write through the S3 API, and the internal rewinds and drive-to-shared moves record `null` for both: none of them takes the fields.
 - **Without them** a commit has `"on_behalf_of": null` and `"message": null`.
-- **Shared volumes** keep no commit record for them: a write or restore that names either one is refused with `422 sharedfs_unsupported`. Their history returns both as `null`.
+- **Shared volumes** keep no commit record for them: a write, move, removal, new folder or restore that names either one is refused with `422 sharedfs_unsupported`. Their history returns both as `null`.
 
 ## Read and write files without a sandbox
 
