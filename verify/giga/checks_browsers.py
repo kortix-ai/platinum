@@ -215,6 +215,11 @@ def _lifecycle(ctx):
     try:
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        # The create says how long it took (ready_at less created_at): never more than the call itself.
+        took = made.get("started_in_ms")
+        if not isinstance(took, int) or took < 0 or took > (answered - sent) * 1000 + 1000:
+            raise Fail(f"create's started_in_ms={took!r}, the call took {round((answered - sent) * 1000)} ms")
+        ctx.time("browser_started_in", took)
         _record_create_phases(ctx, sid, sent, answered)
         if created_ms > BROWSER_CREATE_MAX_MS:
             raise Fail(f"create took {created_ms:.0f} ms, over {BROWSER_CREATE_MAX_MS}")
