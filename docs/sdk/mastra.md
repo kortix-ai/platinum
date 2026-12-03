@@ -1,11 +1,11 @@
 ---
 title: Mastra
-description: Run a Mastra agent's workspace tools, commands, background processes and files in a Platinum microVM, through the @platinum-dev/mastra sandbox provider.
+description: Run a Mastra agent's workspace tools, commands, background processes and files in a Platinum sandbox, through the @platinum-dev/mastra sandbox provider.
 ---
 
-Give a Mastra agent a Platinum sandbox as its workspace sandbox. The workspace tools (`execute_command`, the background process tools, `read_file`, `write_file`, `list_files` and the rest) then run in a microVM of their own. The model and the agent loop stay in your process.
+Give a Mastra agent a Platinum sandbox as its workspace sandbox. The workspace tools (`execute_command`, the background process tools, `read_file`, `write_file`, `list_files` and the rest) then run in a sandbox of their own. The model and the agent loop stay in your process.
 
-![A Mastra agent and its Workspace run in your process with your model. The workspace tools call PlatinumSandbox, which runs commands, background processes and file operations in a Platinum microVM over the Platinum API. start() creates the microVM, stop() keeps it and destroy() deletes it.](/docs-media/mastra/flow.svg)
+![A Mastra agent and its Workspace run in your process with your model. The workspace tools call PlatinumSandbox, which runs commands, background processes and file operations in a Platinum sandbox over the Platinum API. start() creates the microVM, stop() keeps it and destroy() deletes it.](/docs-media/mastra/flow.svg)
 
 ## Install
 

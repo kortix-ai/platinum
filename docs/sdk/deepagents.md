@@ -1,11 +1,11 @@
 ---
 title: LangChain Deep Agents
-description: Run a LangChain Deep Agents (deepagents) agent with its file and shell tools in a Platinum microVM, through a sandbox backend in the Python SDK.
+description: Run a LangChain Deep Agents (deepagents) agent with its file and shell tools in a Platinum sandbox, through a sandbox backend in the Python SDK.
 ---
 
-Give a LangChain Deep Agents agent a Platinum sandbox as its backend. Its `execute`, `ls`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` tools then run in a microVM of their own. The model and the agent loop stay in your process.
+Give a LangChain Deep Agents agent a Platinum sandbox as its backend. Its `execute`, `ls`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` tools then run in a sandbox of their own. The model and the agent loop stay in your process.
 
-![A Deep Agents agent created with create_deep_agent runs in your process with your model. Its tool calls go to the PlatinumSandbox backend, which runs the file and shell tools in a Platinum microVM.](/docs-media/deepagents/flow.svg)
+![A Deep Agents agent created with create_deep_agent runs in your process with your model. Its tool calls go to the PlatinumSandbox backend, which runs the file and shell tools in a Platinum sandbox.](/docs-media/deepagents/flow.svg)
 
 ## Install
 

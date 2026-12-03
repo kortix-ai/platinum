@@ -1,9 +1,9 @@
 ---
 title: OpenAI Agents SDK
-description: Run OpenAI Agents SDK sandbox agents in Platinum microVMs, with keys held outside the VM and a stop that keeps the agent's processes.
+description: Run OpenAI Agents SDK sandbox agents in Platinum sandboxes, with keys held outside the sandbox and a stop that keeps the agent's processes.
 ---
 
-Run OpenAI Agents SDK `SandboxAgent`s on Platinum. The agent's shell, file and patch tools run in a microVM of their own, not on your machine. The model calls stay in your process; only the tools run in the sandbox.
+Run OpenAI Agents SDK `SandboxAgent`s on Platinum. The agent's shell, file and patch tools run in a sandbox of their own, not on your machine. The model calls stay in your process; only the tools run in the sandbox.
 
 ## Install
 
@@ -75,7 +75,7 @@ session = await client.resume(client.deserialize_session_state(payload))
 await session.start()   # the same sandbox, started again
 ```
 
-A resumed sandbox that no longer exists is replaced, and its workspace is restored from the session's snapshot. See [Stop and start](../sandboxes.md#stop-and-start) for when a stop saves disk only.
+A resumed sandbox that no longer exists is replaced, and its workspace is restored from the session's snapshot. See [Check what a stop kept](../sandboxes-lifecycle.md#check-what-a-stop-kept) for when a stop saves disk only.
 
 ## What the provider supports
 

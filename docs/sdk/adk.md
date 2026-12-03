@@ -1,11 +1,11 @@
 ---
 title: Google ADK
-description: Give a Google Agent Development Kit (ADK) agent tools that run shell commands, Python code and file operations in a Platinum microVM.
+description: Give a Google Agent Development Kit (ADK) agent tools that run shell commands, Python code and file operations in a Platinum sandbox.
 ---
 
-Give an ADK agent a Platinum sandbox to work in. `PlatinumPlugin.get_tools()` returns ADK tools that run shell commands, Python code and file operations in a microVM. The model and the agent loop stay in your process.
+Give an ADK agent a Platinum sandbox to work in. `PlatinumPlugin.get_tools()` returns ADK tools that run shell commands, Python code and file operations in a sandbox. The model and the agent loop stay in your process.
 
-![An ADK agent in your process holds the PlatinumPlugin's tools. Its function calls reach those tools, which run in a Platinum microVM created on the first tool call and deleted when the runner closes.](/docs-media/adk/flow.svg)
+![An ADK agent in your process holds the PlatinumPlugin's tools. Its function calls reach those tools, which run in a Platinum sandbox created on the first tool call and deleted when the runner closes.](/docs-media/adk/flow.svg)
 
 ## Install
 

@@ -1,11 +1,11 @@
 ---
 title: Pydantic AI
-description: Give a Pydantic AI agent a Platinum sandbox as its workspace, so the harness's Coder, Shell and FileSystem tools run in a microVM of their own.
+description: Give a Pydantic AI agent a Platinum sandbox as its workspace, so the harness's Coder, Shell and FileSystem tools run in a sandbox of their own.
 ---
 
-Give a Pydantic AI agent a Platinum sandbox as its workspace. Tools that use `ctx.workspace`, such as the Pydantic AI Harness's `Coder`, `Shell` and `FileSystem`, then run commands and file operations in a microVM. The model and the agent loop stay in your process.
+Give a Pydantic AI agent a Platinum sandbox as its workspace. Tools that use `ctx.workspace`, such as the Pydantic AI Harness's `Coder`, `Shell` and `FileSystem`, then run commands and file operations in a sandbox. The model and the agent loop stay in your process.
 
-![A Pydantic AI Agent with the PlatinumSandbox capability runs in your process. Its tool calls reach the workspace, which runs commands and file operations in a Platinum microVM created on the first workspace call.](/docs-media/pydantic-ai/flow.svg)
+![A Pydantic AI Agent with the PlatinumSandbox capability runs in your process. Its tool calls reach the workspace, which runs commands and file operations in a Platinum sandbox created on the first workspace call.](/docs-media/pydantic-ai/flow.svg)
 
 ## Install
 

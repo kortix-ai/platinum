@@ -2,12 +2,18 @@
 icon: ClaudeMark
 title: Run Claude Code in a cloud sandbox
 sidebarTitle: Run Claude Code
-description: Run Claude Code headless in a Platinum sandbox, one microVM per task, with the API key held outside the VM and a stop that keeps the agent running.
+description: Run Claude Code headless in a Platinum sandbox, one sandbox per task, with the API key held outside the sandbox and a stop that keeps the agent running.
 ---
 
-Run Claude Code in a Platinum sandbox to give every task its own microVM. The agent installs packages, runs tests and edits files there, never on your machine. A stop pauses it with its processes intact.
+Run Claude Code in a Platinum sandbox to give every task its own sandbox. The agent installs packages, runs tests and edits files there, never on your machine. A stop pauses it with its processes intact.
 
 For an agent that lives in a sandbox as your development machine, see [Develop inside a sandbox](dev-sandbox.md).
+
+## What you need
+
+- The `pt` CLI, signed in. See [CLI](cli.md).
+- An Anthropic API key in `ANTHROPIC_API_KEY` on your machine.
+- A repository the agent can clone.
 
 ## Store the API key outside the sandbox
 
@@ -32,7 +38,7 @@ SBX=$(pt sandbox create -t pt-base --name claude-task --secret anthropic --env A
 `pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run the install as a [managed process](processes.md); it takes a minute or two:
 
 ```bash
-pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @anthropic-ai/claude-code > /root/install.log 2>&1\""}'
+pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"(apt-get update && apt-get install -y curl git nodejs npm && npm install -g @anthropic-ai/claude-code) > /root/install.log 2>&1\""}'
 ```
 
 Then confirm the agent reaches the API through the proxy:
@@ -71,7 +77,7 @@ Allow only the hosts the task needs. The secret's host stays reachable:
 pt sandbox network $SBX --allow-out github.com,*.github.com,registry.npmjs.org --deny-out all
 ```
 
-See [Allow only some destinations](networking.md#allow-only-some-destinations) for the rules.
+See [Allow only some destinations](egress.md#allow-only-some-destinations) for the rules.
 
 ## Pause it, keep the session
 
@@ -82,7 +88,7 @@ pt api POST "/v1/sandboxes/$SBX/stop?wait_for_state=stopped"    # "memory_saved"
 pt api POST "/v1/sandboxes/$SBX/start?wait_for_state=running"   # "restore": "memory"
 ```
 
-`restore: "memory"` means the same processes continue. `"disk_only"` means files survived and the agent restarts. A stopped sandbox bills disk only. [Stop and start](sandboxes.md#stop-and-start) lists when a stop saves disk only.
+`restore: "memory"` means the same processes continue. `"disk_only"` means files survived and the agent restarts. A stopped sandbox bills disk only. [Check what a stop kept](sandboxes-lifecycle.md#check-what-a-stop-kept) lists when a stop saves disk only.
 
 ## Run attempts in parallel
 
@@ -92,7 +98,15 @@ Fork a configured sandbox to try two approaches at once. A fork copies the disk 
 pt sandbox fork $SBX
 ```
 
-See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
+See [Fork a sandbox](snapshots.md#fork-a-sandbox).
+
+## Clean up
+
+Delete the sandbox, and any forks, when the task is done. A stopped sandbox still bills its disk:
+
+```bash
+pt sandbox rm $SBX
+```
 
 ## See also
 

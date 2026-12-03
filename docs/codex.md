@@ -2,10 +2,16 @@
 icon: OpenAiLogo
 title: Run Codex in a cloud sandbox
 sidebarTitle: Run Codex
-description: Run the Codex CLI headless in a Platinum sandbox, one microVM per task, with the OpenAI key held outside the VM and a stop that keeps the agent running.
+description: Run the Codex CLI headless in a Platinum sandbox, one sandbox per task, with the OpenAI key held outside the sandbox and a stop that keeps the agent running.
 ---
 
-Run the Codex CLI in a Platinum sandbox to give every task its own microVM. Codex edits, builds and tests there with no approval prompts, because the VM is the boundary. A stop pauses it with its processes intact.
+Run the Codex CLI in a Platinum sandbox to give every task its own sandbox. Codex edits, builds and tests there with no approval prompts, because the sandbox is the boundary. A stop pauses it with its processes intact.
+
+## What you need
+
+- The `pt` CLI, signed in. See [CLI](cli.md).
+- An OpenAI API key in `OPENAI_API_KEY` on your machine.
+- A repository the agent can clone.
 
 ## Store the API key outside the sandbox
 
@@ -30,12 +36,12 @@ SBX=$(pt sandbox create -t pt-base --name codex-task --secret openai --env CODEX
 `pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run the install as a [managed process](processes.md); it takes a minute or two:
 
 ```bash
-pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @openai/codex > /root/install.log 2>&1\""}'
+pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"(apt-get update && apt-get install -y curl git nodejs npm && npm install -g @openai/codex) > /root/install.log 2>&1\""}'
 ```
 
 ## Use HTTPS, not WebSocket
 
-Codex opens a WebSocket first. The proxy refuses WebSocket upgrades to a host it writes a secret for, so Codex retries for about 8 seconds before it falls back to HTTPS. Point it at HTTPS from the start, then confirm the route:
+Codex opens a WebSocket first. The egress proxy refuses WebSocket upgrades to a host it writes a secret for. Point Codex at HTTPS from the start, then confirm the route:
 
 ```bash
 cat > config.toml <<'EOF'
@@ -69,7 +75,7 @@ pt sandbox cp task.sh $SBX:/root/task.sh
 pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh /root/task.sh"}'
 ```
 
-`--dangerously-bypass-approvals-and-sandbox` turns off Codex's own sandbox and prompts. Codex documents it for environments that are sandboxed from outside, which a microVM is. `--json` streams events; `-o` writes the final message. Copy them out when the process ends:
+`--dangerously-bypass-approvals-and-sandbox` turns off Codex's own sandbox and prompts. The Platinum sandbox is the boundary instead. `--json` streams events, and `-o` writes the final message. Copy them out when the process ends:
 
 ```bash
 pt sandbox cp $SBX:/root/last-message.txt ./last-message.txt
@@ -83,7 +89,7 @@ Allow only the hosts the task needs. A secret's host stays reachable:
 pt sandbox network $SBX --allow-out github.com,*.github.com,registry.npmjs.org --deny-out all
 ```
 
-See [Allow only some destinations](networking.md#allow-only-some-destinations).
+See [Allow only some destinations](egress.md#allow-only-some-destinations).
 
 ## Pause it, keep the session
 
@@ -94,7 +100,7 @@ pt api POST "/v1/sandboxes/$SBX/stop?wait_for_state=stopped"    # "memory_saved"
 pt api POST "/v1/sandboxes/$SBX/start?wait_for_state=running"   # "restore": "memory"
 ```
 
-`restore: "memory"` means the same processes continue. `"disk_only"` means files survived and the task restarts. A stopped sandbox bills disk only. [Stop and start](sandboxes.md#stop-and-start) lists when a stop saves disk only.
+`restore: "memory"` means the same processes continue. `"disk_only"` means files survived and the task restarts. A stopped sandbox bills disk only. [Check what a stop kept](sandboxes-lifecycle.md#check-what-a-stop-kept) lists when a stop saves disk only.
 
 ## Run attempts in parallel
 
@@ -104,7 +110,15 @@ Fork a configured sandbox to try two fixes at once. The fork copies the disk and
 pt sandbox fork $SBX
 ```
 
-See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
+See [Fork a sandbox](snapshots.md#fork-a-sandbox).
+
+## Clean up
+
+Delete the sandbox, and any forks, when the task is done. A stopped sandbox still bills its disk:
+
+```bash
+pt sandbox rm $SBX
+```
 
 ## See also
 
