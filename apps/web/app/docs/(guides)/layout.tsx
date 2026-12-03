@@ -14,7 +14,7 @@ import type { ReactNode } from 'react';
 import './docs.css';
 
 // Every page outside the API reference, and /docs itself: the "Documentation" tab's pages.
-const DOCS_URLS = new Set(['/docs', ...source.getPages().map((p) => p.url).filter((u) => !u.startsWith('/docs/api') && !u.startsWith('/docs/self-hosting'))]);
+const DOCS_URLS = new Set(['/docs', ...source.getPages().map((p) => p.url).filter((u) => !u.startsWith('/docs/api'))]);
 
 export default function Layout({ children }: { children: ReactNode }) {
   return (
@@ -37,7 +37,6 @@ export default function Layout({ children }: { children: ReactNode }) {
             tabs: [
               { title: 'Documentation', description: 'Concepts, guides & SDKs', url: '/docs', urls: DOCS_URLS },
               { title: 'API reference', description: 'Every endpoint, live', url: '/docs/api' },
-              { title: 'Self-hosting', description: 'Run Platinum on your own servers', url: '/docs/self-hosting' },
             ],
             // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the automation policy as one
             // quiet line (it used to be a strip above every page), then the theme buttons and the X link.

@@ -200,15 +200,17 @@ test('the sidebar switcher shows on every guide, not only on Quickstart', () => 
   assert.match(layout, /title: 'Documentation', description: '[^']+', url: '\/docs', urls: DOCS_URLS/);
   assert.match(layout, /const DOCS_URLS = new Set\(\['\/docs', \.\.\.source\.getPages\(\)/);
   assert.doesNotMatch(layout, /title: 'Guides'/, 'the switcher\'s half and the "Guides" group would share a name');
-  // Self-hosting is its own tab with its own sidebar, like the API reference.
-  assert.match(layout, /title: 'Self-hosting', description: '[^']+', url: '\/docs\/self-hosting'/);
+  // Self-hosting is a tab of its own while it is published; docs-site-exclude.txt keeps it off the site until the
+  // repository and images it installs from are public.
+  const selfHostingTab = /title: 'Self-hosting', description: '[^']+', url: '\/docs\/self-hosting'/.test(layout);
+  assert.equal(selfHostingTab, !isExcluded('self-hosting/'), 'the Self-hosting tab shows exactly when its pages are published');
   assert.equal(meta('self-hosting').root, true, 'docs/self-hosting/meta.json is a root');
 });
 
 test('a folder\'s own index page takes the group the folder sits in as its eyebrow, not "Documentation"', () => {
   const page = readFileSync(join(WEB, 'app/docs/(guides)/[[...slug]]/page.tsx'), 'utf8');
   assert.match(page, /n\.type === 'folder' && n\.index\?\.url === page\.url\) return section;/);
-  assert.ok(ALL.some((e) => e.kind === 'folder' && e.index), 'the sidebar has a folder that opens its own index page');
+  // (no published folder opens its own index page while Self-hosting is off the site; the rule above still holds)
 });
 
 test('every dropdown group has its own icon, for its sidebar row and the eyebrow over its pages', () => {
