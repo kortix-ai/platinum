@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-usage-limits",
   "pr": 3929,
-  "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
-  "claim": "A browser read now shows its usage and estimated cost, a create can cap its run time (paused at expires_at), orgs get a default idle timeout, and the running count has an endpoint.",
+  "commit": "8f80a6eb0ab18b02cd487808f74b76f9082b35a5",
+  "claim": "A browser read shows its usage and estimated cost, a create can cap its run time (paused at expires_at, its own clock), orgs get a default idle timeout, and the running count has an endpoint.",
   "metrics": [
     {
       "name": "GET /v1/browsers/limits answer on a local API with browsers switched on",
@@ -35,10 +35,10 @@
     {
       "name": "usage read of one browser with 7 days of samples (20,160 uptime rows, 168 egress hours), p50",
       "unit": "ms",
-      "after": 18.1,
+      "after": 18.0,
       "n": 21,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432: '[metric] browser usage read, 7 days of samples: p50=18.1ms p95=19.1ms max=20.1ms n=21'"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432, at 8f80a6eb0ab1: '[metric] browser usage read, 7 days of samples: p50=18.0ms p95=20.4ms max=27.2ms n=21'"
     },
     {
       "name": "estimated cost a get reports for 1 h of a 2 vCPU / 2 GiB browser, 1.5 GiB egress and 256 MiB residential",
@@ -49,30 +49,56 @@
       "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'usage on a get': seeded billing_events (7200 vCPU-s at 9 µ$, 7200 GiB-s at 3 µ$) and sandbox_egress_hourly rows; compute 0.0864 matches getSandboxUsage, egress 0.06 and residential 2.0 at the registry prices"
     },
     {
-      "name": "browsers the expiry sweep acted on, of 2 past their policy and 5 that were not",
+      "name": "browsers the expiry sweep acted on, of 3 past their policy and 5 that were not",
       "unit": "browsers",
-      "after": 2,
-      "n": 7,
+      "after": 3,
+      "n": 8,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the expiry sweep pauses an expired browser': reapExpiredBrowsers paused 1 (sandbox.stop enqueued), deleted 1 (on_expire delete), left a younger, an uncapped, a paused and two forged policies running"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the expiry sweep pauses an expired browser': paused 1 (sandbox.stop enqueued), deleted 1 (on_expire delete), paused 1 whose sandbox has a live child (delete refused 409), left a younger, an uncapped, a paused and two forged policies running"
+    },
+    {
+      "name": "expires_at shift after started_at is re-stamped 5 s later with no completed stop (a live migration, a failed stop)",
+      "unit": "s",
+      "before": 5,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.test.ts, test \"expires_at counts from the policy's own start\": with clockStart reading sandboxes.started_at (the first review head e52c48f0c) Expected 11:30:00, Received 11:30:05; at 8f80a6eb0ab1 11:30:00"
+    },
+    {
+      "name": "expired on_expire delete browsers with a live child sandbox that the sweep paused (the cost cap held)",
+      "unit": "browsers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts with expiry.ts expireByDelete as at e52c48f0c (mark the row, then delete): the delete answered 409 and the parent was not paused (Expected paused to contain it, Received only the other browser); at 8f80a6eb0ab1 it is paused, deleted_at null, last_error null"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/browsers/limits.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (6 pass)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (8 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With browsers/service.ts and api/browsers.ts taken from gh/main a2b70cdfece3, 5 of 6 failed: usage undefined on a get (TypeError on u.estimate), create with max_duration_minutes answered 400, the org default idle timeout read 0 where 20 was set, and the running count test failed."
+      "without_change": "With service.ts and api/browsers.ts from gh/main a2b70cdfece3: 5 of 6 failed. Each review fix reverted alone fails it: mark-first delete (2 fail), no usage fallback (1), no x-pt-proxied skip (1), started_at clock (3), no in-flight guard (1), audit without the marked check (1)."
     },
     {
       "id": "verify/giga/checks_browsers_cost.py::browsers.cost_contract",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at this commit on Postgres 18: PASS, run 20261203T013441-2316a1",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at 8f80a6eb0ab1 on Postgres 18: PASS, run 20261203T021846-8df362",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The same check against the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf): FAIL, GET /v1/browsers/limits answered 404 browser not found."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.browser-lifetime.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.browser-lifetime.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the create transform's dropLifetime removed, the create source check failed; with browser_lifetime out of UNCARRIED_METADATA, a copy carried the policy (Received 5 extra lines)."
     },
     {
       "id": "apps/api/src/browsers/usage.test.ts",
@@ -86,7 +112,8 @@
       "kind": "unit",
       "command": "cd apps/api && bun test src/browsers/limits.test.ts (5 pass)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "With clockStart reading sandboxes.started_at, as at e52c48f0c: 2 of 5 failed (expires_at moved 5 s with a re-stamp: Expected 11:30:00, Received 11:30:05)."
     },
     {
       "id": "apps/api/src/destructivePaths.guard.test.ts",
@@ -113,21 +140,21 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "commit": "8f80a6eb0ab18b02cd487808f74b76f9082b35a5",
       "result": "pass",
-      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T013441-2316a1): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
+      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T021846-8df362): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
       "source": "verify/giga/giga.py run --target usage-branch --check browsers.cost_contract; API: apps/api bun src/server.ts, Postgres 18 database platinum_usage"
     },
     {
       "kind": "ci",
-      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "commit": "8f80a6eb0ab18b02cd487808f74b76f9082b35a5",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; TS and Python codegen without drift; verify/sdk-parity.sh green; giga unit tests 1065 pass. Suite counts are in the PR body.",
+      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; TS and Python codegen without drift; sdk-parity green; sdk-ts 243, sdk-py 258, CLI 302, MCP 247, web 610 pass; 28 apps/api test files listed in the PR body pass.",
       "source": "cd apps/api && bunx tsc --noEmit -p . && bun ../../apps/api/scripts/emit-openapi.ts --check; packages/sdk-ts bun run gen and packages/sdk-py/scripts/gen.sh then git status; bash verify/sdk-parity.sh; python3 unittest discover verify/giga test_*.py"
     },
     {
       "kind": "ci",
-      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "commit": "8f80a6eb0ab18b02cd487808f74b76f9082b35a5",
       "result": "pass",
       "detail": "git merge-tree --write-tree of this branch with each of 17 open browser branches: clean with every one. In sequence with all of them the conflict set is identical with and without this branch.",
       "source": "git merge-tree --write-tree --name-only of this branch against each open browser branch head on gh: #3880 #3908 #3911-#3917 #3921-#3928, and a sequential commit-tree simulation from gh/main and from this branch"
