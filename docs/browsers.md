@@ -279,7 +279,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"max_duration_minutes": 60}'
 ```
 
-The clock starts at the create. It starts again when you resume the browser, or when a client connects to it while paused. Nothing else restarts it: not a host move, not a failed pause. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
+The clock starts when the browser is ready. It starts again when you resume it, or when a client connects to it while paused. Nothing else restarts it: not a host move, a restart, a crash recovery or a failed pause. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
 
 Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why. A browser whose sandbox has a live child sandbox cannot be deleted, so it is paused instead.
 

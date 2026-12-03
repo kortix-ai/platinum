@@ -1005,8 +1005,8 @@ export interface Browser {
   /** What happens at `expires_at`; null without `max_duration_minutes`. */
   on_expire?: 'pause' | 'delete' | null;
   /** When the running browser is paused (or deleted): the clock's start plus `max_duration_minutes`.
-   *  The clock starts at the create, and again at a resume or a CDP client waking it. null while it
-   *  is not running. */
+   *  The clock starts when the browser is ready, and again at a resume or a CDP client waking it;
+   *  a host move, a restart or a failed pause does not restart it. null while it is not running. */
   expires_at?: string | null;
   /** On `get` only: what it has used and about what it has cost so far. null when the usage read
    *  failed or another region forwarded the request. */

@@ -28,30 +28,23 @@ test('a stored policy is read only when it is one: anything a caller could PATCH
   }
 });
 
-test("expires_at counts from the policy's own start, not from every re-stamp of started_at", () => {
+test("expires_at counts from the policy's own start, whatever the sandbox's start and stop stamps say", () => {
   const at = (iso: string) => new Date(iso);
   const policy = { maxDurationMinutes: 90, onExpire: 'pause' as const, startedMs: at('2026-12-02T10:00:00Z').getTime() };
   const made = at('2026-12-02T09:59:00Z');
-  // The create: started_ms.
-  expect(expiresAt(policy, 'running', { startedAt: at('2026-12-02T10:00:05Z'), stoppedAt: null, sandboxCreatedAt: made })?.toISOString())
-    .toBe('2026-12-02T11:30:00.000Z');
-  // A live migration, a failed stop or a re-start re-stamps started_at with no completed stop: nothing moves.
-  expect(expiresAt(policy, 'running', { startedAt: at('2026-12-02T11:20:00Z'), stoppedAt: null, sandboxCreatedAt: made })?.toISOString())
-    .toBe('2026-12-02T11:30:00.000Z');
-  expect(expiresAt(policy, 'running', { startedAt: at('2026-12-02T11:20:00Z'), stoppedAt: at('2026-12-01T08:00:00Z'), sandboxCreatedAt: made })?.toISOString())
-    .toBe('2026-12-02T11:30:00.000Z');
-  // A wake from paused: a completed stop after started_ms, then a start. Its clock starts at that start.
-  expect(expiresAt(policy, 'running', { startedAt: at('2026-12-02T15:00:00Z'), stoppedAt: at('2026-12-02T11:31:00Z'), sandboxCreatedAt: made })?.toISOString())
-    .toBe('2026-12-02T16:30:00.000Z');
-  // No started_ms (a policy older than it): the sandbox's creation, never started_at.
-  expect(expiresAt({ ...policy, startedMs: null }, 'running', { startedAt: at('2026-12-02T11:00:00Z'), sandboxCreatedAt: made })?.toISOString())
-    .toBe('2026-12-02T11:29:00.000Z');
-  for (const s of ['paused', 'pausing', 'resuming', 'starting', 'failed', 'deleted']) expect(expiresAt(policy, s, { startedAt: made, sandboxCreatedAt: made })).toBeNull();
-  expect(expiresAt(null, 'running', { startedAt: made, sandboxCreatedAt: made })).toBeNull();
+  expect(expiresAt(policy, 'running', { sandboxCreatedAt: made })?.toISOString()).toBe('2026-12-02T11:30:00.000Z');
+  // The sandbox's started_at and stopped_at are no input at all: a migration, a heal, a restart or
+  // crash recovery stamps them, and none of those is a start the policy counts from.
+  const stamped = { sandboxCreatedAt: made, startedAt: at('2026-12-02T15:00:00Z'), stoppedAt: at('2026-12-02T14:59:00Z') };
+  expect(expiresAt(policy, 'running', stamped)?.toISOString()).toBe('2026-12-02T11:30:00.000Z');
+  // No started_ms (a policy older than it): the sandbox's creation.
+  expect(expiresAt({ ...policy, startedMs: null }, 'running', { sandboxCreatedAt: made })?.toISOString()).toBe('2026-12-02T11:29:00.000Z');
+  for (const s of ['paused', 'pausing', 'resuming', 'starting', 'failed', 'deleted']) expect(expiresAt(policy, s, { sandboxCreatedAt: made })).toBeNull();
+  expect(expiresAt(null, 'running', { sandboxCreatedAt: made })).toBeNull();
 });
 
 test('every read carries the policy fields, null without one', () => {
-  const sbx = { startedAt: new Date('2026-12-02T10:00:03Z'), stoppedAt: null, sandboxCreatedAt: new Date('2026-12-02T09:59:00Z'),
+  const sbx = { sandboxCreatedAt: new Date('2026-12-02T09:59:00Z'),
     lifetime: { max_duration_minutes: 15, on_expire: 'delete', started_ms: Date.parse('2026-12-02T10:00:00Z') } };
   expect(lifetimeView(sbx, 'running')).toEqual({ max_duration_minutes: 15, on_expire: 'delete', expires_at: '2026-12-02T10:15:00.000Z' });
   expect(lifetimeView(sbx, 'paused')).toEqual({ max_duration_minutes: 15, on_expire: 'delete', expires_at: null });

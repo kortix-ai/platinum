@@ -36,7 +36,7 @@ import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
-  cpu?: number | null; startedAt?: Date | null; stoppedAt?: Date | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
+  cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -497,6 +497,9 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
+
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -596,8 +599,6 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 });
   if (res.status === 409 && res.body?.code === 'sandbox_not_paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   if (res.status >= 400) throw passthrough(res);
-  // An explicit resume starts a maximum run time's clock again (limits.ts CLOCK).
-  await restartClock(sid);
   await touch(id);
   // A resumed box is not ready until Chromium answers again. It is left
   // running on a timeout: the profile is the customer's, never ours to drop.

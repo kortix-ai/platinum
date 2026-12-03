@@ -38,3 +38,16 @@ test('the create drops it from caller metadata and restores it only under the se
   expect(src).toContain('return dropLifetime(stripReservedMetadata(m as Record<string, unknown>));');
   expect(src).toMatch(/const serviceMeta = serviceMetadataOf\(c\);[\s\S]{0,400}const lifetime = serviceMeta \? serviceLifetime\(createJson\) : null;/);
 });
+
+// An explicit start of a browser's sandbox starts its maximum run time's clock again: both start
+// claims carry the restart (lifetimeKey.ts clockRestartSql), and nothing else in the route does.
+test('the /start and /resume claims, and only they, restart a browser\'s clock', () => {
+  const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
+  const claims = src.match(/lifecycle_claimed_at = NOW\(\), \$\{clockRestartSql\(\)\}/g) ?? [];
+  expect(claims).toHaveLength(2);
+  const start = src.indexOf(".post('/:id/start'");
+  const resume = src.indexOf(".post('/:id/resume'");
+  const at = [...src.matchAll(/\$\{clockRestartSql\(\)\}/g)].map((m) => m.index!);
+  expect(at.filter((i) => i > start && i < start + 12_000)).toHaveLength(1);
+  expect(at.filter((i) => i > resume && i < resume + 12_000)).toHaveLength(1);
+});

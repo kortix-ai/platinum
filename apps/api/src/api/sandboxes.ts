@@ -56,7 +56,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { LIFETIME_KEY, dropLifetime, serviceLifetime } from '../browsers/lifetimeKey';
+import { LIFETIME_KEY, clockRestartSql, dropLifetime, serviceLifetime } from '../browsers/lifetimeKey';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -9565,7 +9565,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
@@ -11763,7 +11763,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);

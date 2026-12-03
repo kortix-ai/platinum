@@ -144,8 +144,8 @@ export const COMPONENTS: Record<string, JSON> = {
       expires_at: {
         type: ['string', 'null'],
         description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
-          + 'The clock starts at the create, and again at a resume or a CDP client waking a paused browser; a host move or a failed '
-          + 'pause does not restart it. null while it is not running or has no max_duration_minutes.',
+          + 'The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, '
+          + 'a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.',
       },
       usage: {
         type: 'object',
@@ -1498,7 +1498,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
       max_duration_minutes: {
         type: 'integer', minimum: 1, maximum: 10080,
-        description: 'The longest the browser runs in one go. Its clock starts at the create, and again at a resume or a CDP client waking it. '
+        description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
           + 'At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },

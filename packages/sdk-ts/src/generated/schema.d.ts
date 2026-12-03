@@ -1698,7 +1698,7 @@ export interface components {
             max_duration_minutes?: number | null;
             /** @description "pause" or "delete": what happens at expires_at. null without max_duration_minutes. */
             on_expire?: string | null;
-            /** @description When the running browser is paused (or deleted, with on_expire "delete"): the clock's start plus max_duration_minutes. The clock starts at the create, and again at a resume or a CDP client waking a paused browser; a host move or a failed pause does not restart it. null while it is not running or has no max_duration_minutes. */
+            /** @description When the running browser is paused (or deleted, with on_expire "delete"): the clock's start plus max_duration_minutes. The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes. */
             expires_at?: string | null;
             /** @description On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request. */
             usage?: Record<string, never>;
@@ -4550,7 +4550,7 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
-                    /** @description The longest the browser runs in one go. Its clock starts at the create, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit. */
+                    /** @description The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit. */
                     max_duration_minutes?: number;
                     /**
                      * @description pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.
