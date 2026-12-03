@@ -49,9 +49,9 @@ A volume is shared unless you ask for a block volume. The type is fixed at creat
 | Many writers | Yes | Yes. Commits merge file by file. |
 | Locks across sandboxes | `flock`, POSIX `fcntl` and OFD locks | No. Locks hold inside one sandbox. |
 | History, tags, restore, fork | Yes | Yes |
-| Create it from | dashboard, SDK, CLI, API | API with `type: "block"` |
+| Create it from | dashboard, SDK, CLI, MCP, API | SDK, CLI, MCP or API, with `type: "block"` |
 
-The SDKs and the CLI create shared volumes. Pick **shared** when sandboxes work on the same files at the same time. Pick **block** when each sandbox works on its own copy and publishes changes when it is ready.
+Pick **shared** when sandboxes work on the same files at the same time. Pick **block** when each sandbox works on its own copy and publishes changes when it is ready.
 
 ## Create a volume
 
@@ -64,16 +64,16 @@ Create a volume by name. `open` returns the volume, and creates it first if it d
 ```ts
 const vol = await client.volumes.create("models");
 const data = await client.volumes.open("data"); // get it, or create it
-// A block volume: POST /v1/volumes with "type": "block" (cURL tab).
+const builds = await client.volumes.create("builds", { type: "block" });
 ```
 ```python
 vol = client.volumes.create("models")
 data = client.volumes.open("data")  # get it, or create it
-# A block volume: POST /v1/volumes with "type": "block" (cURL tab).
+builds = client.volumes.create("builds", type="block")
 ```
 ```bash
 pt vol create models
-# A block volume: POST /v1/volumes with "type": "block" (cURL tab).
+pt vol create builds --type block
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
@@ -120,7 +120,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
         "/models": {"volume": "models", "read_only": true}}}'
 ```
 
-The mounts are in place before your first command runs. `sbx.volumes.list()` shows each mount with its `state`: `pending`, `mounted` or `failed`.
+The mounts are in place before your first command runs.
 
 ### Start the sandbox when a mount fails
 
@@ -139,7 +139,7 @@ volumes={"/team": team.subdir("/team").optional()}
 "volumes": {"/team": {"volume": "team", "subdir": "/team", "required": false}}
 ```
 
-An optional mount that waits shows `state: "pending"` and a `code` that says why. The `sandbox.volume_mount_updated` webhook fires on every change of its state.
+The `sandbox.volume_mount_updated` webhook fires each time the mount's state changes.
 
 ### Attach to a running sandbox
 
@@ -162,17 +162,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`attach` waits up to 30 seconds for the mount. A slower mount answers `state: "pending"` and finishes on its own. On a block volume, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
-
-### When the mount fails
-
-| `code` | Status | Fix |
-| --- | --- | --- |
-| `template_lacks_shared_volume_support` | 409 | The template is too old to mount a shared volume. Build a new template from any image (see [Templates](templates.md)). |
-| `template_lacks_volume_support` | 409 | The template is too old to mount volumes. Build a new template. |
-| `sharedfs_writers_full` | 409 | The shared volume is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
-| `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
-| `quota_exceeded` | 403 | The sandbox is at a mount limit. `limit` is `mounts` or `total_mounts`. |
+On a block volume, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
 
 ## Share a volume across sandboxes
 
@@ -228,7 +218,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
-When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`. A shared volume has no pull: `pull` answers `422 sharedfs_unsupported`.
+When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
 ## Delete a volume
 
@@ -249,11 +239,9 @@ pt vol delete data
 curl -X DELETE "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A mounted volume answers `409 volume_busy` and lists its `mounts`. Pass `missingOk: true` (`missing_ok=True` in Python) to succeed when the volume does not exist.
-
 ## Limits
 
-Some limits depend on your tier. Read your organization's values and usage with `client.volumes.limits()`, `pt vol limits` or `GET /v1/volumes/limits`.
+Some limits depend on your tier. `pt vol limits` shows your organization's values and usage.
 
 | Limit | Value |
 | --- | --- |
@@ -263,7 +251,7 @@ Some limits depend on your tier. Read your organization's values and usage with 
 | Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
 | Block volume mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
-| Live read/write mounts of one shared volume | Fixed per volume. Past it: `409 sharedfs_writers_full`. |
+| Live read/write mounts of one shared volume | Fixed per volume |
 
 A full volume behaves like a full disk inside the sandbox. The limits of the files API and the S3 API are on [Volume files and S3](volumes-files.md#limits).
 
@@ -274,9 +262,13 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `volume_not_found` | 404 | No volume has that name in this organization. |
 | `volume_exists` | 409 | The name is taken. |
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
+| `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
+| `sharedfs_writers_full` | 409 | The shared volume is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
+| `template_lacks_shared_volume_support` | 409 | The template is too old to mount a shared volume. Build a new template from any image (see [Templates](templates.md)). |
+| `template_lacks_volume_support` | 409 | The template is too old to mount volumes. Build a new template. |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names it, with `max` and `used`. |
 | `sharedfs_unsupported` | 422 | The call works on block volumes only. |
-| `sharedfs_unavailable` | 503 | No host serves shared volumes now. Retry, or create a block volume. |
+| `sharedfs_unavailable` | 503 | Shared volumes are unavailable now. Retry, or create a block volume. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.
 

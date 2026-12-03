@@ -10,7 +10,7 @@ Browse and edit a volume's files in the **Volumes** tab of the [dashboard](https
 
 ## Read and write files
 
-Read and write files by path with `vol.files`. No sandbox needs to run.
+Read and write files by path. No sandbox needs to run.
 
 ```ts
 const vol = await client.volumes.open("data");
@@ -54,7 +54,7 @@ How a large file gets in depends on the volume's type.
 | --- | --- | --- |
 | `PUT /files/content` | Up to the volume's size, with a `Content-Length` header | Up to 64 MiB |
 | SDK `files.write` | Up to 8 MiB | Any size. Over 8 MiB, it uploads in 1 MiB blocks. |
-| SDK `files.upload`, `files.copy` | Not served: `422 sharedfs_unsupported` | Yes |
+| SDK `files.upload`, `files.copy` | No | Yes |
 | `pt vol cp` | Files up to 8 MiB | Files and directories, any size |
 
 On a shared volume, put larger files through a mount or the [S3 API](#use-any-s3-client). On a block volume, `files.upload` sends a whole directory and skips data the volume already holds.
@@ -105,7 +105,7 @@ curl -X POST "$PT_API_URL/v1/volumes/datasets/source/sync" -H "Authorization: Be
   -H "Content-Type: application/json" -d '{"direction": "export"}'
 ```
 
-A sync copies changes. It does not mirror deletes. A bucket with more objects or bytes than one run moves answers `413 source_too_large`: use a narrower `prefix`.
+A sync copies changes. It does not mirror deletes.
 
 ## Limits
 
@@ -120,8 +120,6 @@ A sync copies changes. It does not mirror deletes. A bucket with more objects or
 | Objects in one bucket sync run | 10,000 |
 | Bytes in one bucket sync run | 10 GiB |
 
-`GET /v1/volumes/limits` returns the files API limits under `single_put_max_bytes` and `upload`.
-
 ### Errors
 
 | `code` | Status | Meaning |
@@ -130,4 +128,4 @@ A sync copies changes. It does not mirror deletes. A bucket with more objects or
 | `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |
-| `source_too_large` | 413 | The bucket sync would move more than one run allows. |
+| `source_too_large` | 413 | The bucket sync would move more than one run allows. Use a narrower `prefix`. |

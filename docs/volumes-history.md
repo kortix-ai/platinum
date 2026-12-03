@@ -10,7 +10,7 @@ Open a volume in the **Volumes** tab of the [dashboard](https://www.platinum.dev
 
 ## List versions
 
-List versions with `history`, newest first.
+List versions, newest first.
 
 ```ts
 const { commits } = await vol.history({ limit: 20 });
@@ -26,7 +26,7 @@ pt vol log data
 curl "$PT_API_URL/v1/volumes/data/commits?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A block volume commits each file API write and each mount commit. A shared volume takes a version on its own once its writes settle. Call `vol.commit()` to take one now. `limit` is at most 200.
+A block volume commits each file API write and each mount commit. A shared volume takes a version on its own once its writes settle. Call `vol.commit()` to take one now.
 
 ## Tag a version
 
@@ -46,7 +46,7 @@ curl -X PUT "$PT_API_URL/v1/volumes/data/tags/before-migration" -H "Authorizatio
   -H "Content-Type: application/json" -d '{}'
 ```
 
-Older versions expire. A tag keeps its version until you remove the tag with `vol.untag(name)`, so tag every version you want to keep.
+Older versions expire. A tagged version is kept until you remove the tag.
 
 ## Restore a version
 
@@ -66,7 +66,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT
   -H "Content-Type: application/json" -d '{"to": "before-migration"}'
 ```
 
-On a shared volume, every mount sees the restore at once. Add `"path": "/config"` to the request to restore one path. A block volume restores whole: a `path` answers `422 block_unsupported`.
+On a shared volume, every mount sees the restore at once, and `"path": "/config"` restores one path.
 
 ## Fork a volume
 
@@ -105,6 +105,12 @@ pt vol cat data:/config.json --at before-migration
 curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&at=before-migration" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Versions per `history` page | 200 |
 
 ### Errors
 
