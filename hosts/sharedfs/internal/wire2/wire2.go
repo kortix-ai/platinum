@@ -259,7 +259,12 @@ type Req struct {
 	// this inode, else ESTALE and nothing done (a client's cleanup of a
 	// name it created under a lease it lost must not remove or move
 	// another client's file that now has the name)
-	IfIno  uint64   `json:"ifi,omitempty"`
+	IfIno uint64 `json:"ifi,omitempty"`
+	// IfDest (rename): what the target name must be, checked in the
+	// rename's own transaction: "*" = it exists, "<ino>.<ver>" = it names
+	// that inode at that version. Else ESTALE and nothing done (a
+	// conditional write's check and its rename are one step).
+	IfDest string   `json:"ifd,omitempty"`
 	Ver    uint64   `json:"v,omitempty"`
 	Chunks []string `json:"c,omitempty"`
 	// Patch publish (BaseRoot != ""): the new version's chunk list is the

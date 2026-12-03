@@ -961,6 +961,16 @@ func (c *txc) rename() (*wire2.Resp, error) {
 		return nil, err
 	}
 	dIno, dTyp, dOk := c.dent(dF)
+	if r.IfDest != "" {
+		if !dOk {
+			return nil, fail(wire2.ESTALE, "%d/%s does not exist", r.Parent2, r.Name2)
+		}
+		if r.IfDest != "*" {
+			if in := c.inode(dIno); in == nil || fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+				return nil, fail(wire2.ESTALE, "%d/%s is not at %s", r.Parent2, r.Name2, r.IfDest)
+			}
+		}
+	}
 	if r.Parent == r.Parent2 && r.Name == r.Name2 {
 		return nil, noop(&wire2.Resp{})
 	}
