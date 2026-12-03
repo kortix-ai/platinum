@@ -217,6 +217,70 @@ candidates() {
   rule scratch | while IFS= read -r p; do p=${p%/}; case "$p" in "$1"/*) printf 'rule\t%s\n' "$p" ;; esac; done
 }
 
+# procs_in <root>: a process has its working folder, an open file or a path
+# on its command line in it (every user's: this runs as root). Never this
+# scan or the cleanup (their command lines name the folders they act on).
+# One look at every process, kept for 10 s (a file: callers run in subshells).
+# (PTXP_PLACE_PROCPATHS: a test's list of such paths instead of /proc.)
+procs_in() {
+  pf=$SCR/.pt/procs.$$
+  if ! [ -f "$pf" ] || [ $(( $(date +%s) - $(stat -c %Y "$pf" 2>/dev/null || echo 0) )) -ge 10 ]; then
+    if [ -n "${PTXP_PLACE_PROCPATHS:-}" ]; then cat "$PTXP_PLACE_PROCPATHS"; else
+      for q in /proc/[0-9]*; do
+        c=$(tr '\0' '\n' < "$q/cmdline" 2>/dev/null)
+        case "$c" in *"placement.sh: where each byte"*|*ptxp-cleanup-pass*|'') continue ;; esac
+        readlink "$q/cwd"; for f in "$q"/fd/*; do readlink "$f"; done
+        printf '%s\n' "$c" | sed -n 's#^[^/]*=/#/#; /^\//p'
+      done 2>/dev/null | grep '^/' | sort -u
+    fi > "$pf.new"
+    mv "$pf.new" "$pf"
+  fi
+  R=$1 awk 'BEGIN { r = ENVIRON["R"] } $0 == r || index($0, r "/") == 1 { f = 1; exit } END { exit !f }' "$pf"
+}
+
+# reinstall <root> <node_modules> <target> <backoff>: a pnpm node_modules
+# moved off /work by installing it again on the deps filesystem, never by a
+# copy. Its files are hard links into pnpm's store: a copy makes every
+# package a full copy of its own (main2, 2026-12-03: 5.5-5.9 GB per suna
+# worktree; the deps filesystem went from 24 to 80 GB in 45 min while /work
+# fell 4 points). pnpm installs from the store on the same filesystem
+# (clones or links: no package is stored twice), offline when it has every
+# package. Only while no process is in the worktree: its node_modules is
+# empty until the install is done. A failed install puts the old one back.
+reinstall() {
+  r=$1 p=$2 tgt=$3 bo=$4 d=${2%/node_modules}
+  procs_in "$r" && { emit pending "$p" "a process is in its worktree (a pnpm node_modules is installed again, never copied)"; return; }
+  as_user bash -lc 'command -v pnpm' >/dev/null 2>&1 || { emit pending "$p" "pnpm is not installed here (a pnpm node_modules is never copied)"; return; }
+  free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
+  [ "${free:-0}" -ge 4194304 ] || { emit pending "$p" "the scratch disk has under 4 GB free"; return; }
+  mkdir -p "${bo%/*}" "$TRASH"
+  del_paced "$tgt"; mkdir_user "$tgt"
+  t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
+  pm=$(stat -c %y "${p%/*}" 2>/dev/null)
+  mv "$p" "$t" || { emit failed "$p" "could not move it aside"; return; }
+  bind "$p" "$tgt" || { rmdir "$p" 2>/dev/null; mv "$t" "$p"; emit failed "$p" "mount failed; put back"; return; }
+  t0=$(date +%s)
+  printf '%s %s: pnpm install (moving node_modules off /work)\n' "$(date -u +%FT%TZ)" "$d" >> "$LOG"
+  how=offline
+  if ! as_user nice -n 10 bash -lc "cd '$d' && CI=1 timeout 1800 pnpm install --frozen-lockfile --offline --store-dir '$DEPS/store'" >> "$LOG" 2>&1 </dev/null; then
+    how="from the registry"
+    as_user nice -n 10 bash -lc "cd '$d' && CI=1 timeout 1800 pnpm install --frozen-lockfile --prefer-offline --store-dir '$DEPS/store'" >> "$LOG" 2>&1 </dev/null || how=
+  fi
+  if [ -n "$how" ] && installed "$p"; then
+    record "$p" "$tgt" "$kind"; echo "$p" >> "$MOVED"
+    emit moved "$p" "$kind, installed again ($how) in $(( $(date +%s) - t0 )) s, $(du -sk "$tgt" 2>/dev/null | cut -f1) KB on the deps filesystem"
+  else
+    # Exactly as it was: the old folder back, the half-made one gone.
+    umount "$p" 2>/dev/null || umount -l "$p" 2>/dev/null
+    rmdir "$p" 2>/dev/null && mv "$t" "$p"
+    del_paced "$tgt"; : > "$bo"
+    emit failed "$p" "pnpm install failed (see $LOG); the old node_modules is back"
+  fi
+  # A move is no change of the user's: the folder holding it keeps its time
+  # (the cleanup reads a worktree's idleness from it).
+  [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
+}
+
 # Moves this scan made (a file: the loops below run in subshells).
 MOVED=$SCR/.pt/moved.$$
 moved_n() { if [ -f "$MOVED" ]; then wc -l < "$MOVED" | tr -d ' '; else echo 0; fi; }
@@ -235,7 +299,9 @@ place() {
     # An empty folder may be one an install just made and holds open: never
     # mounted over while one runs. A missing one is made here first.
     [ -d "$p" ] && busy "$r" && { emit pending "$p" "a package manager or build is running in it"; return; }
+    pm=$(stat -c %y "${p%/*}" 2>/dev/null)
     bind "$p" "$tgt" && record "$p" "$tgt" "$kind" && emit placed "$p" "$kind"
+    [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
     return
   fi
   # Full, on the saved disk: copied to the deps filesystem, checked that
@@ -250,6 +316,9 @@ place() {
   bo=$SCR/.pt/backoff/$(printf '%s' "$p" | sha1sum | cut -c1-12)
   if [ -n "$(find "$bo" -mmin -30 2>/dev/null)" ]; then emit pending "$p" "tried less than 30 min ago"; return; fi
   if [ -n "$(find "$p" -newermt '-120 seconds' -print -quit 2>/dev/null)" ]; then emit pending "$p" "written in the last 2 minutes"; return; fi
+  if [ "$kind" = node_modules ] && [ -f "$p/.modules.yaml" ] && [ -f "${p%/node_modules}/pnpm-lock.yaml" ]; then
+    reinstall "$r" "$p" "$tgt" "$bo"; return
+  fi
   need=$(du -sk "$p" 2>/dev/null | cut -f1); free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
   if [ "${free:-0}" -lt $(( ${need:-0} * 12 / 10 + 1048576 )) ]; then emit pending "$p" "the scratch disk has no room for it ($(( ${need:-0} / 1024 )) MB)"; mkdir -p "${bo%/*}"; : > "$bo"; return; fi
   stamp=$SCR/.pt/stamp.$$; : > "$stamp"
@@ -259,6 +328,7 @@ place() {
   if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then del_paced "$tgt"; rm -f "$stamp"; : > "$bo"; emit pending "$p" "written during the copy"; return; fi
   rm -f "$stamp"
   mkdir -p "$TRASH"; t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
+  pm=$(stat -c %y "${p%/*}" 2>/dev/null)
   mv "$p" "$t" || { del_paced "$tgt"; emit failed "$p" "could not move it aside"; return; }
   if bind "$p" "$tgt"; then
     record "$p" "$tgt" "$kind"; echo "$p" >> "$MOVED"
@@ -266,6 +336,7 @@ place() {
   else
     rmdir "$p" 2>/dev/null; mv "$t" "$p"; del_paced "$tgt"; emit failed "$p" "mount failed; put back"
   fi
+  [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
 }
 
 # ── caches the box's older layouts left on saved disks ───────────────────────
@@ -434,5 +505,5 @@ caches
 gc
 rm -f "$MOVED"
 rehydrate
-rm -f "$SCR/.pt/busy.$$" "$SCR/.pt/busy.$$.new"
+rm -f "$SCR/.pt/busy.$$" "$SCR/.pt/busy.$$.new" "$SCR/.pt/procs.$$" "$SCR/.pt/procs.$$.new"
 exit 0

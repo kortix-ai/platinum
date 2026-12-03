@@ -181,11 +181,13 @@ pub fn script_with(mode: Mode, p: &Policy, work: &str, allow: Option<&[String]>,
     let q = exec::sh_quote;
     let path = |p: Option<&Path>| q(&p.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default());
     format!(
-        "MODE={mode}\nWORK={work}\nSCR={scr}\nAGE_MIN={age}\nTRIM_MIN={trim}\nNOPROC_MIN={noproc}\nTRIM_MAIN={main}\nCACHES={caches}\nCACHE_TARGET={target}\nDOCKER_ALL={docker}\n\
+        "MODE={mode}\nWORK={work}\nSCR={scr}\nSCR_AT={scr_at}\nSCR_URGENT={scr_urgent}\nAGE_MIN={age}\nTRIM_MIN={trim}\nNOPROC_MIN={noproc}\nTRIM_MAIN={main}\nCACHES={caches}\nCACHE_TARGET={target}\nDOCKER_ALL={docker}\n\
          STORES={stores}\"  ${{XDG_DATA_HOME:-$HOME/.local/share}}/pnpm/store\"\nALLOW={allow}\nALLOW_ALL={all}\nCHECKOUTS={list}\nSEEN={seen}\nAGENT_STARTED={started}\n{state}{pace}\n{rebuildable}\n{SCRIPT}",
         mode = if mode == Mode::Plan { "plan" } else { "apply" },
         work = q(work),
         scr = q(env.scratch.unwrap_or(spec::SCRATCH)),
+        scr_at = PRESSURE_AT_PCT,
+        scr_urgent = URGENT_AT_PCT,
         age = p.age_min,
         trim = p.trim_min,
         noproc = p.noproc_min,
@@ -421,6 +423,21 @@ pub fn used_pct(work: &Path) -> Option<u32> {
     best
 }
 
+/// Percent used of the scratch disk's deps filesystem (placed dependencies
+/// and build output), when the box has one.
+pub fn scratch_pct() -> Option<u32> {
+    let deps = Path::new(spec::SCRATCH).join("deps");
+    deps.is_dir().then(|| crate::workscan::used_pct(&deps)).flatten()
+}
+
+/// The fill a pass is due on: the fuller of /work (and /) and the scratch disk.
+pub fn due_fill(work: Option<u32>, scratch: Option<u32>) -> Option<u32> {
+    match (work, scratch) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The box is quiet: its 1-minute load under a quarter of its CPUs.
 fn idle() -> bool {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
@@ -601,7 +618,9 @@ pub async fn keep_clean() {
         }
         let rec = Record::read(&paths.record).unwrap_or_default();
         let used = used_pct(Path::new(spec::WORK));
-        let Some(why) = decide(now, &rec, used, idle(), started) else { continue };
+        // A filling scratch disk starts a pass too (its own tiers are the script's).
+        let fill = due_fill(used, scratch_pct());
+        let Some(why) = decide(now, &rec, fill, idle(), started) else { continue };
         seen.write(&paths.seen);
         seen_written = now;
         let tier = Tier::of(used);
@@ -1183,6 +1202,7 @@ mod tests {
 
     /// A repository with a lockfile, a Next app and a Cargo workspace, and a
     /// worktree of it in each state that matters for its build output.
+    #[cfg(target_os = "linux")]
     fn deps_fixture() -> Fx {
         let fx = fixture();
         let g = |args: &[&str]| git(&fx.repo, args);
@@ -1336,6 +1356,66 @@ mod tests {
         let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
         let l = log.lines().find(|l| l.contains("/1a2b/app")).unwrap();
         assert!(l.contains("\tworktree\t") && l.contains("\t(detached)\t") && l.contains("git worktree add"), "{l}");
+    }
+
+    /// When the scratch disk fills, idle worktrees' placed folders there are
+    /// emptied (the mounts stay), by the same rules: never with a process in
+    /// it, never locked or kept, never what git tracks; placement is told not
+    /// to reinstall them; nothing on /work changes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_filling_scratch_disk_empties_idle_worktrees_placed_folders() {
+        let fx = deps_fixture();
+        let wts = fx.repo.join(".claude/worktrees");
+        let scr = fx.root.join("scratch");
+        std::fs::create_dir_all(scr.join("deps")).unwrap();
+        // node_modules of these worktrees are "placed" (mount points, by the hook).
+        let placed: Vec<String> = ["t-dirty", "t-ahead", "t-busy", "t-locked", "t-kept"].iter().map(|n| wts.join(n).join("node_modules").display().to_string()).collect();
+        std::fs::create_dir_all(fx.work.join(".pt")).unwrap();
+        std::fs::write(fx.work.join(".pt/storage-rules"), format!("keep {}\n", wts.join("t-kept").display())).unwrap();
+        std::fs::write(fx.work.join(".pt/placed-installed"), placed.join("\n") + "\n").unwrap();
+        let later = (ptxp_api::root_disk::now_secs() + 4 * 86_400).to_string();
+        let hooks = |pct: &str| {
+            vec![
+                ("PTXP_CLEAN_NOW", later.clone()),
+                ("PTXP_CLEAN_CWDS", wts.join("t-busy").display().to_string()),
+                ("PTXP_CLEAN_MOUNTS", placed.join("\n")),
+                ("PTXP_CLEAN_SCR_PCT", pct.to_string()),
+            ]
+        };
+        // /work's own rules trim nothing here (no trim window): only the scratch disk's.
+        let r = run_in(&fx, Mode::Apply, &now(), None, &hooks("70"));
+        assert!(!r.items.iter().any(|i| i.kind == "trim"), "scratch at 70%: nothing {r:#?}");
+        let r = run_in(&fx, Mode::Apply, &now(), None, &hooks("90"));
+        let t: Vec<&Item> = r.with("removed").filter(|i| i.kind == "trim").collect();
+        assert_eq!(t.len(), 2, "{r:#?}");
+        for n in ["t-dirty", "t-ahead"] {
+            let i = t.iter().find(|i| i.path.ends_with(n)).unwrap();
+            assert!(i.reason.starts_with("node_modules on the scratch disk: nothing changed in day"), "{}", i.reason);
+            let nm = wts.join(n).join("node_modules");
+            assert!(nm.is_dir() && std::fs::read_dir(&nm).unwrap().next().is_none(), "{n}: emptied, the mount point stays");
+            assert!(wts.join(n).join("target/debug/blob").exists() && wts.join(n).join("web/.next/cache/blob").exists(), "{n}: what is on /work is not the scratch disk's to free");
+        }
+        assert_eq!(std::fs::read_to_string(wts.join("t-dirty/a.txt")).unwrap(), "unsaved edit");
+        for n in ["t-busy", "t-locked", "t-kept"] {
+            assert!(wts.join(n).join("node_modules/x/blob").exists(), "{n} untouched");
+        }
+        let had = std::fs::read_to_string(fx.work.join(".pt/placed-installed")).unwrap();
+        assert!(!had.contains("/t-dirty/") && !had.contains("/t-ahead/") && had.contains("/t-busy/"), "placement does not reinstall what was trimmed: {had}");
+        let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
+        assert!(log.lines().any(|l| l.contains("\ttrim\t") && l.contains("/t-dirty\tt-dirty\t") && l.contains("on the scratch disk")), "{log}");
+    }
+
+    #[test]
+    fn a_filling_scratch_disk_starts_a_pass_too() {
+        assert_eq!(due_fill(Some(40), Some(91)), Some(91));
+        assert_eq!(due_fill(Some(90), Some(10)), Some(90));
+        assert_eq!(due_fill(None, Some(88)), Some(88));
+        assert_eq!(due_fill(Some(5), None), Some(5));
+        let rec = Record { ran_at: 1_000, ..Default::default() };
+        assert_eq!(decide(1_060, &rec, due_fill(Some(40), Some(91)), false, 1_000), Some(Why::Disk));
+        // /work's rules stay /work's: the tier comes from /work alone.
+        assert_eq!(Tier::of(Some(40)), Tier::Normal);
     }
 
     /// Caches are trimmed only when their disk is filling, least recently

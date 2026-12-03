@@ -534,6 +534,35 @@ mod tests {
         assert!(!busy("/work/x\tvim y \n", ""), "nothing anywhere");
     }
 
+    /// A pnpm node_modules is installed again, never copied, and only with
+    /// no process in its worktree (cwd, open file or command line).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pnpm_node_modules_is_reinstalled_never_copied_and_only_with_nobody_in_it() {
+        let place = &SCRIPT[SCRIPT.find("\nplace() {").unwrap()..];
+        let (pnpm, copy) = (place.find("reinstall \"$r\" \"$p\" \"$tgt\" \"$bo\"; return").unwrap(), place.find("cp -a --reflink").unwrap());
+        assert!(pnpm < copy, "the pnpm branch returns before any copy");
+        let re = &SCRIPT[SCRIPT.find("\nreinstall() {").unwrap()..];
+        let re = &re[..re.find("\n}\n").unwrap()];
+        assert!(!re.contains("cp "), "reinstall never copies");
+        assert!(re.find("procs_in \"$r\"").unwrap() < re.find("mv \"$p\" \"$t\"").unwrap(), "nobody in it, checked before anything moves");
+        assert!(re.contains("--store-dir '$DEPS/store'"), "from the store on the deps filesystem");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".pt")).unwrap();
+        let list = d.path().join("paths");
+        let f = SCRIPT.find("procs_in() {").unwrap();
+        let body = &SCRIPT[f..f + SCRIPT[f..].find("\n}\n").unwrap() + 3];
+        let inside = |paths: &str, root: &str| {
+            std::fs::write(&list, paths).unwrap();
+            let _ = std::fs::remove_file(d.path().join(".pt/procs.x"));
+            let sh = format!("SCR={}; {}\nprocs_in {root}", d.path().display(), body.replace("procs.$$", "procs.x"));
+            std::process::Command::new("bash").arg("-c").arg(sh).env("PTXP_PLACE_PROCPATHS", &list).status().unwrap().success()
+        };
+        let paths = "/work/app-a/web\n/work/app-b/node_modules/.bin/next\n/work/app-c2\n";
+        assert!(inside(paths, "/work/app-a") && inside(paths, "/work/app-b"));
+        assert!(!inside(paths, "/work/app-c") && !inside(paths, "/work/app-d"));
+    }
+
     #[test]
     fn scans_come_soon_only_while_there_is_work() {
         assert!(busy_scan(&parse("place\tpending\t/work/a/node_modules\ta build\n")));

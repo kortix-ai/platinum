@@ -39,7 +39,8 @@
 # Test hooks (never this computer's sudo, Docker, package managers or
 # filesystems): PTXP_CLEAN_CWDS, PTXP_CLEAN_SHARED, PTXP_CLEAN_NO_SUDO,
 # PTXP_CLEAN_NO_DOCKER, PTXP_CLEAN_LOCAL_FS, PTXP_CLEAN_STORE,
-# PTXP_CLEAN_CACHE_DIRS, PTXP_CLEAN_PM_BUSY, PTXP_CLEAN_NOW, PTXP_CLEAN_PCT.
+# PTXP_CLEAN_CACHE_DIRS, PTXP_CLEAN_PM_BUSY, PTXP_CLEAN_NOW, PTXP_CLEAN_PCT,
+# PTXP_CLEAN_SCR_PCT, PTXP_CLEAN_MOUNTS.
 set -u
 # PTXP_GIT_GUARD=0: this pass removes only worktrees it checked are clean and
 # pushed; the git safety net (gitnet.rs) need not copy their build output.
@@ -51,6 +52,17 @@ STATE=${STATE:-${TMPDIR:-/tmp}}
 CLEANLOG=${CLEANLOG:-$WORK/.pt/clean.log}
 RULES=${RULES:-$WORK/.pt/storage-rules}
 TRIM_MIN=${TRIM_MIN:-0}; NOPROC_MIN=${NOPROC_MIN:-0}; TRIM_MAIN=${TRIM_MAIN:-0}
+# The scratch disk's own tiers (placed dependencies and build output live on
+# its deps filesystem, placement.sh): the same rules, by how full it is.
+DEPS=$SCR/deps
+SCR_AT=${SCR_AT:-85}; SCR_URGENT=${SCR_URGENT:-95}
+S_TRIM=0; S_NOPROC=0; S_MAIN=0
+if [ -d "$DEPS" ] && awk -v p="$DEPS" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null || [ -n "${PTXP_CLEAN_SCR_PCT:-}" ]; then
+  SPCT=${PTXP_CLEAN_SCR_PCT:-$(df -Pk "$DEPS" 2>/dev/null | awk 'NR == 2 { u = $3; a = $4; if (u + a > 0) printf "%d\n", (u * 100 + u + a - 1) / (u + a); else print 0 }')}
+  [ "${SPCT:-0}" -ge "$SCR_AT" ] && S_TRIM=1440
+  [ "${SPCT:-0}" -ge "$SCR_URGENT" ] && { S_NOPROC=60; S_MAIN=1; }
+fi
+HAD=$WORK/.pt/placed-installed
 CACHE_TARGET=${CACHE_TARGET:-75}; AGENT_STARTED=${AGENT_STARTED:-0}
 emit() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}"; }
 kb() { timeout 120 du -sk "$@" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
@@ -247,35 +259,42 @@ release() {
       if [ "$(id -u)" = 0 ]; then umount -l "$m" 2>/dev/null; elif [ "${PTXP_CLEAN_NO_SUDO:-0}" != 1 ]; then sudo -n umount -l "$m" 2>/dev/null; fi
     done
 }
-mountpoint_here() { awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; }
+mountpoint_here() {
+  [ -n "${PTXP_CLEAN_MOUNTS:-}" ] && { printf '%s\n' "$PTXP_CLEAN_MOUNTS" | grep -qxF "$1"; return; }
+  awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null
+}
 branch_of() { git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null || echo "(detached)"; }
 head_of() { git -C "$1" rev-parse -q --short=12 --verify HEAD 2>/dev/null; }
 
-# The rebuildable folders of a checkout that are here, on this disk, with
-# something in them: `kind<TAB>path`. A placed one (a mount from the scratch
-# disk) is placement's: it costs /work nothing.
+# The rebuildable folders of a checkout with something in them:
+# `kind<TAB>path`. <where> work: those on /work itself; scratch: those placed
+# on the scratch disk (a mount from its deps filesystem).
 trimmable() {
   rebuildable "$1" | while IFS="$T" read -r kind p; do
     [ -d "$p" ] && [ ! -L "$p" ] || continue
-    mountpoint_here "$p" && continue
+    if mountpoint_here "$p"; then [ "${2:-work}" = scratch ] || continue; else [ "${2:-work}" = work ] || continue; fi
     [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ] || continue
     kept "$p" && continue
     printf '%s\t%s\n' "$kind" "$p"
   done
 }
 
-# trim <checkout> <why>: its rebuildable folders deleted (plan: listed).
+# trim <checkout> <why> [scratch]: its rebuildable folders deleted (plan:
+# listed). On the scratch disk a placed folder is emptied and stays mounted,
+# so its next install or build goes there again; placement is told not to
+# install it again by itself (it reinstalls what was installed once).
 trim() {
-  local c=$1 why=$2 kind p names a n k
+  local c=$1 why=$2 where=${3:-work} kind p names a n k on
   set --
   while IFS="$T" read -r kind p; do
     ignored_untracked "$c" "$p" || continue
     set -- "$@" "$p"
   done <<EOF
-$(trimmable "$c")
+$(trimmable "$c" "$where")
 EOF
   [ "$#" -gt 0 ] || return 0
   names=$(for p in "$@"; do printf '%s, ' "${p#"$c"/}"; done); names=${names%, }
+  [ "$where" = scratch ] && names="$names on the scratch disk"
   if [ "$MODE" = plan ]; then
     emit trim remove "$c" "$(kb "$@")" "$#" "$names: $why"
     return 0
@@ -283,24 +302,30 @@ EOF
   allowed "$c" || return 0
   # Checked again right before: a process may have come.
   in_use_now "$c" && { emit trim keep "$c" "" "" "in use: a process came"; return 0; }
-  a=$(avail "$c"); n=0
+  on=$c; [ "$where" = scratch ] && on=$DEPS
+  a=$(avail "$on"); n=0
   for p in "$@"; do
-    if del_paced "$p"; then n=$((n + 1)); else emit trim failed "$p" "" "" "could not remove all of it"; fi
+    if [ "$where" = scratch ]; then
+      if [ -f "$HAD" ] && grep -qxF "$p" "$HAD"; then grep -vxF "$p" "$HAD" > "$HAD.new.$$"; mv -f "$HAD.new.$$" "$HAD" 2>/dev/null || rm -f "$HAD.new.$$"; fi
+      if empty_paced "$p"; then n=$((n + 1)); else emit trim failed "$p" "" "" "could not empty all of it"; fi
+    elif del_paced "$p"; then n=$((n + 1)); else emit trim failed "$p" "" "" "could not remove all of it"; fi
   done
   [ "$n" -gt 0 ] || return 0
-  k=$(freed "$c" "$a")
+  k=$(freed "$on" "$a")
   emit trim removed "$c" "$k" "$n" "$names: $why"
   logrm trim "$c" "$(branch_of "$c")" "$(head_of "$c")" "$k" "$names: $why (an install or build makes them again)"
 }
 
-# idle_for <checkout> <last change>: why its build output may go now, or nothing.
+# idle_for <checkout> <last change> [scratch]: why its build output (on
+# /work, or on the scratch disk) may go now, or nothing.
 idle_for() {
-  local c=$1 last=$2
-  if [ "$TRIM_MIN" -gt 0 ] && [ $((NOW - last)) -ge $((TRIM_MIN * 60)) ]; then
-    echo "nothing changed in $(age_text "$TRIM_MIN")"; return
+  local c=$1 last=$2 tm=$TRIM_MIN np=$NOPROC_MIN disk=/work
+  [ "${3:-}" = scratch ] && { tm=$S_TRIM; np=$S_NOPROC; disk="the scratch disk"; }
+  if [ "$tm" -gt 0 ] && [ $((NOW - last)) -ge $((tm * 60)) ]; then
+    echo "nothing changed in $(age_text "$tm")"; return
   fi
-  if [ "$NOPROC_MIN" -gt 0 ] && [ $((NOW - $(seen_at "$c"))) -ge $((NOPROC_MIN * 60)) ]; then
-    echo "no process in it for $(age_text "$NOPROC_MIN"), /work nearly full"
+  if [ "$np" -gt 0 ] && [ $((NOW - $(seen_at "$c"))) -ge $((np * 60)) ]; then
+    echo "no process in it for $(age_text "$np"), $disk nearly full"
   fi
 }
 
@@ -346,10 +371,16 @@ else
     if [ "$kind" = main ]; then
       # A main checkout is never removed; its build output goes only when
       # /work is nearly full and no process has been in it for NOPROC_MIN.
-      [ "$TRIM_MAIN" = 1 ] && [ "$NOPROC_MIN" -gt 0 ] || continue
+      { [ "$TRIM_MAIN" = 1 ] && [ "$NOPROC_MIN" -gt 0 ]; } || [ "$S_MAIN" = 1 ] || continue
       [ -d "$wt" ] && local_fs "$wt" && ! kept "$wt" && ! in_use "$wt" || continue
-      why=$(idle_for "$wt" "$NOW")
-      [ -n "$why" ] && trim "$wt" "$why (the main checkout)"
+      if [ "$TRIM_MAIN" = 1 ] && [ "$NOPROC_MIN" -gt 0 ]; then
+        why=$(idle_for "$wt" "$NOW")
+        [ -n "$why" ] && trim "$wt" "$why (the main checkout)"
+      fi
+      if [ "$S_MAIN" = 1 ]; then
+        why=$(idle_for "$wt" "$NOW" scratch)
+        [ -n "$why" ] && trim "$wt" "$why (the main checkout)" scratch
+      fi
       continue
     fi
     if check_wt "$wt" "$locked" "$idx" </dev/null; then
@@ -384,6 +415,12 @@ else
         [ -n "$ST" ] || ST=$(git -C "$wt" status --porcelain=v1 --untracked-files=normal 2>/dev/null)
         why=$(idle_for "$wt" "$(last_change "$wt")")
         [ -n "$why" ] && trim "$wt" "$why; kept: $R"
+      fi
+      # The same on the scratch disk, when it fills.
+      if [ "$TRIM_OK" = 1 ] && [ "$LAST" -gt 0 ] && [ "$S_TRIM" -gt 0 ] && [ -n "$(idle_for "$wt" "$LAST" scratch)" ] && [ -n "$(trimmable "$wt" scratch | head -n 1)" ]; then
+        [ -n "$ST" ] || ST=$(git -C "$wt" status --porcelain=v1 --untracked-files=normal 2>/dev/null)
+        why=$(idle_for "$wt" "$(last_change "$wt")" scratch)
+        [ -n "$why" ] && trim "$wt" "$why; kept: $R" scratch
       fi
     fi
   done 3< "$CWDS.co"

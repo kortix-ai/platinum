@@ -29,3 +29,10 @@ del_paced() {
   find "$1" -xdev -depth -print0 2>/dev/null | xargs -0 -r -n "$PACE_BATCH" bash -c 'pace; rm -df -- "$@" 2>/dev/null; true' _
   [ ! -e "$1" ]
 }
+# empty_paced <dir>: everything under it, paced, never into another filesystem
+# below it; the folder itself (a mount point) stays. 0 when it is empty.
+empty_paced() {
+  [ -d "$1" ] || return 0
+  find "$1" -xdev -mindepth 1 -depth -print0 2>/dev/null | xargs -0 -r -n "$PACE_BATCH" bash -c 'pace; rm -df -- "$@" 2>/dev/null; true' _
+  [ -z "$(ls -A "$1" 2>/dev/null)" ]
+}
