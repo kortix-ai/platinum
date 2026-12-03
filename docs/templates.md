@@ -225,13 +225,13 @@ Delete the sandboxes that use it first. To stop a running build, call `POST /v1/
 | --- | --- | --- |
 | `floating_tag_rejected` | 400 | Pin the image: `python:3.13-slim` or an `@sha256:` digest. An image with no tag, or tagged `latest`, `lts`, `stable`, `main`, `master`, `edge` or `rolling`, is refused. |
 | `template_size_cap_exceeded` | 400 | `size_mb` is over your organization's cap, given in `max_size_mb`. |
-| `org_template_quota_exceeded` | 429 | Your organization is at its template limit. Delete a template you no longer use. |
-| `rate_limited` | 429 | Too many builds started at once. Retry after `retry_after_s` seconds. |
-| `derived_template_quota_exceeded` | 429 | Your organization has 200 derived templates. |
 | `template_not_ready` | 409 | Prepare needs a `ready` template. |
 | | 409 | Update needs a template that is not `building`. |
 | `template_in_use` | 409 | Sandboxes still use the template. `in_use` counts them. Delete them first. |
 | `build_in_progress` | 409 | Cancel the build before you delete the template. |
+| `org_template_quota_exceeded` | 429 | Your organization is at its template limit. Delete a template you no longer use. |
+| `rate_limited` | 429 | Too many builds started at once. Retry after `retry_after_s` seconds. |
+| `derived_template_quota_exceeded` | 429 | Your organization has 200 derived templates. |
 | `template_prepare_unavailable` | 503 | That region cannot take the image now. |
 
 ## Billing
