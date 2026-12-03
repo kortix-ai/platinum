@@ -114,8 +114,8 @@
     {
       "id": "verify/giga/checks_mcp_browser_captcha.py::mcp.browser_captcha",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR head (isolated load lane): python3 verify/giga/giga.py run --target bench --check mcp.browser_captcha",
-      "result": "not_run",
+      "command": "Benchmaxxer / dynamic on PR head 9c48d3c93 (isolated load lane 0e729c): python3 verify/giga/giga.py run --target bench --check mcp.browser_captcha -> browser_captcha PASS (mcp_captcha_detect_first_seen 157 ms, mcp_captcha_solve 4446 ms); light 232/232, heavy+destructive 151/151",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -142,7 +142,7 @@
     },
     {
       "what": "a solve on a real Platinum browser in a microVM",
-      "why": "Browsers answer 404 for the Dev org this box can reach, and switching the global flag on Dev is an operator action; the lane check uses a Platinum browser with the test sitekey."
+      "why": "Browsers answer 404 for the Dev org this box can reach; switching the flag is an operator action. The lane run of head 9c48d3c93 passed mcp.browser_captcha on a Platinum browser with the test sitekey."
     },
     {
       "what": "pass rates from a residential or flagged exit",
