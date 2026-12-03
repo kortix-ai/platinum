@@ -1363,3 +1363,15 @@ test('exec, sh and runCode send ?resume=true only when asked, and allow the star
   ]);
   expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
 });
+
+test('browsers: create sends max_duration_minutes and on_expire, and limits() reads the running count', async () => {
+  const { dn, calls } = client((c) => c.url.pathname === '/v1/browsers/limits'
+    ? json(200, { running: 2, max_running: 4, available: 2 })
+    : json(201, { id: 'brw_1', status: 'running', expires_at: '2026-12-03T12:00:00Z', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' }));
+  const b = await dn.browsers.create({ max_duration_minutes: 60, on_expire: 'delete' });
+  expect(b.expires_at).toBe('2026-12-03T12:00:00Z');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ max_duration_minutes: 60, on_expire: 'delete' });
+  const l = await dn.browsers.limits();
+  expect(`${calls[1].method} ${calls[1].url.pathname}`).toBe('GET /v1/browsers/limits');
+  expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
+});

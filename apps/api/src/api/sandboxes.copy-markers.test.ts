@@ -21,6 +21,11 @@ test("a copy does not inherit the source browser's profile, so not its residenti
   expect(carriedMetadata({ purpose: 'agent-run', browser_id: 'brw_SRC', browser_profile_id: 'bpf_SRC' })).toEqual({ purpose: 'agent-run' });
 });
 
+// The provider a source's residential grants come from; a copy has its own session and gets its own provider.
+test("a copy does not inherit the source's residential provider", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', residentialProvider: 'brightdata', residentialProviderMovedAt: '2026-12-03T00:00:00.000Z' })).toEqual({ purpose: 'agent-run' });
+});
+
 test("the caller's own keys are still carried", () => {
   expect(carriedMetadata({ team: 'a', nested: { k: 1 } })).toEqual({ team: 'a', nested: { k: 1 } });
 });

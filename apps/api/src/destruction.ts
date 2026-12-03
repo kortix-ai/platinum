@@ -182,6 +182,18 @@ export const DESTROY_SITES = {
     why: 'DELETE /v1/sandboxes/:id/schedules/:scheduleId soft-deletes ONE schedule row of a sandbox the caller owns; '
        + 'no sandbox, disk or backup is touched, and a run in progress finishes.',
   },
+  'browser-expired-delete': {
+    file: 'browsers/expiry.ts', sites: 1, safety: 'user-requested',
+    why: 'the expiry sweep deletes a browser the owner created with on_expire "delete", once it has run past max_duration_minutes. '
+       + 'Proof that the owner asked: the policy is metadata.browser_lifetime on the browser\'s own recorded sandbox, which only the '
+       + 'browsers service can write (browsers/lifetimeKey.ts: a caller\'s is dropped on create, fork and clone, and a copy never '
+       + 'carries it). It acts only on ready, undeleted, unfailed browsers whose recorded sandbox runs past that policy, or which it '
+       + 'paused itself while a delete waited on a child (that retry first takes a mark, atomically, only on a sandbox still stopped '
+       + 'or archived and still pending, and the start claims refuse while it holds, so an owner\'s resume always wins or loses whole). '
+       + 'It deletes through deleteBrowser, exactly as DELETE /v1/browsers/:id: the sandbox through DELETE /v1/sandboxes/:id first '
+       + '(deleteSandboxes; #3925 registers that in-process call as browser-sandbox-delete), the row marked only once that answered. '
+       + 'A sandbox with a live child (409 sandbox_has_children) is paused instead, memory and disk kept.',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',

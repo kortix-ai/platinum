@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -56,6 +56,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -743,9 +744,11 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // service sets it through serviceMetadataOf below. browser_profile_id is the
 // saved profile that browser started from, and picks its residential session
 // (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
-// another profile's exit IP.
+// another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
+// is the residential provider a sandbox's grants come from, which keeps it
+// there: a caller's would pick the provider the operator chooses.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
   return rest;
 }
 
@@ -804,7 +807,7 @@ const CreateBody = z.object({
     metadataFits,
     { message: METADATA_TOO_LARGE },
   ).transform((m) => {
-    return stripReservedMetadata(m as Record<string, unknown>);
+    return dropLifetime(stripReservedMetadata(m as Record<string, unknown>));
   }),
   envVars: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).optional(),   // E2B-style key
@@ -2214,7 +2217,9 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * is that browser's saved profile, which keys its residential session
  * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
  * own. `probationProbe` marks a host-probation probe, which probation.ts
- * evaluates and removes.
+ * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
+ * is the provider the source's residential grants come from (residentialGrants.ts);
+ * a copy has its own session and gets its provider on its own first grant.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2232,8 +2237,10 @@ const UNCARRIED_METADATA = new Set([
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
+  LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
+  'residentialProvider', 'residentialProviderMovedAt',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4282,6 +4289,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
+    const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {
@@ -4498,6 +4508,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
       const e = new ResidentialProxyRequiresPayment();
       return c.json({ error: e.message, code: e.code }, 402);
+    }
+    // The deployment's residential spend ceiling (residentialBudget.ts): at it,
+    // every grant is refused, so a new residential sandbox would only fail its
+    // web connections. Same place as the payment rule, for the same reasons.
+    if (netPolicy?.residential) {
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -9571,8 +9588,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND deleted_at IS NULL AND ${notDeletingSql()}
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
          AND NOT ${memoryForkPending(id)}
@@ -9610,6 +9627,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(claimed as any[]).length) {
       // A memory fork still pinning this box's stop image holds the claim.
       if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a start in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
@@ -11769,11 +11788,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
@@ -12481,6 +12502,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

@@ -55,6 +55,14 @@ test('a caller cannot put a sandbox on a profile\'s residential session: browser
   expect(stripReservedMetadata({ browser_profile_id: 'bpf_01KZ00000000000000000000AA' })).toEqual({});
 });
 
+// residentialProvider keeps a sandbox on the residential provider it has
+// (residentialGrants.ts); a caller who set it would pick the provider.
+test('a caller cannot pick the residential provider: residentialProvider is reserved', () => {
+  expect(stripReservedMetadata({ residentialProvider: 'massive', team: 'growth' })).toEqual({ team: 'growth' });
+  // Nor hold it against a move: the move hold reads residentialProviderMovedAt.
+  expect(stripReservedMetadata({ residentialProviderMovedAt: '2999-01-01T00:00:00.000Z', team: 'growth' })).toEqual({ team: 'growth' });
+});
+
 test('the service channel carries the browser\'s profile only beside its browser_id, and only in its shape', () => {
   const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
   const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA';

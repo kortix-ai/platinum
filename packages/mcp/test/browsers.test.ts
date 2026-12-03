@@ -98,6 +98,26 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_get carries the usage estimate and the maximum run time', async () => {
+    const usage = { estimate: true, since: '2026-12-03T08:00:00Z', running_seconds: 5400, egress_bytes: 3 * 2 ** 20, residential_bytes: 2 ** 20,
+      estimated_cost_usd: 0.1376, breakdown_usd: { compute: 0.1296, storage: 0, requests: 0, egress: 0, residential: 0.008 } };
+    const { c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_c', respond: () => ({ json: row({ id: 'brw_c', max_duration_minutes: 120, on_expire: 'delete', expires_at: '2026-12-03T12:00:00Z', usage }) }) },
+      { method: 'GET', path: '/v1/browsers/brw_p', respond: () => ({ json: row({ id: 'brw_p' }) }) },
+    ]);
+    const g = await call('browser_get', { browser_id: 'brw_c' });
+    expect(g.structuredContent).toMatchObject({
+      id: 'brw_c', expires_at: '2026-12-03T12:00:00Z', max_duration_minutes: 120, on_expire: 'delete',
+      usage: { running_seconds: 5400, egress_bytes: 3 * 2 ** 20, residential_bytes: 2 ** 20, estimated_cost_usd: 0.1376 },
+    });
+    expect(g.text).toContain('ran 90 min, sent 3.0 MiB (1.0 MiB residential), about $0.1376 so far (an estimate)');
+    expect(g.text).toContain('deleted at 2026-12-03T12:00:00Z: it runs at most 120 min in one go');
+    // An older API without these fields still reads as before.
+    const p = await call('browser_get', { browser_id: 'brw_p' });
+    expect(p.structuredContent).toMatchObject({ expires_at: null, max_duration_minutes: null, usage: null });
+    await c.close();
+  });
+
   it('a page tool on a failed browser explains instead of connecting; on an unresponsive one it tries and says what it saw', async () => {
     const { m, c, call } = await server([
       { method: 'GET', path: '/v1/browsers/brw_f', respond: () => ({ json: row({ id: 'brw_f', status: 'failed', last_error: 'chromium crashed' }) }) },

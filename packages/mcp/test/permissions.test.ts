@@ -18,7 +18,7 @@ const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'tem
 const EXEC = ['run_command', 'run_code',
   'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
   'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
-  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close'];
+  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
   'volume_write', 'volume_remove', 'volume_move', 'sandbox_volume_commit', 'sandbox_volume_pull'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
@@ -26,6 +26,8 @@ const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'secret_bind', 'secret_unbind', 'secret_delete',
   'volume_create', 'volume_delete', 'volume_restore', 'volume_fork',
   'browser_create', 'browser_delete'];
+// Opt-in like manage: solving a CAPTCHA can break a site's terms.
+const SOLVE = ['browser_captcha_solve'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {
@@ -33,7 +35,7 @@ describe('T1 permission defaults', () => {
     const { client, close } = await connectServer(pt(m.fetch)); // no opts → DEFAULT_PERMISSIONS
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual([...READ, ...EXEC, ...WRITE].sort());
-    for (const t of MANAGE) expect(names).not.toContain(t);
+    for (const t of [...MANAGE, ...SOLVE]) expect(names).not.toContain(t);
     await close();
   });
 
@@ -50,8 +52,8 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
-    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + MANAGE.length);
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE, ...SOLVE].sort());
+    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + MANAGE.length + SOLVE.length);
     await close();
   });
 
@@ -61,6 +63,7 @@ describe('T1 permission defaults', () => {
     // rejection is CLI-layer — cli/src/commands/mcp.ts — and validated there.)
     expect(DEFAULT_PERMISSIONS).toEqual(['read', 'exec', 'write']);
     expect(DEFAULT_PERMISSIONS).not.toContain('manage');
+    expect(DEFAULT_PERMISSIONS).not.toContain('solve');
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read'] });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();

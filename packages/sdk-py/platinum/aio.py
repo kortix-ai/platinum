@@ -573,6 +573,7 @@ class _AsyncBrowsers:
                profile_id: Optional[str] = None,
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
+               cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
@@ -589,6 +590,8 @@ class _AsyncBrowsers:
         the proxy's) and WebRTC never sends UDP around the proxy.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
+        ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
+        (httpOnly included), request bodies or the browser's files. Default ``"full"``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
@@ -598,7 +601,7 @@ class _AsyncBrowsers:
         ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
-            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
@@ -611,7 +614,14 @@ class _AsyncBrowsers:
             "GET", "/v1/browsers", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     async def get(self, browser_id: str) -> dict[str, Any]:
+        """One browser. Carries ``usage``: an estimate of what it has used and cost since it was
+        created, and ``expires_at`` when it has a ``max_duration_minutes``."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    async def limits(self) -> dict[str, Any]:
+        """The organization's running browsers against how many its pool fits, in this region,
+        and the idle timeout a create that names none gets."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/limits"))
 
     async def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""

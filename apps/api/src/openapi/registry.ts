@@ -156,6 +156,19 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
+      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
+      on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
+      expires_at: {
+        type: ['string', 'null'],
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
+          + 'The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, '
+          + 'a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.',
+      },
+      usage: {
+        type: 'object',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. '
+          + 'null when the usage read failed or another region forwarded the request.',
+      },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
@@ -208,7 +221,7 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
-      + '402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null.',
@@ -224,7 +237,10 @@ export const COMPONENTS: Record<string, JSON> = {
   BrowserWithCdpUrl: {
     allOf: [ref('Browser'), {
       type: 'object',
-      properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
+      properties: {
+        cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
+      },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
   },
@@ -1382,6 +1398,67 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
+  // ── Platinum Browsers: cost guardrails (browsers/limits.ts, browsers/usage.ts) ──
+  BrowserUsage: {
+    type: 'object',
+    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
+      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
+      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
+    properties: {
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      since: { type: 'string', description: 'The browser\'s creation.' },
+      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
+      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserCostBreakdown'),
+    },
+    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserCostBreakdown: {
+    type: 'object',
+    description: 'Estimated dollars by what was used.',
+    properties: {
+      compute: { type: 'number', description: 'vCPU and RAM while running.' },
+      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
+      requests: { type: 'number' },
+      egress: { type: 'number' },
+      residential: { type: 'number' },
+    },
+    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
+  },
+  BrowserLimits: {
+    type: 'object',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
+      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    properties: {
+      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
+      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      browser_size: ref('BrowserSize'),
+      pool: ref('BrowserPoolUse'),
+      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+    },
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max'],
+  },
+  BrowserSize: {
+    type: 'object',
+    description: 'The sandbox every browser runs in.',
+    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolUse: {
+    type: 'object',
+    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
+    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolResource: {
+    type: 'object',
+    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
+    required: ['used', 'cap'],
+  },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -1401,7 +1478,7 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit.',
       oneOf: [
         { type: 'boolean' },
         { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
@@ -1487,7 +1564,20 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      max_duration_minutes: {
+        type: 'integer', minimum: 1, maximum: 10080,
+        description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
+      },
+      on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      cdp_access: {
+        type: 'string', enum: ['full', 'restricted'], default: 'full',
+        description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
+          + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
+          + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+      },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
         oneOf: [

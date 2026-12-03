@@ -281,8 +281,13 @@ export async function sampleEgressBilling(opts: { limit?: number } = {}): Promis
   return out;
 }
 
-/** Drop cursors no host has touched for 30 days, and fully settled hourly rows older than that. */
+/** Drop cursors no host has touched for 30 days, and fully settled hourly rows older
+ *  than that. An hourly row of the current UTC month stays whatever its age: the
+ *  residential spend ceiling sums the month (residentialBudget.ts), and a 31-day
+ *  month would otherwise lose its first day on the 31st. */
 export async function pruneEgressMetering(): Promise<void> {
   await db.execute(sql`DELETE FROM sandbox_egress_cursor WHERE updated_at < now() - interval '30 days'`);
-  await db.execute(sql`DELETE FROM sandbox_egress_hourly WHERE hour < now() - interval '30 days' AND settled_bytes >= bytes`);
+  await db.execute(sql`DELETE FROM sandbox_egress_hourly
+    WHERE hour < LEAST(now() - interval '30 days', date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+      AND settled_bytes >= bytes`);
 }

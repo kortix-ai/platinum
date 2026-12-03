@@ -1742,6 +1742,14 @@ export interface components {
             sandbox_id: string | null;
             /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
             headful: boolean;
+            /** @description The longest the browser runs in one go, as created; null = no limit. */
+            max_duration_minutes?: number | null;
+            /** @description "pause" or "delete": what happens at expires_at. null without max_duration_minutes. */
+            on_expire?: string | null;
+            /** @description When the running browser is paused (or deleted, with on_expire "delete"): the clock's start plus max_duration_minutes. The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes. */
+            expires_at?: string | null;
+            /** @description On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request. */
+            usage?: Record<string, never>;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
@@ -1775,7 +1783,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1803,6 +1811,11 @@ export interface components {
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+            /**
+             * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+             * @enum {string}
+             */
+            cdp_access?: "full" | "restricted";
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -3061,6 +3074,63 @@ export interface components {
                 proxy: boolean;
             };
             secrets: components["schemas"]["AttachedSecret"][];
+        };
+        /** @description An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing. */
+        BrowserUsage: {
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description The browser's creation. */
+            since: string;
+            /** @description Billed running time: vCPU-seconds over the sandbox's vCPUs. */
+            running_seconds: number;
+            /** @description Bytes the browser sent to the internet. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+        };
+        /** @description Estimated dollars by what was used. */
+        BrowserCostBreakdown: {
+            /** @description vCPU and RAM while running. */
+            compute: number;
+            /** @description Disk, when the installation bills storage. */
+            storage: number;
+            requests: number;
+            egress: number;
+            residential: number;
+        };
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        BrowserLimits: {
+            /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
+            running: number;
+            /** @description Browsers the pool fits with nothing else running. */
+            max_running: number;
+            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            available: number;
+            browser_size: components["schemas"]["BrowserSize"];
+            pool: components["schemas"]["BrowserPoolUse"];
+            /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
+            default_idle_timeout_minutes: number;
+            /** @description The largest max_duration_minutes a create takes. */
+            max_duration_minutes_max: number;
+        };
+        /** @description The sandbox every browser runs in. */
+        BrowserSize: {
+            cpu: number;
+            ram_mb: number;
+            disk_gb: number;
+        };
+        /** @description Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization. */
+        BrowserPoolUse: {
+            cpu: components["schemas"]["BrowserPoolResource"];
+            ram_mb: components["schemas"]["BrowserPoolResource"];
+            disk_gb: components["schemas"]["BrowserPoolResource"];
+        };
+        BrowserPoolResource: {
+            used: number;
+            cap: number;
         };
     };
     responses: never;
@@ -4690,8 +4760,22 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
+                    /** @description The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit. */
+                    max_duration_minutes?: number;
+                    /**
+                     * @description pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.
+                     * @default pause
+                     * @enum {string}
+                     */
+                    on_expire?: "pause" | "delete";
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /**
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @default full
+                     * @enum {string}
+                     */
+                    cdp_access?: "full" | "restricted";
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
@@ -5171,7 +5255,7 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                         residential_proxy?: boolean | {
                             country?: string;
                             bypass?: string[];
@@ -7472,7 +7556,7 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                     residential_proxy?: boolean | {
                         country?: string;
                         bypass?: string[];
