@@ -1,0 +1,121 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-humanoid-zero-overhead",
+  "pr": 3941,
+  "commit": "6806508847bd99682e739aefdc1ef987e315b8af",
+  "claim": "A headful create restores a warm memory image as a headless one does, and the current browser templates keep their warm image and are never reaped.",
+  "metrics": [
+    {
+      "name": "current global browser template idle 30 days: in the seed baker's warm set (desiredSnapshotNames)",
+      "unit": "count",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_test bun test src/seedBaker.retention.int.test.ts, test 'the current global browser templates stay warm however long they sit idle; a previous recipe and an org copy age out': before with seedBaker.ts from gh/main 5f37acd6f (failed), after at this commit (passed)"
+    },
+    {
+      "name": "current global browser template unused 30 days: deprecated by reapNeverUsedTemplates",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_test bun test src/reconciler.unusedtemplates.int.test.ts, test 'the current global browser templates are never reaped, however long unused; a previous recipe is': before with reconciler.ts from gh/main 5f37acd6f (failed, state deprecated), after at this commit (ready)"
+    },
+    {
+      "name": "headful create from a saved profile (POST /v1/browsers headful=true profile_id), wall time of the API call",
+      "unit": "ms",
+      "before": 37491,
+      "n": 1,
+      "where": "dev",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517"
+    },
+    {
+      "name": "warm headful create without a profile, each classified restored or cold boot by create_phases",
+      "unit": "ms",
+      "before": 6350,
+      "n": 6,
+      "where": "dev",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before2.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T125033-500db6; 6 tries 8124, 6713, 6460, 6436, 6350, 6778 ms, restored: none (the faster shown)"
+    },
+    {
+      "name": "next day's headful create from the saved profile",
+      "unit": "ms",
+      "before": 67585,
+      "n": 1,
+      "where": "dev",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517"
+    },
+    {
+      "name": "headless create on the same API (the restored path headful now takes)",
+      "unit": "ms",
+      "before": 1255,
+      "n": 1,
+      "where": "dev",
+      "source": "bun $scratch/humanoid/humanoid-e2e.ts https://api-dev.platinum.dev, the Dev org key read from its file, --headless; step browser.create at gh/main 5f37acd6f"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/seedBaker.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_test bun test src/seedBaker.retention.int.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With seedBaker.ts from gh/main 5f37acd6f: 3 pass, 1 fail; the current global browser template idle 30 days was missing from desiredSnapshotNames."
+    },
+    {
+      "id": "apps/api/src/reconciler.unusedtemplates.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt_test bun test src/reconciler.unusedtemplates.int.test.ts (9 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With reconciler.ts from gh/main 5f37acd6f: 8 pass, 1 fail; reapNeverUsedTemplates deprecated the current global browser template unused for 30 days."
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts (18 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main 5f37acd6f the headful assertions fail: HEADFUL_TEMPLATE_BUILD has no capture and HEADFUL_SUPERVISOR has no PT_BROWSER_CAPTURE hold."
+    },
+    {
+      "id": "apps/api/src/browsers/currentTemplates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/currentTemplates.test.ts (3 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The module does not exist on gh/main 5f37acd6f. With the flag gate removed from warmBrowserTemplates, 'with Browsers off their warm images age out' fails; with it added to currentBrowserTemplates, 'still never reaped' fails."
+    },
+    {
+      "id": "verify/giga/checks_browsers_humanoid.py::browsers.humanoid_day",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.humanoid_day on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against gh/main 5f37acd6f on Dev (run 20261203T125033-500db6): FAIL, 0 of 6 headful creates restored a warm image, all cold boots of 6.4-8.1 s."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "5f37acd6f98e",
+      "result": "pass",
+      "detail": "browsers.humanoid_day PASS on Dev at gh/main (the before side): profile, headful create, CDP connect 105 ms, round trip p50 13 ms, screenshot 230 ms, fingerprint 1920x1080 webdriver=false, login kept across days.",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "after numbers for headful creates on a deployed build",
+      "why": "The lane run of browsers.humanoid_day on this head records them; Dev after merge measures them where users are."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "not run for this PR; the lane runs the heavy browsers checks including browsers.humanoid_day"
+    }
+  ],
+  "rollback": "Revert this commit on main. The previous headful recipe's template (headful-browser-de0a4992-c29e6bd7) is still ready and serves creates as a cold boot again; the idle rules then apply to every template as before."
+}

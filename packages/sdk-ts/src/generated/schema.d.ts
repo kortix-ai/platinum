@@ -4718,6 +4718,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                regions?: string;
             };
             header?: never;
             path?: never;
@@ -4735,6 +4736,15 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
                     };
                 };
             };

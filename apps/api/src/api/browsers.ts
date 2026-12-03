@@ -157,7 +157,28 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const listBrowsers = (auth: AuthCtx, limit: number, offset: number) => listBrowsersMatching(auth, limit, offset, filter.match);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so this
+    // region's table is only part of the list. Merged exactly as GET
+    // /v1/sandboxes merges (regionFanout.ts): the same peers (multi-region orgs,
+    // or ?regions=all), one global offset applied after the merge, and a region
+    // that did not answer named, never passed off as an empty one. Loaded here,
+    // not at the top: regionFanout pulls in regions and config, and importing
+    // this route must keep needing only browsersEnabled from ../config (route
+    // tests mock it that narrowly).
+    const { mergeRows, regionalSandboxPages, sandboxListPeers } = await import('../regionFanout');
+    const peers = sandboxListPeers(c);
+    if (!peers.length) return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    const prefix = offset + limit;
+    if (prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
+    const [local, replies] = await Promise.all([listBrowsers(c.get('auth'), prefix, 0), regionalSandboxPages(c, peers, prefix)]);
+    const merged = mergeRows(local.rows, replies, { sortKey: 'created_at' });
+    const rows = merged.rows.slice(offset, offset + limit);
+    const total = local.total + replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
+    if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map((r) => r.region).join(','));
+    return c.json({
+      rows, total, has_more: offset + rows.length < total,
+      regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
+    });
   })
 
   // Operator path for the pinned global template (the headful one with

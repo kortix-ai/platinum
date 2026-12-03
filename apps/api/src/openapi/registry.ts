@@ -2025,7 +2025,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
       required: ['rows', 'total', 'has_more'],
     },
   },
@@ -2571,7 +2587,10 @@ const putFileMode = q('mode', 'string', false, {
 });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
