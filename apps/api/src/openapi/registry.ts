@@ -139,6 +139,17 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
+      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
+      on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
+      expires_at: {
+        type: ['string', 'null'],
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. '
+          + 'null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again.',
+      },
+      usage: {
+        type: 'object',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage.',
+      },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
@@ -146,16 +157,6 @@ export const COMPONENTS: Record<string, JSON> = {
       proxy: {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
         description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
-      },
-      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
-      on_expire: {
-        anyOf: [{ type: 'string', enum: ['pause', 'delete'] }, { type: 'null' }],
-        description: 'What happens at expires_at; null without max_duration_minutes.',
-      },
-      expires_at: {
-        type: ['string', 'null'],
-        description: 'When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. '
-          + 'null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again.',
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
@@ -218,73 +219,6 @@ export const COMPONENTS: Record<string, JSON> = {
       properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
-  },
-  BrowserUsage: {
-    type: 'object',
-    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
-      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
-      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
-    properties: {
-      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
-      since: { type: 'string', description: 'The browser\'s creation.' },
-      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
-      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
-      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
-      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
-      breakdown_usd: ref('BrowserCostBreakdown'),
-    },
-    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
-  },
-  BrowserCostBreakdown: {
-    type: 'object',
-    description: 'Estimated dollars by what was used.',
-    properties: {
-      compute: { type: 'number', description: 'vCPU and RAM while running.' },
-      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
-      requests: { type: 'number' },
-      egress: { type: 'number' },
-      residential: { type: 'number' },
-    },
-    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
-  },
-  BrowserWithUsage: {
-    allOf: [ref('Browser'), {
-      type: 'object',
-      properties: { usage: ref('BrowserUsage') },
-      required: ['usage'],
-    }],
-  },
-  BrowserLimits: {
-    type: 'object',
-    description: 'The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
-      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
-    properties: {
-      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
-      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
-      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
-      browser_size: ref('BrowserSize'),
-      pool: ref('BrowserPoolUse'),
-      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
-      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
-    },
-    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max'],
-  },
-  BrowserSize: {
-    type: 'object',
-    description: 'The sandbox every browser runs in.',
-    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
-    required: ['cpu', 'ram_mb', 'disk_gb'],
-  },
-  BrowserPoolUse: {
-    type: 'object',
-    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
-    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
-    required: ['cpu', 'ram_mb', 'disk_gb'],
-  },
-  BrowserPoolResource: {
-    type: 'object',
-    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
-    required: ['used', 'cap'],
   },
   BrowserProfile: {
     type: 'object',
@@ -1394,6 +1328,67 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
+  // ── Platinum Browsers: cost guardrails (browsers/limits.ts, browsers/usage.ts) ──
+  BrowserUsage: {
+    type: 'object',
+    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
+      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
+      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
+    properties: {
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      since: { type: 'string', description: 'The browser\'s creation.' },
+      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
+      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserCostBreakdown'),
+    },
+    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserCostBreakdown: {
+    type: 'object',
+    description: 'Estimated dollars by what was used.',
+    properties: {
+      compute: { type: 'number', description: 'vCPU and RAM while running.' },
+      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
+      requests: { type: 'number' },
+      egress: { type: 'number' },
+      residential: { type: 'number' },
+    },
+    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
+  },
+  BrowserLimits: {
+    type: 'object',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
+      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    properties: {
+      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
+      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      browser_size: ref('BrowserSize'),
+      pool: ref('BrowserPoolUse'),
+      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+    },
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max'],
+  },
+  BrowserSize: {
+    type: 'object',
+    description: 'The sandbox every browser runs in.',
+    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolUse: {
+    type: 'object',
+    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
+    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolResource: {
+    type: 'object',
+    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
+    required: ['used', 'cap'],
+  },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -1499,13 +1494,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
       max_duration_minutes: {
         type: 'integer', minimum: 1, maximum: 10080,
         description: 'The longest the browser runs in one go. Its clock starts at each start: the create, a resume, or a CDP client waking it. '
           + 'At expires_at it is paused, or deleted with on_expire "delete". Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
         oneOf: [
@@ -1897,8 +1892,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['rows', 'total', 'has_more'],
     },
   },
-  'GET /v1/browsers/{id}': { '200': ref('BrowserWithUsage') },
-  'GET /v1/browsers/limits': { '200': ref('BrowserLimits') },
+  'GET /v1/browsers/{id}': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },

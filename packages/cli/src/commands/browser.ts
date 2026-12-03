@@ -43,10 +43,10 @@ const create = defineCommand({
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
-    'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
-    'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
+    'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
+    'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
   },
   run: handler(async (ctx, args) => {
@@ -55,9 +55,9 @@ const create = defineCommand({
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
-    if (args.region) body.region = args.region;
     if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
+    if (args.region) body.region = args.region;
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });

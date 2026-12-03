@@ -340,22 +340,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/browsers/limits": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV1BrowsersLimits"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/browsers/profiles": {
         parameters: {
             query?: never;
@@ -1710,6 +1694,14 @@ export interface components {
             sandbox_id: string | null;
             /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
             headful: boolean;
+            /** @description The longest the browser runs in one go, as created; null = no limit. */
+            max_duration_minutes?: number | null;
+            /** @description "pause" or "delete": what happens at expires_at. null without max_duration_minutes. */
+            on_expire?: string | null;
+            /** @description When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again. */
+            expires_at?: string | null;
+            /** @description On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. */
+            usage?: Record<string, never>;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
@@ -1718,12 +1710,6 @@ export interface components {
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
-            /** @description The longest the browser runs in one go, as created; null = no limit. */
-            max_duration_minutes?: number | null;
-            /** @description What happens at expires_at; null without max_duration_minutes. */
-            on_expire?: ("pause" | "delete") | null;
-            /** @description When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again. */
-            expires_at?: string | null;
             created_at: string;
             updated_at: string;
         };
@@ -1771,66 +1757,6 @@ export interface components {
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
-        };
-        /** @description An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing. */
-        BrowserUsage: {
-            /** @description Always true: these numbers are an estimate, not the bill. */
-            estimate: boolean;
-            /** @description The browser's creation. */
-            since: string;
-            /** @description Billed running time: vCPU-seconds over the sandbox's vCPUs. */
-            running_seconds: number;
-            /** @description Bytes the browser sent to the internet. */
-            egress_bytes: number;
-            /** @description Bytes through the residential (managed) proxy, both directions. Billed on top of egress. */
-            residential_bytes: number;
-            /** @description The sum of breakdown_usd. */
-            estimated_cost_usd: number;
-            breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
-        };
-        /** @description Estimated dollars by what was used. */
-        BrowserCostBreakdown: {
-            /** @description vCPU and RAM while running. */
-            compute: number;
-            /** @description Disk, when the installation bills storage. */
-            storage: number;
-            requests: number;
-            egress: number;
-            residential: number;
-        };
-        BrowserWithUsage: components["schemas"]["Browser"] & {
-            usage: components["schemas"]["BrowserUsage"];
-        };
-        /** @description The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
-        BrowserLimits: {
-            /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
-            running: number;
-            /** @description Browsers the pool fits with nothing else running. */
-            max_running: number;
-            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
-            available: number;
-            browser_size: components["schemas"]["BrowserSize"];
-            pool: components["schemas"]["BrowserPoolUse"];
-            /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
-            default_idle_timeout_minutes: number;
-            /** @description The largest max_duration_minutes a create takes. */
-            max_duration_minutes_max: number;
-        };
-        /** @description The sandbox every browser runs in. */
-        BrowserSize: {
-            cpu: number;
-            ram_mb: number;
-            disk_gb: number;
-        };
-        /** @description Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization. */
-        BrowserPoolUse: {
-            cpu: components["schemas"]["BrowserPoolResource"];
-            ram_mb: components["schemas"]["BrowserPoolResource"];
-            disk_gb: components["schemas"]["BrowserPoolResource"];
-        };
-        BrowserPoolResource: {
-            used: number;
-            cap: number;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -3045,6 +2971,63 @@ export interface components {
             };
             secrets: components["schemas"]["AttachedSecret"][];
         };
+        /** @description An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing. */
+        BrowserUsage: {
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description The browser's creation. */
+            since: string;
+            /** @description Billed running time: vCPU-seconds over the sandbox's vCPUs. */
+            running_seconds: number;
+            /** @description Bytes the browser sent to the internet. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+        };
+        /** @description Estimated dollars by what was used. */
+        BrowserCostBreakdown: {
+            /** @description vCPU and RAM while running. */
+            compute: number;
+            /** @description Disk, when the installation bills storage. */
+            storage: number;
+            requests: number;
+            egress: number;
+            residential: number;
+        };
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        BrowserLimits: {
+            /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
+            running: number;
+            /** @description Browsers the pool fits with nothing else running. */
+            max_running: number;
+            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            available: number;
+            browser_size: components["schemas"]["BrowserSize"];
+            pool: components["schemas"]["BrowserPoolUse"];
+            /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
+            default_idle_timeout_minutes: number;
+            /** @description The largest max_duration_minutes a create takes. */
+            max_duration_minutes_max: number;
+        };
+        /** @description The sandbox every browser runs in. */
+        BrowserSize: {
+            cpu: number;
+            ram_mb: number;
+            disk_gb: number;
+        };
+        /** @description Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization. */
+        BrowserPoolUse: {
+            cpu: components["schemas"]["BrowserPoolResource"];
+            ram_mb: components["schemas"]["BrowserPoolResource"];
+            disk_gb: components["schemas"]["BrowserPoolResource"];
+        };
+        BrowserPoolResource: {
+            used: number;
+            cap: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -3133,7 +3116,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BrowserWithUsage"];
+                    "application/json": components["schemas"]["Browser"];
                 };
             };
             /** @description Unauthorized */
@@ -4567,8 +4550,6 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
-                    profile_id?: string;
                     /** @description The longest the browser runs in one go. Its clock starts at each start: the create, a resume, or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete". Omitted: no limit. */
                     max_duration_minutes?: number;
                     /**
@@ -4577,6 +4558,8 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    profile_id?: string;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US. */
@@ -4622,33 +4605,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserWithCdpUrl"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    getV1BrowsersLimits: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BrowserLimits"];
                 };
             };
             /** @description Unauthorized */

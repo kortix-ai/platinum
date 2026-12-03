@@ -1019,6 +1019,35 @@ export interface Browser {
   updated_at: string;
 }
 
+/** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
+ *  and compute come from the same billed usage as the sandbox's `/usage`; bytes from the egress
+ *  meter at the current per-GiB prices. The newest minute or two is not in it yet. */
+export interface BrowserUsage {
+  estimate: true;
+  since: string;
+  /** Billed running time, in seconds. */
+  running_seconds: number;
+  egress_bytes: number;
+  /** Bytes through the residential (managed) proxy, billed on top of egress. */
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+}
+
+/** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
+export interface BrowserLimits {
+  running: number;
+  /** Browsers the pool fits with nothing else running. */
+  max_running: number;
+  /** Browsers that fit now, beside everything else the organization runs. */
+  available: number;
+  browser_size: { cpu: number; ram_mb: number; disk_gb: number };
+  pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
+  /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
+  default_idle_timeout_minutes: number;
+  max_duration_minutes_max: number;
+}
+
 /** Bring your own proxy. Credentials go beside `server` or inside it
  *  (`http://user:pass@host:port`), not both. Platinum seals them at rest and never returns them. */
 export interface BrowserCustomProxy {
@@ -1054,35 +1083,6 @@ export interface BrowserProxyView {
   timezone: string | null;
   /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
   locale: string | null;
-}
-
-/** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
- *  and compute come from the same billed usage as the sandbox's `/usage`; bytes from the egress
- *  meter at the current per-GiB prices. The newest minute or two is not in it yet. */
-export interface BrowserUsage {
-  estimate: true;
-  since: string;
-  /** Billed running time, in seconds. */
-  running_seconds: number;
-  egress_bytes: number;
-  /** Bytes through the residential (managed) proxy, billed on top of egress. */
-  residential_bytes: number;
-  estimated_cost_usd: number;
-  breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
-}
-
-/** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
-export interface BrowserLimits {
-  running: number;
-  /** Browsers the pool fits with nothing else running. */
-  max_running: number;
-  /** Browsers that fit now, beside everything else the organization runs. */
-  available: number;
-  browser_size: { cpu: number; ram_mb: number; disk_gb: number };
-  pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
-  /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
-  default_idle_timeout_minutes: number;
-  max_duration_minutes_max: number;
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -1625,15 +1625,15 @@ export class Platinum {
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** GET /v1/browsers/limits — running browsers against how many the organization's pool fits. */
+    limits: async (): Promise<BrowserLimits> =>
+      this.request('GET', '/v1/browsers/limits'),
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
-    /** GET /v1/browsers/limits — running browsers against how many the organization's pool fits. */
-    limits: async (): Promise<BrowserLimits> =>
-      this.request('GET', '/v1/browsers/limits'),
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {

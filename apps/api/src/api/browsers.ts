@@ -157,7 +157,6 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
-
   // The org's running browsers against how many its pool fits (browsers/limits.ts). Loaded on
   // use: importing this route must keep needing only browsersEnabled from ../config.
   .get('/limits', async (c) => {

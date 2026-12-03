@@ -595,8 +595,8 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Size of a browser | 2 vCPU, 2048 MB memory, 10 GB disk |
 | Chromium per browser | One, with one profile. Create more browsers to work in parallel. |
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
-| Idle timeout | 0 (never) to 43200 minutes |
 | Maximum run time | 1 to 10080 minutes in one go, or none |
+| Idle timeout | 0 (never) to 43200 minutes |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
 
