@@ -114,6 +114,30 @@ describe('run-job.sh: the host runner cache', () => {
     }
   }, 30_000);
 
+  test('nothing listening costs no retries; a cache that accepts and never answers, two tries', async () => {
+    // A port nothing listens on: refused, an answer at once.
+    const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') });
+    const port = closed.port;
+    closed.stop(true);
+    let { root } = vm();
+    let t0 = Date.now();
+    let r = await runJob(root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${port}/` } });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).not.toContain('RESULTS_URL');
+    expect(r.stderr).toContain('no runner cache at');
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    // Accepts, then holds every request: 2 x 2 s and one pause, not 3 x 2 s.
+    const hung = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Promise<Response>(() => {}) });
+    try {
+      ({ root } = vm());
+      t0 = Date.now();
+      r = await runJob(root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${hung.port}/` } });
+      expect(r.code).toBe(0);
+      expect(r.runnerEnv).not.toContain('RESULTS_URL');
+      expect(Date.now() - t0).toBeLessThan(6_000);
+    } finally { hung.stop(true); }
+  }, 30_000);
+
   test('another service on the port that answers /healthz (one that does not pass artifacts on): results stay GitHub\'s', async () => {
     const other = fakeCache(true, 'ok\n');
     const { root } = vm();
