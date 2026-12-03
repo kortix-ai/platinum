@@ -62,8 +62,25 @@ grep -q 'tcp dport { 4500-4509, 7600-7602 } ip saddr { 10.0.0.0/22,172.16.0.0/16
   && grep -q 'tcp dport 22 ip saddr != { 203.0.113.0/24, 10.0.0.0/22,172.16.0.0/16 } drop' "$N" && grep -q '^delete table inet platinum_fdb' "$N" \
   && pass "firewall: FDB and metad ports from the private CIDRs only, SSH from --ssh-from, own table, reloadable" || fail "nft: $(cat "$N")"
 if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$N" && pass "the firewall parses (nft -c)" || fail "nft -c"; fi
+B="$R/etc/platinum/base-firewall.nft"
+grep -q 'type filter hook input priority filter; policy drop;' "$B" && grep -q '^    tcp dport 22 ip saddr { 203.0.113.0/24 } accept$' "$B" \
+  && grep -q '^    ip saddr { 10.0.0.0/22,172.16.0.0/16 } tcp dport { 4500-4509, 7600-7602 } accept$' "$B" && grep -q '^    ct state established,related accept$' "$B" \
+  && grep -q '^delete table inet platinum_base' "$B" \
+  && pass "base firewall: input policy drop; SSH from --ssh-from, FDB and metad ports from the private CIDRs; own table, reloadable" || fail "base nft: $(cat "$B")"
+if command -v nft >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then nft -c -f "$B" && pass "the base firewall parses (nft -c)" || fail "nft -c base"; fi
+R3="$T/render3"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --ssh-from 198.51.100.7/32 --ssh-from 203.0.113.9/32 --render "$R3" >/dev/null 2>&1 \
+  && grep -q 'tcp dport 22 ip saddr { 198.51.100.7/32,203.0.113.9/32 } accept' "$R3/etc/platinum/base-firewall.nft" && pass "--ssh-from repeats" || fail "--ssh-from twice"
+grep -q '^would run: systemctl restart platinum-.*firewall' "$R/commands.log" && fail "the installer restarts a firewall unit (that restarts fdbserver and metad)" \
+  || { grep -q 'reload-or-restart platinum-base-firewall.service' "$R/commands.log" && grep -q 'reload-or-restart platinum-fdb-firewall.service' "$R/commands.log" \
+       && pass "the installer reloads the firewalls, never restarts them" || fail "firewall commands: $(cat "$R/commands.log")"; }
+for u in base fdb; do
+  grep -q "^ExecReload=/usr/sbin/nft -f /etc/platinum/$u-firewall.nft$" "$HERE/systemd/platinum-$u-firewall.service" && grep -q '^Before=foundationdb.service platinum-sharedfs-metad-fdb.service' "$HERE/systemd/platinum-$u-firewall.service" \
+    && pass "platinum-$u-firewall.service loads its ruleset before the listeners and can reload it" || fail "platinum-$u-firewall.service"
+done
 D="$R/etc/systemd/system/foundationdb.service.d/platinum.conf"
 grep -q '^RequiresMountsFor=/var/platinum/fdblog /var/platinum/data$' "$D" && pass "fdbserver never starts without both disks" || fail "mount drop-in: $(cat "$D")"
+grep -q '^Requires=platinum-base-firewall.service platinum-fdb-firewall.service$' "$D" && grep -q '^After=platinum-base-firewall.service platinum-fdb-firewall.service$' "$D" \
+  && pass "fdbserver never starts when a firewall failed to load" || fail "firewall drop-in: $(cat "$D")"
 grep -q '^CPUAffinity=0-11 16-27$' "$D" && pass "fdbserver is pinned to cores 0-11 (and their SMT siblings) by default" || fail "fdb cpus: $(cat "$D")"
 R2="$T/render2"; bash "$F/install-fdb-box.sh" --private-ip 10.0.0.2 --allow-cidr 10.0.0.0/22 --cluster-file "$T/fdb.cluster" --fdb-cpus "0-7,16-23" --render "$R2" >/dev/null 2>&1 \
   && grep -q '^CPUAffinity=0-7,16-23$' "$R2/etc/systemd/system/foundationdb.service.d/platinum.conf" && pass "--fdb-cpus sets the pin" || fail "--fdb-cpus"
@@ -110,6 +127,8 @@ bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" -
 U="$HERE/systemd/platinum-sharedfs-metad-fdb.service"
 grep -q '^ExecStartPre=/usr/bin/test -f /etc/platinum/sharedfs-metad-fdb.copied$' "$U" && grep -q '^ExecStart=/usr/local/bin/pt-sharedfs metad \$METAD_ARGS$' "$U" \
   && pass "the metad unit refuses to start before the store is copied in" || fail "metad unit guard"
+grep -q '^Requires=platinum-base-firewall.service platinum-fdb-firewall.service$' "$U" && grep -q '^After=.*platinum-base-firewall.service platinum-fdb-firewall.service' "$U" \
+  && pass "metad never starts when a firewall failed to load" || fail "metad firewall deps"
 
 # --- reset ------------------------------------------------------------------------------
 # A fake ssh runs the remote script here; fdbcli and systemctl are fakes.

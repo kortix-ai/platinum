@@ -20,7 +20,7 @@ run is the lab rehearsal below.
 | Disks | root: the stock RAID1 over both NVMe, ~100 GiB, the OS only. Log disk `/var/platinum/fdblog` (label `pt-fdblog`, the first NVMe): the transaction log. Data disk `/var/platinum/data` (label `pt-fdbdata`, the second NVMe): the storage servers in `foundationdb/`, metad's chunk cache in `sharedfs/`. ext4, no RAID |
 | Memory | 9 fdbserver × 8 GiB (the default) = 72 GB of 119; swap off (`install-fdb-box.sh` runs `swapoff -a` and comments the swap lines out of `/etc/fstab`): a paged-out fdbserver stalls every commit it serves, while one the OOM killer takes is restarted by fdbmonitor |
 | Chunks | in S3 (`-durability s3`, as today); the local chunk dir is a bounded cache (`-cache-max`, 200G by default) |
-| Firewall | nft table `inet platinum_fdb`: 4500-4509 and 7600-7602 from the private CIDRs only; SSH from `--ssh-from` if given |
+| Firewall | nft table `inet platinum_base` (input policy drop; SSH from `--ssh-from`, required) and `inet platinum_fdb` (4500-4509 and 7600-7602 from the private CIDRs only), each loaded by its own unit; foundationdb and metad `Require=` both, so neither listens when a ruleset fails to load. Apply a change with `systemctl reload`, never restart (that restarts fdbserver and metad) |
 | Backups | continuous `fdbbackup` to a bucket of its own on Scaleway Object Storage nl-ams |
 
 This is the layout the lab bench ran on three EM-I220E-NVMe boxes (2026-11-29, FDB 7.3.79, same roles
