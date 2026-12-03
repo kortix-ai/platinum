@@ -27,7 +27,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, SUPPORTED_COUNTRIES, buildCreateBody, countryLabel, curlFor } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, buildCreateBody, countriesByName, countryLabel, curlFor } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -810,7 +810,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country follows the proxy’s country, else US.'),
         form.identity === 'off' && h(Note, null, 'Plain Chromium, for a client that applies a fingerprint of its own.'),
         form.identity === 'custom' && h('div', { className: 'mt-4' },
-          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...SUPPORTED_COUNTRIES.map((c) => [c, countryLabel(c)])]),
+          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...countriesByName().map((c) => [c, countryLabel(c)])]),
             'Picks the languages and the timezone. Give your proxy’s exit country.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
             field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),

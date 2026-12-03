@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_FORM, IDLE_MAX, PLATFORMS, SUPPORTED_COUNTRIES, PASSWORD_ENV,
+  DEFAULT_FORM, IDLE_MAX, PLATFORMS, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
   buildCreateBody, curlFor, fieldCount, type CreateForm,
 } from '../app/dashboard/browser-create';
 
@@ -121,7 +121,7 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ network: 'custom', proxyServer: 'http://p.example:8080', proxyUsername: 'é'.repeat(128) }, 'proxyUsername', /255 bytes/);
   refused({ network: 'custom', proxyServer: 'http://p.example:8080', proxyUsername: 'u', proxyPassword: 'a\nb' }, 'proxyPassword', /control/);
   refused({ network: 'custom', proxyServer: 'http://p.example:8080', proxyCountry: 'Germany' }, 'proxyCountry', /2-letter/);
-  refused({ identity: 'custom', fpCountry: 'XX' }, 'fpCountry', new RegExp(`one of ${SUPPORTED_COUNTRIES.join(', ')}`));
+  refused({ identity: 'custom', fpCountry: 'XX' }, 'fpCountry', new RegExp(`XX is not one of the ${SUPPORTED_COUNTRIES.length} countries`));
   refused({ identity: 'custom', fpTimezone: 'Mars/Olympus_Mons' }, 'fpTimezone', /IANA/);
   refused({ identity: 'custom', fpTimezone: 'Europe/Berlin; rm -rf' }, 'fpTimezone', /IANA/);
   refused({ identity: 'custom', fpLocale: 'DE' }, 'fpLocale', /BCP 47/);
@@ -153,7 +153,7 @@ const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access']);
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is
-// either in the panel or named in NOT_IN_PANEL_YET. The API may list more countries than the panel.
+// either in the panel or named in NOT_IN_PANEL_YET. The panel offers exactly the API's countries.
 test('the panel follows the API contract on main', () => {
   const fp = read('../../api/src/browsers/fingerprint.ts');
   const platforms = /export const PLATFORMS: readonly Platform\[\] = \[([^\]]*)\]/.exec(fp)![1];
@@ -161,6 +161,7 @@ test('the panel follows the API contract on main', () => {
   const table = fp.slice(fp.indexOf('const COUNTRIES: Record<string, Locale> = {'), fp.indexOf('export const SUPPORTED_COUNTRIES'));
   const apiCountries = new Set([...table.matchAll(/^\s{2}([A-Z]{2}): \{/gm)].map((m) => m[1]));
   assert.deepEqual([...SUPPORTED_COUNTRIES].filter((c) => !apiCountries.has(c)), [], 'every panel country is one the API supports');
+  assert.deepEqual([...apiCountries].filter((c) => !(SUPPORTED_COUNTRIES as readonly string[]).includes(c)), [], 'every API country is offered by the panel');
 
   const api = read('../../api/src/api/browsers.ts');
   const create = api.slice(api.indexOf('const CreateBody = z.object({'), api.indexOf('}).strict();', api.indexOf('const CreateBody')));
@@ -200,4 +201,13 @@ test('BrowsersTab opens the New browser panel, not the old name-only modal', () 
   for (const key of Object.keys(DEFAULT_FORM)) {
     assert.ok(new RegExp(`(form\\.${key}\\b|'${key}')`).test(panel), `the panel has a control for ${key}`);
   }
+});
+
+test('the identity country list holds every supported country once, by English name', () => {
+  const listed = countriesByName();
+  assert.equal(listed.length, SUPPORTED_COUNTRIES.length);
+  assert.deepEqual([...listed].sort(), [...SUPPORTED_COUNTRIES].sort());
+  const names = listed.map((c) => countryLabel(c).replace(/^[A-Z]{2} · /, ''));
+  assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, 'en')));
+  assert.equal(countryLabel('DE'), 'DE · Germany');
 });
