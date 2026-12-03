@@ -99,7 +99,7 @@
     },
     {
       "what": "live-dev eval on Platinum Development",
-      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0217"
+      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0219"
     },
     {
       "what": "pre-prod gate on this commit",
@@ -118,11 +118,11 @@
       "why": "the int test reaches noop through its stand-in gateway, which answers the base's image and index. A scratch run of the gateway's Go code on a real ext4 image (pt-volfs, libext2fs 1.47.2, linux/arm64) saw 0 of 12 file calls return their base's image, equal bytes and a folder that exists among them"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0217 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
+  "rollback": "git revert of this PR. Migration 0219 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
   "links": [
     "docs/volumes.md",
     "verify/giga/checks_volume_attribution.py",
-    "apps/api/drizzle/migrations/0217_volume_commit_attribution.sql",
+    "apps/api/drizzle/migrations/0219_volume_commit_attribution.sql",
     "apps/api/src/vol/commitAttribution.int.test.ts"
   ]
 }

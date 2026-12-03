@@ -1810,7 +1810,7 @@ export const volumeCommits = pgTable('volume_commits', {
   // Who the authenticated author wrote this commit for, and why, as the
   // caller sent them (vol/validate.ts parseOnBehalfOf, parseMessage). Added to
   // author_kind/author_id, never in place of them. NULL: the caller said
-  // nothing (every commit before 0217, and every mount commit).
+  // nothing (every commit before 0219, and every mount commit).
   onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
   message: text('message'),
   sandboxId: text('sandbox_id'),
