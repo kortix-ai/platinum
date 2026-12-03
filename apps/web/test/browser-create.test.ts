@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_FORM, IDLE_MAX, PLATFORMS, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
-  buildCreateBody, curlFor, fieldCount, type CreateForm,
+  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
+  buildCreateBody, curlFor, fieldCount, residentialNote, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -45,6 +45,8 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ display: 'headless' }), {});
   assert.deepEqual(body({ network: 'managed' }), { proxy: { type: 'managed' } });
   assert.deepEqual(body({ network: 'managed', managedCountry: 'us' }), { proxy: { type: 'managed', country: 'US' } });
+  // An exit country the identity has no table for is still an exit country (proxy.ts takes every ISO code).
+  assert.deepEqual(body({ network: 'managed', managedCountry: 'MC' }), { proxy: { type: 'managed', country: 'MC' } });
   assert.deepEqual(body({ network: 'custom', proxyServer: 'http://proxy.example.com:8080' }),
     { proxy: { type: 'custom', server: 'http://proxy.example.com:8080' } });
   assert.deepEqual(body({ identity: 'off' }), { fingerprint: false });
@@ -108,6 +110,8 @@ test('the checks refuse what the API would, and name the field', () => {
   refused({ name: 'x'.repeat(65) }, 'name', /at most 64/);
   refused({ network: 'managed', managedCountry: 'USA' }, 'managedCountry', /2-letter/);
   refused({ network: 'managed', managedCountry: 'U1' }, 'managedCountry', /2-letter/);
+  refused({ network: 'managed', managedCountry: 'uk' }, 'managedCountry', new RegExp(`UK is not one of the ${PROXY_COUNTRIES.length} countries`));
+  refused({ network: 'managed', managedCountry: 'ZZ' }, 'managedCountry', /ZZ is not one of the 249 countries/);
   refused({ network: 'custom' }, 'proxyServer', /scheme:\/\/host:port/);
   refused({ network: 'custom', proxyServer: 'ftp://proxy.example.com:21' }, 'proxyServer', /http, https or socks5/);
   refused({ network: 'custom', proxyServer: 'socks4://proxy.example.com:1080' }, 'proxyServer', /http, https or socks5/);
@@ -176,6 +180,11 @@ test('the panel follows the API contract on main', () => {
   assert.deepEqual(Object.keys(body(FULL).fingerprint as object).sort(), fpKeys);
 
   const proxy = read('../../api/src/browsers/proxy.ts');
+  // A proxy country is checked against isoCountry.ts and nothing else, so the exit country list is that list.
+  assert.match(proxy, /const Country = z\.string\(\)\.superRefine\(\(s, ctx\) => \{\n\s+const why = [^\n]*isoCountryProblem\(s\)/);
+  const iso = read('../../api/src/isoCountry.ts');
+  const assigned = iso.slice(iso.indexOf('const ASSIGNED = ('), iso.indexOf(").split(' ')"));
+  assert.deepEqual([...PROXY_COUNTRIES], [...assigned.matchAll(/\b[A-Z]{2}\b/g)].map((m) => m[0]), 'the panel offers exactly the countries a proxy may name, in the API order');
   const keysOf = (name: string) => {
     const from = proxy.indexOf(`const ${name} = z.object({`);
     return [...proxy.slice(from, proxy.indexOf('}).strict();', from)).matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
@@ -201,6 +210,40 @@ test('BrowsersTab opens the New browser panel, not the old name-only modal', () 
   for (const key of Object.keys(DEFAULT_FORM)) {
     assert.ok(new RegExp(`(form\\.${key}\\b|'${key}')`).test(panel), `the panel has a control for ${key}`);
   }
+});
+
+test('the exit country is a dropdown of every country a proxy may name, Any country first', () => {
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /select\('managedCountry', \[\['', 'Any country'\], \.\.\.countriesByName\(PROXY_COUNTRIES\)\.map\(\(c\) => \[c, countryLabel\(c\)\]\)\]\)/);
+  const listed = countriesByName(PROXY_COUNTRIES);
+  assert.equal(listed.length, 249);
+  assert.deepEqual([...listed].sort(), [...PROXY_COUNTRIES].sort());
+  const names = listed.map((c) => countryLabel(c).replace(/^[A-Z]{2} · /, ''));
+  assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, 'en')));
+  // A caller that changes the list it got back changes nothing for the next render.
+  const first = listed[0];
+  listed.reverse();
+  assert.equal(countriesByName(PROXY_COUNTRIES)[0], first);
+});
+
+test('the residential note shows the live per-GiB prices, and the same words without a number when they are missing', () => {
+  assert.equal(residentialNote({ residential_gib_usd: 8, egress_gib_usd: 0.04 }),
+    'Residential IP from Platinum’s proxy: $8.00 per GiB (both directions), plus egress at $0.04 per GiB sent. Needs an organization that has bought credits.');
+  assert.match(residentialNote({ residential_gib_usd: 6.5, egress_gib_usd: 0.0035 }), /: \$6\.50 per GiB \(both directions\), plus egress at \$0\.0035 per GiB sent\./);
+  const without = 'Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. Needs an organization that has bought credits.';
+  for (const missing of [null, undefined, {}, { residential_gib_usd: 8 }, { residential_gib_usd: Number.NaN, egress_gib_usd: 0.04 },
+    { residential_gib_usd: -1, egress_gib_usd: 0.04 }, { residential_gib_usd: '8' as never, egress_gib_usd: 0.04 }]) {
+    assert.equal(residentialNote(missing), without);
+  }
+  // The panel reads them from the API (GET /v1/browsers/limits, live pricing config), never from a copy.
+  const src = read('../app/dashboard/BrowsersTab.tsx');
+  assert.match(src, /api\.get\('\/v1\/browsers\/limits', \{ quiet: true \}\)\s*\.then\(\(r\) => \{ if \(!cancelled\) setPrices\(r\?\.prices \?\? null\); \}\)/);
+  assert.match(src, /h\(Note, null, residentialNote\(prices\)\)/);
+  assert.ok(!/\$\d+(\.\d+)? per GiB/.test(src), 'no price is typed into the panel');
+  const limits = read('../../api/src/browsers/limits.ts');
+  assert.match(limits, /prices: browserPrices\(\),/);
+  assert.match(limits, /residential_gib_usd: meterPrice\(K\.RESIDENTIAL_PRICE\) \/ 1_000_000/);
+  assert.match(limits, /egress_gib_usd: meterPrice\(K\.EGRESS_PRICE\) \/ 1_000_000/);
 });
 
 test('the identity country list holds every supported country once, by English name', () => {

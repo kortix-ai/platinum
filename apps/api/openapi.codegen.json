@@ -4820,6 +4820,9 @@
           "max_duration_minutes_max": {
             "type": "integer",
             "description": "The largest max_duration_minutes a create takes."
+          },
+          "prices": {
+            "$ref": "#/components/schemas/BrowserPrices"
           }
         },
         "required": [
@@ -4829,7 +4832,26 @@
           "browser_size",
           "pool",
           "default_idle_timeout_minutes",
-          "max_duration_minutes_max"
+          "max_duration_minutes_max",
+          "prices"
+        ]
+      },
+      "BrowserPrices": {
+        "type": "object",
+        "description": "What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.",
+        "properties": {
+          "residential_gib_usd": {
+            "type": "number",
+            "description": "Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress."
+          },
+          "egress_gib_usd": {
+            "type": "number",
+            "description": "Per GiB the browser sends to the internet."
+          }
+        },
+        "required": [
+          "residential_gib_usd",
+          "egress_gib_usd"
         ]
       },
       "BrowserSize": {

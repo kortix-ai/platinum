@@ -316,6 +316,7 @@ curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
 | `available` | Browsers that fit now, beside your other sandboxes. |
 | `pool` | `used` and `cap` of vCPU, memory and disk. |
 | `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+| `prices` | Dollars per GiB, as billed now: `residential_gib_usd` through the managed proxy (both directions), on top of `egress_gib_usd` for bytes sent. |
 
 A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
 

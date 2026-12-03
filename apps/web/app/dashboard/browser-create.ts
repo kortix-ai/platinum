@@ -2,10 +2,11 @@
 // Pure: no React and no fetch, so test/browser-create.test.ts pins every option.
 //
 // The contract is the API's, on main: apps/api/src/api/browsers.ts CreateBody and
-// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, and the PLATFORMS and
-// SUPPORTED_COUNTRIES of apps/api/src/browsers/fingerprint.ts (copied below; the test reads that
-// file and fails when the copies drift). A field the user left at its default is left out, so the
-// body is the smallest one that asks for what the form shows, and the defaults stay the API's.
+// FingerprintBody, apps/api/src/browsers/proxy.ts ProxyInput, the PLATFORMS and
+// SUPPORTED_COUNTRIES of apps/api/src/browsers/fingerprint.ts, and the ISO codes of
+// apps/api/src/isoCountry.ts that a proxy country is checked against (copied below; the test reads
+// those files and fails when the copies drift). A field the user left at its default is left out,
+// so the body is the smallest one that asks for what the form shows, and the defaults stay the API's.
 
 /** apps/api/src/browsers/fingerprint.ts PLATFORMS. linux is the default: the browser's real OS. */
 export const PLATFORMS = ['linux', 'windows', 'mac'] as const;
@@ -28,6 +29,25 @@ export const SUPPORTED_COUNTRIES = [
   'ZM', 'ZW',
 ] as const;
 
+/** apps/api/src/isoCountry.ts ISO_COUNTRY_CODES, in its order: every country a proxy may name
+ *  (proxy.ts Country), the 249 assigned ISO 3166-1 alpha-2 codes. A wider set than the identity's. */
+export const PROXY_COUNTRIES = [
+  'AD', 'AE', 'AF', 'AG', 'AI', 'AL', 'AM', 'AO', 'AQ', 'AR', 'AS', 'AT', 'AU', 'AW', 'AX', 'AZ', 'BA', 'BB',
+  'BD', 'BE', 'BF', 'BG', 'BH', 'BI', 'BJ', 'BL', 'BM', 'BN', 'BO', 'BQ', 'BR', 'BS', 'BT', 'BV', 'BW', 'BY',
+  'BZ', 'CA', 'CC', 'CD', 'CF', 'CG', 'CH', 'CI', 'CK', 'CL', 'CM', 'CN', 'CO', 'CR', 'CU', 'CV', 'CW', 'CX',
+  'CY', 'CZ', 'DE', 'DJ', 'DK', 'DM', 'DO', 'DZ', 'EC', 'EE', 'EG', 'EH', 'ER', 'ES', 'ET', 'FI', 'FJ', 'FK',
+  'FM', 'FO', 'FR', 'GA', 'GB', 'GD', 'GE', 'GF', 'GG', 'GH', 'GI', 'GL', 'GM', 'GN', 'GP', 'GQ', 'GR', 'GS',
+  'GT', 'GU', 'GW', 'GY', 'HK', 'HM', 'HN', 'HR', 'HT', 'HU', 'ID', 'IE', 'IL', 'IM', 'IN', 'IO', 'IQ', 'IR',
+  'IS', 'IT', 'JE', 'JM', 'JO', 'JP', 'KE', 'KG', 'KH', 'KI', 'KM', 'KN', 'KP', 'KR', 'KW', 'KY', 'KZ', 'LA',
+  'LB', 'LC', 'LI', 'LK', 'LR', 'LS', 'LT', 'LU', 'LV', 'LY', 'MA', 'MC', 'MD', 'ME', 'MF', 'MG', 'MH', 'MK',
+  'ML', 'MM', 'MN', 'MO', 'MP', 'MQ', 'MR', 'MS', 'MT', 'MU', 'MV', 'MW', 'MX', 'MY', 'MZ', 'NA', 'NC', 'NE',
+  'NF', 'NG', 'NI', 'NL', 'NO', 'NP', 'NR', 'NU', 'NZ', 'OM', 'PA', 'PE', 'PF', 'PG', 'PH', 'PK', 'PL', 'PM',
+  'PN', 'PR', 'PS', 'PT', 'PW', 'PY', 'QA', 'RE', 'RO', 'RS', 'RU', 'RW', 'SA', 'SB', 'SC', 'SD', 'SE', 'SG',
+  'SH', 'SI', 'SJ', 'SK', 'SL', 'SM', 'SN', 'SO', 'SR', 'SS', 'ST', 'SV', 'SX', 'SY', 'SZ', 'TC', 'TD', 'TF',
+  'TG', 'TH', 'TJ', 'TK', 'TL', 'TM', 'TN', 'TO', 'TR', 'TT', 'TV', 'TW', 'TZ', 'UA', 'UG', 'UM', 'US', 'UY',
+  'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'YE', 'YT', 'ZA', 'ZM', 'ZW',
+] as const;
+
 /** CreateBody idle_timeout_minutes: 0 (never pause, the default) to 43200 (30 days). */
 export const IDLE_MAX = 43200;
 export const IDLE_PRESETS = ['5', '15', '60'] as const;
@@ -44,7 +64,7 @@ export type CreateForm = {
   profileId: string;
   display: Display;
   network: Network;
-  /** The managed proxy's exit country; '' lets the provider choose. */
+  /** The managed proxy's exit country, one of PROXY_COUNTRIES; '' lets the provider choose. */
   managedCountry: string;
   /** Your own proxy: scheme://host:port. */
   proxyServer: string;
@@ -148,6 +168,9 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.network === 'managed') {
     const country = f.managedCountry.trim();
     if (country && !COUNTRY.test(country)) return fail('managedCountry', 'Proxy country: a 2-letter country code, such as US.');
+    if (country && !(PROXY_COUNTRIES as readonly string[]).includes(country.toUpperCase())) {
+      return fail('managedCountry', `Exit country: ${country.toUpperCase()} is not one of the ${PROXY_COUNTRIES.length} countries the API accepts.`);
+    }
     body.proxy = { type: 'managed', ...(country ? { country: country.toUpperCase() } : {}) };
   } else if (f.network === 'custom') {
     const server = f.proxyServer.trim();
@@ -236,20 +259,57 @@ export function curlFor(body: CreateBody): string {
   ].join('\n');
 }
 
-/** "DE · Germany" where the runtime knows the name, else the code. */
+// One Intl.DisplayNames for every lookup: the panel names up to 249 countries on each render.
+let regionNames: Intl.DisplayNames | null | undefined;
+
+/** The English name where the runtime knows it, else the code. */
 function countryName(code: string): string {
+  if (regionNames === undefined) {
+    try { regionNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch { regionNames = null; }
+  }
   try {
-    const name = new Intl.DisplayNames(['en'], { type: 'region' }).of(code);
+    const name = regionNames?.of(code);
     return name && name !== code ? name : code;
   } catch { return code; }
 }
 
+/** "DE · Germany" where the runtime knows the name, else the code. */
 export function countryLabel(code: string): string {
   const name = countryName(code);
   return name !== code ? `${code} · ${name}` : code;
 }
 
-/** SUPPORTED_COUNTRIES as the panel lists them: by English name, so 200 entries can be found. */
-export function countriesByName(): string[] {
-  return [...SUPPORTED_COUNTRIES].sort((a, b) => countryName(a).localeCompare(countryName(b), 'en'));
+const sortedByName = new Map<readonly string[], readonly string[]>();
+
+/** A country list as the panel shows it: by English name, so 200 or more entries can be found.
+ *  SUPPORTED_COUNTRIES (the identity's) unless told otherwise; each list is sorted once. */
+export function countriesByName(codes: readonly string[] = SUPPORTED_COUNTRIES): string[] {
+  let sorted = sortedByName.get(codes);
+  if (!sorted) {
+    sorted = codes.map((c) => [c, countryName(c)] as const)
+      .sort((a, b) => a[1].localeCompare(b[1], 'en')).map(([c]) => c);
+    sortedByName.set(codes, sorted);
+  }
+  return [...sorted];
+}
+
+/** GET /v1/browsers/limits `prices`: dollars per GiB, as the API bills them now. */
+export type GibPrices = { residential_gib_usd: number; egress_gib_usd: number };
+
+const priceOk = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+/** $8.00, $0.04, $0.0035: two decimals, up to four when the price needs them. */
+const perGib = (usd: number) => '$' + usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + ' per GiB';
+
+/**
+ * The managed proxy's note, with the price the API reads from its pricing config now. Without
+ * prices (the read failed, or an API too old to send them) it says the same without a number.
+ */
+export function residentialNote(prices: Partial<GibPrices> | null | undefined): string {
+  const tail = 'Needs an organization that has bought credits.';
+  const r = prices?.residential_gib_usd;
+  const e = prices?.egress_gib_usd;
+  if (!priceOk(r) || !priceOk(e)) {
+    return `Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. ${tail}`;
+  }
+  return `Residential IP from Platinum’s proxy: ${perGib(r)} (both directions), plus egress at ${perGib(e)} sent. ${tail}`;
 }

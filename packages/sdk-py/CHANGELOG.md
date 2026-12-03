@@ -11,6 +11,8 @@
 - `browsers.profiles.create(name, exportable=False)` and `browsers.profiles.update(profile_id, exportable=False)` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(profile_id, metadata=...)` replaces a profile's metadata. The async client has the same methods.
+- `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
+  `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
 ## 0.8.0
 

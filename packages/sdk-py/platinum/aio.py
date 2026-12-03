@@ -614,7 +614,9 @@ class _AsyncBrowsers:
 
     async def limits(self) -> dict[str, Any]:
         """The organization's running browsers against how many its pool fits, in this region,
-        and the idle timeout a create that names none gets."""
+        the idle timeout a create that names none gets, and ``prices``: dollars per GiB through
+        the managed proxy (``residential_gib_usd``, both directions) on top of egress
+        (``egress_gib_usd``)."""
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/limits"))
 
     async def pause(self, browser_id: str) -> dict[str, Any]:

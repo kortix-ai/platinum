@@ -1050,6 +1050,9 @@ export interface BrowserLimits {
   /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
   default_idle_timeout_minutes: number;
   max_duration_minutes_max: number;
+  /** Dollars per GiB, as billed now: through the managed (residential) proxy, both directions, on
+   *  top of egress for bytes sent. */
+  prices: { residential_gib_usd: number; egress_gib_usd: number };
 }
 
 /** Bring your own proxy. Credentials go beside `server` or inside it

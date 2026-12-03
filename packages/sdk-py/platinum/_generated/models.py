@@ -1466,6 +1466,14 @@ class BrowserCostBreakdown(BaseModel):
     residential: float
 
 
+class BrowserPrices(BaseModel):
+    """
+    What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.
+    """
+    residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
+    egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+
+
 class BrowserSize(BaseModel):
     """
     The sandbox every browser runs in.
@@ -1659,3 +1667,4 @@ class BrowserLimits(BaseModel):
     pool: BrowserPoolUse
     default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
     max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
+    prices: BrowserPrices

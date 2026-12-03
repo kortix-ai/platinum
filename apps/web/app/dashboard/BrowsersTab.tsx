@@ -27,7 +27,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, buildCreateBody, countriesByName, countryLabel, curlFor } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -683,6 +683,20 @@ function useRegions(api) {
   return regions;
 }
 
+// The per-GiB prices the residential proxy bills now (GET /v1/browsers/limits `prices`, read from
+// the API's pricing config); null while they load or if the read fails, which leaves the note
+// without a number.
+function useGibPrices(api) {
+  const [prices, setPrices] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/limits', { quiet: true })
+      .then((r) => { if (!cancelled) setPrices(r?.prices ?? null); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return prices;
+}
+
 // ui.Field's label is not tied to its control, so each control carries its own name.
 const NB_LABEL = {
   name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
@@ -704,6 +718,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
   const regions = useRegions(api);
+  const prices = useGibPrices(api);
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -794,8 +809,8 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         seg('network', 'Network', [['direct', 'Direct'], ['managed', 'Residential'], ['custom', 'Your own proxy']]),
         form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
         form.network === 'managed' && h('div', { className: 'mt-4' },
-          field('Exit country (optional)', country('managedCountry', 'Any, or a code such as US')),
-          h(Note, null, 'Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. Needs an organization that has bought credits.')),
+          field('Exit country', select('managedCountry', [['', 'Any country'], ...countriesByName(PROXY_COUNTRIES).map((c) => [c, countryLabel(c)])])),
+          h(Note, null, residentialNote(prices))),
         form.network === 'custom' && h('div', { className: 'mt-4' },
           field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },

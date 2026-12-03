@@ -1,7 +1,8 @@
 """Browsers: the cost guardrails a user sees.
 
 browsers.cost_contract (light, no browser host): GET /v1/browsers/limits answers the org's
-running count against what its pool fits, the list carries X-Total-Running with the same count,
+running count against what its pool fits and the live per-GiB prices, the list carries
+X-Total-Running with the same count,
 and a policy that cannot act (on_expire alone, a duration out of bounds) is refused with 400
 before any browser exists.
 
@@ -80,6 +81,12 @@ def browsers_cost_contract(ctx):
                 raise Fail(f"limits.pool.{k} = {pool.get(k)!r}")
         if lim.get("max_duration_minutes_max") != 10080 or not isinstance(lim.get("default_idle_timeout_minutes"), int):
             raise Fail(f"limits = {lim}")
+        # The live per-GiB prices the New Browser panel shows (pricing.* config, dollars).
+        prices = lim.get("prices") or {}
+        for k in ("residential_gib_usd", "egress_gib_usd"):
+            v = prices.get(k)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                raise Fail(f"limits.prices.{k} = {v!r}")
         want = lim["max_running"]
         if want != min(pool["cpu"]["cap"] // 2, pool["ram_mb"]["cap"] // 2048, pool["disk_gb"]["cap"] // 10):
             raise Fail(f"max_running {want} is not what the pool fits: {pool}")
