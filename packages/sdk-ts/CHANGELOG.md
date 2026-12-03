@@ -13,7 +13,8 @@
   and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
   `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
   `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
-  down, the error body's `max_without_max_stored_bytes` is the budget without it.
+  down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
+  `max_without_max_stored_bytes`) is that budget.
 
 ## 0.10.1
 

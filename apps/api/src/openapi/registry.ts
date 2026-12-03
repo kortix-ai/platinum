@@ -1067,7 +1067,7 @@ export const COMPONENTS: Record<string, JSON> = {
       max: { type: 'integer', description: 'On a refusal of a limit: the limit.' },
       used: { type: 'integer', description: 'On a refusal of a limit: what is held now, when known.' },
       requested: { type: 'integer', description: 'On a refusal of a limit: what the call would add, when known.' },
-      max_without_max_stored_bytes: { type: 'integer', description: 'On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down: the budget without that value, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value raises the budget.' },
+      max_without_max_stored_bytes: { type: 'integer', description: 'On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.' },
       reason: { type: 'string', description: 'A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.' },
     },
     required: ['error', 'code'],

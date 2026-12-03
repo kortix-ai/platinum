@@ -549,7 +549,7 @@ dbTest('the mount-image estimate follows the setting: nothing is beyond a never_
   expect(byId.get(unnamed)).toBe(true);
 }, 60_000);
 
-dbTest('budget: a never_expire volume past size x factor and under its own budget writes; past its own budget it is refused without "wait for retention"', async () => {
+dbTest('budget: a never_expire volume past size x factor and under its own budget writes; past its own budget it is refused without "wait for retention", and names the PATCH only when the budget without max_stored_bytes takes the write', async () => {
   const { assertStoredBudget } = await import('./service');
   const { db } = await import('../db/client');
   const { volumes } = await import('../db/schema');
@@ -587,6 +587,23 @@ dbTest('budget: a never_expire volume past size x factor and under its own budge
   const r4 = await refusal(assertStoredBudget(await rec(atCeiling), GIB));
   expect(r4!.message).toContain(operator);
   expect(r4!.extra.max_without_max_stored_bytes).toBeUndefined();
+
+  // A mount commit (never refused) took what it stores past the budget without max_stored_bytes:
+  // removing the value would not let the write pass, so the refusal does not name the PATCH.
+  const over = await volume({ mode: 'never_expire', max_stored_bytes: 8 * GIB }, { uniqueBytes: 401 * GIB });
+  const r5 = await refusal(assertStoredBudget(await rec(over), GIB));
+  expect(r5).toMatchObject({ status: 403, code: 'quota_exceeded', extra: { limit: 'stored_bytes', scope: 'volume', max: 8 * GIB, retention: 'never_expire' } });
+  expect(r5!.extra.max_without_max_stored_bytes).toBeUndefined();
+  expect(r5!.message).not.toContain('max_stored_bytes with PATCH');
+  expect(r5!.message).toContain(operator);
+  // At the edge: the PATCH is named exactly when what it stores plus the write fits the budget without the value.
+  const edge = await volume({ mode: 'never_expire', max_stored_bytes: 8 * GIB }, { uniqueBytes: 399 * GIB });
+  const fits = await refusal(assertStoredBudget(await rec(edge), GIB));
+  expect(fits!.extra.max_without_max_stored_bytes).toBe(400 * GIB);
+  expect(fits!.message).toContain('or remove it with PATCH');
+  const past = await refusal(assertStoredBudget(await rec(edge), GIB + 1));
+  expect(past!.extra.max_without_max_stored_bytes).toBeUndefined();
+  expect(past!.message).toContain(operator);
 
   // The org's budget still applies: 6 GiB for the org refuses what the volume's own allows.
   const { patchOrgOverride } = await import('../config');

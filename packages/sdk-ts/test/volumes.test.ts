@@ -247,6 +247,20 @@ describe('volume errors are typed', () => {
     });
   }
 
+  test('quota_exceeded on a never_expire volume carries maxWithoutMaxStoredBytes, typed; absent otherwise', async () => {
+    const GIB = 1024 ** 3;
+    const body = { code: 'quota_exceeded', limit: 'stored_bytes', scope: 'volume', max: 8 * GIB, retention: 'never_expire', max_without_max_stored_bytes: 400 * GIB };
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, body)) as typeof fetch });
+    const e: QuotaExceededError = await dn.volumes.get('data').catch((x) => x);
+    expect(e).toBeInstanceOf(QuotaExceededError);
+    const without: number | undefined = e.maxWithoutMaxStoredBytes;
+    expect(without).toBe(400 * GIB);
+    expect(e.max).toBe(8 * GIB);
+    const plain = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, { code: 'quota_exceeded', limit: 'volumes', max: 3 })) as typeof fetch });
+    const e2: QuotaExceededError = await plain.volumes.get('data').catch((x) => x);
+    expect(e2.maxWithoutMaxStoredBytes).toBeUndefined();
+  });
+
   test('commit_failed is retried, then thrown', async () => {
     const urls: string[] = [];
     const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (u: any) => {
