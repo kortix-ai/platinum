@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Write the live CPU/memory resize settings into a host-agent EnvironmentFile.
 #
-#   apply-host-live-resize-env.sh <off|root|all> [max-cpu] [max-ram-mb] [free-page-reporting on|off] [host-env]
+#   apply-host-live-resize-env.sh <off|root|all> [max-cpu] [max-ram-mb] [free-page-reporting off|on|all] [host-env]
 #
 # PT_LIVE_RESIZE decides whether a COLD BOOT gets hotplug headroom (spare vCPU
 # slots and a virtio-mem region, hosts/host-agent live_resize.go). It changes
 # nothing for a VM that already runs: a VM keeps the shape it booted with until
 # its next cold boot. PT_LIVE_RESIZE_MAX_CPU / PT_LIVE_RESIZE_MAX_RAM_MB are
-# the ceilings of that headroom. PT_GUEST_FREE_PAGE_REPORTING=1 gives a
-# root-volume cold boot a balloon through which the guest returns memory it has
-# freed to the host (live_resize.go freePageReportingArgs).
+# the ceilings of that headroom. Free page reporting gives a cold boot a
+# balloon through which the guest returns memory it has freed to the host
+# (live_resize.go freePageReportingArgs): `on` for root-volume boots only
+# (PT_GUEST_FREE_PAGE_REPORTING=1), `all` for memory-snapshot boots too
+# (PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=1, PR #2596).
 #
 # A script, not a hand edit, for the reason apply-host-cas-env.sh gives:
 # liveResizeMode() treats anything it does not recognise as "off", so a typo
@@ -18,7 +20,7 @@
 # the lane's GitHub variables, so it can never drift or be ambient.
 set -euo pipefail
 
-MODE="${1:?usage: apply-host-live-resize-env.sh <off|root|all> [max-cpu] [max-ram-mb] [free-page-reporting on|off] [host-env]}"
+MODE="${1:?usage: apply-host-live-resize-env.sh <off|root|all> [max-cpu] [max-ram-mb] [free-page-reporting off|on|all] [host-env]}"
 MAX_CPU="${2:-}"
 MAX_RAM="${3:-}"
 FPR="${4:-off}"
@@ -34,9 +36,10 @@ case "$MODE" in
   *) die "unknown mode '$MODE' (want: off, root, all)" ;;
 esac
 case "$FPR" in
-  on) FPR_VALUE=1 ;;
-  off|'') FPR_VALUE=0 ;;
-  *) die "free-page-reporting must be on or off, got '$FPR'" ;;
+  all) FPR_VALUE=1; FPR_SNAPSHOTS=1 ;;
+  on) FPR_VALUE=1; FPR_SNAPSHOTS=0 ;;
+  off|'') FPR_VALUE=0; FPR_SNAPSHOTS=0 ;;
+  *) die "free-page-reporting must be off, on or all, got '$FPR'" ;;
 esac
 num() { [ -z "$1" ] || [[ "$1" =~ ^[1-9][0-9]*$ ]] || die "$2 must be a positive integer, got '$1'"; }
 num "$MAX_CPU" max-cpu
@@ -54,7 +57,7 @@ umask 077
 
 awk '
   $0 == "# Live CPU/memory resize — managed by the canonical host rollout." { next }
-  /^PT_LIVE_RESIZE=/ || /^PT_LIVE_RESIZE_MAX_CPU=/ || /^PT_LIVE_RESIZE_MAX_RAM_MB=/ || /^PT_GUEST_FREE_PAGE_REPORTING=/ { next }
+  /^PT_LIVE_RESIZE=/ || /^PT_LIVE_RESIZE_MAX_CPU=/ || /^PT_LIVE_RESIZE_MAX_RAM_MB=/ || /^PT_GUEST_FREE_PAGE_REPORTING=/ || /^PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=/ { next }
   /^[[:space:]]*$/ { blanks++; next }
   { while (blanks-- > 0) print ""; blanks=0; print }
 ' "$TARGET" > "$tmp"
@@ -65,6 +68,7 @@ awk '
   [ -z "$MAX_CPU" ] || echo "PT_LIVE_RESIZE_MAX_CPU=$MAX_CPU"
   [ -z "$MAX_RAM" ] || echo "PT_LIVE_RESIZE_MAX_RAM_MB=$MAX_RAM"
   echo "PT_GUEST_FREE_PAGE_REPORTING=$FPR_VALUE"
+  echo "PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=$FPR_SNAPSHOTS"
 } >> "$tmp"
 
 # The file carries S3 and volume credentials; never loosen its mode.
@@ -75,4 +79,6 @@ trap - EXIT
 
 [ "$(sed -n 's/^PT_LIVE_RESIZE=//p' "$TARGET" | tail -1)" = "$MODE" ] \
   || die "PT_LIVE_RESIZE did not land in $TARGET"
-echo "apply-host-live-resize-env: PT_LIVE_RESIZE=$MODE${MAX_CPU:+ MAX_CPU=$MAX_CPU}${MAX_RAM:+ MAX_RAM_MB=$MAX_RAM} PT_GUEST_FREE_PAGE_REPORTING=$FPR_VALUE"
+[ "$(sed -n 's/^PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=//p' "$TARGET" | tail -1)" = "$FPR_SNAPSHOTS" ] \
+  || die "PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS did not land in $TARGET"
+echo "apply-host-live-resize-env: PT_LIVE_RESIZE=$MODE${MAX_CPU:+ MAX_CPU=$MAX_CPU}${MAX_RAM:+ MAX_RAM_MB=$MAX_RAM} PT_GUEST_FREE_PAGE_REPORTING=$FPR_VALUE PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=$FPR_SNAPSHOTS"

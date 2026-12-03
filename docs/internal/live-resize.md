@@ -155,9 +155,13 @@ on the memfd, then `MADV_DONTNEED`). Measured on the dev host (8 GiB box): a
 process that took 6 GiB and exited left the VM's cgroup at 6.2 GiB resident;
 with reporting it fell to 488 MiB within ~25 s and stayed there.
 
-- Root-volume boots only: they never become a memory snapshot (a stop is a
-  disk commit), and a balloon device restored through the UFFD on-demand path
-  is untried. Not for builders, boot tests or GPU boxes.
+- `PT_GUEST_FREE_PAGE_REPORTING=1` alone covers root-volume boots (a stop is
+  a disk commit). Memory-snapshot boots, every ordinary sandbox, also need
+  `PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=1` (PR #2596; the UFFD restore path
+  re-serves a punched page from the snapshot). Lane A/B, 8 GiB box, 2 GiB
+  freed: stop image +2,060 → +63 MiB, stop 1,636 → 443 ms, RAM hash intact on
+  every resume. A remote (S3) resume with the balloon on the current CH is not
+  re-measured. Not for builders, boot tests or GPU boxes.
 - What it does not return: the guest's page cache (it is not free memory).
   That needs guest-side proactive reclaim (MGLRU/DAMON, or `drop_caches` on
   idle); next step if the host's RSS shows cache as the bulk.
@@ -183,10 +187,24 @@ The value lives in each GitHub Environment's variables and every host roll
 writes it (`infra/scripts/apply-host-live-resize-env.sh`, gated in
 `infra/deploy-hosts.sh`): `PT_LIVE_RESIZE` (`off` when unset),
 `PT_LIVE_RESIZE_MAX_CPU`, `PT_LIVE_RESIZE_MAX_RAM_MB`,
-`PT_GUEST_FREE_PAGE_REPORTING` (`on`/`off`). Canary first: set the variable,
+`PT_GUEST_FREE_PAGE_REPORTING` (`off`, `on` = root-volume boots, `all` = also
+memory-snapshot boots). Canary first: set the variable,
 dispatch `deploy-hosts.yml` with `hosts=<one ip>`, run the e2e there, then roll
 the rest. A host-agent restart keeps running VMs (`KillMode=process`; the roll
 gates on it).
+
+Free page reporting for memory-snapshot boots has its own canary variable,
+`PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS`: the hosts it names (as the roll
+names them, space-separated) get `all` while the lane value is `on`. A lane
+variable, not a hand edit, so the next roll keeps the canary. Only boxes
+cold-booted after the roll get the balloon.
+
+1. Set the variable to one host and roll that host.
+2. Compare that host against the others for a week on the admin overview's
+   "sold vs used" panel (`/internal/admin/host-usage.json`): guest RAM
+   resident of sold, host memory, VM slice. Compare stop image size and stop
+   time in `[stop-timing]`. Run a stop → remote resume with a RAM hash.
+3. Then set the lane value to `all` and empty the list.
 
 1. Merge with the flag off everywhere. Nothing boots differently.
 2. Development, one host: `PT_LIVE_RESIZE=root`. Root-volume sandboxes only:

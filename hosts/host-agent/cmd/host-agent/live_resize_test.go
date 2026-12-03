@@ -685,6 +685,23 @@ func TestFreePageReportingForMemorySnapshotBootsNeedsItsOwnFlag(t *testing.T) {
 	}
 }
 
+// The register metadata says which boots get the balloon, in the words the admin table shows.
+func TestFreePageReportingModeIsRegistered(t *testing.T) {
+	for _, c := range []struct{ fpr, snaps, want string }{
+		{"", "1", "off"}, {"0", "", "off"}, {"1", "", "root"}, {"on", "0", "root"}, {"1", "1", "all"}, {"true", "on", "all"},
+	} {
+		t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", c.fpr)
+		t.Setenv("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS", c.snaps)
+		if got := freePageReportingMode(); got != c.want {
+			t.Errorf("FPR=%q SNAPSHOTS=%q: got %q, want %q", c.fpr, c.snaps, got, c.want)
+		}
+	}
+	src, _ := os.ReadFile("main.go")
+	if !strings.Contains(string(src), `"freePageReporting": freePageReportingMode(),`) {
+		t.Fatal("the register metadata does not carry freePageReporting")
+	}
+}
+
 // An agent from before live resize answers cpu_online with "unknown op"; the
 // same work runs through exec, and its output reads as the op's reply.
 func TestOlderGuestAgentsAreResizedThroughExec(t *testing.T) {

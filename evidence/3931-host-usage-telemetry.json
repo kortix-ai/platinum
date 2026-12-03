@@ -1,0 +1,144 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "host-usage-telemetry",
+  "pr": 3931,
+  "commit": "49ceb7ae712fc64ef61c595748da19d3536bd47e",
+  "claim": "Operators get sold vs used RAM and CPU per host every 5 minutes for 400 days, and a lane variable rolls free page reporting for snapshot boots to one canary host first.",
+  "metrics": [
+    {
+      "name": "host cgroup memory.current of a 2c/4 GB memory-snapshot boot after a 3 GiB process exited",
+      "unit": "MB",
+      "before": 3422,
+      "n": 1,
+      "where": "prod",
+      "source": "scratch density.ts: POST /v1/sandboxes (pt-base, 2 vCPU, 4096 MB), python3 allocates and touches 3 GiB then exits, GET /v1/sandboxes/:id/metrics mem_used_mb, last 3 samples after 200 s; the same protocol on a gVisor sandbox read 41 MB"
+    },
+    {
+      "name": "stop image growth after a guest freed 2 GiB, 8 GiB box, PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS off vs on",
+      "unit": "MiB",
+      "before": 2060,
+      "after": 63,
+      "n": 2,
+      "where": "lane",
+      "source": "PR #2596 lane A/B on the giga load lane (prod kernel 6.8.0-88, prod CH): +2,060/+2,060 MiB off, +69/+57 MiB on"
+    },
+    {
+      "name": "sampleHostUtil wall time, 8 hosts, 70,000 sandbox rows (2,000 running, 3,000 stopped)",
+      "unit": "ms",
+      "after": 31.4,
+      "n": 7,
+      "where": "local",
+      "source": "bun scratch time-sampler.ts against Postgres 15 with all migrations to 0219 and synthetic rows; median of 7, max 37.1 ms; the sandboxes scan reads 186 shared buffers (EXPLAIN ANALYZE, BUFFERS)"
+    },
+    {
+      "name": "loadHostUsage wall time for a 90-day window over 4,034 host-hour samples",
+      "unit": "ms",
+      "after": 7.8,
+      "n": 1,
+      "where": "local",
+      "source": "same scratch time-sampler.ts, loadHostUsage(db, 2160) after 7 days of synthetic 5-minute samples for two hosts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/hostUsage.int.test.ts: the sampler records sold vs used per host; stale, future-dated and poisoned VM samples count as unsampled; a bucket is written once; host-usage.json serves pools, hosts and refuses 0, 2161, x, 1.5",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum bun test src/hostUsage.int.test.ts (Postgres 15, bun run db:migrate)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the res.at guard replaced by a plain ::timestamptz cast: 2 of 4 fail, PostgresError: invalid input syntax for type timestamp with time zone: \"garbage\"; at origin/main: Cannot find module './hostUsage'"
+    },
+    {
+      "id": "apps/api/src/capacitySampler.int.test.ts (the planner tick now also samples host usage)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum bun test src/capacitySampler.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/deploy-hosts-live-resize-env.test.sh: free-page-reporting all writes both flags, on and off write the snapshot flag 0, a canary host gets all and a longer address does not match",
+      "kind": "shell",
+      "command": "bash infra/test/deploy-hosts-live-resize-env.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at origin/main's scripts: 'on enabled memory-snapshot boots', exit 1"
+    },
+    {
+      "id": "verify/giga/test_host_usage.py (oracle tests for the giga check)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_host_usage",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at origin/main: ModuleNotFoundError: No module named 'checks_host_usage'"
+    },
+    {
+      "id": "verify/giga/checks_host_usage.py::admin.host_usage",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<scratch targets.json> python3 verify/giga/giga.py run --target local --check admin.host_usage (local control plane at this commit, Bun 1.4.2, meta.admin_key_file)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "admin overview sold vs used card in a browser",
+      "kind": "visual",
+      "command": "next dev on apps/web plus the admin route on synthetic samples, agent-browser: dark and light screenshots, click 24 h",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/live_resize_test.go TestFreePageReportingModeIsRegistered: off/root/all from the two flags, carried in the register metadata",
+      "kind": "unit",
+      "command": "GOOS=linux go test -c ./cmd/host-agent/ locally (the package builds only on Linux); run in CI Tests job go (hosts/host-agent), run 47031684322",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the test file on origin/main's agent: cmd/host-agent/live_resize_test.go:695:13: undefined: freePageReportingMode"
+    },
+    {
+      "id": "verify/giga/test_snapbytes_return.py: freed_memory_verdict passes returned memory, fails kept memory with the numbers, fails a missing sample",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_snapbytes_return",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4f342b828d64e34a763a1e32f77dd179e6b7f0d5",
+      "result": "pass",
+      "detail": "admin.host_usage PASS against a local control plane at this commit (server.ts, Bun 1.4.2, Postgres 15, 10 hosts sampled, anonymous read 401). An earlier run on the same CP FAILed on a seed this check must reject: host_synth_s1 vm_used_mb 525000 > physical 393216",
+      "source": "giga.py run --target local --check admin.host_usage (runs 20261203T031111-69b131 pass, 20261203T030954-825c1f fail on impossible seed data)"
+    },
+    {
+      "kind": "giga",
+      "commit": "49ceb7ae712fc64ef61c595748da19d3536bd47e",
+      "result": "pass",
+      "detail": "snapshot.freed_memory_returns_to_host on Development (deployed main, before this PR's roll): a non-root-volume 2c/4 GB box had the balloon; host memory 566 -> 613 MiB after the guest touched and freed 2 GiB; stop + resume kept the RAM hash and process, TTFC 4,327 ms. A non-root boot gets a balloon only with PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS on, so a Development host has it set outside the managed roll.",
+      "source": "giga.py run --target dev --check snapshot.freed_memory_returns_to_host (runs 20261203T035107-ff1386, 20261203T035329-7b0d53)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "admin.host_usage and the sold vs used card on Development",
+      "why": "Development deploys from main, so they run after the merge; recorded then as a live-dev eval"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "no create, resume or volume path changes; the sampler is one extra statement per 5-minute planner tick, timed above; a live-dev run follows the merge"
+    },
+    {
+      "what": "a remote (S3) resume with the balloon on the current CH",
+      "why": "PR #2596 measured local resumes only on the current CH; run it on the Development canary host with a RAM hash"
+    },
+    {
+      "what": "the same check on a Development host rolled without the snapshot flag (the control half)",
+      "why": "after the merge, the roll sets 'on' on 62.210.94.136 and 51.159.221.6 and 'all' on the canary 51.159.110.159; the check is expected to Skip on the first two"
+    }
+  ],
+  "rollback": "Telemetry: revert the PR; host_util_samples is a new table nothing else reads. Free page reporting: empty PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS (or set the lane back to on) and roll; a box keeps the balloon until its next cold boot.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2596",
+    "docs/internal/live-resize.md",
+    "apps/api/src/hostUsage.ts"
+  ]
+}

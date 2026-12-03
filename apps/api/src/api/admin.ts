@@ -32,6 +32,7 @@ import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { loadCapacityPlans } from '../capacitySampler';
+import { loadHostUsage, HOST_USAGE_MAX_HOURS } from '../hostUsage';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
 import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
@@ -98,6 +99,8 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 /** capacity-plan.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
+// host_util_samples gains one row per host every 5 minutes; a minute-old view loses nothing.
+const HOST_USAGE_TTL_MS = 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
 
 /**
@@ -1650,6 +1653,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const r of peers) if (r.ok) for (const p of r.rows as any[]) if (!seen.has(p.region)) { seen.add(p.region); merged.push(p); }
     return c.json({
       plans: merged,
+      unavailableRegions: peers.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' })),
+    });
+  })
+
+  // Sold vs USED per host pool over time (hostUsage.ts, host_util_samples):
+  // residency of sold RAM, the worst host's distance to the stall line, CPU
+  // sold vs measured, and the RAM ratio the measurements support. ?hours=
+  // (1..2160, default 168); ?regions=all adds every other region.
+  .get('/host-usage.json', async (c) => {
+    const raw = Number(c.req.query('hours') ?? 168);
+    if (!Number.isInteger(raw) || raw < 1 || raw > HOST_USAGE_MAX_HOURS) {
+      return c.json({ error: `hours must be an integer from 1 to ${HOST_USAGE_MAX_HOURS}`, code: 'invalid_request' }, 400);
+    }
+    const [own, peers] = await Promise.all([
+      cachedAnalytics(`admin:host-usage:${raw}`, HOST_USAGE_TTL_MS, () => loadHostUsage(adminReadDb(), raw), { staleMs: CAPACITY_PLAN_STALE_MS }),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, (body: any) => {
+            if (!Array.isArray(body?.pools) || !Array.isArray(body?.hosts)) throw new Error('invalid regional host usage');
+            return [body];
+          })
+        : Promise.resolve([]),
+    ]);
+    const seen = new Set(own.pools.map((p) => `${p.region}/${p.pool}`));
+    const pools = [...own.pools];
+    const hostIds = new Set(own.hosts.map((h) => h.host_id));
+    const hosts = [...own.hosts];
+    for (const r of peers) if (r.ok) for (const b of r.rows as any[]) {
+      for (const p of b.pools) if (!seen.has(`${p.region}/${p.pool}`)) { seen.add(`${p.region}/${p.pool}`); pools.push(p); }
+      for (const h of b.hosts) if (!hostIds.has(h.host_id)) { hostIds.add(h.host_id); hosts.push(h); }
+    }
+    return c.json({
+      ...own, pools, hosts,
       unavailableRegions: peers.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' })),
     });
   })

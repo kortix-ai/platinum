@@ -53,6 +53,8 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbx)}`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbx)}`.catch(() => {});
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
+  // The planner tick also samples this host's usage (sampleHostUtil).
+  await pg`DELETE FROM host_util_samples WHERE host_id = ${HOST}`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
   for (const o of [ORG_A, ORG_B]) await cleanupOrg(pg, o).catch(() => {});
   await pg.end();

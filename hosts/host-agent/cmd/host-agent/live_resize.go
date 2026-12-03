@@ -985,6 +985,21 @@ func freePageReportingArgs(sandboxID string, gpus int, rootVol bool) []string {
 	return []string{"--balloon", "size=0,deflate_on_oom=on,free_page_reporting=on"}
 }
 
+// freePageReportingMode is what freePageReportingArgs gives this host's cold boots, for the
+// register metadata (freePageReporting): off, root (root-volume boots only) or all
+// (memory-snapshot boots too). The admin "sold vs used" table shows it per host, so a
+// canary host (PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS) can be told from the rest
+// without reading its host.env.
+func freePageReportingMode() string {
+	if !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING") {
+		return "off"
+	}
+	if !envFlagOn("PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS") {
+		return "root"
+	}
+	return "all"
+}
+
 // envFlagOn reads a boolean host.env flag: 1, on or true.
 func envFlagOn(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {

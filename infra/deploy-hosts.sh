@@ -225,13 +225,21 @@ for H in "${HOSTS[@]}"; do
   # it) and 18 VMs were intact. A false abort is expensive twice — it leaves the
   # fleet HALF-ROLLED needing a human, and it teaches the operator that the gate
   # lies, which is how a real failure gets waved through later.
+  # Free page reporting for memory-snapshot boots goes to the canary hosts the
+  # lane names (PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS) before the lane
+  # value says all (PR #2596's rollout: one host first, compare, then the fleet).
+  # In a lane variable, not a hand edit, so the next roll keeps it.
+  host_fpr="${PT_GUEST_FREE_PAGE_REPORTING:-off}"
+  if [ "$host_fpr" = on ] && [[ " ${PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS:-} " == *" $H "* ]]; then
+    host_fpr=all
+  fi
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     cas_codec='${PT_CAS_CODEC:-zstd}'
     live_resize='${PT_LIVE_RESIZE_MODE:-off}'
     live_resize_cpu='${PT_LIVE_RESIZE_MAX_CPU:-}'
     live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
-    free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
+    free_page_reporting='$host_fpr'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
@@ -293,12 +301,14 @@ for H in "${HOSTS[@]}"; do
     # Written explicitly on every roll from the lane's variables (default off),
     # so no hand edit drifts and a roll never leaves it ambient. Running VMs
     # keep the shape they booted with; the agent restart below keeps them.
+    # What this host had, so a roll that changes a hand-set snapshot flag says so.
+    fpr_snapshots_was=\$(sudo sed -n 's/^PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOTS=//p' /etc/platinum/host.env | tail -1)
     sudo /opt/platinum/infra/scripts/apply-host-live-resize-env.sh \"\$live_resize\" \"\$live_resize_cpu\" \"\$live_resize_ram\" \"\$free_page_reporting\" /etc/platinum/host.env
     lr_now=\$(sudo sed -n 's/^PT_LIVE_RESIZE=//p' /etc/platinum/host.env | tail -1)
     [ \"\$lr_now\" = \"\$live_resize\" ] || {
       echo \"    GATE FAIL: PT_LIVE_RESIZE is '\$lr_now', wanted '\$live_resize'\"; exit 37;
     }
-    echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting\"
+    echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting (snapshots was \${fpr_snapshots_was:-unset})\"
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was

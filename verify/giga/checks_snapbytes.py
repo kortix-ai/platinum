@@ -68,3 +68,56 @@ def freed_memory_leaves_the_image(ctx):
     if balloon and grew > FREE_MIB * 0.5:
         raise Fail(f"free page reporting is on (balloon device present) but the image grew {grew:.0f} MiB after the guest "
                    f"freed {FREE_MIB} MiB ({base_alloc:.0f} -> {after_alloc:.0f} MiB allocated): freed pages are still dumped")
+
+
+RETURN_WAIT_S = 120      # host heartbeat samples memory.current every ~30 s
+
+
+def freed_memory_verdict(base_mib, after_mib, free_mib=FREE_MIB):
+    """None when the host got the freed memory back, else why not. Host memory is the VM's
+    cgroup memory.current; a guest that touched free_mib and freed it may keep a quarter of it
+    (allocator slack, page cache the probe itself created) and still count as returned."""
+    if base_mib is None or after_mib is None:
+        return "no host memory sample (GET /v1/sandboxes/:id/metrics mem_used_mb is null)"
+    kept = after_mib - base_mib
+    if kept > free_mib * 0.25:
+        return (f"the host still holds {kept:.0f} MiB of the {free_mib} MiB the guest freed "
+                f"({base_mib:.0f} -> {after_mib:.0f} MiB)")
+    return None
+
+
+def _host_mem_after(ctx, sid, since):
+    """The first mem_used_mb the API serves from a heartbeat taken after `since` (epoch s)."""
+    deadline = time.time() + RETURN_WAIT_S
+    while time.time() < deadline:
+        code, m, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/metrics", timeout=30)
+        if code == 200 and isinstance(m, dict) and m.get("mem_used_mb") is not None and time.time() - since > 35:
+            return float(m["mem_used_mb"])
+        time.sleep(5)
+    return None
+
+
+@check("snapshot.freed_memory_returns_to_host", "snapshot", kind="correctness", cost="heavy")
+def freed_memory_returns_to_host(ctx):
+    """With free page reporting on for memory-snapshot boots (a balloon in the guest), memory a
+    process touched and freed goes back to the host within two minutes, and the box still stops
+    and resumes as the same machine (RAM hash and process). No host access: the API's metrics."""
+    sid, _ = ctx.create(shape=sk.fit(ctx, (2, 4096, 20)))
+    out, _, _ = ctx.exec(sid, "ls -d /sys/bus/virtio/drivers/virtio_balloon/virtio* 2>/dev/null | wc -l", check_rc=False)
+    balloon = out.strip() not in ("", "0")
+    ctx.metric("balloon_device", balloon)
+    if not balloon:
+        raise Skip("no balloon in this guest: free page reporting is off for memory-snapshot boots on its host "
+                   "(PT_GUEST_FREE_PAGE_REPORTING all, or the host in PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS)")
+    sha, pid = sk.arm_state(ctx, sid, 128)
+    base = _host_mem_after(ctx, sid, time.time())
+    ctx.exec(sid, f"python3 -c \"b=bytearray(b'\\x01')*({FREE_MIB}<<20); print(len(b))\"", timeout_ms=300000)
+    time.sleep(SETTLE_S)
+    after = _host_mem_after(ctx, sid, time.time())
+    ctx.metric("host_mem_mib", {"before": base, "after_free": after})
+    why = freed_memory_verdict(base, after)
+    if why:
+        raise Fail(why)
+    sk.stop(ctx, sid)
+    ctx.time("resume_after_free_ttfc", sk.timed_start(ctx, sid))
+    sk.verify_same_machine(ctx, sid, sha, pid, "resume after the free")

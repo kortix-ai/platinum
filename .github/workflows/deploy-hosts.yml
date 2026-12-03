@@ -565,8 +565,11 @@ jobs:
           PT_LIVE_RESIZE_MODE: ${{ vars.PT_LIVE_RESIZE }}
           PT_LIVE_RESIZE_MAX_CPU: ${{ vars.PT_LIVE_RESIZE_MAX_CPU }}
           PT_LIVE_RESIZE_MAX_RAM_MB: ${{ vars.PT_LIVE_RESIZE_MAX_RAM_MB }}
-          # on | off: root-volume boots return freed guest memory to the host.
+          # off | on | all: cold boots return freed guest memory to the host; on =
+          # root-volume boots, all = memory-snapshot boots too (PR #2596).
           PT_GUEST_FREE_PAGE_REPORTING: ${{ vars.PT_GUEST_FREE_PAGE_REPORTING }}
+          # Canary: hosts (as the roll names them) that get all while the lane says on.
+          PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS: ${{ vars.PT_GUEST_FREE_PAGE_REPORTING_SNAPSHOT_HOSTS }}
           # Retired volume units are stopped only on an explicit dispatch; a
           # push roll never touches them.
           PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}

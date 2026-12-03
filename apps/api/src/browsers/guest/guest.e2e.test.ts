@@ -43,8 +43,11 @@ const PROBE = `(async () => {
   console.log(new Error('a')); console.log({ e: new Error('b') }); const o = {}; Error.captureStackTrace(o); console.log(o);
   Error.prepareStackTrace = was;
   const big = Array.from({ length: 50 }, () => Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i, i])));
-  let t0 = performance.now(); console.table(big); const tableMs = performance.now() - t0;
-  t0 = performance.now(); console.log(big); const logMs = performance.now() - t0;
+  // Best of 5, after a warm-up of each: one cold call per side measured the first call's warm-up
+  // and a 0.1 ms timer step, not the table's cost (CI 2026-12-03: 5.1 vs < 3 ms, then 1 vs < 1 ms).
+  const best = (f) => { f(); let m = Infinity; for (let i = 0; i < 5; i++) { const t = performance.now(); f(); m = Math.min(m, performance.now() - t); } return m; };
+  const tableMs = best(() => console.table(big));
+  const logMs = best(() => console.log(big));
   const gl = document.createElement('canvas').getContext('webgl'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
   const worker = await new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob([
     'let h=0;Error.prepareStackTrace=()=>{h++};console.log(new Error("w"));Error.prepareStackTrace=undefined;'

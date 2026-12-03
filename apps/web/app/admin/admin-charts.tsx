@@ -51,3 +51,28 @@ export const LatencyChart = ({ data, avgKey, p99Key, theme, ct, fmtMetricDay, fm
       <//>
     </div>`;
 };
+
+// Sold vs used RAM per pool over time (hostUsage.ts): what the hosts have,
+// what placement has sold, and what the guests hold resident.
+export const UsageChart = ({ data, ct, theme, fmtTs }) => {
+  const used = theme === 'light' ? '#18181b' : '#e4e4e7';
+  return html`
+    <div style=${{ width: '100%', height: 160 }}>
+      <${ResponsiveContainer} width="100%" height="100%">
+        <${LineChart} data=${data} margin=${{ top: 6, right: 16, left: 0, bottom: 0 }}>
+          <${CartesianGrid} stroke=${ct.grid} vertical=${false} />
+          <${XAxis} dataKey="ts" tickFormatter=${fmtTs} minTickGap=${48}
+            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
+          <${YAxis} tickCount=${4} tickFormatter=${(v) => `${Math.round(v)} GB`} width=${64}
+            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
+          <${Tooltip} cursor=${{ stroke: ct.grid }}
+            contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }}
+            labelStyle=${{ color: ct.ttLabel }} labelFormatter=${fmtTs}
+            formatter=${(v, name) => [`${Math.round(v).toLocaleString()} GB`, name]} />
+          <${Line} type="stepAfter" dataKey="physical" name="physical" stroke=${ct.axis} strokeDasharray="4 4" strokeWidth=${1} dot=${false} isAnimationActive=${false} />
+          <${Line} type="linear" dataKey="sold" name="sold" stroke="#a8902f" strokeWidth=${1.5} dot=${false} isAnimationActive=${false} />
+          <${Line} type="linear" dataKey="used" name="resident in guests" stroke=${used} strokeWidth=${1.5} dot=${false} isAnimationActive=${false} />
+        <//>
+      <//>
+    </div>`;
+};

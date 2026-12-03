@@ -100,6 +100,7 @@ const LazySpawnSandboxModal = React.lazy(() => import('@/components/spawn-sandbo
 const RevenueChart = dynamic(() => import('./admin-charts').then(m => m.RevenueChart), { ssr: false });
 const InferenceChart = dynamic(() => import('./admin-charts').then(m => m.InferenceChart), { ssr: false });
 const LatencyChart = dynamic(() => import('./admin-charts').then(m => m.LatencyChart), { ssr: false });
+const UsageChart = dynamic(() => import('./admin-charts').then(m => m.UsageChart), { ssr: false });
 
 const html = htm.bind(React.createElement as any) as any;
 
@@ -3631,6 +3632,90 @@ const CapacityAlertBar = ({ token, onOpen }) => {
 
 const FINDING_TONE = { critical: 'text-red-300', warning: 'text-amber-300', info: 'text-zinc-400' };
 
+// ── sold vs used (hostUsage.ts, /internal/admin/host-usage.json) ─────────
+// The numbers an overcommit decision reads: of the RAM a pool has SOLD, how
+// much the guests hold resident; how close the worst host came to the lines
+// where placement refuses and tenants stall; the RAM ratio the measurements
+// support beside the one configured. Sampled every 5 minutes, kept 400 days.
+const USAGE_WINDOWS = [[24, '24 h'], [168, '7 d'], [720, '30 d'], [2160, '90 d']];
+const usagePct = (v) => (v == null ? '—' : `${v}%`);
+const usageRatio = (v) => (v == null ? '—' : `${v}×`);
+const usageResidency = (v) => (v == null ? '—' : `${Math.round(v * 100)}%`);
+const HostUsageView = ({ token }) => {
+  const [hours, setHours] = useState(168);
+  const { data, err, loading } = useFetch(`/internal/admin/host-usage.json?regions=all&hours=${hours}`, token, 60000);
+  const theme = React.useContext(ChartThemeCtx);
+  const ct = chartTheme(theme);
+  const fmtTs = (iso) => {
+    const d = new Date(iso);
+    return hours <= 48
+      ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  };
+  const windowPicker = html`<div class="flex gap-1" role="group" aria-label="Usage window">
+    ${USAGE_WINDOWS.map(([h, label]) => html`<button key=${h} type="button" aria-pressed=${hours === h}
+      class=${'px-1.5 py-0.5 text-[11px] border ' + (hours === h ? 'border-zinc-500 text-zinc-200' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')}
+      onClick=${() => setHours(h)}>${label}</button>`)}
+  </div>`;
+  if (loading && !data) return html`<${SkelChart} height=${160} />`;
+  if (err) return html`<div class="p-3 text-red-400 text-xs border border-red-900/50">sold vs used: ${err}</div>`;
+  if (!data) return null;
+  const refuse = data.thresholds?.host_ram_refuse_pct;
+  const sliceRefuse = data.thresholds?.vm_slice_refuse_pct;
+  return html`<div class="space-y-2" aria-label="Sold vs used">
+    ${(data.unavailableRegions || []).length > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
+      Sold vs used incomplete: ${data.unavailableRegions.map((r) => `${r.region} (${r.error})`).join(', ')}.
+    </div>`}
+    ${!data.pools.length && html`<${Card} title="sold vs used" action=${windowPicker}>
+      <div class="p-6 text-center text-xs text-zinc-500">no samples in this window yet · the planner writes one row per host every 5 minutes</div>
+    <//>`}
+    ${data.pools.map((p) => {
+      const s = p.summary;
+      const chart = p.series.map((x) => ({ ts: x.ts, physical: x.ram_physical_mb / 1024, sold: x.ram_sold_mb / 1024, used: x.ram_used_mb / 1024 }));
+      const headroom = s.supported_ram_ratio != null && s.supported_ram_ratio > s.configured_ram_ratio;
+      const hosts = data.hosts.filter((h) => h.region === p.region && h.pool === p.pool);
+      return html`<${Card} key=${`${p.region}/${p.pool}`} title=${`sold vs used · ${p.region} · ${p.pool} · ${p.hosts_now} host${p.hosts_now === 1 ? '' : 's'}`} action=${windowPicker}>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-800 border-b border-zinc-800 text-[11px]">
+          <div class="bg-zinc-950 px-3 py-2"><div class="text-zinc-500">guest RAM resident, of sold</div>
+            <div class="text-lg tabular-nums">${usageResidency(s.residency_p50)}</div>
+            <div class="text-zinc-600 tabular-nums">p95 ${usageResidency(s.residency_p95)} · worst VM ${usageResidency(s.vm_residency_max)}</div></div>
+          <div class="bg-zinc-950 px-3 py-2"><div class="text-zinc-500">RAM ratio: configured → supported</div>
+            <div class=${'text-lg tabular-nums ' + (s.supported_ram_ratio == null ? '' : headroom ? 'text-emerald-400' : 'text-amber-400')}>${usageRatio(s.configured_ram_ratio)} → ${usageRatio(s.supported_ram_ratio)}</div>
+            <div class="text-zinc-600 tabular-nums">sold now ${usageRatio(s.ram_sold_ratio_now)} of physical · non-guest p95 ${usagePct(s.non_vm_pct_p95)}</div></div>
+          <div class="bg-zinc-950 px-3 py-2"><div class="text-zinc-500">worst host memory · refuse ${usagePct(refuse)}</div>
+            <div class=${'text-lg tabular-nums ' + pctColor(s.host_mem_used_pct_max)}>${usagePct(s.host_mem_used_pct_max)}</div>
+            <div class="text-zinc-600 tabular-nums">VM slice max ${usagePct(s.slice_pct_max)} · stall ${usagePct(sliceRefuse)}</div></div>
+          <div class="bg-zinc-950 px-3 py-2"><div class="text-zinc-500">CPU: sold of advertised → measured</div>
+            <div class="text-lg tabular-nums">${s.cpu_sold_ratio_now == null ? '—' : `${Math.round(s.cpu_sold_ratio_now * 100)}%`} → ${usagePct(s.cpu_used_pct_p95)}</div>
+            <div class="text-zinc-600 tabular-nums">host p95 · max ${usagePct(s.cpu_used_pct_max)} · ratio ${usageRatio(s.configured_cpu_ratio)}</div></div>
+        </div>
+        <div class="px-2 pt-2"><${UsageChart} data=${chart} ct=${ct} theme=${theme} fmtTs=${fmtTs} /></div>
+        <div class="px-3 pb-2 text-[10px] text-zinc-600"><span class="text-zinc-500">dashed: physical · gold: sold · solid: resident in guests</span> · ${s.samples} points · ${data.step_seconds >= 3600 ? `${data.step_seconds / 3600} h` : `${data.step_seconds / 60} min`} steps · supported ratio = (refuse ${usagePct(refuse)} − non-guest p95) ÷ residency p95</div>
+        ${hosts.length > 0 && html`<div class="table-scroll border-t border-zinc-800">
+        <table class="w-full text-[11px] data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>host</th><th>physical</th><th>sold</th><th>resident</th><th>VM p50 / p90 / max</th><th>host mem</th><th>VM slice</th><th>CPU</th><th>VMs</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${hosts.map((h) => html`<tr key=${h.host_id}>
+              <td class="font-mono text-zinc-300">${h.host_id}<div class="text-[10px] text-zinc-600" title="free page reporting: which cold boots return freed guest memory (off, root-volume boots, all boots)">free pages: ${h.free_page_reporting ?? '—'}</div></td>
+              <td class="tabular-nums">${gib(h.ram_physical_mb)}</td>
+              <td class="tabular-nums">${gib(h.ram_sold_mb)}</td>
+              <td class="tabular-nums">${gib(h.vm_used_mb)}<div class="text-[10px] text-zinc-600">${usageResidency(h.residency)} of ${gib(h.vm_declared_mb)}</div></td>
+              <td class="tabular-nums text-zinc-400">${usageResidency(h.residency_p50)} / ${usageResidency(h.residency_p90)} / ${usageResidency(h.residency_max)}</td>
+              <td class=${'tabular-nums ' + pctColor(h.mem_used_pct)}>${usagePct(h.mem_used_pct)}</td>
+              <td class=${'tabular-nums ' + pctColor(h.slice_pct)}>${usagePct(h.slice_pct)}</td>
+              <td class=${'tabular-nums ' + pctColor(h.cpu_used_pct)}>${usagePct(h.cpu_used_pct)}<div class="text-[10px] text-zinc-600">${h.vm_cpu_cores ?? '—'} of ${h.cpu_sold} vCPU sold</div></td>
+              <td class="tabular-nums text-zinc-400">${h.running} running${h.stopped ? html`<div class="text-[10px] text-zinc-600">${h.stopped} stopped · ${h.vm_sampled} sampled</div>` : html`<div class="text-[10px] text-zinc-600">${h.vm_sampled} sampled</div>`}</td>
+            </tr>`)}
+          </tbody>
+        </table>
+        </div>`}
+      <//>`;
+    })}
+  </div>`;
+};
+
 const CapacityPlanView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 60000);
   const [busy, setBusy] = useState(null);
@@ -3828,6 +3913,8 @@ const CapacityView = ({ token }) => {
       </div>
 
       <${CapacityPlanView} token=${token} />
+
+      <${HostUsageView} token=${token} />
 
       <${Card} title="recent 'no capacity' rejections · last hour">
         <div aria-label="Placement rejection history" class="px-3 py-2 text-[11px] text-zinc-500">

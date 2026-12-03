@@ -162,6 +162,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // this region's allocation per org and host pool, every 5 minutes: the
   // demand side of the capacity plan (capacitySampler.ts)
   'capacity_samples',
+  // sold vs used per host every 5 minutes (capacitySampler.ts sampleHostUtil)
+  'host_util_samples',
   // admin analytics rollups (adminRollups.ts), built by each region's leader from its own tables
   'admin_usage_hourly', 'admin_inference_hourly', 'admin_inference_upstream_hourly', 'admin_op_latency_daily',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',

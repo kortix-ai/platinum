@@ -1319,6 +1319,38 @@ export const capacitySamples = pgTable('capacity_samples', {
   orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
+// What every host has SOLD against what it USES, every 5 minutes (capacitySampler.ts
+// sampleHostUtil). capacity_samples records only the sold side, and the used side
+// (host heartbeat metadata, sandboxes.metadata.res) is overwritten every 30 s, so
+// "how much of sold RAM is resident" had no history. One row per host per bucket.
+export const hostUtilSamples = pgTable('host_util_samples', {
+  ts:              timestamp('ts', { withTimezone: true }).notNull(),
+  hostId:          text('host_id').notNull(),
+  region:          text('region').notNull(),
+  pool:            text('pool').notNull(),
+  cpuTotal:        integer('cpu_total').notNull(),        // advertised vCPU (cores × PT_CPU_OVERCOMMIT)
+  cpuAllocated:    integer('cpu_allocated').notNull(),    // vCPU sold
+  cpuUsedPct:      doublePrecision('cpu_used_pct'),       // measured host CPU %, null when the host did not report
+  ramTotalMb:      bigint('ram_total_mb', { mode: 'number' }).notNull(),     // physical MemTotal
+  ramAllocatedMb:  bigint('ram_allocated_mb', { mode: 'number' }).notNull(), // RAM sold
+  memUsedPct:      doublePrecision('mem_used_pct'),       // (1 - MemAvailable/MemTotal) × 100
+  vmSliceMemPct:   doublePrecision('vm_slice_mem_pct'),   // pt-vms.slice (anon + shmem) / MemoryHigh × 100: the stall line
+  running:         integer('running').notNull(),
+  stopped:         integer('stopped').notNull(),
+  // Running VMs with a fresh cgroup sample (res.at < 95 s), and their sums: the
+  // residency ratio is vm_used_mb / vm_declared_mb over the SAME set of VMs.
+  vmSampled:       integer('vm_sampled').notNull(),
+  vmDeclaredMb:    bigint('vm_declared_mb', { mode: 'number' }).notNull(),
+  vmUsedMb:        bigint('vm_used_mb', { mode: 'number' }).notNull(),    // Σ memory.current (includes host page cache charged to the VM)
+  residencyP50:    doublePrecision('residency_p50'),      // per-VM memory.current / declared RAM
+  residencyP90:    doublePrecision('residency_p90'),
+  residencyMax:    doublePrecision('residency_max'),
+  vmCpuCores:      doublePrecision('vm_cpu_cores'),       // Σ per-VM cpuPct/100 × its vCPUs: guest vCPUs busy
+}, (t) => ({
+  pk: primaryKey({ columns: [t.ts, t.hostId] }),
+  regionTsIdx: index('host_util_samples_region_ts_idx').on(t.region, t.ts),
+}));
+
 // ── Admin rollups (adminRollups.ts) ─────────────────────────────────────────
 // What the admin panel's analytics read instead of raw rows. Prod 2026-11-08:
 // inference.json scanned inference_requests nine times per load (7 and 30 days

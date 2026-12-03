@@ -7,7 +7,9 @@
 //               segments, so the plan has a week of history on its first day;
 //   3. plan     compute the region's capacity plan and store it in region_state
 //               'capacity.plan', where alert-cron reads it;
-//   4. prune    samples older than 35 days.
+//   4. prune    samples older than 35 days;
+//   5. usage    what every host has SOLD against what it USES (host_util_samples,
+//               one row per host × 5 minutes, kept HOST_UTIL_RETENTION_DAYS).
 //
 // Everything here reads and writes this region's own database: sandboxes,
 // hosts, capacity_samples and region_state are regional (db/ownership.ts).
@@ -24,6 +26,11 @@ import {
 
 const SAMPLE_EVERY_MS = 5 * 60_000;
 const SAMPLE_RETENTION_DAYS = 35;
+// A year and a month: ratio and pricing decisions compare a season with the last.
+// One row per host per 5 minutes, ~105k rows per host per year.
+export const HOST_UTIL_RETENTION_DAYS = 400;
+// A VM's cgroup sample is current for 3 heartbeats plus slack (sandboxes.ts LIVE_STALE_MS).
+const RES_FRESH_S = 95;
 export const PLAN_STATE_KEY = 'capacity.plan';
 const BACKFILL_STATE_KEY = 'capacity.backfilled_at';
 const BACKFILL_STEP = '15 minutes';
@@ -45,6 +52,81 @@ export async function sampleCapacity(ex: Exec = db): Promise<number> {
      -- predicate (liveDiskIndex.int.test.ts) and as orgPool.ts counts it.
      WHERE deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
      GROUP BY 2, 3, 4
+    ON CONFLICT DO NOTHING
+    RETURNING 1
+  `);
+  return rows(r).length;
+}
+
+/**
+ * Record this 5-minute bucket's SOLD vs USED per host. Sold: cpu_allocated and
+ * ram_allocated_mb, what placement counts. Used: the host's own measurements
+ * (mem_used_pct, vm_slice_mem_pct, cpu_used_pct from the heartbeat) and, per
+ * running VM with a fresh cgroup sample, memory.current against its declared
+ * RAM. Idempotent per bucket.
+ *
+ * Every metadata read is type-guarded: sandboxes.metadata is caller-supplied on
+ * create, so a poisoned res.at or res.memCurrentBytes must read as "no sample",
+ * never abort the statement for the whole fleet (the hosts.ts heartbeat writer
+ * guards the same keys for the same reason).
+ */
+export async function sampleHostUtil(ex: Exec = db): Promise<number> {
+  const r = await ex.execute(sql`
+    -- res.at is written by the heartbeat as Date.toISOString() (hosts.ts): UTC
+    -- with a Z, which orders as text once its shape is checked. Neither the
+    -- shape test nor the text comparison can throw, so a poisoned value is only
+    -- "not fresh" ('garbage' sorts after '2026-…', hence the shape test). A
+    -- ::timestamptz cast would throw, and Postgres does not promise to test one
+    -- operand of an AND before another.
+    WITH cut AS (
+      SELECT to_char((now() AT TIME ZONE 'UTC') - make_interval(secs => ${RES_FRESH_S}), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS fresh_after,
+             to_char((now() AT TIME ZONE 'UTC') + interval '60 seconds', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS fresh_before
+    ), vm AS (
+      SELECT s.host_id, s.state, s.ram_mb, s.cpu,
+             -- Outer CASE: its WHEN is tested before its THEN, so the cast only
+             -- ever sees a JSON number.
+             CASE WHEN jsonb_typeof(s.metadata->'res'->'memCurrentBytes') = 'number' THEN
+               CASE WHEN s.state = 'running' AND s.ram_mb > 0
+                     AND (s.metadata->'res'->>'at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+                     AND (s.metadata->'res'->>'at') BETWEEN (SELECT fresh_after FROM cut) AND (SELECT fresh_before FROM cut)
+                    THEN (s.metadata->'res'->>'memCurrentBytes')::float8 END END AS mem_bytes,
+             CASE WHEN jsonb_typeof(s.metadata->'res'->'cpuPct') = 'number' THEN
+               CASE WHEN s.state = 'running'
+                     AND (s.metadata->'res'->>'at') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+                     AND (s.metadata->'res'->>'at') BETWEEN (SELECT fresh_after FROM cut) AND (SELECT fresh_before FROM cut)
+                    THEN (s.metadata->'res'->>'cpuPct')::float8 / 100 * s.cpu END END AS cores
+        FROM sandboxes s
+       WHERE s.deleted_at IS NULL AND s.host_id IS NOT NULL AND s.state IN ('running', 'stopped')
+    ), per_host AS (
+      SELECT host_id,
+             count(*) FILTER (WHERE state = 'running')::int AS running,
+             count(*) FILTER (WHERE state = 'stopped')::int AS stopped,
+             count(mem_bytes)::int AS sampled,
+             COALESCE(sum(ram_mb) FILTER (WHERE mem_bytes IS NOT NULL), 0)::bigint AS declared_mb,
+             COALESCE(round(sum(mem_bytes) / 1048576), 0)::bigint AS used_mb,
+             percentile_cont(0.5) WITHIN GROUP (ORDER BY mem_bytes / 1048576 / ram_mb) AS p50,
+             percentile_cont(0.9) WITHIN GROUP (ORDER BY mem_bytes / 1048576 / ram_mb) AS p90,
+             max(mem_bytes / 1048576 / ram_mb) AS mx,
+             sum(cores) AS cores
+        FROM vm GROUP BY host_id
+    )
+    INSERT INTO host_util_samples (ts, host_id, region, pool, cpu_total, cpu_allocated, cpu_used_pct,
+                                   ram_total_mb, ram_allocated_mb, mem_used_pct, vm_slice_mem_pct,
+                                   running, stopped, vm_sampled, vm_declared_mb, vm_used_mb,
+                                   residency_p50, residency_p90, residency_max, vm_cpu_cores)
+    SELECT to_timestamp(floor(extract(epoch FROM now()) / 300) * 300), h.id,
+           COALESCE(h.region, 'unknown'), COALESCE(h.pool, 'general'),
+           h.cpu_total, h.cpu_allocated,
+           CASE WHEN jsonb_typeof(h.metadata->'cpu_used_pct') = 'number' THEN (h.metadata->>'cpu_used_pct')::float8 END,
+           h.ram_total_mb, h.ram_allocated_mb,
+           CASE WHEN jsonb_typeof(h.metadata->'mem_used_pct') = 'number' THEN (h.metadata->>'mem_used_pct')::float8 END,
+           CASE WHEN jsonb_typeof(h.metadata->'vm_slice_mem_pct') = 'number' THEN (h.metadata->>'vm_slice_mem_pct')::float8 END,
+           COALESCE(p.running, 0), COALESCE(p.stopped, 0), COALESCE(p.sampled, 0),
+           COALESCE(p.declared_mb, 0), COALESCE(p.used_mb, 0), p.p50, p.p90, p.mx, p.cores
+      FROM hosts h LEFT JOIN per_host p ON p.host_id = h.id
+     -- A host that is not heartbeating has no measurement to record; its
+     -- absence from the series is the honest signal.
+     WHERE h.state NOT IN ('lost', 'terminated') AND h.last_heartbeat > now() - interval '2 minutes'
     ON CONFLICT DO NOTHING
     RETURNING 1
   `);
@@ -200,6 +282,8 @@ export async function capacityPlannerTick(ex?: Exec): Promise<CapacityPlan[] | n
     // a stub that has only `db`, and they load this module through admin.ts.
     const run: Exec = ex ?? (await import('./db/client')).dbControl;
     await sampleCapacity(run);
+    // Its own catch: a failure here must not cost the capacity plan its tick.
+    await sampleHostUtil(run).catch((e) => console.error(`[capacity] host usage sample failed: ${e?.message ?? e}`));
     await backfillCapacitySamples(run).catch((e) => recordBackfillGaveUp(run, e));
     const plans = await loadCapacityPlans(run);
     await run.execute(sql`
@@ -208,6 +292,7 @@ export async function capacityPlannerTick(ex?: Exec): Promise<CapacityPlan[] | n
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
     `);
     await run.execute(sql`DELETE FROM capacity_samples WHERE ts < now() - make_interval(days => ${SAMPLE_RETENTION_DAYS})`);
+    await run.execute(sql`DELETE FROM host_util_samples WHERE ts < now() - make_interval(days => ${HOST_UTIL_RETENTION_DAYS})`);
     return plans;
   } catch (e: any) {
     console.error(`[capacity] planner tick failed: ${e?.message ?? e}`);
