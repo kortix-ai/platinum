@@ -958,43 +958,52 @@
 .pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid transparent !important; outline-offset: 2px; }
 
 /* ── callouts ──
-   A card like every other: 8 px corners, a hairline in the callout's colour and the faintest wash of it. The icon
-   sits in a solid round dot (as in the page eyebrow chip), the label is small caps in the callout's colour, and the
-   text reads at body colour. Fumadocs' side bar and drop shadow are gone. */
+   Built like the code-tab blocks (owner pick, "C"): a hairline card with a header row (the icon in the callout's
+   colour and the label) over the text. Fumadocs' side bar, shadow and filled icon are gone. The card is a grid: the
+   label's wrapper is display: contents, so the icon and label share row one and the text spans row two; the header
+   band and its hairline are painted by the card's background, so they always run its full width. */
 .pt-docs-root #nd-page div[style*='--callout-color'] {
-  position: relative;
-  gap: 0.875rem;
+  --pt-callout-head: 2.375rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0;
   margin-block: 1.5rem;
-  padding: 0.95rem 1.1rem 1rem 1rem;
+  padding: 0;
   border-radius: var(--pt-docs-r) !important;
-  border: 1px solid color-mix(in oklab, var(--callout-color) 32%, var(--pt-docs-line));
+  border: 1px solid var(--pt-docs-line);
   background:
-    linear-gradient(100deg, color-mix(in oklab, var(--callout-color) 9%, transparent), transparent 60%),
-    var(--pt-docs-cell-2, var(--pt-docs-cell));
+    linear-gradient(var(--pt-docs-line), var(--pt-docs-line)) 0 var(--pt-callout-head) / 100% 1px no-repeat,
+    linear-gradient(var(--pt-docs-cell-2), var(--pt-docs-cell-2)) 0 0 / 100% var(--pt-callout-head) no-repeat,
+    var(--pt-docs-cell);
   box-shadow: none;
   font-size: 0.9rem;
+  overflow: hidden;
 }
 .pt-docs-root #nd-page div[style*='--callout-color'] > div[role='none'] { display: none; }
 .pt-docs-root #nd-page div[style*='--callout-color'] > svg {
-  flex: none;
-  width: 1.5rem;
-  height: 1.5rem;
-  margin: 0 !important;
-  padding: 0.3rem;
-  border-radius: 999px !important;
-  background: var(--callout-color);
-  color: var(--pt-docs-cell);
-  fill: none !important;
-  stroke-width: 2.5;
-  box-shadow: 0 0 0 4px color-mix(in oklab, var(--callout-color) 14%, transparent);
-}
-.pt-docs-root #nd-page div[style*='--callout-color'] > div > p:first-child {
-  margin-top: 0.15rem !important;
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  align-self: center;
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0 0.5rem 0 0.875rem !important;
   color: var(--callout-color);
+  fill: none !important;
+  stroke-width: 2;
 }
-.pt-docs-root #nd-page div[style*='--callout-color'] > div > div { color: var(--color-fd-foreground); opacity: 0.86; line-height: 1.6; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > div { display: contents; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > p:first-child {
+  display: flex;
+  align-items: center;
+  height: var(--pt-callout-head);
+  margin: 0 !important;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > div {
+  grid-column: 1 / -1;
+  padding: 0.75rem 0.875rem 0.8rem;
+  color: var(--color-fd-foreground);
+  opacity: 0.86;
+  line-height: 1.6;
+}
 .pt-docs-root #nd-page div[style*='--callout-color'] > div > div code { font-size: 0.8125rem; }
