@@ -543,12 +543,21 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   return view(row, sbx);
 }
 
+// Newest first by the created_at reads show (milliseconds), then id: the key GET /v1/browsers
+// merges several regions' pages on (regionFanout.ts mergeRows). Postgres keeps microseconds, and
+// ordering by them would disagree with the merge for two browsers in one millisecond, so a page
+// boundary between them would list one twice and drop the other. No index serves the expression,
+// so Postgres sorts the org's live browsers (top-N) instead of reading browsers_org_created_idx in
+// order; the count beside it reads all of them anyway. Once created_at is stored in milliseconds
+// (#3928), the expression changes nothing and the plain column order is the same order.
+const LIST_ORDER = [desc(sql`date_trunc('milliseconds', ${browsers.createdAt})`), desc(browsers.id)] as const;
+
 export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
   const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
-      .where(where).orderBy(desc(browsers.createdAt), desc(browsers.id)).limit(limit).offset(offset),
+      .where(where).orderBy(...LIST_ORDER).limit(limit).offset(offset),
     db.select({ n: count() }).from(browsers).where(where),
   ]);
   return {

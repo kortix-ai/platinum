@@ -258,9 +258,10 @@ export async function discoverSandboxProxy(
     if (value) headers.set(name, value);
   }
   if (!headers.has('authorization') && !headers.has('cookie')) return { kind: 'local' };
-  const replies = await Promise.all(peers.map(async peer => {
+  const browser = isBrowserId(sandboxId);
+  const asks = peers.map(async (peer): Promise<PeerReply> => {
     try {
-      const collection = isBrowserId(sandboxId) ? 'browsers' : 'sandboxes';
+      const collection = browser ? 'browsers' : 'sandboxes';
       const response = await fetch(new URL(`/v1/${collection}/${encodeURIComponent(sandboxId)}`, peer.origin), {
         method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
       });
@@ -278,16 +279,42 @@ export async function discoverSandboxProxy(
       // exists (browsers/service.ts view), so it may be null. Its row is
       // regional and the peer answered from its own table (the hop header stops
       // it forwarding), so the id it names is the proof.
-      if (body.id !== sandboxId || (!isBrowserId(sandboxId) && body.region !== peer.region)) return { kind: 'unavailable' as const };
+      if (body.id !== sandboxId || (!browser && body.region !== peer.region)) return { kind: 'unavailable' as const };
       return { kind: 'proxy' as const, ...peer };
     } catch {
       return { kind: 'unavailable' as const };
     }
-  }));
+  });
+  // A browser id (brw_<ulid>) is minted once, by the region that writes its row,
+  // and the row never leaves that region (browsers are regional, a browser never
+  // changes region). So a peer that named it from its own table is its owner,
+  // whatever a region that failed or hangs would have said: the first verified
+  // owner ends the wait, and a down region costs the browsers it holds, not the
+  // ones every other region holds. A sandbox keeps the stricter rule it shipped
+  // with (#1306): every peer answers, and any that cannot fails the call closed.
+  const replies = browser ? await untilFirstOwner(asks) : await Promise.all(asks);
   const owners = replies.filter(r => r.kind === 'proxy');
   if (owners.length > 1) return { kind: 'ambiguous' };
+  if (browser && owners.length === 1) return owners[0];
   if (replies.some(r => r.kind === 'unavailable')) return { kind: 'unavailable' };
   return owners[0] ?? { kind: 'local' };
+}
+
+type PeerReply = { kind: 'absent' } | { kind: 'unavailable' } | { kind: 'proxy'; region: string; origin: string };
+
+/** The replies so far, as soon as one names an owner; otherwise all of them. A peer still
+ *  pending is left to finish (or hit its own deadline) unread. */
+function untilFirstOwner(asks: Array<Promise<PeerReply>>): Promise<PeerReply[]> {
+  return new Promise(resolve => {
+    const got: PeerReply[] = [];
+    if (!asks.length) return resolve(got);
+    for (const ask of asks) {
+      void ask.then(reply => {
+        got.push(reply);
+        if (reply.kind === 'proxy' || got.length === asks.length) resolve(got.slice());
+      });
+    }
+  });
 }
 
 /**
@@ -454,8 +481,27 @@ function ownerRouter(prefix: string, decide: (id: string, alreadyProxied: boolea
     const d = await decide(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
     if (d.kind === 'local') return next();
     if (d.kind !== 'proxy') return regionRefusal(c, d, id);
-    return deliver(c, () => d.remembered ? forwardRemembered(c, id, d, next) : forwardToRegion(c, d.origin));
+    const res = await deliver(c, () => d.remembered ? forwardRemembered(c, id, d, next) : forwardToRegion(c, d.origin));
+    if (servedByOwner(res)) c.set('audited', true);
+    return res;
   };
+}
+
+/**
+ * Did the owner region answer this forwarded request itself?
+ *
+ * Then the owner's handler, or its own safety net, wrote the audit row
+ * (browser.pause, sandbox.delete, …), and the request is marked audited here so
+ * the /v1/* safety net (audit.ts auditSafetyNet) does not add a second,
+ * `unaudited_mutation` one for the same action. Only forwardToRegion's answers
+ * carry x-pt-served-by. A refusal of our own (regionRefusal), a forward that
+ * threw, or the local handler (forwardRemembered's next(), which audits itself)
+ * carry none. A 5xx that came back through the forward may be a gateway between
+ * the regions that never reached the owner's API, so the net still records it:
+ * at worst a second row for an owner that failed, never a missing one.
+ */
+function servedByOwner(res: Response | void): boolean {
+  return res instanceof Response && res.headers.has('x-pt-served-by') && res.status < 500;
 }
 
 /**

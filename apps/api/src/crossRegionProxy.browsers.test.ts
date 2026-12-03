@@ -22,7 +22,7 @@ mock.module('./regions', () => ({
   ],
   apiOriginForRegion: (region: string) => origins[region] ?? 'http://127.0.0.1:9',
 }));
-const { browserRegionRouter, PROXY_HEADER, __resetProxyDecisionCacheForTests } = await import('./crossRegionProxy');
+const { browserRegionRouter, discoverSandboxProxy, PROXY_HEADER, __resetProxyDecisionCacheForTests } = await import('./crossRegionProxy');
 
 const OWNED = 'brw_01JEASTFIXTURE';
 type Call = { peer: string; method: string; path: string; authorization: string | null; hop: string | null; body: string };
@@ -170,4 +170,45 @@ test('a peer that cannot answer is a 503 naming the browser, never a 404 for a b
   const res = await call(`/${OWNED}`);
   expect(res.status).toBe(503);
   expect(await res.json()).toEqual({ error: 'browser region could not be reached', code: 'region_unavailable' });
+});
+
+// A browser id is minted once, by the region that holds its row, and the row never moves, so a
+// peer that names it from its own table is its owner. Another region being down says nothing
+// about that browser: it must not turn a reachable browser into a 503.
+test('a browser one region proved it owns is reached while another region is down', async () => {
+  west.state.down = true;                       // us-west answers 503
+  const res = await call(`/${OWNED}/cdp-url`, { method: 'POST', body: '{}' });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).servedBy).toBe('us-east');
+  expect(calls.filter((c) => c.method === 'POST').map((c) => c.peer)).toEqual(['us-east']);
+  // and it is remembered like any verified owner
+  calls.length = 0;
+  expect((await call(`/${OWNED}`)).status).toBe(200);
+  expect(calls.map((c) => [c.peer, c.method])).toEqual([['us-east', 'GET']]);
+});
+
+test('a region that hangs does not hold a browser another region proved it owns', async () => {
+  const hang = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Promise<Response>(() => {}) });
+  origins['us-west'] = hang.url.origin;
+  try {
+    const t0 = performance.now();
+    const res = await call(`/${OWNED}`);
+    const ms = performance.now() - t0;
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-pt-served-by')).toBe(east.origin);
+    expect(((await res.json()) as any).id).toBe(OWNED);
+    expect(ms).toBeLessThan(3_000);              // not the 8 s browser discovery deadline
+  } finally { hang.stop(true); origins['us-west'] = west.origin; }
+}, 20_000);
+
+test('a sandbox id keeps failing closed when a region is down, even with an owner found', async () => {
+  const SBX = 'sbx_01JEASTFIXTURE';
+  east.state.owns = [OWNED, SBX];
+  west.state.down = true;
+  const peers = [{ region: 'us-east', origin: east.origin }, { region: 'us-west', origin: west.origin }];
+  const req = (id: string) => new Request(`https://eu.example/v1/x/${id}`, { headers: { authorization: 'Bearer fixture-owner' } });
+  expect(await discoverSandboxProxy(OWNED, req(OWNED), peers)).toEqual({ kind: 'proxy', region: 'us-east', origin: east.origin });
+  expect(await discoverSandboxProxy(SBX, req(SBX), peers)).toEqual({ kind: 'unavailable' });
+  // No owner anywhere and a region down is still a 503 for a browser too.
+  expect(await discoverSandboxProxy('brw_01JNOWHEREFIXTURE', req('brw_01JNOWHEREFIXTURE'), peers)).toEqual({ kind: 'unavailable' });
 });
