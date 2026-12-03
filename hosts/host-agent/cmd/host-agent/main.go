@@ -1913,6 +1913,10 @@ func heartbeatLoop(ctx context.Context) {
 		// hosts whose fingerprint matches the volume's storage.
 		volBeatFields(body)
 		body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
+		// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Unconditional, so
+		// absent means an agent that predates it; the giga check reads it to tell an old host
+		// from a fork stop that degraded.
+		body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
 		// Which executors this host can run, for the CP's placement gate.
 		// Unconditional, same discipline as secretsV and casTrashV above: a
 		// field that is sometimes present would make "absent" ambiguous
@@ -5841,6 +5845,10 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// did not, and nothing made the next cold-boot path remember either.
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	clearUFFDSessionMarker(jailDir)
+	// A warm fork's snap/ goes with them (stop_discard_memory.go): this guest
+	// never ran from it, and snap/ without a restore marker must only ever mean
+	// an unmarked clone, whose stop stays disk-only.
+	retireForkRestoreDir(jailDir)
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place

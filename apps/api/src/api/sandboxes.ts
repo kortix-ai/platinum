@@ -4004,6 +4004,16 @@ const memoryForkBusy = (c: any) => {
   return err(c, 409, 'memory_fork_in_progress',
     'a memory fork of this sandbox is still starting from its stop image; retry in a few seconds');
 };
+// A browser's memory is one running Chromium, its own random generators included: a memory image
+// restored into many guests resumes the same crypto.getRandomValues() and Math.random() in each
+// (browsers/image.ts CAPTURE_HOLD, which captures the browser template before Chromium starts for
+// exactly that reason). With flags.fork_stop_keeps_memory a browser's stop saves its memory, so a
+// memory fork of one would hand one Chromium's state to every fork. Refused for both sources.
+const browserMemoryForkRefusal = (c: any, sbx: any): Response | null =>
+  typeof (sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_id === 'string'
+    ? err(c, 409, 'memory_fork_unsupported',
+      "a browser's sandbox cannot be memory-forked: every fork would continue the same Chromium, with the same random state; create another browser instead")
+    : null;
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
@@ -4042,6 +4052,8 @@ async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser; // before the stop: a refused fork never pauses the browser
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4093,6 +4105,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser;
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);

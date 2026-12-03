@@ -599,6 +599,41 @@ const ev = (url, expression) => new Promise((res) => {
 FORK_FLAG = "flags.fork_stop_keeps_memory"
 
 
+def _fork_keep_memory_of_host(ctx, key, sid):
+    """(host id, forkKeepMemoryV) of the host running sid, or None when the admin reads do not say.
+    An agent that honours keepForkMemory sends forkKeepMemoryV on every beat, and the control plane
+    drops it when an agent rolled back past it, so 0 (absent) is an agent that predates it."""
+    hdr = {"Authorization": f"Bearer {key}"}
+    code, b, _ = ctx.req("GET", f"/internal/admin/sandboxes.json?q={sid}&limit=5", headers=hdr)
+    rows = b.get("rows") if code == 200 and isinstance(b, dict) else None
+    hid = next((r.get("hostId") for r in rows or [] if isinstance(r, dict) and r.get("id") == sid), None)
+    if not hid:
+        return None
+    code, hosts, _ = ctx.req("GET", "/internal/admin/hosts.json", headers=hdr)
+    host = next((h for h in hosts if isinstance(h, dict) and h.get("id") == hid), None) \
+        if code == 200 and isinstance(hosts, list) else None
+    if host is None:
+        return None
+    v = (host.get("metadata") or {}).get("forkKeepMemoryV")
+    return hid, v if isinstance(v, int) else 0
+
+
+def _memory_not_saved(ctx, key, sid, n, saved):
+    """A pause that saved only the disk: Skip when the host's agent predates keepForkMemory (the
+    hosts roll apart from the control plane), Fail otherwise."""
+    why = f"pause {n} did not save memory (memory_saved={saved!r}): the host stopped the fork disk-only"
+    host = _fork_keep_memory_of_host(ctx, key, sid)
+    if host is None:
+        raise Fail(why + "; the host's agent version could not be read, so it may lack keepForkMemory "
+                   "(an agent older than this check ignores the hint)")
+    hid, v = host
+    if v < 1:
+        raise Skip(f"host {hid} runs an agent without keepForkMemory (no forkKeepMemoryV in its heartbeat): "
+                   "roll the hosts, then rerun")
+    raise Fail(why + f" on host {hid}, whose agent honours keepForkMemory (forkKeepMemoryV={v}): "
+               "the restore marker or the prefault confirmation was missing (host journal: 'warm-fork origin' / 'prefault')")
+
+
 @check("browsers.pause_keeps_tabs", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_pause_keeps_tabs(ctx):
     """A paused browser comes back with Chromium and its open tabs alive (flags.fork_stop_keeps_memory).
@@ -609,7 +644,10 @@ def browsers_pause_keeps_tabs(ctx):
     confirmed, and the resume restores it. The check turns the flag on for itself with the operator
     credential and puts it back; it runs three pause/resume cycles (the second and third re-snapshot
     a VM that was itself resumed from a memory image) and asserts the same tabs, each still holding
-    the JS value stamped in it before the first pause, and memory_saved on every stop."""
+    the JS value stamped in it before the first pause, and memory_saved on every stop. It puts the
+    flag back to False, its default, never to what it read: an overlapping run's True must not
+    outlive both. A pause that saved only the disk on a host whose agent predates keepForkMemory
+    (hosts.metadata.forkKeepMemoryV) is a Skip, not a Fail."""
     key = _operator_key(ctx)
     if not key:
         raise Skip("needs the operator credential (meta.admin_key_file) to turn on " + FORK_FLAG)
@@ -618,7 +656,6 @@ def browsers_pause_keeps_tabs(ctx):
                              headers={"Authorization": f"Bearer {key}"})
         if code != 200 or not isinstance(b, dict):
             raise Fail(f"PUT {FORK_FLAG} -> {code}: {str(b)[:160]}")
-        old = b.get("old")
         try:
             time.sleep(25)  # every control-plane instance reads config again within ~20 s
             bid, sid, _ = _create_running(ctx)
@@ -636,8 +673,7 @@ def browsers_pause_keeps_tabs(ctx):
                         raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
                     _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
                     if (row or {}).get("memory_saved") is not True:
-                        raise Fail(f"pause {n} did not save memory (memory_saved={(row or {}).get('memory_saved')!r}): "
-                                   "the host stopped the fork disk-only")
+                        _memory_not_saved(ctx, key, sid, n, (row or {}).get("memory_saved"))
                     t0 = clock()
                     code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
                     ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
@@ -657,7 +693,8 @@ def browsers_pause_keeps_tabs(ctx):
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         finally:
-            ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": bool(old)}, retry_503=False,
+            # False, the default, not what the PUT read: an overlapping run read our True.
+            ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": False}, retry_503=False,
                     headers={"Authorization": f"Bearer {key}"})
 
 

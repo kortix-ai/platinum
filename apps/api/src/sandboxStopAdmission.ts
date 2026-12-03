@@ -31,12 +31,15 @@ export async function claimAndEnqueueSandboxStop(
      *  (`POST /:id/stop {"memory":"discard"}`): the host syncs the guest, keeps
      *  the disk and takes no memory image, so the next start cold-boots.
      *  `keepForkMemory`: a warm fork stops with a memory image too (host
-     *  stop_discard_memory.go); defaults to flags.fork_stop_keeps_memory, and is
-     *  never sent with discardMemory or guestHung. */
+     *  stop_discard_memory.go); defaults to flags.fork_stop_keeps_memory, is
+     *  never sent with discardMemory or guestHung, and for now only for a
+     *  browser's sandbox (metadata browser_id): a Kortix pool fork of up to
+     *  8 GiB would wait out its prefault gate and upload the whole image on
+     *  every stop. */
     hints?: { guestHung?: boolean; discardMemory?: boolean; keepForkMemory?: boolean };
   },
 ): Promise<string | null> {
-  const keepForkMemory = !args.hints?.discardMemory && !args.hints?.guestHung
+  const askKeepForkMemory = !args.hints?.discardMemory && !args.hints?.guestHung
     && (args.hints?.keepForkMemory ?? forkStopKeepsMemory());
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
   // the guarded UPDATE, a SELECT of ram_mb for the deadline, the command
@@ -60,7 +63,8 @@ export async function claimAndEnqueueSandboxStop(
       UPDATE ${sandboxes}
          SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb,
+                (${sandboxes.metadata} ->> 'browser_id') IS NOT NULL AS browser
     )
     INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
     SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
@@ -68,7 +72,7 @@ export async function claimAndEnqueueSandboxStop(
              || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
              || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
              || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
-             || ${keepForkMemory ? sql`jsonb_build_object('keepForkMemory', true)` : sql`'{}'::jsonb`},
+             || ${askKeepForkMemory ? sql`CASE WHEN c.browser THEN jsonb_build_object('keepForkMemory', true) ELSE '{}'::jsonb END` : sql`'{}'::jsonb`},
            'pending',
            ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
            ${policy.maxAttempts}

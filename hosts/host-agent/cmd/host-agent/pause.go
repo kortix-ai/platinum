@@ -1209,11 +1209,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "the caller asked for a stop without memory; the next start cold-boots the kept disk", token)
 	}
 
-	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
-	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
-	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
-	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
-	// boots the kept disk.
 	// A rootfs the backup integrity gate called DAMAGED (rootfs_repair.go):
 	// a memory image would only carry the damaged disk to the next resume.
 	// Stop disk-only so the next start can e2fsck it with the VM down.
@@ -1221,11 +1216,16 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "rootfs integrity gate found structural damage on a frozen capture ("+findings+"); memory snap skipped so the next start repairs the disk offline", token)
 	}
 
-	// Unless the control plane asked to keep it (stop_discard_memory.go keepForkMemory): the fork
-	// then goes through the snapshot-safety gate below like any ondemand session.
-	keepFork := stopKeepsForkMemory(sandboxID)
-	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil && !keepFork {
-		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
+	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
+	// get DISK-ONLY stop semantics: CH v52 couldn't reliably re-snapshot a
+	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
+	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
+	// boots the kept disk. Unless the control plane asked to keep it
+	// (keepForkMemory) and the snapshot-safety gate below will vouch for the
+	// image: forkStopDecision (stop_discard_memory.go) lets a fork through
+	// only when that gate's own test holds for this session.
+	if d, why := forkStopDecision(v.jailDir, stopKeepsForkMemory(sandboxID), v.resumedOndemand); d == forkStopDiskOnly {
+		return stopDiskOnly(sandboxID, v, why, token)
 	}
 
 	// CELLS GET DISK-ONLY STOPS TOO, for the opposite reason: nothing in their
