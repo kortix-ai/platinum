@@ -35,7 +35,7 @@ The `allow` list is the security boundary. An attached sandbox can spend the cre
 
 An attachment grants the right to make requests, not access to the value. Whoever can add a host to `allow` can read the value out. That is why a change to `allow`, `headers`, or `on_echo` needs `secrets:use` as well as `secrets:write`.
 
-A secret adds routes for its exact hosts. It does not replace the sandbox's network policy. See [Combine secrets with network access](networking.md#combine-secrets-with-network-access).
+A secret adds routes for its exact hosts. It does not replace the sandbox's network policy. See [Use a secret instead](egress.md#use-a-secret-instead).
 
 ## Know where a placeholder is replaced
 

@@ -34,7 +34,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     items: [
       { href: '/docs/sandboxes', title: 'Create & manage', desc: 'Create, stop, resume, resize, archive, and delete.' },
       { href: '/docs/snapshots', title: 'Snapshots & forks', desc: 'Snapshot, restore, clone, fork, and back up a sandbox.' },
-      { href: '/docs/networking', title: 'Networking & ports', desc: 'Expose ports with signed preview URLs; control egress.' },
+      { href: '/docs/networking', title: 'Ports & preview URLs', desc: 'Expose ports with signed preview URLs; control egress.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
     ],
   },

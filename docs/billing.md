@@ -57,7 +57,7 @@ Workers are not generally available. Platinum records Worker storage at $0, and 
 
 Egress is the data a sandbox sends to public internet addresses. Data a sandbox receives does not count. Preview URL traffic, traffic between sandboxes, and volume traffic do not count either.
 
-[Residential proxy](networking.md#exit-through-a-residential-ip) traffic bills in both directions, on top of egress.
+[Residential proxy](residential-proxy.md) traffic bills in both directions, on top of egress.
 
 ### Template builds
 

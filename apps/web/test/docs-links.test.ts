@@ -79,5 +79,7 @@ test('remark-md-links maps a relative .md link to the page Fumadocs serves', () 
 
 test('every published doc folder with an index.md is served at the folder URL the links now use', () => {
   const folders = published.filter((r) => r.endsWith('/index.md')).map((r) => dirname(r));
-  assert.ok(folders.includes('self-hosting/architecture'), 'self-hosting/architecture/index.md is published');
+  // the one such folder is self-hosting/architecture, off the site while docs-site-exclude.txt lists self-hosting/
+  const selfHostingOff = readFileSync(join(WEB, 'docs-site-exclude.txt'), 'utf8').split('\n').some((l) => l.trim() === 'self-hosting/');
+  if (!selfHostingOff) assert.ok(folders.includes('self-hosting/architecture'), 'self-hosting/architecture/index.md is published');
 });
