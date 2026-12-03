@@ -332,9 +332,29 @@ test('the template is captured held before Chromium, with the builder env, never
   // The warm-up never touches the customer's profile.
   const warm = BROWSER_SUPERVISOR.slice(hold, ready);
   expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
-  // The headful template is not captured: its supervisor has no hold.
-  expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('capture');
-  expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
+  // The headful template is captured the same way, with its display up before the hold: the
+  // image keeps the display server and window manager, and a restore starts only Chromium.
+  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', captureCondition: BROWSER_TEMPLATE_BUILD.captureCondition,
+    capture_env: BROWSER_TEMPLATE_BUILD.capture_env });
+  const hHold = HEADFUL_SUPERVISOR.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const hReady = HEADFUL_SUPERVISOR.indexOf(': >/run/pt-browser/warm');
+  const hDisplay = HEADFUL_SUPERVISOR.indexOf(' Xvfb :1 ');
+  const hWm = HEADFUL_SUPERVISOR.indexOf('openbox --sm-disable');
+  const hProxy = HEADFUL_SUPERVISOR.indexOf('node $R/cdp-proxy.js');
+  const hExported = HEADFUL_SUPERVISOR.indexOf('export "$l"');
+  expect(hDisplay).toBeGreaterThan(0);
+  expect(hWm).toBeGreaterThan(hDisplay);
+  expect(hHold).toBeGreaterThan(hWm);
+  expect(hReady).toBeGreaterThan(hHold);
+  expect(hExported).toBeGreaterThan(hReady);
+  expect(hProxy).toBeGreaterThan(hExported);
+  // Its warm-up Chromium waits for the display and draws on it, never on the customer's profile.
+  const hWarm = HEADFUL_SUPERVISOR.slice(hHold, hReady);
+  expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
+  expect(hWarm).toContain('DISPLAY=:1 ');
+  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  // The headless supervisor has no display.
+  expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
 });

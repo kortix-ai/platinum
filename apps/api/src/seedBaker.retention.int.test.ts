@@ -63,3 +63,30 @@ dbTest('stopped sandboxes retain old warm templates; archived ones do not', asyn
   await pg`UPDATE sandboxes SET state = 'archived' WHERE id = ${sbx}`;
   await wanted(id, false);
 });
+
+dbTest('the current global browser templates stay warm however long they sit idle; a previous recipe and an org copy age out', async () => {
+  const { BROWSER_KINDS } = await import('./browsers/image');
+  const desired = async () => { await refreshStatefulTemplates(); return desiredSnapshotNames(); };
+  for (const { template: name, prefixes } of Object.values(BROWSER_KINDS)) {
+    // Int files run in parallel: a browsers test may hold the live global row of this name. It is
+    // the current recipe whatever its age, so it must be warm; only a row of our own is aged.
+    const [live] = await pg`SELECT id FROM templates WHERE org_id IS NULL AND name = ${name} AND state NOT IN ('deprecated', 'failed')`;
+    let current = live?.id as string | undefined;
+    if (!current) {
+      current = await makeTemplate(pg);
+      templates.push(current);
+      await pg`UPDATE templates SET name = ${name}, capture = 'stateful', last_used_at = NULL,
+        created_at = now() - make_interval(days => 30) WHERE id = ${current}`;
+    }
+    const previous = await makeTemplate(pg);
+    templates.push(previous);
+    await pg`UPDATE templates SET name = ${`${prefixes[0]}00000000-00000000`}, capture = 'stateful', last_used_at = NULL,
+      created_at = now() - make_interval(days => 30) WHERE id = ${previous}`;
+    const orgCopy = await template(30);
+    await pg`UPDATE templates SET name = ${name} WHERE id = ${orgCopy}`;
+    const names = await desired();
+    expect(names).toContain(`stateful-${current}`);
+    expect(names).not.toContain(`stateful-${previous}`);
+    expect(names).not.toContain(`stateful-${orgCopy}`);
+  }
+});

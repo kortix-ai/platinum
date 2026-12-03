@@ -346,6 +346,29 @@ const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
   echo "[pt-browser] restored from the template image; starting a fresh Chromium"
 fi
 `;
+/** The headful browser's hold: the same, but its warm-up Chromium draws on the display, which
+ *  starts before the hold (supervisor). The display server and window manager hold nothing of a
+ *  browser's own (no auth, no profile, no random state a page can read), so the image keeps them
+ *  running and a restored headful browser starts only Chromium, as a headless one does. */
+const HEADFUL_CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
+  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
+${WAIT_FOR_DISPLAY}
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+  c=$! i=0
+  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+  kill -9 $c
+  for d in /proc/[0-9]*; do
+    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
+  done
+  rm -rf ${WARM_PROFILE}
+  mkfifo ${CAPTURE_GO}
+  : >${CAPTURE_READY}
+  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+  rm -f ${CAPTURE_GO}
+  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
+  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
+fi
+`;
 
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
@@ -405,7 +428,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${capture ? CAPTURE_HOLD : ''}${display ? HEADFUL_DISPLAY : ''}(while :; do
+${display ? HEADFUL_DISPLAY : ''}${capture ? (display ? HEADFUL_CAPTURE_HOLD : CAPTURE_HOLD) : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -438,7 +461,7 @@ done`;
 
 export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, FINGERPRINT_FLAGS, false, true);
 /** The headful browser's: the same, plus its display, and Chromium drawing on it. */
-export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true, false);
+export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, HEADFUL_FINGERPRINT_FLAGS, true, true);
 
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
@@ -454,7 +477,7 @@ const BROWSER_RECIPE = {
   size_mb: 4096,
   // Stateful: each host boots the template once and keeps that VM's memory once it is held
   // before the CDP proxy and Chromium (CAPTURE_HOLD); a create restores it instead of booting.
-  // The headful template stays a cold boot.
+  // The headful template is captured the same way (HEADFUL_RECIPE).
   capture: 'stateful',
   captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
   capture_env: { [CAPTURE_ENV]: '1' },
@@ -497,6 +520,12 @@ const HEADFUL_RECIPE = {
   default_ram_mb: HEADFUL_SANDBOX.ram_mb,
   default_disk_gb: HEADFUL_SANDBOX.disk_gb,
   size_mb: 5120,
+  // Stateful like the headless template: each host boots it once, holds it before Chromium with
+  // the display already up (HEADFUL_CAPTURE_HOLD), and a create restores that memory image instead
+  // of booting. A cold boot took 6-7 s per create on Dev, 60 s on a host's first (2026-12-03).
+  capture: 'stateful',
+  captureCondition: { cmd: `test -f ${CAPTURE_READY}`, timeoutSec: 300 },
+  capture_env: { [CAPTURE_ENV]: '1' },
 } as const;
 
 /** Every headful template's name starts with this. It matches none of BROWSER_TEMPLATE_PREFIXES

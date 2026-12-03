@@ -128,3 +128,22 @@ dbTest('the sweep is BOUNDED per tick — a big backlog drains, it does not stam
   const after = (await Promise.all(ids.map(stateOf))).filter(s => s === 'deprecated').length;
   expect(after).toBeGreaterThan(reaped);
 });
+
+dbTest('the current global browser templates are never reaped, however long unused; a previous recipe is', async () => {
+  const { BROWSER_KINDS } = await import('./browsers/image');
+  for (const { template: name, prefixes } of Object.values(BROWSER_KINDS)) {
+    // Int files run in parallel: a browsers test may hold the live global row of this name (the
+    // name is unique among live global rows). Only a row of our own is aged.
+    const [live] = await pg!`SELECT id FROM templates WHERE org_id IS NULL AND name = ${name} AND state NOT IN ('deprecated', 'failed')`;
+    let current: string | null = null;
+    if (!live) {
+      current = await tpl({ daysOld: 30 });
+      await pg!`UPDATE templates SET name = ${name} WHERE id = ${current}`;
+    }
+    const previous = await tpl({ daysOld: 30 });
+    await pg!`UPDATE templates SET name = ${`${prefixes[0]}00000000-${previous.slice(-8)}`} WHERE id = ${previous}`;
+    await reapNeverUsedTemplates();
+    if (current) expect(await stateOf(current)).toBe('ready');
+    expect(await stateOf(previous)).toBe('deprecated');
+  }
+});
