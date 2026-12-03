@@ -415,7 +415,7 @@ pub async fn rule_cmd(g: &crate::cli::Global, kind: &str, path: Option<String>) 
     if g.output == Output::Json {
         json(&serde_json::json!({ "rule": kind, "path": p, "added": added, "scan": lines }))?;
     } else {
-        let what = if kind == "keep" { "stays on the saved disk (/work)" } else { "goes on the scratch disk (rebuilt after a move)" };
+        let what = if kind == "keep" { "stays as it is: on the saved disk (/work), never cleaned up" } else { "goes on the scratch disk (rebuilt after a move)" };
         out(&format!("{} {what}{}\n", p.display(), if added { "" } else { " (already)" }))?;
     }
     Ok(0)

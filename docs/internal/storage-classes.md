@@ -228,7 +228,7 @@ saved work volume, one rule per line:
 
 | Rule | Command | Effect |
 |---|---|---|
-| `keep <path>` | `ptxp work keep <path>` | stays on (or comes back to) the saved disk |
+| `keep <path>` | `ptxp work keep <path>` | stays on (or comes back to) the saved disk, and the cleanup never touches it |
 | `scratch <path>` | `ptxp work scratch <path>` | one more ignored, untracked folder on scratch |
 | `off` | — | placement off for this box |
 | `on` | — | placement on for a box set up before the image had it |
@@ -247,8 +247,65 @@ scan would do.
   git-placed`, so the new checkout's folders are mounted before its first
   install writes anything.
 - **Every 60 s while there is work, else every 10 min (scan):** finds new candidates, moves existing ones (at most 2
-  per scan), frees the placements of worktrees that are gone, and reinstalls
+  per scan; 4 from 85% `/work`, 8 from 95%), frees the placements of worktrees that are gone, and reinstalls
   one dependency tree when it is due.
+
+## One scan at a time (2026-12-03)
+
+On 2026-12-03 main2's `/work` held ~4.7M files and was 99% full. Placement's
+scan, the cleanup, other sessions' `find` and `du` and a tmp cleaner walked it
+at the same time and starved each other in D state (io pressure "full"
+60–67%, load 70–86). Placement's first scan after `on` took ~17 minutes and
+moved one folder. So ([`workscan.rs`](../../ptxp/crates/ptxp/src/workscan.rs)):
+
+- **One lock.** Placement's scan and the cleanup pass hold
+  `/run/pt/work.lock`; one waits for the other. `ptxp work placement --plan`,
+  `ptxp work keep|scratch` and `ptxp work clean` wait for it and say so. Only
+  the box-start mounts (seconds) and the git wrapper's placement of one new
+  checkout skip it.
+- **No walk of `/work`.** Repositories are found by reading the folders
+  *outside* every checkout (a checkout is never entered, nor a mount), and
+  each repository's worktrees from git's own registry
+  (`<common>/worktrees/*/gitdir`): no git process, no source tree. A
+  worktree's candidates come from git's index (`git ls-files` of the maker
+  files, [`rebuildable.sh`](../../ptxp/crates/ptxp/src/rebuildable.sh)), not
+  from `find`. A maker file git does not track yet counts once committed.
+- **Settled worktrees are skipped.** A worktree whose decisions were all final
+  last scan (every candidate placed or kept) is not looked at again while its
+  index and the rules are the same files: an idle box's scan stats a few
+  hundred files.
+- **Deletions are paced** ([`pace.sh`](../../ptxp/crates/ptxp/src/pace.sh)):
+  batches of 500, each after io "full" pressure (avg10) is under 70% of the
+  guard's ceiling (pt-guard `PSI_CEIL`, 50%), waiting at most 60 s a batch, so
+  a pass is never starved either. `ionice` cannot do this: the guests' virtio
+  disks use the `none` scheduler, which ignores IO priorities; the scans run
+  at best-effort's lowest level, never the idle class.
+
+## Housekeeping
+
+Placement moves rebuildable data off `/work`; the cleanup
+([`cleanup.rs`](../../ptxp/crates/ptxp/src/cleanup.rs), docs/internal/ptxp.md
+"Box cleanup") removes what nobody needs any more, by the same rules, for
+every box. On main2 (2026-12-03) dozens of agents' worktrees, each with its
+own `node_modules`, `.next`, `.turbo` or `target`, had filled `/work`.
+
+| Fill of `/work` | Finished worktrees (clean, HEAD on a remote, no process) | Build output of worktrees kept for their work | Caches (`/work/.cache`, `/scratch/cache`, each tool's) |
+|---|---|---|---|
+| under 85% (daily) | untouched 7 days | idle 3 days, no process | — |
+| from 85% (at once, then every 30 min) | untouched 1 day | idle 1 day | least recently used first, down to 75% |
+| from 95% (every 5 min) | untouched 1 day | idle 1 day, or no process in it for an hour; main checkouts too | the same |
+
+Never touched: anything uncommitted, untracked or unpushed; a worktree with a
+process in it (cwd, open file, command line, container mount); a locked
+worktree; any path under a `keep` rule (`ptxp work keep <path>`); folders
+already on the scratch disk. A worktree goes with `git worktree remove`
+(never `--force`) and its branch stays; every removal is a line in
+`/work/.pt/clean.log` with its branch and commit. `ptxp work clean --plan`
+shows the next pass.
+
+**Placement on for existing boxes (`EXISTING_BOXES`).** The founder's ask
+above stands; the evidence from main2's opt-in is in the PR that added this
+section.
 
 ## Why bind mounts, not links (measured)
 

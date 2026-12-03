@@ -309,46 +309,87 @@ cap; `ptxp resize --autogrow <GB|off>` sets a box's own limit. A root disk is
 billed by the bytes it stores, never by its size. `ptxp status` and the box's
 context show its size, what is free and how it grows.
 
-**Box cleanup: automatic, for everyone (2026-10-27).** Nobody runs a command
-to keep a box's disk clean and nobody is asked. `ptxp agent` (always running on
-the box) runs one pass of [`cleanup.sh`](../../ptxp/crates/ptxp/src/cleanup.sh)
-as dev under `nice -n 19` and `ionice -c 3`
-([`cleanup.rs`](../../ptxp/crates/ptxp/src/cleanup.rs)):
+**Box cleanup: automatic, for everyone (2026-10-27; rules for /work
+2026-12-03).** Nobody runs a command to keep a box's disk clean and nobody is
+asked. `ptxp agent` (always running on the box) runs one pass of
+[`cleanup.sh`](../../ptxp/crates/ptxp/src/cleanup.sh) as dev
+([`cleanup.rs`](../../ptxp/crates/ptxp/src/cleanup.rs)), under `nice -n 19`
+and best-effort IO at its lowest level (never the idle class, which a busy
+disk starves), holding the one lock placement's scan holds too, with every
+deletion paced on the disk's io pressure
+([`workscan.rs`](../../ptxp/crates/ptxp/src/workscan.rs),
+[`pace.sh`](../../ptxp/crates/ptxp/src/pace.sh)). The fill is the fuller of
+`/` and `/work` (space or inodes).
 
-| When | What it may take |
-|---|---|
-| once a day, when the box is idle (1-min load under a quarter of its CPUs; never more than 36 h apart; the first an hour after the agent starts) | linked worktrees untouched for 7 days in a folder coding agents make worktrees in (`<dot-folder>/worktrees/…`, `.worktrees/…`, `conductor/workspaces/…`), 30 days anywhere else; a second pnpm store no `node_modules` came from; dangling Docker images and build cache older than the age |
-| the disk passes 80% used (space or inodes, of `/` and `/work`): at once, then at most every 30 min, every 3 h while a pass frees under 1 GB, every 5 min from 85% (5 points below the grow) | the same at 1 day / 7 days, plus the download caches (npm, yarn, bun, uv, pip, Go's build cache: emptied) and the pnpm store's unused packages (`pnpm store prune`), each only at 512 MB or more and never while an install runs; all unused Docker build cache older than a day |
-| `ptxp doctor <box> --fix` when its `Disk room` row fails (90% or more) | the disk-filling rules, at once |
+| When | Finished worktrees (clean, pushed) | Build output of worktrees kept for their work | Caches | Docker |
+|---|---|---|---|---|
+| once a day, when the box is idle (1-min load under a quarter of its CPUs; never more than 36 h apart; the first an hour after the agent starts) | untouched 7 days | idle 3 days | none | dangling images, build cache older than the age |
+| from 85%: at once, then at most every 30 min (every 3 h while a pass frees under 1 GB) | untouched 1 day | idle 1 day | least recently used files first, down to 75%, on each disk 85% full | all unused build cache older than a day |
+| from 95%: every 5 min | untouched 1 day | idle 1 day, or no process in the checkout for 1 h (main checkouts too) | as from 85% | as from 85% |
+| `ptxp work clean` (on the box), `ptxp doctor <box> --fix` | the rules of the fill now (`doctor`: at least those from 85%) | | | |
 
 The rules are the same for every user, repository, layout, package manager and
-agent. Worktrees are found through git (every repository under `/work`, and
-each worktree's `.git` names its repository, so a worktree made anywhere by
-any agent is found). One goes only when it is on this box's own disk (never a
-FUSE or network filesystem, so never the home or a shared `/work`: another box
-may be in it), clean (no change, no untracked file, no ignored file but build
-output, links out of it or byte-for-byte copies of the main worktree's), with
-its HEAD on a remote-tracking ref, no submodules, not locked, no process with
-its cwd or an open file in it or a running container mounting it, and
-untouched for the age; it is checked again right before `git worktree remove`,
-and its branch stays. Caches are asked of each tool (`npm config get cache`,
-`pnpm store path`, `yarn cache dir`, `bun pm cache`, …), so wherever a box or
-a user put them they are found, and only those on the box's own disk are
-touched. A tagged image, a container or a volume is never touched.
+agent, and nothing the user cannot get back is touched:
 
-Cleaning starts at 80%, comes back every 5 min from 85%, and the control
-plane grows a root disk at 90%, so a disk filling at any ordinary pace is
-cleaned first and grows only if it still needs to (a test pins
-`AUTOGROW_AT_PCT` in apps/api/src/diskGrow.ts). A burst past 90% within
-seconds gets both: the grow costs nothing until the space is written. What a pass removed is one
-quiet line, kept in `/run/pt/clean.json` on the box: the box context's
-`Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago`, the same at
-the end of the box's `disk` line in `ptxp status` (pushed to the computer as
-a `{"clean": …}` message on `/ports?v=2`, kept in `link-<box>.clean`; `-o json`
-has it as `cleaned`), and a `box.clean` metrics event per pass (why, bytes,
-files, worktrees, caches, percent used before and after). A disk still 90% or
-more used adds `ptxp doctor <box> --fix` to that line. `ptxp cleanup
-[--dry-run]` (hidden, on a box) is the pass by hand.
+- **Worktrees** are found through git without walking `/work`: the folders
+  outside every checkout are read (never into one), and each repository's
+  worktrees come from git's registry, so a worktree made anywhere by any agent
+  is found. A linked worktree (never a main checkout) goes only when it is on
+  this box's own disk (never a FUSE or network filesystem, so never the home
+  or a shared `/work`: another box may be in it), no `keep` rule covers it
+  (`ptxp work keep <path>`), it is not locked, no process has its cwd, an open
+  file or a command-line argument in it and no running container mounts it,
+  it is untouched for the age, clean (no change, no untracked file, no
+  ignored file but build output, links out of it or byte-for-byte copies of
+  the main worktree's), with its HEAD on a remote-tracking ref and no
+  submodules. It is checked again right before `git worktree remove`
+  (without `--force`); its placed folders are unmounted first, its build
+  output is deleted paced, and its branch stays.
+- **Build output** of a worktree kept for its work (uncommitted, unpushed, an
+  ignored file worth keeping): only the folders placement would place
+  ([`rebuildable.sh`](../../ptxp/crates/ptxp/src/rebuildable.sh):
+  `node_modules`, `.next`, `.turbo`, `target`, `.venv` next to the file that
+  makes them, ignored by git, holding no tracked file), never one already on
+  the scratch disk, once nothing in the worktree changed for the window (its
+  index, HEAD and every changed file) and no process is in it. Never in a
+  locked worktree or a `keep` path. The next install or build makes them
+  again.
+- **Caches**: each tool is asked where its cache is (`npm config get cache`,
+  `pnpm store path`, `yarn cache dir`, `bun pm cache`, `uv cache dir`, `pip3
+  cache dir`, `go env GOCACHE GOMODCACHE`), plus every folder in
+  `/work/.cache` and `/scratch/cache`. On a disk at least 85% full, files
+  nobody used for the longest go first, until the disk is at 75%; never one
+  used in the last hour or with another hard link (it frees nothing and is
+  someone's install), never while an install runs. The pnpm store is pruned
+  by pnpm (`pnpm store prune`: it knows what projects use); a second pnpm
+  store no `node_modules` came from goes whole.
+- A tagged image, a container or a volume is never touched.
+
+Every removal is a line in `/work/.pt/clean.log` (saved with `/work`): the
+time, what, the path, its branch and commit, the size and why, so `git
+worktree add <path> <branch>` makes a worktree again. `ptxp work clean --plan`
+shows what the next pass would do and why each worktree stays; `ptxp work
+clean` runs it now; `ptxp work clean --log` prints the log.
+
+Cleaning starts at 85% and the control plane grows a root disk at 90%, so a
+root disk filling at an ordinary pace is cleaned first and grows only if it
+still needs to (a test pins `AUTOGROW_AT_PCT` in apps/api/src/diskGrow.ts). A
+work volume does not grow: from 95% the pass comes every 5 min. What a pass
+removed is one quiet line, kept in `/run/pt/clean.json` on the box: the box
+context's `Housekeeping: cleaned 12 finished worktrees, build output of 5 idle
+worktrees, 9.6 GB, 2 h ago`, the same at the end of the box's `disk` line in
+`ptxp status` (pushed to the computer as a `{"clean": …}` message on
+`/ports?v=2`, kept in `link-<box>.clean`; `-o json` has it as `cleaned`), a
+`box.clean` metrics event per pass (why, bytes, files, worktrees, trimmed,
+caches, percent used before and after), and, after a pass the disk's fill
+started that freed something, one notification on the linked computer. A disk
+still 90% or more used adds `ptxp doctor <box> --fix` to that line.
+
+`/run/pt` is the host's tmpfs, mounted root's at every boot (host-agent
+`guest_guard.go`): every box start makes it dev's again and the agent asks
+for that itself (`sudo -n`) when it cannot write there. (From 2026-12-01 to
+12-03 main2's agent could not, and every one of 5,926 passes failed while
+`/work` filled to 99%.)
 
 **Git safety net: work in no commit is never destroyed without a copy
 (2026-10-28).** An agent asked to "clean up trash worktrees" force-removed 41
