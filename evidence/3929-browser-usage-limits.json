@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-usage-limits",
   "pr": 3929,
-  "commit": "d074c2c6dfa804ee3a2bfc6b88286b7cc0804b9e",
+  "commit": "aab60badd9b72d6d61f137bc417ddcfb1191a824",
   "claim": "A browser read shows its usage and estimated cost, a create can cap its run time (paused at expires_at, its own clock), orgs get a default idle timeout, and the running count has an endpoint.",
   "metrics": [
     {
@@ -35,10 +35,10 @@
     {
       "name": "usage read of one browser with 7 days of samples (20,160 uptime rows, 168 egress hours), p50",
       "unit": "ms",
-      "after": 18.3,
+      "after": 18.5,
       "n": 21,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432, at d074c2c6dfa8: '[metric] browser usage read, 7 days of samples: p50=18.3ms p95=20.3ms max=26.8ms n=21'"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432, at aab60badd9b7: '[metric] browser usage read, 7 days of samples: p50=18.5ms p95=19.2ms max=19.8ms n=21'"
     },
     {
       "name": "estimated cost a get reports for 1 h of a 2 vCPU / 2 GiB browser, 1.5 GiB egress and 256 MiB residential",
@@ -63,7 +63,7 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'max_duration_minutes rides on the sandbox': with limits.ts as at b2f581289 (a wake inferred from stopped_at) expires_at moved 1.014 s (Expected 04:07:41.314Z, Received 04:07:42.328Z); at d074c2c6dfa8 it stays"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'max_duration_minutes rides on the sandbox': with limits.ts as at b2f581289 (a wake inferred from stopped_at) expires_at moved 1.014 s (Expected 04:07:41.314Z, Received 04:07:42.328Z); at aab60badd9b7 it stays"
     },
     {
       "name": "expired on_expire delete browsers with a live child sandbox that the sweep paused (the cost cap held)",
@@ -72,16 +72,16 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts with expiry.ts expireByDelete as at e52c48f0c (mark the row, then delete): the delete answered 409 and the parent was not paused (Expected paused to contain it, Received only the other browser); at d074c2c6dfa8 it is paused, deleted_at null, last_error null"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts with expiry.ts expireByDelete as at e52c48f0c (mark the row, then delete): the delete answered 409 and the parent was not paused (Expected paused to contain it, Received only the other browser); at aab60badd9b7 it is paused, deleted_at null, last_error null"
     },
     {
       "name": "clock start after a create that took 1.5 s, measured from the create call",
       "unit": "ms",
       "before": 3,
-      "after": 1514,
+      "after": 1509,
       "n": 1,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the clock starts when the browser is ready' (the faked sandbox create sleeps 1500 ms): with started_ms taken at the create call (restartClock at ready removed) it was 3 ms after the call (1397 ms under the 1400 ms floor); at d074c2c6dfa8 '[metric] clock start after a create that took 1.5 s: 1514 ms after the create call'"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the clock starts when the browser is ready' (the faked sandbox create sleeps 1500 ms): with started_ms taken at the create call (restartClock at ready removed) it was 3 ms after the call (1397 ms under the 1400 ms floor); at aab60badd9b7 '[metric] clock start after a create that took 1.5 s: 1509 ms after the create call'"
     },
     {
       "name": "expired on_expire delete browsers paused on a transient 409 (memory_fork_in_progress) instead of retried",
@@ -90,22 +90,31 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'a transient 409 leaves the delete for the next pass': with the fallback on any 409 (as at b2f581289) the browser was paused; at d074c2c6dfa8 it stays running and the next pass deletes it"
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'a transient 409 leaves the delete for the next pass': with the fallback on any 409 (as at b2f581289) the browser was paused; at aab60badd9b7 it stays running and the next pass deletes it"
+    },
+    {
+      "name": "paused delete-pending browsers deleted after the owner resumed them between the sweep's read and its delete",
+      "unit": "browsers",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'a pending delete never takes a browser its owner resumed': the resume claim runs between the pending read and the delete, the child already gone. Without the mark taken first (takeDeleting removed) the browser was deleted (Received it in deleted); at aab60badd9b7 it is starting, deleted_at null"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/browsers/limits.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (10 pass)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (12 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With service.ts and api/browsers.ts from gh/main a2b70cdfece3: 5 of 6 failed. Each review fix reverted alone fails it: mark-first delete, no usage fallback, no x-pt-proxied skip, an inferred or started_at clock, a restart restarting the clock, pause on any 409, no pending-delete retry, no in-flight guard, audit without the marked check, the clock started at the create call."
+      "without_change": "With service.ts and api/browsers.ts from gh/main a2b70cdfece3: 5 of 6 failed. Each review fix reverted alone fails a test: no mark before a pending delete (a resumed browser was deleted), a mark that never holds, a re-mark without a state guard, a mark that never expires, any restart record holding the clock, id-order retries."
     },
     {
       "id": "verify/giga/checks_browsers_cost.py::browsers.cost_contract",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at d55b91142d32 on Postgres 18: PASS, run 20261203T024640-0d2ff6",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at aab60badd9b7 on Postgres 18: PASS, run 20261203T030924-464e1f",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The same check against the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf): FAIL, GET /v1/browsers/limits answered 404 browser not found."
@@ -116,7 +125,7 @@
       "command": "cd apps/api && bun test src/api/sandboxes.browser-lifetime.test.ts (5 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With dropLifetime out of the create transform, or browser_lifetime out of UNCARRIED_METADATA, or the clock restart out of the /start and /resume claims, a test fails (claims: Expected length 2, Received 0)."
+      "without_change": "With dropLifetime out of the create transform, browser_lifetime out of UNCARRIED_METADATA, the clock restart or the delete-mark refusal out of the /start and /resume claims, a test fails (claims: Expected length 2, Received 0)."
     },
     {
       "id": "apps/api/src/destructivePaths.guard.test.ts::browser-expired-delete",
@@ -159,21 +168,21 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "d55b91142d32",
+      "commit": "aab60badd9b7",
       "result": "pass",
-      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T024640-0d2ff6): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
+      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T030924-464e1f): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
       "source": "verify/giga/giga.py run --target usage-branch --check browsers.cost_contract; API: apps/api bun src/server.ts, Postgres 18 database platinum_usage"
     },
     {
       "kind": "ci",
-      "commit": "d55b91142d32",
+      "commit": "aab60badd9b7",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; TS and Python codegen without drift; sdk-parity green; sdk-ts 243, sdk-py 258, CLI 302, MCP 247, web 610 pass; 31 apps/api test files listed in the PR body pass.",
+      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; TS and Python codegen without drift; sdk-ts 243 and web 610 pass; 31 apps/api test files listed in the PR body pass; sdk-py 258, CLI 302, MCP 247 at d55b91142, unchanged since.",
       "source": "cd apps/api && bunx tsc --noEmit -p . && bun ../../apps/api/scripts/emit-openapi.ts --check; packages/sdk-ts bun run gen and packages/sdk-py/scripts/gen.sh then git status; bash verify/sdk-parity.sh; python3 unittest discover verify/giga test_*.py"
     },
     {
       "kind": "ci",
-      "commit": "d55b91142d32",
+      "commit": "aab60badd9b7",
       "result": "pass",
       "detail": "git merge-tree --write-tree of this branch with each of 17 open browser branches: clean with every one. In sequence with all of them the conflict set is identical with and without this branch, and this branch merges clean last.",
       "source": "git merge-tree --write-tree --name-only of this branch against each open browser branch head on gh: #3880 #3908 #3911-#3917 #3921-#3928, and a sequential commit-tree simulation from gh/main and from this branch"
