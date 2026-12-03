@@ -60,8 +60,8 @@ FIXTURE = r'''#!/bin/bash
 set -u
 exec >>/root/hk-fixture.log 2>&1
 W=/work/e2e
-asdev() { runuser -u dev -- env HOME=/home/dev GIT_CONFIG_GLOBAL=/root/hk-gitconfig bash -c "$1"; }
-printf '[user]\n\temail = e2e@platinum.dev\n\tname = e2e\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n' > /root/hk-gitconfig; chmod 644 /root/hk-gitconfig
+asdev() { runuser -u dev -- env HOME=/home/dev GIT_CONFIG_GLOBAL=/tmp/hk-gitconfig bash -c "$1"; }
+printf '[user]\n\temail = e2e@platinum.dev\n\tname = e2e\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n' > /tmp/hk-gitconfig; chmod 644 /tmp/hk-gitconfig
 rm -rf /tmp/hk-origin.git; mkdir -p $W && chown dev:dev $W
 asdev "git init -q --bare /tmp/hk-origin.git"
 asdev "set -e; cd $W && git init -q app && cd app
@@ -118,7 +118,7 @@ SNAPSHOT = r'''#!/bin/bash
 # every worktree, the HEAD and unpushed commits, every branch. One line each, sorted.
 cd /work/e2e/app || exit 1
 # GIT_OPTIONAL_LOCKS=0: git status must not refresh an index (that would make the worktree look touched now).
-runuser -u dev -- env GIT_CONFIG_GLOBAL=/root/hk-gitconfig GIT_OPTIONAL_LOCKS=0 bash -c '
+runuser -u dev -- env GIT_CONFIG_GLOBAL=/tmp/hk-gitconfig GIT_OPTIONAL_LOCKS=0 bash -c '
 for b in $(git for-each-ref --format="%(refname:short)" refs/heads); do echo "branch $b $(git rev-parse $b)"; done
 git worktree list --porcelain | sed -n "s/^worktree //p" | while read -r wt; do
   [ -d "$wt" ] || continue
@@ -227,6 +227,8 @@ def run(a, key, tag):
         if not lane.wait_file("/root/hk-fixture.log", "FIXTURE-DONE", 3600):
             res["error"] = "fixture did not finish"
             return res
+        # No agent may clean before the snapshot of what must never change.
+        lane.x("for p in $(pgrep -x ptxp); do grep -qa agent /proc/$p/cmdline && kill $p; done; true", 30)
         lane.put(SNAPSHOT.encode(), "/root/hk-snapshot.sh")
         lane.put(PSI.encode(), "/root/hk-psi.sh")
         _, before, _ = lane.x("bash /root/hk-snapshot.sh", 280)
@@ -240,6 +242,13 @@ def run(a, key, tag):
         s.start()
         t0 = int(time.time())
         restart_agent(lane)
+        # The agent must be the build under test (a box replaces an older-looking ptxp by the release).
+        time.sleep(5)
+        _, running, _ = lane.x("p=$(pgrep -x ptxp | while read p; do grep -qa agent /proc/$p/cmdline && echo $p; done | head -1); $(readlink /proc/$p/exe) --version", 30)
+        res["agent_version"] = running.strip()
+        if running.strip() != res["ptxp"]:
+            res["error"] = f"the agent runs {running.strip()!r}, not the build under test {res['ptxp']!r}"
+            return res
         rec = wait_for(lane, "cat /run/pt/clean.json 2>/dev/null | grep -q '\"why\":\"disk\"' && cat /run/pt/clean.json", 3600, 15)
         t1 = int(time.time())
         time.sleep(10)
