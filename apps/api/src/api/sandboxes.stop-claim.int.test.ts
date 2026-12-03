@@ -141,6 +141,26 @@ dbTest("the stop command carries the sandbox's runtime — a host whose memory o
   await pg!`DELETE FROM sandboxes WHERE id = ${cell}`;
 });
 
+dbTest('a warm fork keeps its memory only when asked or when the flag says so, and never with discard', async () => {
+  const keep = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const both = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const hung = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(keep, both, hung, plain);
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: keep, hostId, hints: { keepForkMemory: true } })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: both, hostId, hints: { keepForkMemory: true, discardMemory: true } })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: hung, hostId, hints: { keepForkMemory: true, guestHung: true } })).toBeTruthy();
+  // flags.fork_stop_keeps_memory is off by default: a plain stop asks nothing.
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+  const rows = await pg!`SELECT sandbox_id, payload FROM host_commands WHERE op='sandbox.stop' AND sandbox_id IN ${pg!([keep, both, hung, plain])}`;
+  const byId = Object.fromEntries(rows.map((r) => [r.sandbox_id, typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload]));
+  expect(byId[keep]).toMatchObject({ sandboxId: keep, keepForkMemory: true });
+  expect(byId[both]).toMatchObject({ discardMemory: true });
+  expect(byId[both]).not.toHaveProperty('keepForkMemory');
+  expect(byId[hung]).not.toHaveProperty('keepForkMemory');
+  expect(byId[plain]).not.toHaveProperty('keepForkMemory');
+});
+
 dbTest('a stop asked to discard memory tells the host so; a plain stop does not', async () => {
   const plain = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
   const discard = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });

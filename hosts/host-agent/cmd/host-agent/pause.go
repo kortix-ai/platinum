@@ -1221,7 +1221,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "rootfs integrity gate found structural damage on a frozen capture ("+findings+"); memory snap skipped so the next start repairs the disk offline", token)
 	}
 
-	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
+	// Unless the control plane asked to keep it (stop_discard_memory.go keepForkMemory): the fork
+	// then goes through the snapshot-safety gate below like any ondemand session.
+	keepFork := stopKeepsForkMemory(sandboxID)
+	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil && !keepFork {
 		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
 	}
 
@@ -1267,8 +1270,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// is a host configuration problem that discards RAM on EVERY stop of EVERY
 	// resumed box, forever, and the old shared reason string made the two
 	// indistinguishable in the journal.
-	_, merr := os.Stat(ondemandMarkerPath(v.jailDir))
-	if v.resumedOndemand || merr == nil {
+	// Either marker: loadAndResume's (a stop-snap resume) or restoreClone's uffd-session (a warm
+	// fork that is keeping its memory). Both are cleared when the session ends and at every cold
+	// boot, so a fork that cold-booted once snapshots as an ordinary VM.
+	if v.resumedOndemand || hasUFFDRestoreMarker(v.jailDir) {
 		ramMb := v.ramMb
 		if ramMb <= 0 {
 			ramMb = ramMbFromStopMeta(v.jailDir)

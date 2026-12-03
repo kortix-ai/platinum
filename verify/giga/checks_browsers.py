@@ -571,6 +571,96 @@ def _survive(ctx):
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
 
 
+# In the guest: open tabs once, stamp a JS global in each, then (with "check") report which of
+# those tabs still exist and still hold their stamp. Raw DevTools on :9222.
+_TABS_JS = r"""
+const [mode, want] = process.argv.slice(2);
+const list = async () => (await (await fetch('http://127.0.0.1:9222/json/list')).json()).filter((t) => t.type === 'page');
+const ev = (url, expression) => new Promise((res) => {
+  const ws = new WebSocket(url); const done = (v) => { try { ws.close(); } catch {} res(v); };
+  ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
+  ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id === 1) done(d.result?.result?.value ?? null); };
+  ws.onerror = () => done(null); setTimeout(() => done(null), 8000);
+});
+(async () => {
+  if (mode === 'open') {
+    for (let i = 0; i < 3; i++) await fetch('http://127.0.0.1:9222/json/new?about:blank', { method: 'PUT' });
+    const tabs = await list();
+    for (const t of tabs) await ev(t.webSocketDebuggerUrl, `window.__giga = ${JSON.stringify(t.id)}; 1`);
+    console.log(JSON.stringify(tabs.map((t) => t.id).sort()));
+  } else {
+    const tabs = await list(); const kept = [];
+    for (const t of tabs) if ((await ev(t.webSocketDebuggerUrl, 'window.__giga || null')) === t.id) kept.push(t.id);
+    console.log(JSON.stringify(kept.sort()));
+  }
+  process.exit(0);
+})().catch((e) => { console.log(JSON.stringify({ error: String(e) })); process.exit(0); });
+"""
+FORK_FLAG = "flags.fork_stop_keeps_memory"
+
+
+@check("browsers.pause_keeps_tabs", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_pause_keeps_tabs(ctx):
+    """A paused browser comes back with Chromium and its open tabs alive (flags.fork_stop_keeps_memory).
+
+    A browser is a warm fork (restored from the template's memory image), and a fork's stop was
+    disk-only: every pause dropped Chromium and its tabs, and every resume was a ~4 s cold boot (Dev
+    2026-12-03). With the flag on, the host takes a memory image once the restore's prefault is
+    confirmed, and the resume restores it. The check turns the flag on for itself with the operator
+    credential and puts it back; it runs three pause/resume cycles (the second and third re-snapshot
+    a VM that was itself resumed from a memory image) and asserts the same tabs, each still holding
+    the JS value stamped in it before the first pause, and memory_saved on every stop."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("needs the operator credential (meta.admin_key_file) to turn on " + FORK_FLAG)
+    with browsers_on(ctx), failure_metric(ctx):
+        code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": True}, retry_503=False,
+                             headers={"Authorization": f"Bearer {key}"})
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"PUT {FORK_FLAG} -> {code}: {str(b)[:160]}")
+        old = b.get("old")
+        try:
+            time.sleep(25)  # every control-plane instance reads config again within ~20 s
+            bid, sid, _ = _create_running(ctx)
+            try:
+                put = "echo " + base64.b64encode(_TABS_JS.encode()).decode() + " | base64 -d > /tmp/giga-tabs.js"
+                out, _, _ = ctx.exec(sid, f"{put} && node /tmp/giga-tabs.js open", timeout_ms=60000)
+                tabs = json.loads(out.strip().splitlines()[-1])
+                if not isinstance(tabs, list) or len(tabs) < 3:
+                    raise Fail(f"opening tabs in the guest: {out[-200:]!r}")
+                for n in (1, 2, 3):
+                    t0 = clock()
+                    code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                    ctx.time(f"browser_pause_{n}", (clock() - t0) * 1000)
+                    if code != 200 or (b or {}).get("status") != "paused":
+                        raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                    _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+                    if (row or {}).get("memory_saved") is not True:
+                        raise Fail(f"pause {n} did not save memory (memory_saved={(row or {}).get('memory_saved')!r}): "
+                                   "the host stopped the fork disk-only")
+                    t0 = clock()
+                    code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                    ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                    if code != 200 or (b or {}).get("status") != "running":
+                        raise Fail(f"resume {n} -> {code}: {str((b or {}).get('code') or b)[:160]}")
+                    out, _, _ = ctx.exec(sid, "node /tmp/giga-tabs.js check", timeout_ms=60000, check_rc=False)
+                    try:
+                        kept = json.loads(out.strip().splitlines()[-1])
+                    except (ValueError, IndexError):
+                        raise Fail(f"after resume {n} the tab check printed {out[-200:]!r}")
+                    if kept != tabs:
+                        raise Fail(f"after resume {n} the tabs that kept their page state are {kept}, wanted {tabs}")
+                ctx.metric("tabs_kept", len(tabs))
+            except Fail:
+                _record_browser_log(ctx, sid)
+                raise
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        finally:
+            ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": bool(old)}, retry_503=False,
+                    headers={"Authorization": f"Bearer {key}"})
+
+
 # A state in Playwright's storageState shape. Nothing here is fetched: loading and
 # capture answer every request inside the guest, so the sites need not exist.
 _PROFILE_STATE = {
