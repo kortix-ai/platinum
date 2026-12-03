@@ -12,7 +12,7 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 - **Sandboxes** — [sandboxes](sandboxes.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
 - **Inside a sandbox** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
 - **Templates & volumes** — [templates](templates.md) · [declarative-builder](declarative-builder.md) · [volumes](volumes.md)
-- **Guides** — [code-interpreter](code-interpreter.md) · [docker](docker.md) · [claude-code](claude-code.md) · [codex](codex.md) · [dev-sandbox](dev-sandbox.md)
+- **Guides** — [claude-code](claude-code.md) · [codex](codex.md) · [dev-sandbox](dev-sandbox.md)
 - **SDKs & tools** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
 - **Agent frameworks** — [sdk/adk](sdk/adk.md) · [sdk/deepagents](sdk/deepagents.md) · [sdk/mastra](sdk/mastra.md) · [sdk/openai-agents](sdk/openai-agents.md) · [sdk/pydantic-ai](sdk/pydantic-ai.md)
 - **Organization** — [api-keys](api-keys.md) · [secrets](secrets.md) · [webhooks](webhooks.md) · [audit](audit.md) · [billing](billing.md) · [referrals](referrals.md)

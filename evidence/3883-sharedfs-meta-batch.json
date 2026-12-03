@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-meta-batch",
+  "pr": 3883,
+  "commit": "073acae8cbe9fcb946c3d01207cac115b8f641b2",
+  "claim": "Shared volumes: ls -lR no longer sends one getxattrs RPC per file (cold 72.6 -> 11.9 s, after untar 64.0 -> 1.4 s), and cross-host rm -rf of a writer's tree goes 72 -> 858 files/s.",
+  "metrics": [
+    {
+      "name": "W5 ls -lR of a 19k-file tree right after the untar",
+      "unit": "s",
+      "before": 63.98,
+      "after": 1.39,
+      "n": 1,
+      "where": "bench",
+      "source": "fdblab (2 metads with -peer on fdb1/fdb2, FDB 7.3, clients on load1 + fdb3): W5 ls -lR after W1 untar; before = origin/main c232c01e2, after = perf/sharedfs-meta-batch (PR #3883 body table)"
+    },
+    {
+      "name": "W5 ls -lR of the same tree, cold (remounted)",
+      "unit": "s",
+      "before": 72.58,
+      "after": 11.87,
+      "n": 1,
+      "where": "bench",
+      "source": "fdblab W5 ls -lR after remount; before = origin/main c232c01e2, after = perf/sharedfs-meta-batch (PR #3883 body table; second pass 9.5 / 9.7 vs 72.6 / 75.5)"
+    },
+    {
+      "name": "metad getxattrs RPCs over W1 + 2x W5",
+      "unit": "RPCs",
+      "before": 80148,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "fdblab metad /stats op counts over W1 untar + two W5 ls -lR passes; before = origin/main c232c01e2, after = perf/sharedfs-meta-batch (PR #3883 body table)"
+    },
+    {
+      "name": "cross-host rm -rf of the W6 tree, N=100 writers",
+      "unit": "files/s",
+      "before": 72,
+      "after": 858,
+      "n": 1,
+      "where": "bench",
+      "source": "fdblab: W6 tree written by 100 writers on one host, rm -rf from the other host; before = origin/main c232c01e2, after = perf/sharedfs-meta-batch (PR #3883 body table)"
+    },
+    {
+      "name": "cross-host rm -rf of the W6 tree, N=1000 writers",
+      "unit": "files/s",
+      "before": 67,
+      "after": 414,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "bench",
+      "source": "fdblab: W6 tree written by 1000 writers, rm -rf from the other host; before = origin/main c232c01e2 (67, second pass 69), after = perf/sharedfs-meta-batch (414, second pass 483) (PR #3883 body table)"
+    },
+    {
+      "name": "W3 4 KiB fsync IOPS (unchanged path, regression guard)",
+      "unit": "IOPS",
+      "before": 11.1,
+      "after": 10.9,
+      "n": 1,
+      "where": "bench",
+      "source": "fdblab W3 fio 4 KiB randwrite + fsync; before = origin/main c232c01e2, after = perf/sharedfs-meta-batch (PR #3883 body table)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/metabatch_test.go: TestLsLRNoXattrRoundTrips",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestLsLRNoXattrRoundTrips -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "ls -lR of 2,012 entries on the creator, a live other mount and a cold mount sent 2,012 getxattrs RPCs (limit 2); with the change 1"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/metabatch_test.go: TestRmRFOfAnotherMountsTree",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run TestRmRFOfAnotherMountsTree -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "rm -rf from mount b of a tree mount a still leases: 2,000 synchronous unlink RPCs; with the change 273 and the rest batched"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: TestReaddirPlusHasXattrs, TestRecallFlushThenVisible (recaller granted during cooldown, old holder refused)",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run 'TestReaddirPlusHasXattrs|TestRecallFlushThenVisible' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.xattrs_listing_and_cross_host_rm",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.shared.xattrs_listing_and_cross_host_rm (skips where fewer than 2 hosts serve shared volumes)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "073acae8cbe9fcb946c3d01207cac115b8f641b2",
+      "result": "pass",
+      "detail": "fdblab W1-W7, locks, detach loop and crash runs: 0 reader errors, 0 ghosts after rm -rf racing creates, lock counters 800 / 800, 3,799 and 1,275 acked writes with 0 missing after kill -9 of a metad and of a client",
+      "source": "fdblab (2 metads -peer on fdb1/fdb2, FDB 7.3, clients load1 + fdb3), origin/main c232c01e2 vs perf/sharedfs-meta-batch; results in the PR #3883 body"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the SFS_PG metad suite",
+      "why": "fails the same 10 tests on origin/main and on this branch in the test environment (connection limits, trash and chunk-list timing)"
+    }
+  ],
+  "rollback": "git revert of the squash commit; no schema or data migration to undo.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3883"
+  ]
+}
