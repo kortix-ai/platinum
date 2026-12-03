@@ -32,12 +32,12 @@
       "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517"
     },
     {
-      "name": "warm headful create without a profile, the faster of 2 tries",
+      "name": "warm headful create without a profile, each classified restored or cold boot by create_phases",
       "unit": "ms",
-      "before": 25526,
-      "n": 2,
+      "before": 6350,
+      "n": 6,
       "where": "dev",
-      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517; runs 25526 and 46145 ms"
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before2.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T125033-500db6; 6 tries 8124, 6713, 6460, 6436, 6350, 6778 ms, restored: none (the faster shown)"
     },
     {
       "name": "next day's headful create from the saved profile",
@@ -82,11 +82,12 @@
       "without_change": "On gh/main 5f37acd6f the headful assertions fail: HEADFUL_TEMPLATE_BUILD has no capture and HEADFUL_SUPERVISOR has no PT_BROWSER_CAPTURE hold."
     },
     {
-      "id": "verify/giga/checks_browsers_humanoid.py::browsers.humanoid_day",
-      "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T122545-b48517",
+      "id": "apps/api/src/browsers/currentTemplates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/currentTemplates.test.ts (3 pass)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "The module does not exist on gh/main 5f37acd6f; with the flag gate removed, 'with Browsers off nothing is pinned' fails."
     }
   ],
   "eval": [
@@ -100,8 +101,8 @@
   ],
   "not_measured": [
     {
-      "what": "after numbers for the headful create on a deployed build of this commit",
-      "why": "the headful warm image exists only once this recipe is built and captured on a host, which needs this branch deployed; the lane's browsers.humanoid_day run on this head and Dev after merge measure it"
+      "what": "browsers.humanoid_day passing on this branch, with the after numbers for headful creates",
+      "why": "the restored headful path exists only once this recipe is built and captured on a host, which needs this branch deployed. Against gh/main on Dev the check fails as it should: 0 of 6 headful creates restored, all cold boots of 6.4-8.1 s (cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before2.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T125033-500db6). The lane's run on this head and Dev after merge measure the after side."
     },
     {
       "what": "pre-prod gate run",

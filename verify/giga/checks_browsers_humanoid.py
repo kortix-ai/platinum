@@ -3,12 +3,15 @@
 What an agent platform does for each of its agents, timed per step: an identity (a saved profile),
 a headful browser on it, eyes and hands over CDP (a page, a screenshot, the fingerprint a site
 sees), a login kept in the profile, a pause and a resume, and the next day's browser, which must
-start already signed in. Then two more headful creates without a profile, the warm path every
-agent takes all day.
+start already signed in. Then headful creates without a profile, the warm path every agent takes
+all day: each is classified restored or cold boot from the guest's uptime (create_phases), two
+must restore the template's memory image, and those two copies of one image must not share random
+state (crypto.getRandomValues, Math.random), the bug the capture hold exists for (2026-11-24).
 
 It fails on what an agent must never meet: a create that answers "not built" for longer than a
 template build takes (the template builds itself), a headless tell in a headful browser, a lost
-login, or a warm create that cold-boots every time. The rest are timings in the lane report.
+login, warm creates that cold-boot, or two browsers with the same random numbers. The rest are
+timings in the lane report.
 
 No step reaches the internet: the page is set in place and the cookie is set on its origin, so the
 timings are the platform's own.
@@ -17,12 +20,14 @@ import json
 import os
 import time
 
-from checks_browsers import _Cdp, _resolves, browsers_on, failure_metric
+from checks_browsers import _Cdp, _read_create_phases, _resolves, browsers_on, failure_metric
 from core import Fail, Skip, check
 
 TEMPLATE_WAIT_S = 600       # a template that builds itself is ready within one build (~4 min on Dev)
 CREATE_TIMEOUT_S = 240
-WARM_CREATE_FAIL_MS = 30_000  # every warm create this slow is a cold boot each time (6-7 s on Dev, 60 s on a host's first)
+WARM_TRIES = 6              # the baker captures a new recipe's image within a minute or two of its build
+WARM_GAP_S = 10             # after a cold boot, before the next try
+RANDOM = "JSON.stringify([Array.from(crypto.getRandomValues(new Uint32Array(4))), Math.random()])"
 SCREEN = [1920, 1080]
 FP = ("JSON.stringify({ua:navigator.userAgent,webdriver:navigator.webdriver,screen:[screen.width,screen.height],"
       "langs:navigator.languages,tz:Intl.DateTimeFormat().resolvedOptions().timeZone})")
@@ -169,15 +174,7 @@ def _day(ctx):
         _delete(ctx, bid2)
         bid2 = None
 
-        warm = []
-        for i in range(2):
-            b3, ms, _ = _create(ctx, {"name": f"{tag}-warm{i}", "headful": True}, "warm headful create")
-            warm.append(ms)
-            _delete(ctx, b3["id"])
-        ctx.time("humanoid_create_headful_warm", min(warm))
-        ctx.metric("humanoid_create_headful_warm_runs_ms", warm)
-        if min(warm) > WARM_CREATE_FAIL_MS:
-            raise Fail(f"every warm headful create took over {WARM_CREATE_FAIL_MS // 1000} s ({warm} ms): a cold boot each time")
+        _warm(ctx, tag)
     finally:
         if cdp:
             cdp.close()
@@ -185,3 +182,49 @@ def _day(ctx):
         _delete(ctx, bid2)
         if pid:
             ctx.req("DELETE", f"/v1/browsers/profiles/{pid}", retry_503=False)
+
+
+def _warm(ctx, tag):
+    """Headful creates without a profile until two restored the template's memory image (or
+    WARM_TRIES), then the random state of those two. Each create is classified from the guest's
+    uptime against the sandbox row (create_phases: a restored guest booted before its row)."""
+    restored, tries = [], []
+    try:
+        for i in range(WARM_TRIES):
+            sent = time.time()
+            b, ms, _ = _create(ctx, {"name": f"{tag}-warm{i}", "headful": True}, "warm headful create")
+            ph = _read_create_phases(ctx, b["sandbox_id"], sent, time.time())
+            warm = bool(ph and ph.get("warm"))
+            tries.append([ms, warm])
+            if warm:
+                restored.append((b["id"], b["cdp_url"], ms))
+            else:
+                _delete(ctx, b["id"])
+            if len(restored) >= 2:
+                break
+            if not warm:
+                time.sleep(WARM_GAP_S)
+        ctx.metric("humanoid_warm_tries_ms_restored", tries)
+        if restored:
+            ctx.time("humanoid_create_headful_warm", min(r[2] for r in restored))
+        if len(restored) < 2:
+            raise Fail(f"{len(restored)} of {len(tries)} headful creates restored a warm image ({tries} [ms, restored]): "
+                       "the rest cold-booted")
+        seen = []
+        for _, url, _ in restored[:2]:
+            cdp = _Cdp(url)
+            try:
+                ses = _tab(cdp)
+                v = ((cdp.call("Runtime.evaluate", {"expression": RANDOM, "returnByValue": True}, session=ses) or {})
+                     .get("result") or {}).get("value")
+            finally:
+                cdp.close()
+            if not v:
+                raise Fail("a restored browser gave no random values")
+            seen.append(json.loads(v))
+        if seen[0][0] == seen[1][0] or seen[0][1] == seen[1][1]:
+            raise Fail(f"two headful browsers restored from one image share random state: {seen}")
+        ctx.metric("humanoid_restored_random_distinct", True)
+    finally:
+        for bid, _, _ in restored:
+            _delete(ctx, bid)

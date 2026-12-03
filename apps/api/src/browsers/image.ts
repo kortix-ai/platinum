@@ -328,47 +328,39 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  * on a cold boot. A cold boot (no image on the host, or a failed restore) has no CAPTURE_ENV and
  * starts both at once.
  */
-const CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
+/** The capture hold (the comment above): the headless template's, and the headful one's, whose
+ *  warm-up Chromium draws on the display, which starts before the hold (supervisor). The display
+ *  server and window manager hold nothing of a browser's own (no auth, no profile, no random state
+ *  a page can read), so the image keeps them running and a restored headful browser starts only
+ *  Chromium, as a headless one does. A headful builder is captured only once its warm-up Chromium
+ *  answered: one that never came up (no display) would leave an image without the warm page cache,
+ *  so it is not marked ready and the capture is retried. The headless text is unchanged, so its
+ *  template name is too. */
+const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
+const L_READY = `  : >${CAPTURE_READY}\n`;
+const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
+const READY_IF_WARM = `  if [ -n "$w" ]; then : >${CAPTURE_READY}; else echo "[pt-browser] the warm-up Chromium never answered on the display; not ready for capture"; fi\n`;
+function captureHold(display: boolean): string {
+  return `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
-  ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
+${display ? `${HOLD_WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
   c=$! i=0
-  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
-  kill -9 $c
+  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 ${display ? '|| ! kill -0 $c 2>/dev/null ' : ''}|| [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
+${display ? WARM_ANSWERED : ''}  kill -9 $c
   for d in /proc/[0-9]*; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -rf ${WARM_PROFILE}
   mkfifo ${CAPTURE_GO}
-  : >${CAPTURE_READY}
-  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
   while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
   echo "[pt-browser] restored from the template image; starting a fresh Chromium"
 fi
 `;
-/** The headful browser's hold: the same, but its warm-up Chromium draws on the display, which
- *  starts before the hold (supervisor). The display server and window manager hold nothing of a
- *  browser's own (no auth, no profile, no random state a page can read), so the image keeps them
- *  running and a restored headful browser starts only Chromium, as a headless one does. */
-const HEADFUL_CAPTURE_HOLD = `if [ -n "$${CAPTURE_ENV}" ]; then
-  mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
-${WAIT_FOR_DISPLAY}
-  DISPLAY=${X_DISPLAY} ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=${WARM_PROFILE} &
-  c=$! i=0
-  until curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.1; i=$((i + 1)); done
-  kill -9 $c
-  for d in /proc/[0-9]*; do
-    case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
-  done
-  rm -rf ${WARM_PROFILE}
-  mkfifo ${CAPTURE_GO}
-  : >${CAPTURE_READY}
-  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
-  rm -f ${CAPTURE_GO}
-  while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <${PT_ENV_FILE}
-  echo "[pt-browser] restored from the template image; starting a fresh Chromium"
-fi
-`;
+}
+const CAPTURE_HOLD = captureHold(false);
+const HEADFUL_CAPTURE_HOLD = captureHold(true);
 
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,

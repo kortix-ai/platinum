@@ -353,6 +353,11 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
   expect(hWarm).toContain('DISPLAY=:1 ');
   expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  // A headful builder is marked ready only once its warm-up answered: a warm-up that died (no
+  // display) ends the wait at once, and the image is then not taken.
+  expect(hWarm).toContain('|| ! kill -0 $c 2>/dev/null ||');
+  expect(HEADFUL_SUPERVISOR).toContain('if [ -n "$w" ]; then : >/run/pt-browser/warm; else echo');
+  expect(BROWSER_SUPERVISOR).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
   expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
   // Both still fit the template entrypoint cap.

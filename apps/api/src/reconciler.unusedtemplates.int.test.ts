@@ -17,6 +17,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { reapNeverUsedTemplates } from './reconciler';
+import { __setCurrentBrowserTemplatesForTest } from './browsers/currentTemplates';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
@@ -129,21 +130,20 @@ dbTest('the sweep is BOUNDED per tick — a big backlog drains, it does not stam
   expect(after).toBeGreaterThan(reaped);
 });
 
-dbTest('the current global browser templates are never reaped, however long unused; a previous recipe is', async () => {
-  const { BROWSER_KINDS } = await import('./browsers/image');
-  for (const { template: name, prefixes } of Object.values(BROWSER_KINDS)) {
-    // Int files run in parallel: a browsers test may hold the live global row of this name (the
-    // name is unique among live global rows). Only a row of our own is aged.
-    const [live] = await pg!`SELECT id FROM templates WHERE org_id IS NULL AND name = ${name} AND state NOT IN ('deprecated', 'failed')`;
-    let current: string | null = null;
-    if (!live) {
-      current = await tpl({ daysOld: 30 });
-      await pg!`UPDATE templates SET name = ${name} WHERE id = ${current}`;
-    }
-    const previous = await tpl({ daysOld: 30 });
-    await pg!`UPDATE templates SET name = ${`${prefixes[0]}00000000-${previous.slice(-8)}`} WHERE id = ${previous}`;
+dbTest('the pinned current browser templates are never reaped, however long unused; another global template is', async () => {
+  // Fake names through the hook: a ready global row under a real browser template name or prefix
+  // would serve the creates of browser int files running in parallel on this database.
+  const tag = `zz-pin-${Math.random().toString(36).slice(2, 10)}`;
+  __setCurrentBrowserTemplatesForTest([`${tag}-current`]);
+  try {
+    const current = await tpl({ daysOld: 30 });
+    const other = await tpl({ daysOld: 30 });
+    await pg!`UPDATE templates SET name = ${`${tag}-current`} WHERE id = ${current}`;
+    await pg!`UPDATE templates SET name = ${`${tag}-other`} WHERE id = ${other}`;
     await reapNeverUsedTemplates();
-    if (current) expect(await stateOf(current)).toBe('ready');
-    expect(await stateOf(previous)).toBe('deprecated');
+    expect(await stateOf(current)).toBe('ready');
+    expect(await stateOf(other)).toBe('deprecated');
+  } finally {
+    __setCurrentBrowserTemplatesForTest(null);
   }
 });
