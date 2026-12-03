@@ -698,6 +698,13 @@ export type SandboxProxyWSData = {
   previewPort?: number;
   previewToken?: string | null;
   judgedSeq?: number;
+  /**
+   * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
+   * and /mux), so neither it nor any frame on it resets the idle clock
+   * (forwardSandboxProxyMessage). Absent counts, as an upgrade without the
+   * header does.
+   */
+  plumbing?: boolean;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -849,7 +856,10 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // edge restart, and counting those kept every linked box awake through each
   // deploy (prod 2026-10-28: an idle box's clock reset at 13:08 and 13:33 by
   // restarts alone). What flows over it is judged on the box (ptxp agent).
-  if (!isPlumbing(req)) touchActivity(route.sbxId);
+  // The flag rides on the socket, so its frames do not count either
+  // (forwardSandboxProxyMessage).
+  const plumbing = isPlumbing(req);
+  if (!plumbing) touchActivity(route.sbxId);
 
   // Forward what the client sent, as the HTTP path does, minus what this hop
   // makes itself. This was an allowlist (cookie, sec-websocket-protocol, origin,
@@ -901,7 +911,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // within seconds of its box stopping, and the edge's auto-resume woke the box
   // the idle timer had just stopped (prod 2026-10-28, 16:10: stopped, then
   // started again 1 s later with nobody there).
-  const hint = await buildRouteHint(isPlumbing(req) ? { ...route, autoResume: false } : route);
+  const hint = await buildRouteHint(plumbing ? { ...route, autoResume: false } : route);
   if (hint) {
     fwd['x-pt-route']     = hint.payload;
     fwd['x-pt-route-sig'] = hint.sig;
@@ -948,6 +958,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
+      plumbing,
       ...grant,
     },
   };
@@ -1263,10 +1274,31 @@ export function relayedClose(code: number | undefined, reason: string | undefine
   return { code, reason: reason || '' };
 }
 
+/**
+ * A message from the client on an open preview socket is use of the sandbox,
+ * like an HTTP request to it. Only the upgrade used to count, so an agent that
+ * drives a browser over one long CDP connection (/v1/browsers, port 3000) reset
+ * the idle clock once, at connect: the reconciler paused the browser mid-task
+ * `auto_stop_minutes` later, and a headless browser restored from the warm
+ * template lost its open tabs with it.
+ *
+ * touchActivity writes at most once per sandbox per 30 s and returns before any
+ * other work inside that window, so a busy socket costs a map lookup per
+ * message. Control frames (ping, pong) never reach here: Bun.serve answers them
+ * itself, so a client's keepalive alone does not keep a box awake. A plumbing
+ * connection (SandboxProxyWSData.plumbing) counts by neither upgrade nor message.
+ *
+ * Messages from the guest to the client do not count, and do not pass here
+ * (guestWebSocket.ts delivers them). A CDP session pushes events with nobody
+ * acting (page lifecycle, network, console, a screencast), and any app may
+ * stream to an open tab: counting them would keep a box running for as long
+ * as a forgotten client holds a socket.
+ */
 export function forwardSandboxProxyMessage(
   ws: import('bun').ServerWebSocket<SandboxProxyWSData>,
   msg: string | Buffer | ArrayBuffer | Uint8Array,
 ): void {
+  if (!ws.data.plumbing) touchActivity(ws.data.sbxId);
   const upstream = ws.data.upstream;
   if (upstream && upstream.readyState === WebSocket.OPEN) {
     if (upstream.bufferedAmount > SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES) {

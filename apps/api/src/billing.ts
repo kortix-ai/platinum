@@ -38,6 +38,7 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
+import { pruneResidentialSessions } from './residentialGrants';
 import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
 import { catchUpHostCommandCosts } from './internalCosts';
@@ -177,6 +178,8 @@ export function startBillingSampler(): void {
           lastMeterSweepAt = Date.now();
           try { await sampleEgressBilling(); } catch (e: any) { console.warn(`[billing] egress-metering err: ${e.message}`); }
           try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
+          // Residential profile-session records (residentialGrants.ts) idle for 30 days: region_state, like the meter.
+          try { await pruneResidentialSessions(); } catch (e: any) { console.warn(`[billing] residential-session prune err: ${e.message}`); }
           try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
         }
         // Worker object storage: listing the bucket can take minutes, so it

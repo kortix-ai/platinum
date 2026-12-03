@@ -1,5 +1,5 @@
 // The CDP proxy on the browser's one exposed port (image.ts BROWSER_PORT), run by node from the
-// image as the browser user. Two jobs:
+// image as the browser user. Three jobs:
 //
 // 1. Clients. Chromium's DevTools server stays on 127.0.0.1 and accepts a WebSocket only at
 //    /devtools/browser/<id>, with a Host of an IP or localhost; a client's URL is the edge's host
@@ -27,6 +27,14 @@
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
 //    (a browser without its fingerprint beats no browser), and it is opened again.
+//
+// 3. Restricted CDP (cdp-filter.cjs). A browser created with cdp_access "restricted" has the
+//    filter written beside its launch settings by the create (CDP_FILTER_FILE, root's in a
+//    directory only root writes to), and its sandbox env names the mode. Once either is seen,
+//    every later upgrade goes through the filter, for the life of this process: it asks Chromium
+//    for no WebSocket extension (frames stay uncompressed) and the filter reads both directions.
+//    Named by the env but no filter loaded yet (the create writes it once the guest runs), or
+//    a filter that does not load: every upgrade answers 503, so no client gets through unfiltered.
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
@@ -196,6 +204,20 @@ function startInjector() {
 
 // ── clients ─────────────────────────────────────────────────────────────────
 
+const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launch/cdp-filter.cjs';
+let filter = null;
+/** The restricted filter (part 3 above), null for a browser with full access, or false when this
+ *  browser is restricted and has no filter that loads. */
+function cdpFilter() {
+  if (filter) return filter;
+  if (require('fs').existsSync(FILTER_FILE)) {
+    try { const f = require(FILTER_FILE); if (typeof f.relay === 'function') return (filter = f); log('restricted CDP: the filter has no relay'); }
+    catch (e) { log('restricted CDP: the filter does not load:', e.message); }
+    return false;
+  }
+  return process.env.PT_BROWSER_CDP_ACCESS === 'restricted' ? false : null;
+}
+
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
@@ -210,14 +232,21 @@ srv.on('upgrade', async (q, c, head) => {
     path = await browserPath();
   }
   if (!path) return refuse(c, '503 Service Unavailable');
+  // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
+  const f = cdpFilter();
+  if (f === false) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
-  for (let i = 0; i < q.rawHeaders.length; i += 2) if (keep.has(q.rawHeaders[i].toLowerCase())) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
+  for (let i = 0; i < q.rawHeaders.length; i += 2) {
+    const h = q.rawHeaders[i].toLowerCase();
+    if (keep.has(h) && !(f && h === 'sec-websocket-extensions')) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
+  }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
   const end = () => { u.destroy(); c.destroy(); };
   u.on('error', end); u.on('close', end); c.on('close', end);
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);
     u.write(req + '\r\n');
+    if (f) return f.relay(c, u, head, log);
     if (head && head.length) u.write(head);
     u.pipe(c); c.pipe(u);
   });

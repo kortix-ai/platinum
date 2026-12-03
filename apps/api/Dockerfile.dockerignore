@@ -9,6 +9,7 @@
 !hosts/pt-ka
 !packages/sdk-ts
 !packages/mcp
+!packages/captcha-turnstile
 !infra
 
 **/node_modules

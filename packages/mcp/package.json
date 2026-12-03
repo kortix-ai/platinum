@@ -28,6 +28,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@platinum-dev/captcha-turnstile": "file:../captcha-turnstile",
     "@platinum-dev/sdk": "file:../sdk-ts",
     "@types/bun": "latest"
   }

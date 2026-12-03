@@ -46,6 +46,7 @@
     "inference",
     "---Migrate---",
     "sdk/daytona",
+    "sdk/e2b",
     "migrate-from-e2b",
     "migrate-from-modal",
     "---Compare---",

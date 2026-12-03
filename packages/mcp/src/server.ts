@@ -41,12 +41,14 @@ export const VERSION = '0.3.0';
  *  set is never REGISTERED — the model never sees it (prompt-injection
  *  blast-radius reduction; defense-in-depth, not the security boundary — the
  *  control plane's scope gate remains the real enforcement). */
-export type Permission = 'read' | 'exec' | 'write' | 'manage';
-export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
-/** Fresh-install default: everything EXCEPT manage. `manage` (sandbox
+export type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
+export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage', 'solve'];
+/** Fresh-install default: everything EXCEPT manage and solve. `manage` (sandbox
  *  create/delete/expose and, later, egress) is opt-in — a bare `pt mcp start`
  *  can read, run, and write files but cannot create, delete, or publish
- *  infrastructure until the operator grants it (--permissions read,exec,write,manage). */
+ *  infrastructure until the operator grants it (--permissions read,exec,write,manage).
+ *  `solve` (browser_captcha_solve) is opt-in too: solving a CAPTCHA can break a
+ *  site's terms, so it is never on unless the operator asks for it. */
 export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 
 /** Every registered tool that resolves + acts on a specific sandbox id (via
@@ -72,9 +74,9 @@ export interface BuildServerOpts {
    *  box that disappears is a prescriptive error, not a silent replacement. */
   pinnedSandboxId?: string;
   /** Which tool groups to register (default: DEFAULT_PERMISSIONS = read,exec,
-   *  write — NOT manage). read = list/read/search; exec = run_command/run_code
+   *  write — NOT manage or solve). read = list/read/search; exec = run_command/run_code
    *  (may auto-create the default sandbox); write = fs_write; manage =
-   *  sandbox_create/delete/expose (opt-in). */
+   *  sandbox_create/delete/expose (opt-in); solve = browser_captcha_solve (opt-in). */
   permissions?: Permission[];
   /** HARD scope: every sandbox-bound tool is locked to this id. Implies pin.
    *  An explicit foreign sandbox_id is rejected BEFORE any SDK call;
@@ -1396,7 +1398,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'block_all cuts ALL outbound; allow_only permits outbound ONLY to the listed CIDRs and blocks '
       + 'everything else; block blocks the listed CIDRs while leaving everything else reachable; '
       + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
-      + '10.0.0.0/8.',
+      + '10.0.0.0/8. Every action replaces the whole policy: it also drops domain and header rules and '
+      + 'turns off a residential proxy.',
     inputSchema: {
       sandbox_id: stableIdSchema.describe('Sandbox to apply the policy to.'),
       policy: z.discriminatedUnion('action', [
