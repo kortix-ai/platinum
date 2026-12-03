@@ -792,11 +792,11 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   // ── Volumes v1 ──
   VolumeRetention: {
-    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is max_stored_bytes when it names one, else the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
+    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
     oneOf: [
       { type: 'object', additionalProperties: false, required: ['mode'], properties: {
         mode: { type: 'string', const: 'never_expire' },
-        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'The volume\'s stored-bytes budget, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). Absent or null: the larger of that setting and size_bytes x 4.' },
+        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.' },
       } },
       { type: 'object', additionalProperties: false, required: ['mode', 'days', 'keep_last'], properties: {
         mode: { type: 'string', const: 'window' },
@@ -1067,6 +1067,7 @@ export const COMPONENTS: Record<string, JSON> = {
       max: { type: 'integer', description: 'On a refusal of a limit: the limit.' },
       used: { type: 'integer', description: 'On a refusal of a limit: what is held now, when known.' },
       requested: { type: 'integer', description: 'On a refusal of a limit: what the call would add, when known.' },
+      max_without_max_stored_bytes: { type: 'integer', description: 'On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down: the budget without that value, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value raises the budget.' },
       reason: { type: 'string', description: 'A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.' },
     },
     required: ['error', 'code'],
@@ -1076,7 +1077,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
-      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, its max_stored_bytes, else the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".' },
+      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".' },
       sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
@@ -1547,7 +1548,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: { direction: { type: 'string', enum: ['import', 'export'], default: 'import' } } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change is audited before the answer (volume.update, with the old and the new setting) and applies at the next hourly retention run.',
+    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },

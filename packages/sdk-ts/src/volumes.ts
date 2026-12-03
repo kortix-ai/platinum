@@ -41,8 +41,9 @@ export type VolumeType = 'sharedfs' | 'block';
  * newest 50 commits and every commit of the last 7 days, thinned to one per 10
  * minutes once older than an hour).
  * - `never_expire`: no commit ever expires or is thinned. The volume's
- *   stored-bytes budget is `max_stored_bytes` (1 GiB up to the operator's
- *   limit, 400 GiB by default), else the larger of that limit and 4 x its size.
+ *   stored-bytes budget is the larger of the operator's limit (400 GiB by
+ *   default) and 4 x its size; `max_stored_bytes` (1 GiB up to that limit)
+ *   only lowers it.
  * - `window`: the default rule with these numbers (`days` 1-3650, `keep_last` 1-100000).
  * A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
  */

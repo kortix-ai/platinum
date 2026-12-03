@@ -11,7 +11,9 @@
 - `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
   `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
   and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
-  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it.
+  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
+  `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
+  down, the error body's `max_without_max_stored_bytes` is the budget without it.
 
 ## 0.10.1
 

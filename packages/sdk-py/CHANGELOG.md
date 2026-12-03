@@ -9,7 +9,9 @@
   or `{"mode": "window", "days": D, "keep_last": K}`, `None` for the default policy. `volumes.create(name, retention=...)`
   and `volumes.open(name, retention=...)` set it on a new volume (an open of an existing volume with another one is a
   409 `retention_mismatch`); `volumes.set_retention(name_or_id, retention)` changes it, `None` included. The same on
-  `AsyncPlatinum`.
+  `AsyncPlatinum`. A `403 quota_exceeded` with `limit: "stored_bytes"` on a `never_expire` volume names the way out;
+  when its `max_stored_bytes` holds the budget down, the error body's `max_without_max_stored_bytes` is the budget
+  without it.
 
 ## 0.8.0
 

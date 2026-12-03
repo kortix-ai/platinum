@@ -190,6 +190,9 @@ curl -sH "$A" -XPOST $U -d '{"volumes":["vol_…"],"rollback":true}'            
 
 Watch while it runs: `pg_stat_activity` count, metad latency, the shared meter, the outcomes'
 `pauseMs`. Rerun an org until only `busy` is left; `busy` ones convert as their sandboxes stop.
+A drive with its own `retention` is never moved: an org's listing leaves it out, and a dry run
+that names it in `volumes` lists it with `blocked: "own_retention"`. A move that stops after its
+copy because a `PATCH` gave the volume a retention removes that copy (the outcome's detail says so).
 
 ## 10. Open decisions
 

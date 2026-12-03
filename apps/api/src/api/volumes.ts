@@ -682,7 +682,8 @@ export const volumesRoute = new Hono<Env>()
     if (r.retentionChanged) {
       // From never_expire to a window: the next retention run expires what
       // falls outside it. The entry keeps what the volume had.
-      // sync: recorded before the response, as a change that can delete history must be.
+      // sync: written before the answer, as a change that can delete history must be.
+      // A failed write is logged (audit.ts) and does not undo the change.
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { retention: { from: canonical(vol.retention), to: canonical(r.row.retention) } }, sync: true });
     }
     if (r.durabilityChanged) {
