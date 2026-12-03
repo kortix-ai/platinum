@@ -235,8 +235,10 @@ def _proxy(ctx):
             for sw in MANAGED_SWITCHES:
                 if sw not in out:
                     raise Fail(f"a managed browser's Chromium runs without {sw}: {out[:200]!r}")
-            seen = ctx.exec(sid, f"test -e {LAUNCH_FLAGS_FILE} && echo file; grep -c 'Chromium exited' {APP_LOG} 2>/dev/null; true",
-                            check_rc=False)[0].split()
+            seen = ctx.exec(sid, f"test -e {LAUNCH_FLAGS_FILE} && echo file; test -f {APP_LOG} || echo nolog; "
+                                 f"grep -c 'Chromium exited' {APP_LOG} 2>/dev/null; true", check_rc=False)[0].split()
+            if "nolog" in seen:
+                raise Fail(f"a managed browser has no {APP_LOG}: whether Chromium restarted cannot be read")
             if "file" in seen:
                 raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}): its switches did not come with the create's env")
             if seen and seen[-1].isdigit() and int(seen[-1]) > 0:

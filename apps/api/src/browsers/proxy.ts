@@ -247,7 +247,7 @@ const sh = async (sandboxId: string, script: string, timeoutMs = 15_000) => {
  * started in time. Processes are told apart by comm, never by matching this script's own text.
  */
 export const switchesInForceCmd = (waitS = 5, proc = '/proc') => `i=0; while [ $i -lt ${Math.round(waitS * 10)} ]; do
-for d in ${proc}/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null)" = chromium ] || continue
+for d in ${proc}/[0-9]*; do n=; read -r n <"$d/comm" 2>/dev/null; [ "$n" = chromium ] || continue
 c=$(tr '\\0' ' ' <"$d/cmdline" 2>/dev/null); case "$c" in ''|*--[t]ype=*) continue;; esac
 case "$c" in *--disable-quic*) exit 0;; *) exit 1;; esac; done; i=$((i+1)); sleep 0.1; done; exit 2`;
 
