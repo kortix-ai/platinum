@@ -25,6 +25,14 @@
 // What is counted is decided on the host: guest traffic to public addresses
 // and the egress proxy of domain-policy sandboxes. Preview/edge traffic,
 // sandbox-to-sandbox, volumes, object storage and downloads are not.
+//
+// A browser's sandbox on a static ISP IP (ispPool.ts) rides the residential
+// channel, so the host counts its proxy bytes on the residential counter too.
+// They are not residential: they go to isp_bytes, billed at
+// pricing.isp_gib_micros on top of egress, and stay out of residential_bytes,
+// which the residential spend ceiling sums (residentialBudget.ts). The provider
+// bills ISP traffic past its included allowance per GB, so it is never free.
+// The IP itself is billed per claimed hour (ispSweep.ts).
 import { z } from 'zod';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -71,6 +79,7 @@ export function netUsageOwnersSql(hostId: string, finalIds: string[], input: str
   return sql`
       SELECT id, org_id, created_by, host_id,
              EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
+             (metadata ? 'browser_isp_claim') AS isp,
              CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
                   THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId} OFFSET 0)
                   ELSE false END AS ran_here
@@ -108,10 +117,10 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // ran_here is only asked for sandboxes with a final record in the batch.
     const finalIds = [...new Set(recs.filter((r) => r.final).map((r) => r.sandboxId))];
     const owners = await tx.execute(netUsageOwnersSql(hostId, finalIds, input)) as any[];
-    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean }>(
+    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean; isp: boolean }>(
       owners.map((o: any) => [String(o.id), {
         org: String(o.org_id), user: o.created_by ?? null, host: o.host_id ?? null,
-        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true,
+        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true, isp: o.isp === true,
       }]));
     const known = recs.filter((r) => {
       if (owner.has(r.sandboxId)) return true;
@@ -155,7 +164,7 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // but no increase reaches the hourly rows the settlement bills from.
     const recording = !configLoaded() || billingSinks().metering;
     const moves: Array<{ sandbox_id: string; epoch: string; bytes: number; resi: number }> = [];
-    const adds = new Map<string, { egress: number; resi: number }>();
+    const adds = new Map<string, { egress: number; resi: number; isp: number }>();
     for (const r of known) {
       const key = `${r.sandboxId}\u0000${r.epoch}`;
       const c = cur.get(key);
@@ -181,15 +190,20 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
         delta = ceiling;
       }
       // Same rules for the residential counter: never backwards, never past the ceiling.
-      const resiDelta = Math.min(Math.max(0, r.residentialBytes - c.lastResi), ceiling);
+      // An ISP sandbox's is already egress: it moves the cursor and bills nothing more.
+      // An ISP sandbox's goes to its own counter (above).
+      const upstreamDelta = Math.min(Math.max(0, r.residentialBytes - c.lastResi), ceiling);
+      const isIsp = owner.get(r.sandboxId)!.isp;
+      const resiDelta = isIsp ? 0 : upstreamDelta;
+      const ispDelta = isIsp ? upstreamDelta : 0;
       // Every reported cursor is touched, idle or not: pruning keys on
       // updated_at, and a pruned cursor of a live epoch would bill its whole
       // counter again on the next report.
       moves.push({ sandbox_id: r.sandboxId, epoch: r.epoch, bytes: Math.max(c.last, r.egressBytes),
         resi: Math.max(c.lastResi, r.residentialBytes) });
-      if ((delta > 0 || resiDelta > 0) && recording) {
-        const a = adds.get(r.sandboxId) ?? { egress: 0, resi: 0 };
-        adds.set(r.sandboxId, { egress: a.egress + Math.max(0, delta), resi: a.resi + resiDelta });
+      if ((delta > 0 || resiDelta > 0 || ispDelta > 0) && recording) {
+        const a = adds.get(r.sandboxId) ?? { egress: 0, resi: 0, isp: 0 };
+        adds.set(r.sandboxId, { egress: a.egress + Math.max(0, delta), resi: a.resi + resiDelta, isp: a.isp + ispDelta });
       }
     }
     if (moves.length) {
@@ -200,15 +214,16 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     }
     if (adds.size) {
       const rows = [...adds].map(([sbx, a]) => ({ sandbox_id: sbx, org_id: owner.get(sbx)!.org, user_id: owner.get(sbx)!.user,
-        bytes: a.egress, resi: a.resi }));
+        bytes: a.egress, resi: a.resi, isp: a.isp }));
       await tx.execute(sql`
-        INSERT INTO sandbox_egress_hourly (sandbox_id, hour, org_id, user_id, bytes, residential_bytes)
-        SELECT sandbox_id, date_trunc('hour', now()), org_id, user_id, bytes, resi
-          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(sandbox_id text, org_id text, user_id text, bytes bigint, resi bigint)
+        INSERT INTO sandbox_egress_hourly (sandbox_id, hour, org_id, user_id, bytes, residential_bytes, isp_bytes)
+        SELECT sandbox_id, date_trunc('hour', now()), org_id, user_id, bytes, resi, isp
+          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(sandbox_id text, org_id text, user_id text, bytes bigint, resi bigint, isp bigint)
          ORDER BY sandbox_id
         ON CONFLICT (sandbox_id, hour) DO UPDATE
           SET bytes = sandbox_egress_hourly.bytes + EXCLUDED.bytes,
               residential_bytes = sandbox_egress_hourly.residential_bytes + EXCLUDED.residential_bytes,
+              isp_bytes = sandbox_egress_hourly.isp_bytes + EXCLUDED.isp_bytes,
               updated_at = now()`);
     }
   });
@@ -219,18 +234,20 @@ type Tx = { execute: (q: any) => Promise<any> };
 
 /** Settle one hourly row inside the caller's transaction. Returns the outbox keys to ship after commit. */
 async function settleEgressRowTx(tx: Tx, sandboxId: string, hourIso: string,
-  ctx: { enforced: (orgId: string) => boolean; accumulators: boolean; price: number; resiPrice: number }): Promise<string[]> {
+  ctx: { enforced: (orgId: string) => boolean; accumulators: boolean; price: number; resiPrice: number; ispPrice: number }): Promise<string[]> {
   const rows = await tx.execute(sql`
-    SELECT org_id, user_id, bytes, settled_bytes, residential_bytes, residential_settled_bytes FROM sandbox_egress_hourly
+    SELECT org_id, user_id, bytes, settled_bytes, residential_bytes, residential_settled_bytes, isp_bytes, isp_settled_bytes
+      FROM sandbox_egress_hourly
      WHERE sandbox_id = ${sandboxId} AND hour = ${hourIso}::timestamptz
      FOR UPDATE`) as any[];
   const r = rows[0];
   if (!r) return [];
   const from = Number(r.settled_bytes), to = Number(r.bytes);
   const rFrom = Number(r.residential_settled_bytes), rTo = Number(r.residential_bytes);
-  if (!(to > from) && !(rTo > rFrom)) return [];
+  const iFrom = Number(r.isp_settled_bytes), iTo = Number(r.isp_bytes);
+  if (!(to > from) && !(rTo > rFrom) && !(iTo > iFrom)) return [];
   await tx.execute(sql`
-    UPDATE sandbox_egress_hourly SET settled_bytes = ${to}, residential_settled_bytes = ${rTo}
+    UPDATE sandbox_egress_hourly SET settled_bytes = ${to}, residential_settled_bytes = ${rTo}, isp_settled_bytes = ${iTo}
      WHERE sandbox_id = ${sandboxId} AND hour = ${hourIso}::timestamptz`);
   const opts = { enforced: ctx.enforced(r.org_id), accumulators: ctx.accumulators };
   const owner = { orgId: r.org_id, userId: r.user_id ?? null, sandboxId, ts: new Date(), metadata: { hour: hourIso } };
@@ -249,6 +266,13 @@ async function settleEgressRowTx(tx: Tx, sandboxId: string, hourIso: string,
       quantity: rTo - rFrom, unitPriceMicros: ctx.resiPrice,
     }, opts));
   }
+  if (iTo > iFrom) {
+    keys.push(...await recordCharge(tx, {
+      ...owner, key: `isp:${sandboxId}:${hourIso}:${iFrom}:${iTo}`,
+      meter: 'isp_proxy', kind: 'isp_proxy', eventType: 'sandbox.isp_proxy', sizeClass: 'isp_bytes',
+      quantity: iTo - iFrom, unitPriceMicros: ctx.ispPrice,
+    }, opts));
+  }
   return keys;
 }
 
@@ -262,12 +286,12 @@ export async function sampleEgressBilling(opts: { limit?: number } = {}): Promis
   const due = await db.execute(sql`
     SELECT sandbox_id, to_char(hour AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS hour, org_id
       FROM sandbox_egress_hourly
-     WHERE bytes > settled_bytes OR residential_bytes > residential_settled_bytes
+     WHERE bytes > settled_bytes OR residential_bytes > residential_settled_bytes OR isp_bytes > isp_settled_bytes
      ORDER BY hour
      LIMIT ${limit}`) as unknown as Array<{ sandbox_id: string; hour: string; org_id: string }>;
   if (!due.length) return out;
   const ctx = { enforced: await debitScope(due.map((d) => d.org_id), 'egress-billing'), accumulators: sinks.accumulators,
-                price: meterPrice(K.EGRESS_PRICE), resiPrice: meterPrice(K.RESIDENTIAL_PRICE) };
+                price: meterPrice(K.EGRESS_PRICE), resiPrice: meterPrice(K.RESIDENTIAL_PRICE), ispPrice: meterPrice(K.ISP_GIB_PRICE) };
   for (const d of due) {
     try {
       const keys = await db.transaction((tx) => settleEgressRowTx(tx, d.sandbox_id, d.hour, ctx));
@@ -289,5 +313,5 @@ export async function pruneEgressMetering(): Promise<void> {
   await db.execute(sql`DELETE FROM sandbox_egress_cursor WHERE updated_at < now() - interval '30 days'`);
   await db.execute(sql`DELETE FROM sandbox_egress_hourly
     WHERE hour < LEAST(now() - interval '30 days', date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-      AND settled_bytes >= bytes`);
+      AND settled_bytes >= bytes AND isp_settled_bytes >= isp_bytes`);
 }

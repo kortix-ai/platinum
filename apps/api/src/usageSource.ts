@@ -57,6 +57,10 @@ export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   egress_bytes: 1024 * 1024 * 1024,
   // Bytes through the residential proxy, both directions (residentialProxy.ts).
   residential_bytes: 1024 * 1024 * 1024,
+  // Hours one static ISP IP was claimed, against a per-IP-MONTH price of 730 hours (ispSweep.ts).
+  isp_ip_hours: 730,
+  // Bytes through a static ISP IP, both directions (egressMetering.ts isp_bytes).
+  isp_bytes: 1024 * 1024 * 1024,
   // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
   worker_storage_bytes: 1024 * 1024 * 1024,
   build_seconds: 60,

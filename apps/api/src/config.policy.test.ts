@@ -84,6 +84,9 @@ const CODE = {
   scratchHour: usd(shipped('pricing.scratch_gb_hour_micros')),
   egressGib: usd(chargeMicros(GIB, shipped(K.EGRESS_PRICE), 'egress_bytes')),
   residentialGib: usd(chargeMicros(GIB, shipped(K.RESIDENTIAL_PRICE), 'residential_bytes')),
+  // Published per IP-month; the meter charges each claimed hour at 1/730 of it (isp_ip_hours).
+  ispIpMonth: usd(chargeMicros(730, shipped(K.ISP_IP_PRICE), 'isp_ip_hours')),
+  ispGib: usd(chargeMicros(GIB, shipped(K.ISP_GIB_PRICE), 'isp_bytes')),
   // One build-minute = 60 build seconds.
   buildMinute: usd(chargeMicros(60, shipped(K.BUILD_MINUTE_PRICE), 'build_seconds')),
 };
@@ -212,6 +215,8 @@ describe('docs/billing.md', () => {
       'Legacy volume snapshots': { price: CODE.volumeSnapshotHour, unit: 'GiB-hour', month: { price: perMonth(CODE.volumeSnapshotHour), unit: 'GiB-month' } },
       'Egress': { price: CODE.egressGib, unit: 'GiB' },
       'Residential proxy': { price: CODE.residentialGib, unit: 'GiB' },
+      'ISP IPs': { price: CODE.ispIpMonth, unit: 'IP-month' },
+      'ISP proxy traffic': { price: CODE.ispGib, unit: 'GiB' },
       'Template builds': { price: CODE.buildMinute, unit: 'build-minute' },
       // Priced per model in inferenceModels.ts; inference.md is its home.
       'Inference': 'per model',

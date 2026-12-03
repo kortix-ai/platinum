@@ -28,6 +28,7 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
+import { holdIspIp, letGoIspIp, releaseForBrowser } from './isp';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 
@@ -315,6 +316,7 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
+  if (row) await releaseForBrowser(row, 'browser_failed');
 }
 
 // ── operations ──────────────────────────────────────────────────────────────
@@ -358,14 +360,24 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
-  const inserted = await db.insert(browsers).values({
-    id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
-    idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
-    ...(proxy ? { proxy: proxyView(proxy) } : {}),
-    ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
-    idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
-  }).onConflictDoNothing().returning({ id: browsers.id });
+  // A static ISP IP is held before anything exists: an empty pool is a 503 here (isp.ts).
+  if (proxy?.type === 'isp') await holdIspIp(auth.orgId, proxy, input.profileId ?? null, id);
+  let inserted: Array<{ id: string }>;
+  try {
+    inserted = await db.insert(browsers).values({
+      id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
+      idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+      ...(proxy ? { proxy: proxyView(proxy) } : {}),
+      ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
+      idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
+    }).onConflictDoNothing().returning({ id: browsers.id });
+  } catch (e) {
+    // No row, so nothing would ever release what holdIspIp took: give it back now.
+    await letGoIspIp(proxy, input.profileId ?? null);
+    throw e;
+  }
   if (!inserted.length) {
+    await letGoIspIp(proxy, input.profileId ?? null);
     // A concurrent create with the same key won the insert.
     const winner = await prior();
     if (winner) return { status: 200, body: await replay(auth, winner) };
@@ -437,12 +449,17 @@ async function initialize(
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
+    }, undefined, {
+      browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}),
+      // The claim an ISP proxy's grant leaves through (ispPool.ts ispGrantUrls).
+      ...(proxy?.type === 'isp' && proxy.claim ? { browser_isp_claim: proxy.claim.id } : {}),
+    });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
       // the same key should try again rather than replay the refusal.
       await db.delete(browsers).where(eq(browsers.id, id));
+      await letGoIspIp(proxy, input.profileId ?? null);
       throw passthrough(res);
     }
     if (sandboxId) {
@@ -614,6 +631,7 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
   // Always sweep the sandboxes, even for a browser already marked deleted: a
   // repeated DELETE is how a leftover sandbox gets removed.
   await deleteSandboxes(auth, row);
+  await releaseForBrowser(row, 'browser_deleted');
   if (!row.deletedAt) {
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));

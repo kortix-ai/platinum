@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
+import { browserIspRoute } from './browserIsp';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
@@ -85,6 +86,8 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 };
 
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  // DELETE /profiles/:id/isp-ip (ispPool.ts), ahead of the /:id routes like the profiles below.
+  .route('/', browserIspRoute)
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
 

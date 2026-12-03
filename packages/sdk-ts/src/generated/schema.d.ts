@@ -1707,7 +1707,7 @@ export interface components {
         };
         BrowserProxyView: {
             /** @enum {string} */
-            type: "custom" | "managed";
+            type: "custom" | "managed" | "isp";
             /** @description scheme://host:port of a custom proxy, never with credentials; null for a managed one. */
             server: string | null;
             /** @description Whether a username was given. */
@@ -1720,6 +1720,24 @@ export interface components {
             timezone: string | null;
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
+            /** @description The static ISP IP the browser leaves from (type isp only). Not a secret. */
+            ip?: string;
+        };
+        BrowserProfileIsp: {
+            /** @description The address sites see. */
+            ip: string;
+            /** @description ISO 3166-1 alpha-2. */
+            country: string;
+            claimed_at: string;
+            /** @description The last time a browser used it. Unused for 30 days, it is released. */
+            last_used_at: string;
+        };
+        /** @description A static ISP IP from Platinum's pool that stays the same for months. With profile_id, the profile holds one IP and every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and per hour it rests (up to 14 days) once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at the organization's ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment. */
+        BrowserIspProxy: {
+            /** @constant */
+            type: "isp";
+            /** @description The country of the IP, e.g. US. Required. */
+            country: string;
         };
         /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. */
         BrowserProxy: {
@@ -1758,6 +1776,8 @@ export interface components {
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
+            /** @description The static ISP IP the profile holds (GET /v1/browsers/profiles/{id} only): null when none. */
+            isp?: components["schemas"]["BrowserProfileIsp"] | null;
             /** @description Size of the stored state JSON. */
             state_bytes: number;
             /** @description Last save or upload; null until the first. */
@@ -4501,7 +4521,7 @@ export interface operations {
                          */
                         platform?: "linux" | "windows" | "mac";
                     };
-                    proxy?: components["schemas"]["BrowserProxy"];
+                    proxy?: components["schemas"]["BrowserProxy"] | components["schemas"]["BrowserIspProxy"];
                     /**
                      * @description Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy.
                      * @default false

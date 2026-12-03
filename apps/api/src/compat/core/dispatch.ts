@@ -34,7 +34,7 @@ type Vars = { auth: AuthCtx };
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; browser_isp_claim?: string };
 type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();

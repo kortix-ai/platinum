@@ -77,10 +77,10 @@ function notOperatorKey(key: string): string {
   return `unknown config key: ${key}`;
 }
 
-// The event types of the egress, template build, snapshot and inference
+// The event types of the egress, template build, snapshot, inference and ISP IP and traffic
 // meters: priced at the rate each settlement stamped, so the P&L sums them as
 // they are. Inference was missing: its revenue never reached the P&L.
-const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_proxy','template.build','sandbox.snapshot','inference.tokens'`);
+const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_proxy','template.build','sandbox.snapshot','inference.tokens','browser.isp_ip','sandbox.isp_proxy'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -1461,7 +1461,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE ${F} AND event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()})
          GROUP BY 1, 2, 3`)) as any[];
       const internalIds = new Set<string>(['org_pool_warm_internal', ...internalRows.map((r: any) => String(r.id))]);
-      const METER = new Set(['sandbox.egress', 'sandbox.residential_proxy', 'template.build', 'sandbox.snapshot', 'inference.tokens']);
+      const METER = new Set(['sandbox.egress', 'sandbox.residential_proxy', 'template.build', 'sandbox.snapshot', 'inference.tokens', 'browser.isp_ip', 'sandbox.isp_proxy']);
       // The same sums the raw read made, per org: cpu/ram/storage unit-seconds,
       // requests at their frozen price, meters at the price each settlement stamped.
       const sumUse = (rs: any[]) => {

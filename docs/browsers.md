@@ -429,7 +429,7 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 | Field | Meaning |
 |---|---|
-| `type` | `custom` (the default when `server` is given) or `managed`. |
+| `type` | `custom` (the default when `server` is given), `managed`, or `isp` (see [Static ISP IPs](#static-isp-ips)). |
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
 | `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
@@ -454,6 +454,80 @@ With the managed proxy, browsers started from one [saved profile](#saved-profile
 - Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
 - A browser without a profile gets its own exit IP.
 - Your own proxy chooses its exit IP itself; this changes nothing for it.
+
+### Static ISP IPs
+
+Pass `proxy: { type: 'isp', country }` to give a browser a static ISP IP. The IP stays the same for months.
+
+ISP IPs are hosted in datacenters but registered to consumer ISPs. Many sites treat them like home connections. They exist in fewer countries than residential exits.
+
+```ts
+const profile = await client.browsers.profiles.create('shop');
+const browser = await client.browsers.create({ profile_id: profile.id, proxy: { type: 'isp', country: 'US' } });
+console.log(browser.proxy?.ip); // '203.0.113.9', the same for every browser from this profile
+```
+```python
+profile = client.browsers.profiles.create("shop")
+browser = client.browsers.create(profile_id=profile["id"], proxy={"type": "isp", "country": "US"})
+print(browser["proxy"]["ip"])
+```
+```bash
+pt browser create --browser-profile bpf_01JQXY7Z8Q0000000000000001 --proxy isp --country us
+```
+```curl
+curl -X POST https://api.platinum.dev/v1/browsers \
+  -H "Authorization: Bearer $PLATINUM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01JQXY7Z8Q0000000000000001", "proxy": {"type": "isp", "country": "US"}}'
+```
+
+How an IP is held:
+
+- With a `profile_id`, the profile holds one IP. Every browser started from it uses that IP.
+- Browsers from one profile that run at once share the IP.
+- Without a profile, the browser holds its own IP until you delete it.
+- An IP your organization holds is never given to another organization.
+- A released IP rests for 14 days before another organization can take it. Your organization can take it back at once.
+- A create refused before its browser's sandbox exists gives the IP back with no rest and no charge.
+- A browser that fails to start releases its IP. Its held hours are charged; its rest is not.
+- A profile holds one IP in one country. A create with another country fails with `isp_country_mismatch`.
+- Your organization holds at most 10 ISP IPs per country, one per profile and one per browser without a profile. Past that, a create fails with `isp_claim_limit`. Release one, or ask support to raise the limit.
+- With no free IP in the country, the create fails with `isp_pool_exhausted`. Nothing is created. Retry later, or pick another country.
+
+What it costs ([billing](billing.md)):
+
+- The IP: $5 per IP-month, charged per started hour while it is held, whether or not a browser runs.
+- After you release it, or delete the profile or the browser that holds it, the IP rests for up to 14 days, and each full hour it rests is charged at the same rate. The charge stops the hour your organization takes the IP back; that claim is then billed instead, and no hour is billed twice.
+- Its traffic: $8.60 per GiB in both directions, plus egress.
+
+Reads show the IP. It is not a secret.
+
+- `GET /v1/browsers/{id}` shows it in `proxy.ip`.
+- `GET /v1/browsers/profiles/{id}` shows it in `isp`, with `country`, `claimed_at` and `last_used_at`.
+
+A profile gives its IP back when you delete the profile, or when no browser used it for 30 days. You can also release it early:
+
+```ts
+await client.browsers.profiles.releaseIspIp(profile.id); // { profile_id, released: true, ip: '203.0.113.9' }
+```
+```python
+client.browsers.profiles.release_isp_ip(profile["id"])
+```
+```bash
+pt api DELETE /v1/browsers/profiles/bpf_01JQXY7Z8Q0000000000000001/isp-ip
+```
+```curl
+curl -X DELETE https://api.platinum.dev/v1/browsers/profiles/bpf_01JQXY7Z8Q0000000000000001/isp-ip \
+  -H "Authorization: Bearer $PLATINUM_API_KEY"
+```
+
+A browser still running on a released IP loses its exit within 5 minutes. Its web requests then fail. It never falls back to the datacenter address.
+
+Billing:
+
+- Each IP your organization holds is billed per IP-month, prorated by the hour. See [billing](billing.md).
+- An IP is billed while it is held, whether or not a browser runs, and while it rests after you release it, as above.
+- Traffic through an ISP IP is billed per GiB at the ISP traffic rate, plus egress. It carries no residential charge.
+- ISP IPs need an organization that has bought credits, like the managed proxy.
 
 ## Security
 
@@ -498,6 +572,11 @@ Errors use the standard `{ error, code }` shape.
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
+| `isp_unavailable` | 400 | Static ISP IPs are not available on this deployment. |
+| `isp_requires_payment` | 402 | Static ISP IPs need an organization that has bought credits. |
+| `isp_country_mismatch` | 409 | The profile holds an ISP IP in another country. Use that country, or release the IP first. |
+| `isp_claim_limit` | 409 | Your organization holds its limit of ISP IPs in that country. Release one first. Nothing was created. |
+| `isp_pool_exhausted` | 503 | No ISP IP is free in that country. Nothing was created. Retry after `Retry-After` seconds, or pick another country. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

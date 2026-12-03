@@ -252,6 +252,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'residentialProxy',
   // The residential provider one org's new sessions start on while it is healthy: residentialGrantFor().
   'residentialProvider',
+  // Static ISP IPs kept for one org, per country, even while it holds none: ispSweep.ts reserveIspIps().
+  'ispReserved',
+  // Open ISP IP claims one org may hold per country, above isp.max_claims_per_org_country: ispPool.ts claimIspIp().
+  'ispMaxClaims',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
@@ -379,6 +383,21 @@ export function validateOrgOverrides(v: unknown): string | null {
         // a newer control plane knows must not invalidate the whole map here.
         if (typeof raw !== 'string' || !RESIDENTIAL_PROVIDER_NAME.test(raw)) {
           return `${at}.residentialProvider must be a provider name such as "brightdata", got ${j(raw)}`;
+        }
+        continue;
+      }
+      if (field === 'ispMaxClaims') {
+        // A count of open ISP claims per country for this org, in place of isp.max_claims_per_org_country.
+        if (!Number.isSafeInteger(raw) || (raw as number) < 0 || (raw as number) > 10000) {
+          return `${at}.ispMaxClaims must be a whole number from 0 to 10000, got ${j(raw)}`;
+        }
+        continue;
+      }
+      if (field === 'ispReserved') {
+        // {"us": 2}: how many of the pool's ISP IPs in each country only this org may claim.
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)
+          || !Object.entries(raw as Record<string, unknown>).every(([c, n]) => /^[a-z]{2}$/.test(c) && Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= 1000)) {
+          return `${at}.ispReserved must map lowercase country codes to counts such as {"us": 2}, got ${j(raw)}`;
         }
         continue;
       }
@@ -1175,6 +1194,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // (limits.min_*) — a separate arbitrary count was redundant and could contradict
   // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
+  'isp.max_claims_per_org_country': { type: 'number', default: 10, min: 0, max: 10000, category: 'limits', description: 'Open static ISP IP claims one org may hold in one country (ispPool.ts claimIspIp): each saved profile, and each browser without one, holds one. Past it a create answers 409 isp_claim_limit. An operator reservation (ispReserved) raises it to the reserved count. Per-org: limits.org_overrides[orgId].ispMaxClaims.' },
+  'isp.monthly_purchase_max_ips': { type: 'number', default: 10, min: 0, max: 100000, category: 'limits', description: 'Static ISP IPs the top-up (ISP_AUTO_TOPUP=1, ispSweep.ts) may ask providers for in one UTC month, every country, zone and region together, counted from isp_purchases as asked, before the provider answers. At it the top-up buys nothing more and pages isp.purchase_budget_reached. 0 = never buy.' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
   // Template RETENTION. 0 = OFF, and OFF is the default on purpose: this sweep
   // deprecates templates a customer built, so turning it on fleet-wide is an
@@ -1387,6 +1408,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.residential_proxy_gib_micros': { type: 'number', default: 8000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through the residential proxy (8000000 = $8/GiB), both directions, counted on the host at the provider socket (TLS and CONNECT overhead included, the unit the provider bills). Charged on top of pricing.egress_gib_micros. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  'pricing.isp_ip_month_micros': { type: 'number', default: 5000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per IP-month'), description: 'µ$ per month for one static ISP IP a browser profile (or a browser without one) holds (5000000 = $5/month; ispSweep.ts). Charged per started hour the IP is claimed, at this price over 730 hours, whether or not a browser runs. After a claim its owner ends (DELETE /v1/browsers/profiles/:id/isp-ip, the profile or the browser deleted), each completed hour its IP rests away from every other org is charged at the same rate, for up to ISP_REUSE_COOLDOWN_DAYS; the charge stops the hour the org takes the IP back, whose new claim starts after the hours already charged. The traffic through it is egress (pricing.egress_gib_micros) plus pricing.isp_gib_micros. Applies from the next settlement; charged hours keep their price.' },
+  'pricing.isp_gib_micros': { type: 'number', default: 8600000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through a static ISP IP (8600000 = $8.60/GiB, about $8.01/GB), both directions, counted on the host at the provider socket (egressMetering.ts isp_bytes). Charged on top of pricing.egress_gib_micros. Never below what the provider charges per GB past its included traffic: Bright Data\'s ISP plan includes about 100 GB per IP per month, pooled, then bills bandwidth at its pay-as-you-go rate ($8/GB, which is $8.59/GiB), and Platinum does not track the pooled allowance, so every GiB is charged. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'residential.keep_gb': { type: 'number', default: 2, min: 0, max: 1000, category: 'limits', description: 'GB of residential proxy traffic the provider sub-user of this deployment (IPROYAL_PROXY_USERNAME) keeps: every 5 minutes the leader moves the shortfall from the provider account pool, which the provider\'s own auto top-up refills (residentialRefill.ts). An empty sub-user fails every residential connection closed. 0 = never move traffic.' },
   'residential.monthly_cap_gb': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'The residential spend ceiling, every provider together: GB (10^9 bytes) of residential proxy traffic this deployment may move in the current UTC month, as the hosts metered it at the provider socket (residentialBudget.ts; each control-plane database counts its own sandboxes). At the cap every residential grant is refused (residential_proxy_budget_exhausted): hosts fail each residential sandbox\'s web connections closed within 5 minutes, never through the datacenter address, a new residential request answers 503, and it pages. It also stops the IPRoyal refill once the IPRoyal account has bought this many GB this month (its orders, every environment together), so that sub-user drains; an empty sub-user refuses its sessions rather than failing them over (residential.failover_past_cap). Raising it lifts the refusal within a minute. 0 = no cap.' },
   'residential.failover_past_cap': { type: 'boolean', default: false, category: 'limits', description: 'Off (the default): a residential provider that is out of traffic (the IPRoyal sub-user empty because its refill reached residential.monthly_cap_gb or its pool is empty) refuses its sessions (residential_provider_exhausted), and none moves to another provider, which could be pay as you go with no cap. On: such a provider is skipped like a down one and its sessions move to the next provider, each with a new exit IP. residential.monthly_cap_gb still applies to all providers together.' },
@@ -1499,6 +1522,8 @@ export const K = {
   OUTPUT_TOKENS_PRICE: 'pricing.output_tokens_micros',
   EGRESS_PRICE:       'pricing.egress_gib_micros',
   RESIDENTIAL_PRICE:  'pricing.residential_proxy_gib_micros',
+  ISP_IP_PRICE:       'pricing.isp_ip_month_micros',
+  ISP_GIB_PRICE:      'pricing.isp_gib_micros',
   BUILD_MINUTE_PRICE: 'pricing.template_build_minute_micros',
   SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   WORKER_STORAGE_PRICE: 'pricing.worker_storage_gib_micros',
@@ -1653,6 +1678,8 @@ export const K = {
   BILLING_RESUME_AT: 'billing.resume_at',
   COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
+  ISP_MAX_CLAIMS: 'isp.max_claims_per_org_country',
+  ISP_MONTHLY_PURCHASE_MAX: 'isp.monthly_purchase_max_ips',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   TEMPLATE_RETENTION_DAYS: 'limits.template_retention_days',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',

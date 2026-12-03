@@ -31,6 +31,7 @@
     { "op": "browsers.delete", "ts": "browsers.delete", "py": "browsers.delete" },
     { "op": "browsers.cdp_url", "ts": "browsers.cdpUrl", "py": "browsers.cdp_url" },
     { "op": "browsers.save_profile", "ts": "browsers.saveProfile", "py": "browsers.save_profile" },
+    { "op": "browsers.profiles.release_isp_ip", "ts": "browsers.profiles.releaseIspIp", "py": "browsers.profiles.release_isp_ip" },
     { "op": "browsers.profiles.create", "ts": "browsers.profiles.create", "py": "browsers.profiles.create" },
     { "op": "browsers.profiles.list", "ts": "browsers.profiles.list", "py": "browsers.profiles.list" },
     { "op": "browsers.profiles.get", "ts": "browsers.profiles.get", "py": "browsers.profiles.get" },

@@ -42,6 +42,14 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // org-owned definitions edited in the dashboard: apps and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'org_secrets', 'org_secret_versions',
+  // ISP mode (ispPool.ts): the pool of static ISP IPs and the claims that tie one to a
+  // saved profile. Global beside the profiles below: a profile starts browsers in any
+  // region, and the rule that one IP never has two orgs at once is one unique index in one
+  // database. Every write goes through dbGlobal, and so does every read a claim or a grant
+  // decides on.
+  'isp_pool_ips', 'isp_claims',
+  // ISP IP purchases (ispSweep.ts topUp): one monthly budget for every region and zone.
+  'isp_purchases',
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',

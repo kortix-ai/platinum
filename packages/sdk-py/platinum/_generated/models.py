@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
@@ -135,6 +135,7 @@ class Status(Enum):
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
+    isp = 'isp'
 
 
 class BrowserProxyView(BaseModel):
@@ -145,6 +146,25 @@ class BrowserProxyView(BaseModel):
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+    ip: str | None = Field(None, description='The static ISP IP the browser leaves from (type isp only). Not a secret.')
+
+
+class BrowserProfileIsp(BaseModel):
+    ip: str = Field(..., description='The address sites see.')
+    country: str = Field(..., description='ISO 3166-1 alpha-2.')
+    claimed_at: str
+    last_used_at: str = Field(..., description='The last time a browser used it. Unused for 30 days, it is released.')
+
+
+class BrowserIspProxy(BaseModel):
+    """
+    A static ISP IP from Platinum's pool that stays the same for months. With profile_id, the profile holds one IP and every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and per hour it rests (up to 14 days) once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at the organization's ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    type: Literal['isp']
+    country: constr(pattern=r'^[A-Za-z]{2}$') = Field(..., description='The country of the IP, e.g. US. Required.')
 
 
 class Type1(Enum):
@@ -200,6 +220,7 @@ class BrowserProfile(BaseModel):
     name: str
     cookie_count: int
     origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    isp: BrowserProfileIsp | None = Field(None, description='The static ISP IP the profile holds (GET /v1/browsers/profiles/{id} only): null when none.')
     state_bytes: int = Field(..., description='Size of the stored state JSON.')
     saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
     created_at: str

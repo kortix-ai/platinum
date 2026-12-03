@@ -12,6 +12,13 @@
 //     that module's: a deployment with no provider answers 400
 //     residential_proxy_unavailable, an org that has not paid 402
 //     residential_proxy_requires_payment, before any sandbox is made.
+//   { type: 'isp', country: 'US' }
+//     a static ISP IP from Platinum's pool (ispPool.ts), the same for months: a
+//     browser from a saved profile leaves from the profile's IP, and one without a
+//     profile from its own. It rides the managed proxy's channel (the sandbox is
+//     made with the residential proxy, and its grant is the URL of that one IP),
+//     so the host and the guest step treat it as managed. Its traffic is billed as
+//     egress; the IP itself per claimed hour (ispSweep.ts).
 //
 // The credentials are a secret. They are held only sealed (secrets.ts AES-256-GCM,
 // the AAD naming the org and the browser, as saved profiles are), never logged, and
@@ -54,11 +61,16 @@ const Managed = z.object({
   type: z.literal('managed'),
   country: Country.optional(),
 }).strict();
+// A static ISP IP is bought per country, so the country is not optional.
+const Isp = z.object({
+  type: z.literal('isp'),
+  country: Country,
+}).strict();
 
 /** The `proxy` field of POST /v1/browsers. A body with `server` and no `type` is a custom proxy. */
 export const ProxyInput = z.preprocess(
   (v) => (v && typeof v === 'object' && !('type' in v) && 'server' in v ? { ...v, type: 'custom' } : v),
-  z.discriminatedUnion('type', [Custom, Managed]),
+  z.discriminatedUnion('type', [Custom, Managed, Isp]),
 );
 export type ProxyRequest = z.infer<typeof ProxyInput>;
 
@@ -67,7 +79,9 @@ export type Upstream = { scheme: ProxyScheme; host: string; port: number; userna
 /** What a create carries once the request is resolved. */
 export type ResolvedProxy =
   | { type: 'custom'; upstream: Upstream; country: string | null }
-  | { type: 'managed'; country: string | null };
+  | { type: 'managed'; country: string | null }
+  // ip and claim are filled once the create holds the IP (browsers/isp.ts holdIspIp).
+  | { type: 'isp'; country: string; ip: string | null; claim: { id: string; fresh: boolean } | null };
 
 const SCHEMES: Record<string, ProxyScheme> = { 'http:': 'http', 'https:': 'https', 'socks5:': 'socks5', 'socks5h:': 'socks5', 'socks:': 'socks5' };
 const DEFAULT_PORT: Record<ProxyScheme, number> = { http: 80, https: 443, socks5: 1080 };
@@ -109,6 +123,7 @@ export function checkProxy(req: ProxyRequest): void {
 export function resolveProxy(req: ProxyRequest): ResolvedProxy {
   checkProxy(req);
   if (req.type === 'managed') return { type: 'managed', country: req.country ?? null };
+  if (req.type === 'isp') return { type: 'isp', country: req.country, ip: null, claim: null };
   const u = parseServer(req.server);
   if (req.username !== undefined) { u.username = req.username; u.password = req.password ?? ''; }
   return { type: 'custom', upstream: u, country: req.country ?? null };
@@ -116,7 +131,7 @@ export function resolveProxy(req: ProxyRequest): ResolvedProxy {
 
 /** The sandbox create's `network` for a browser with this proxy. */
 export function sandboxNetwork(p: ResolvedProxy | null): { network: { residential_proxy: true | { country: string } } } | Record<string, never> {
-  if (p?.type !== 'managed') return {};
+  if (p?.type !== 'managed' && p?.type !== 'isp') return {};
   return { network: { residential_proxy: p.country ? { country: p.country.toLowerCase() } : true } };
 }
 
@@ -139,7 +154,7 @@ export const openUpstream = (enc: { n: string; c: string }, orgId: string, brows
 
 /** What every read shows of a browser's proxy. No username, no password. */
 export type ProxyView = {
-  type: 'custom' | 'managed';
+  type: 'custom' | 'managed' | 'isp';
   /** scheme://host:port, never with credentials. Null for a managed proxy. */
   server: string | null;
   /** Whether the proxy is signed in to (a username was given). */
@@ -149,6 +164,8 @@ export type ProxyView = {
   country: string | null;
   timezone: string | null;
   locale: string | null;
+  /** The static ISP IP the browser leaves from (isp only). Not a secret: it is the address sites see. */
+  ip?: string;
 };
 
 export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; geo: Geo }): ProxyView {
@@ -162,6 +179,7 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
     country: applied?.geo.country ?? p.country,
     timezone: applied?.geo.timezone ?? null,
     locale: applied?.geo.locale ?? null,
+    ...(p.type === 'isp' && p.ip ? { ip: p.ip } : {}),
   };
 }
 
@@ -177,7 +195,7 @@ const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 
 /** The flags a browser with this geo (and proxy, when it has one) starts with. Each is one
  *  shell word: the supervisor splits the file on whitespace. */
-export function launchFlags(geo: Geo | null, proxy: 'custom' | 'managed' | null): string[] {
+export function launchFlags(geo: Geo | null, proxy: ResolvedProxy['type'] | null): string[] {
   const langs = geo ? geo.languages.filter((l) => LANG_TOKEN.test(l)) : [];
   const flags = [
     ...(geo && LANG_TOKEN.test(geo.locale) ? [`--lang=${geo.locale}`] : []),

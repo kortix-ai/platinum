@@ -31,6 +31,7 @@ import { browserProfiles } from './schema';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
+import { profileIsp, releaseForProfile } from './isp';
 
 /** Largest state a profile holds, as stored JSON. Under the /v1 JSON cap and the exec output cap. */
 export const MAX_PROFILE_STATE_BYTES = 4 * 1024 * 1024;
@@ -154,14 +155,17 @@ export async function listProfiles(auth: AuthCtx, limit: number, offset: number)
   return { rows: rows.map(view), total: Number(n), has_more: offset + rows.length < Number(n) };
 }
 
-export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView> {
-  return view(await load(auth, id));
+/** One profile, with the static ISP IP it holds (`isp`, null when none: ispPool.ts). */
+export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView & { isp: Awaited<ReturnType<typeof profileIsp>> }> {
+  const r = await load(auth, id);
+  return { ...view(r), isp: await profileIsp(r.orgId, r.id) };
 }
 
 /** Gone for good: the sealed state with it. Browsers started from it keep what they loaded. */
 export async function deleteProfile(auth: AuthCtx, id: string): Promise<{ id: string; deleted: true }> {
   const r = await load(auth, id);
   await dbGlobal.delete(browserProfiles).where(eq(browserProfiles.id, r.id));
+  await releaseForProfile(r.orgId, r.id);
   return { id: r.id, deleted: true };
 }
 

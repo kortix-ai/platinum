@@ -9,6 +9,7 @@ import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
 import { cfgBool, cfgJson, K } from './config';
 import { residentialHealth } from './residentialHealth';
+import { ispClaimOf, ispGrantUrls } from './ispPool';
 import { residentialBudget } from './residentialBudget';
 import {
   chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyBudgetExhausted, ResidentialProxyUnavailable,
@@ -341,11 +342,18 @@ async function sentResidentialTraffic(ids: string[]): Promise<Set<string>> {
  * before either answer changed, within the host's re-check interval.
  *
  * Also left out, with the refusal code logged:
- *   - every sandbox, while this deployment is at residential.monthly_cap_gb
- *     (residential_proxy_budget_exhausted, residentialBudget.ts);
+ *   - every residential sandbox, while this deployment is at
+ *     residential.monthly_cap_gb (residential_proxy_budget_exhausted, residentialBudget.ts);
  *   - a sandbox whose session's provider is exhausted, unless
  *     residential.failover_past_cap (residential_provider_exhausted).
  * A session whose provider changed (its first grant, or a move) has it recorded.
+ *
+ * A browser's sandbox with a static ISP claim (ispPool.ts) gets the URL of its
+ * claimed IP instead of a residential session, under the same gates, and only
+ * while the claim is open and held by its org; it never falls back to a
+ * residential exit, which would be a different address. The residential spend
+ * ceiling does not apply to it: an ISP IP is paid per IP and its bytes are
+ * metered apart (egressMetering.ts isp_bytes).
  */
 export async function residentialGrants(
   hostId: string,
@@ -353,23 +361,30 @@ export async function residentialGrants(
   health: HealthArg = residentialHealth,
 ): Promise<Array<{ sandboxId: string; url: string }>> {
   if (!residentialProxyEnabled() || sandboxIds.length === 0) return [];
-  if ((await residentialBudget.state()).exhausted) {
-    console.warn(`[residential] host ${hostId}: ${sandboxIds.length} grant(s) refused: residential_proxy_budget_exhausted`);
-    return [];
-  }
+  const budgetExhausted = (await residentialBudget.state()).exhausted;
   const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
     .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));
   const items: Array<{ r: typeof rows[number]; country: string | null; key: string; stateKey: string | null }> = [];
+  const isp: Array<{ id: string; orgId: string; claimId: string }> = [];
   for (const r of rows) {
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
+    const claimId = ispClaimOf(r);
+    if (claimId) { isp.push({ id: r.id, orgId: r.orgId, claimId }); continue; }
     const profile = browserProfileOf(r);
     const key = residentialSessionKey(r.id, { country: res.country, profile });
     items.push({ r, country: res.country, key, stateKey: profile ? SESSION_STATE_PREFIX + key : null });
   }
-  if (!items.length) return [];
+  const out: Array<{ sandboxId: string; url: string }> = [];
+  // One read for every ISP sandbox of the batch: a claim no longer held is left out (refused).
+  for (const [sandboxId, url] of await ispGrantUrls(isp)) out.push({ sandboxId, url });
+  if (!items.length) return out;
+  if (budgetExhausted) {
+    console.warn(`[residential] host ${hostId}: ${items.length} grant(s) refused: residential_proxy_budget_exhausted`);
+    return out;
+  }
 
   const stored = await readSessionRecords([...new Set(items.map((i) => i.stateKey).filter((k): k is string => !!k))]);
   const recordOf = (i: typeof items[number]): ResidentialSessionRecord | null =>
@@ -383,7 +398,6 @@ export async function residentialGrants(
   const now = Date.now();
   const settled = new Map<string, ResidentialSessionRecord>();
   const refused: string[] = [];
-  const out: Array<{ sandboxId: string; url: string }> = [];
   for (const i of items) {
     let rec = (i.stateKey ? settled.get(i.stateKey) : undefined) ?? recordOf(i)
       ?? (legacy.has(i.r.id) ? { provider: LEGACY_PROVIDER, movedAt: null } : null);

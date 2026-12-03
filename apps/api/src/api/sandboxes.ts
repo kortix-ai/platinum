@@ -745,26 +745,33 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
 // is the residential provider a sandbox's grants come from, which keeps it
 // there: a caller's would pick the provider the operator chooses.
+// browser_isp_claim is the static ISP IP claim a browser's sandbox leaves through
+// (ispPool.ts ispGrantUrls): a caller's would put a sandbox on another browser's IP.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, browser_isp_claim: _bic, ...rest } = m;
   return rest;
 }
 
 const BROWSER_ID = /^brw_[0-9A-HJKMNP-TV-Z]{26}$/;
 const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
+const BROWSER_ISP_CLAIM = /^ispc_[0-9A-HJKMNP-TV-Z]{26}$/;
 /**
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
- * Bun server. Only browser_id, and with it the browser's browser_profile_id,
- * each in the shape the browsers service mints.
+ * Bun server. Only browser_id, and with it the browser's browser_profile_id and
+ * browser_isp_claim, each in the shape the browsers service mints.
  */
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string; browser_isp_claim?: string } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; browser_isp_claim?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile } = s;
+  const { browser_id: id, browser_profile_id: profile, browser_isp_claim: claim } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
-  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
+  return {
+    browser_id: id,
+    ...(typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_profile_id: profile } : {}),
+    ...(typeof claim === 'string' && BROWSER_ISP_CLAIM.test(claim) ? { browser_isp_claim: claim } : {}),
+  };
 }
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
@@ -2218,6 +2225,8 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
  * is the provider the source's residential grants come from (residentialGrants.ts);
  * a copy has its own session and gets its provider on its own first grant.
+ * `browser_isp_claim` is the static ISP IP a browser's sandbox leaves through
+ * (ispPool.ts); a copy is no browser and holds no IP.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2237,7 +2246,7 @@ const UNCARRIED_METADATA = new Set([
   'restart', 'heals', 'healExhaustedAt',
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
-  'residentialProvider', 'residentialProviderMovedAt',
+  'residentialProvider', 'residentialProviderMovedAt', 'browser_isp_claim',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4506,7 +4515,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The deployment's residential spend ceiling (residentialBudget.ts): at it,
     // every grant is refused, so a new residential sandbox would only fail its
     // web connections. Same place as the payment rule, for the same reasons.
-    if (netPolicy?.residential) {
+    // Not a browser's sandbox on a static ISP IP: that rides the residential
+    // channel, but is paid per IP and metered apart (ispPool.ts).
+    if (netPolicy?.residential && !serviceMeta?.browser_isp_claim) {
       const e = await residentialBudgetRefusal();
       if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
@@ -12492,7 +12503,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
-      const e = await residentialBudgetRefusal();
+      const ispSandbox = !!(sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_isp_claim;
+      const e = ispSandbox ? null : await residentialBudgetRefusal();
       if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
     const res = await applyNetworkPolicy(c, id, policy);

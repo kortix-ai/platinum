@@ -1382,6 +1382,12 @@ class _BrowserProfiles:
         """Browsers started from it keep what they loaded."""
         return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
 
+    def release_isp_ip(self, profile_id: str) -> dict[str, Any]:
+        """Give back the static ISP IP the profile holds (``browsers.create(proxy={"type": "isp", "country": "US"})``
+        claims one). A browser still running on it loses its exit within 5 minutes. Answers
+        ``{profile_id, released, ip}``; ``released`` is ``False`` when it held none."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/isp-ip"))
+
     def upload(self, profile_id: str, state: dict[str, Any]) -> dict[str, Any]:
         """Replace the state with a Playwright storageState (at most 4 MiB)."""
         return cast("dict[str, Any]", self._c.request(

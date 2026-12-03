@@ -411,7 +411,8 @@
             "type": "string",
             "enum": [
               "custom",
-              "managed"
+              "managed",
+              "isp"
             ]
           },
           "server": {
@@ -452,6 +453,10 @@
               "null"
             ],
             "description": "BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language)."
+          },
+          "ip": {
+            "type": "string",
+            "description": "The static ISP IP the browser leaves from (type isp only). Not a secret."
           }
         },
         "required": [
@@ -462,6 +467,52 @@
           "country",
           "timezone",
           "locale"
+        ]
+      },
+      "BrowserProfileIsp": {
+        "type": "object",
+        "properties": {
+          "ip": {
+            "type": "string",
+            "description": "The address sites see."
+          },
+          "country": {
+            "type": "string",
+            "description": "ISO 3166-1 alpha-2."
+          },
+          "claimed_at": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "type": "string",
+            "description": "The last time a browser used it. Unused for 30 days, it is released."
+          }
+        },
+        "required": [
+          "ip",
+          "country",
+          "claimed_at",
+          "last_used_at"
+        ]
+      },
+      "BrowserIspProxy": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A static ISP IP from Platinum's pool that stays the same for months. With profile_id, the profile holds one IP and every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and per hour it rests (up to 14 days) once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at the organization's ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "isp"
+          },
+          "country": {
+            "type": "string",
+            "pattern": "^[A-Za-z]{2}$",
+            "description": "The country of the IP, e.g. US. Required."
+          }
+        },
+        "required": [
+          "type",
+          "country"
         ]
       },
       "BrowserProxy": {
@@ -584,6 +635,17 @@
               "type": "string"
             },
             "description": "Origins whose localStorage the profile holds."
+          },
+          "isp": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrowserProfileIsp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The static ISP IP the profile holds (GET /v1/browsers/profiles/{id} only): null when none."
           },
           "state_bytes": {
             "type": "integer",
@@ -6994,7 +7056,14 @@
                     ]
                   },
                   "proxy": {
-                    "$ref": "#/components/schemas/BrowserProxy"
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/BrowserProxy"
+                      },
+                      {
+                        "$ref": "#/components/schemas/BrowserIspProxy"
+                      }
+                    ]
                   },
                   "headful": {
                     "type": "boolean",

@@ -155,15 +155,41 @@ export const COMPONENTS: Record<string, JSON> = {
   BrowserProxyView: {
     type: 'object',
     properties: {
-      type: { type: 'string', enum: ['custom', 'managed'] },
+      type: { type: 'string', enum: ['custom', 'managed', 'isp'] },
       server: { type: ['string', 'null'], description: 'scheme://host:port of a custom proxy, never with credentials; null for a managed one.' },
       authenticated: { type: 'boolean', description: 'Whether a username was given.' },
       exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.' },
       country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
       timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
       locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+      ip: { type: 'string', description: 'The static ISP IP the browser leaves from (type isp only). Not a secret.' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
+  },
+  // The static ISP IP a saved profile holds (ispPool.ts), on GET /v1/browsers/profiles/{id}.
+  BrowserProfileIsp: {
+    type: 'object',
+    properties: {
+      ip: { type: 'string', description: 'The address sites see.' },
+      country: { type: 'string', description: 'ISO 3166-1 alpha-2.' },
+      claimed_at: { type: 'string' },
+      last_used_at: { type: 'string', description: 'The last time a browser used it. Unused for 30 days, it is released.' },
+    },
+    required: ['ip', 'country', 'claimed_at', 'last_used_at'],
+  },
+  // proxy {type: "isp"} on POST /v1/browsers (ispPool.ts), beside BrowserProxy.
+  BrowserIspProxy: {
+    type: 'object', additionalProperties: false,
+    description: 'A static ISP IP from Platinum\'s pool that stays the same for months. With profile_id, the profile holds one IP and '
+      + 'every browser from it uses it; without, the browser holds one until it is deleted. Billed per IP-month, prorated hourly, and '
+      + 'per hour it rests (up to 14 days) once released; its traffic is billed per GiB on top of egress. 503 isp_pool_exhausted when '
+      + 'no IP of the country is free, 409 isp_country_mismatch when the profile holds an IP of another country, 409 isp_claim_limit at '
+      + 'the organization\'s ISP IPs in that country, 400 isp_unavailable, 402 isp_requires_payment.',
+    properties: {
+      type: { type: 'string', const: 'isp' },
+      country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'The country of the IP, e.g. US. Required.' },
+    },
+    required: ['type', 'country'],
   },
   BrowserProxy: {
     oneOf: [
@@ -215,6 +241,10 @@ export const COMPONENTS: Record<string, JSON> = {
       name: { type: 'string' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
+      isp: {
+        oneOf: [ref('BrowserProfileIsp'), { type: 'null' }],
+        description: 'The static ISP IP the profile holds (GET /v1/browsers/profiles/{id} only): null when none.',
+      },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
       saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
       created_at: { type: 'string' },
@@ -1436,7 +1466,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           },
         ],
       },
-      proxy: ref('BrowserProxy'),
+      proxy: { oneOf: [ref('BrowserProxy'), ref('BrowserIspProxy')] },
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
     },

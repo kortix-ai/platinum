@@ -151,6 +151,8 @@ import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, 
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startResidentialRefill } from './residentialRefill';
 import { startResidentialHealthProbe } from './residentialHealth';
+import { startIspSweeps } from './ispSweep';
+import { ispAdminRoute } from './api/browserIsp';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
 import { listRegions } from './regions';
@@ -3214,6 +3216,7 @@ app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/card-links', cardLinksAdminRoute);
 app.route('/internal/admin/referral-payouts', referralsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+app.route('/internal/admin/isp', ispAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
@@ -3619,6 +3622,10 @@ startResidentialRefill(() => globalLeader.isLeader());
 // Every node: probes each residential provider once a minute while two or more
 // are configured, so this node's grants skip one that fails. See residentialHealth.ts.
 startResidentialHealthProbe();
+// ISP mode (ispPool.ts): the global leader bills claimed IP-hours, releases idle claims, keeps
+// operator reservations and syncs the pool with the provider; each region's leader releases the
+// claims of its own deleted browsers. See ispSweep.ts.
+startIspSweeps(() => globalLeader.isLeader(), () => regionLeader.isLeader());
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());

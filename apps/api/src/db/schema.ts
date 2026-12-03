@@ -2608,6 +2608,11 @@ export const sandboxEgressHourly = pgTable('sandbox_egress_hourly', {
   settledBytes: bigint('settled_bytes', { mode: 'number' }).notNull().default(0),
   residentialBytes: bigint('residential_bytes', { mode: 'number' }).notNull().default(0),
   residentialSettledBytes: bigint('residential_settled_bytes', { mode: 'number' }).notNull().default(0),
+  // A browser's sandbox on a static ISP IP (ispPool.ts): its upstream bytes, billed at
+  // pricing.isp_gib_micros instead of the residential price, and outside the residential
+  // spend ceiling (residentialBudget.ts reads residential_bytes only).
+  ispBytes: bigint('isp_bytes', { mode: 'number' }).notNull().default(0),
+  ispSettledBytes: bigint('isp_settled_bytes', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sandboxId, t.hour] }),
@@ -5090,6 +5095,10 @@ export { runnerCacheEntries, runnerCacheRepoStats, runnerCachePolicies, runnerCa
 // Volume caches (/v1/caches). Same self-contained shape; the re-export is what
 // makes drizzle-kit and the migrator see the table.
 export { volumeCacheEntries } from '../volcache/schema';
+
+// ISP mode for Platinum Browsers: the pool of static IPs and their claims (ispPool.ts).
+// Same self-contained shape; the re-export is what makes drizzle-kit and the migrator see them.
+export { ispPoolIps, ispClaims, ispPurchases } from '../browsers/ispSchema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code

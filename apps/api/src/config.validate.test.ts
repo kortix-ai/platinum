@@ -175,6 +175,16 @@ describe('limits.org_overrides product grants', () => {
     expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProvider')).toBe(true);
   });
 
+  // ispPool.ts ispMaxClaims reads a whole number; anything else would silently fall back to the default.
+  test('the per-org ISP claim limit is a whole number, and patchable', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { ispMaxClaims: 0 } });
+    ok(K.ORG_OVERRIDES, { org_a: { ispMaxClaims: 25, ispReserved: { us: 2 } } });
+    for (const badValue of [-1, 1.5, '3', 10001, null, true]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { ispMaxClaims: badValue } })).toContain('ispMaxClaims must be a whole number');
+    }
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('ispMaxClaims')).toBe(true);
+  });
+
   // orgMaxRunners reads a non-negative integer; a string would read as absent.
   test('the runner cap is a number, and patchable', () => {
     ok(K.ORG_OVERRIDES, { org_a: { maxRunners: 40 } });

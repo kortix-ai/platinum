@@ -25,7 +25,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, type SettlementKind, type SettlementRow } from './billingSettlementShip';
 import { USAGE_DIVISORS } from './usageSource';
 
-type MeterName = 'egress' | 'residential_proxy' | 'template_build' | 'snapshot_storage' | 'worker_storage';
+type MeterName = 'egress' | 'residential_proxy' | 'template_build' | 'snapshot_storage' | 'worker_storage' | 'isp_ip' | 'isp_proxy';
 
 type Charge = {
   /** Deterministic settlement key: the same settled interval always yields the same key. */

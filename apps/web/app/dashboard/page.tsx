@@ -6849,6 +6849,8 @@ const USAGE_RESOURCES = [
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
   { match: k => k === 'sandbox.residential_proxy/residential_bytes', label: 'Residential proxy', unit: 'GiB', qty: u => u / 1024 ** 3 },
+  { match: k => k === 'browser.isp_ip/isp_ip_hours', label: 'ISP IPs', unit: 'IP-hours', qty: u => u },
+  { match: k => k === 'sandbox.isp_proxy/isp_bytes', label: 'ISP proxy traffic', unit: 'GiB', qty: u => u / 1024 ** 3 },
   { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },

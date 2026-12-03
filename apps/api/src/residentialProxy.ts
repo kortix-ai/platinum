@@ -25,11 +25,19 @@
 //
 // Which configured provider serves one sandbox (health, stickiness, a per-org
 // override) is chooseResidentialProvider below, fed by residentialGrants.ts.
+//
+// ── ISP IPs ─────────────────────────────────────────────────────────────────
+// A provider may also sell static ISP IPs: addresses registered to consumer ISPs,
+// hosted in datacenters, that stay the same for months. Its `isp` capability
+// lists the IPs allocated to Platinum, builds the CONNECT URL that leaves from
+// exactly one of them, and may buy more. The pool and who holds which IP are
+// ispPool.ts; to the host an ISP IP is one more upstream URL.
 
 // Pure on purpose: no config, no db. api/network.ts imports it, and network.ts is
 // imported by modules whose tests mock the db client; a transitive config import
 // would load the real client first. The kill switch is read in residentialGrants.ts.
 import { createHash } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 
 interface ResidentialOptions {
   /** ISO 3166-1 alpha-2, lowercase. null = the provider's pool, any country. */
@@ -56,6 +64,37 @@ export interface ResidentialProvider {
    *  percent-encoded. Carries the credential: never log it, never put it in an
    *  error. Called only when configured() is true. */
   proxyUrl: (s: ResidentialSession) => string;
+  /** Static ISP IPs from this provider, when it sells them (ispPool.ts). */
+  isp?: IspCapability;
+}
+
+/** One static ISP IP allocated to Platinum: an IPv4 address and its country. */
+export interface IspIp {
+  ip: string;
+  /** ISO 3166-1 alpha-2, lowercase, as the provider geolocates the IP; null when it has no
+   *  geolocation yet (a fresh purchase can list before it is geolocated). Still listed: the
+   *  sync must not retire it. */
+  country: string | null;
+}
+
+/** What a provider that sells static ISP IPs can do. No method's error carries a credential. */
+export interface IspCapability {
+  /** The env keys of the ISP zone's proxy credential are all set. */
+  configured: () => boolean;
+  /** The provider's zone the IPs live in, recorded on each pool row. */
+  zone: () => string;
+  /** The HTTP CONNECT URL whose traffic leaves from exactly `ip`. Carries the
+   *  credential, like ResidentialProvider.proxyUrl. Throws on anything but an IPv4 address. */
+  proxyUrl: (ip: string) => string;
+  /** The provider's account API is configured too: listIps and addIps may be called. */
+  apiConfigured: () => boolean;
+  /** Every IP the zone holds now. */
+  listIps: (f?: typeof fetch) => Promise<IspIp[]>;
+  /** How many IPs the zone holds per country, as the provider counts them; null when the
+   *  provider gives no such count. The top-up's per-country cap is read from this first. */
+  countIps: (f?: typeof fetch) => Promise<Record<string, number> | null>;
+  /** Buy `count` more IPs in `country`; returns the new addresses. Spends money. */
+  addIps: (country: string, count: number, f?: typeof fetch) => Promise<string[]>;
 }
 
 /**
@@ -96,6 +135,107 @@ const env = (k: string): string => process.env[k] ?? '';
 const allSet = (...keys: string[]) => keys.every((k) => env(k).trim() !== '');
 const enc = encodeURIComponent;
 
+// Bright Data ISP, read 2026-12-02:
+// - A zone with dedicated IPs allocated reaches each through the same super proxy
+//   as residential, brd.superproxy.io:44445 (the port note above applies), with
+//   the IP in the username: brd-customer-<id>-zone-<zone>-ip-<address>, password
+//   the zone password. "Available only for zones with dedicated IPs allocated"
+//   (https://docs.brightdata.com/proxy-networks/config-options,
+//   https://docs.brightdata.com/api-reference/proxy/select_a_specific_ip).
+// - Account API, Bearer token (https://docs.brightdata.com/api-reference/account-management-api/Get_Zone_Static_Datacenter_ISP_IPs):
+//   GET https://api.brightdata.com/zone/ips?zone=<zone> answers
+//   {"ips":[{"ip":"1.1.1.1","maxmind":"us","ext":{...}}]}; the country is `maxmind`.
+// - POST https://api.brightdata.com/zone/ips {customer, zone, count, country}
+//   answers {"ips":[...all...],"new_ips":[...added...]}; Admin or Ops role only,
+//   and it is billed (https://docs.brightdata.com/api-reference/account-management-api/Add_Static_Datacenter_ISP_IPs).
+// - ISP proxies are "hosted on servers" with IPs "bought or leased from Internet
+//   Service Providers" (https://docs.brightdata.com/proxy-networks/isp/introduction).
+const BRIGHTDATA_API = 'https://api.brightdata.com';
+const COUNTRY = /^[a-z]{2}$/;
+
+// ONE ISP ZONE PER ENVIRONMENT. The pool rows, the claims and the top-up are per database, so
+// Dev, Staging and Prod sharing one zone would hand one IP to two orgs (each database thinks it
+// is free) and let Dev buy IPs into Prod's zone. The zone name must therefore carry the
+// environment: BRIGHTDATA_ISP_ZONE_ENV_TAG when set, else PT_ENV or PT_SENTRY_ENV, must be one
+// of its `_`/`-` separated words (isp_prod, isp-staging). A zone that does not is refused: ISP
+// is unavailable on that deployment, and startIspSweeps pages isp.zone_env_mismatch.
+const ENV_ALIASES: Record<string, string[]> = {
+  prod: ['prod', 'production'], production: ['prod', 'production'],
+  staging: ['staging', 'stage', 'stg'], stage: ['staging', 'stage', 'stg'],
+  dev: ['dev', 'development'], development: ['dev', 'development'],
+};
+
+/** The words a zone name may carry for this environment; empty when the environment is unknown. */
+export function ispZoneEnvTags(): string[] {
+  const explicit = env('BRIGHTDATA_ISP_ZONE_ENV_TAG').trim().toLowerCase();
+  if (explicit) return [explicit];
+  const e = (env('PT_ENV').trim() || env('PT_SENTRY_ENV').trim()).toLowerCase();
+  return e ? ENV_ALIASES[e] ?? [e] : [];
+}
+
+/** Why BRIGHTDATA_ISP_ZONE is refused for this environment, or null when it carries the tag. */
+export function ispZoneEnvProblem(zone = env('BRIGHTDATA_ISP_ZONE')): string | null {
+  const tags = ispZoneEnvTags();
+  if (!tags.length) return 'no environment is known (set PT_ENV, or BRIGHTDATA_ISP_ZONE_ENV_TAG)';
+  const words = zone.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return tags.some((t) => words.includes(t)) ? null : `the zone name carries none of ${tags.join(', ')}`;
+}
+
+/** One Bright Data account API call. Its error names the call and the status, never the token. */
+async function brightDataApi<T>(f: typeof fetch, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const res = await f(`${BRIGHTDATA_API}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${env('BRIGHTDATA_API_TOKEN')}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`Bright Data ${method} ${path.split('?')[0]} answered ${res.status}`);
+  return await res.json() as T;
+}
+
+export const brightDataIsp: IspCapability = {
+  configured: () => allSet('BRIGHTDATA_CUSTOMER_ID', 'BRIGHTDATA_ISP_ZONE', 'BRIGHTDATA_ISP_ZONE_PASSWORD') && ispZoneEnvProblem() === null,
+  zone: () => env('BRIGHTDATA_ISP_ZONE'),
+  proxyUrl: (ip) => {
+    // The address goes into a username: only a plain dotted quad, never anything a row could smuggle in.
+    if (!isIPv4(ip)) throw new Error('an ISP IP must be an IPv4 address');
+    const user = `brd-customer-${env('BRIGHTDATA_CUSTOMER_ID')}-zone-${env('BRIGHTDATA_ISP_ZONE')}-ip-${ip}`;
+    return `http://${enc(user)}:${enc(env('BRIGHTDATA_ISP_ZONE_PASSWORD'))}@brd.superproxy.io:44445`;
+  },
+  apiConfigured: () => brightDataIsp.configured() && allSet('BRIGHTDATA_API_TOKEN'),
+  listIps: async (f = fetch) => {
+    const r = await brightDataApi<{ ips?: Array<{ ip?: unknown; maxmind?: unknown }> }>(
+      f, 'GET', `/zone/ips?zone=${enc(env('BRIGHTDATA_ISP_ZONE'))}`);
+    const out: IspIp[] = [];
+    for (const e of Array.isArray(r?.ips) ? r.ips : []) {
+      const ip = typeof e?.ip === 'string' ? e.ip : '';
+      const country = typeof e?.maxmind === 'string' ? e.maxmind.toLowerCase() : '';
+      // An IP without a usable country is still the zone's: listed with null, never dropped.
+      if (isIPv4(ip)) out.push({ ip, country: COUNTRY.test(country) ? country : null });
+    }
+    return out;
+  },
+  // GET /zone/ips?zone=<zone>&ip_per_country=true answers {"gb":198,"de":282,...}
+  // (the page above, "get the total amount of IPs per country").
+  countIps: async (f = fetch) => {
+    const r = await brightDataApi<unknown>(f, 'GET', `/zone/ips?zone=${enc(env('BRIGHTDATA_ISP_ZONE'))}&ip_per_country=true`);
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      const c = k.toLowerCase();
+      if (COUNTRY.test(c) && Number.isSafeInteger(v) && (v as number) >= 0) out[c] = v as number;
+    }
+    return Object.keys(out).length ? out : null;
+  },
+  addIps: async (country, count, f = fetch) => {
+    if (!COUNTRY.test(country)) throw new Error('an ISP top-up needs a lowercase ISO 3166-1 alpha-2 country');
+    const r = await brightDataApi<{ new_ips?: unknown }>(f, 'POST', '/zone/ips', {
+      customer: env('BRIGHTDATA_CUSTOMER_ID'), zone: env('BRIGHTDATA_ISP_ZONE'), count, country,
+    });
+    return Array.isArray(r?.new_ips) ? r.new_ips.filter((ip): ip is string => typeof ip === 'string' && isIPv4(ip)) : [];
+  },
+};
+
 export const PROVIDERS: Readonly<Record<string, ResidentialProvider>> = {
   // https://docs.iproyal.com/proxies/residential/proxy: HTTP CONNECT on
   // geo.iproyal.com:12321; targeting goes in the password as `_key-value`
@@ -133,6 +273,7 @@ export const PROVIDERS: Readonly<Record<string, ResidentialProvider>> = {
         + `-session-glob_${key}`;
       return `http://${enc(user)}:${enc(env('BRIGHTDATA_ZONE_PASSWORD'))}@brd.superproxy.io:44445`;
     },
+    isp: brightDataIsp,
   },
   // Massive (Massive Network), read 2026-12-02:
   // - network.joinmassive.com:65534 is HTTP CONNECT (65535 is the TLS proxy
@@ -306,6 +447,25 @@ export function residentialProxyUrl(sandboxId: string, opts: ResidentialOptions 
   const provider = opts.provider ?? configuredResidentialProviders()[0];
   if (!provider) throw new ResidentialProxyUnavailable();
   return residentialProviderUrl(provider, { key: residentialSessionKey(sandboxId, opts), country: opts.country });
+}
+
+/** Every provider whose ISP capability is configured, in PROVIDERS order. Independent of
+ *  RESIDENTIAL_PROXY_PROVIDERS: that list orders residential sessions, not ISP IPs. */
+export function configuredIspProviders(): string[] {
+  return RESIDENTIAL_PROVIDER_NAMES.filter((n) => !!PROVIDERS[n]!.isp?.configured());
+}
+
+/** A provider's ISP capability, or null when it has none. */
+export function ispCapability(provider: string): IspCapability | null {
+  return Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider]!.isp ?? null : null;
+}
+
+/** The CONNECT URL that leaves from `ip` through `provider`'s ISP zone. Throws
+ *  ResidentialProxyUnavailable (whose message names nothing) when it is not configured. */
+export function ispProxyUrl(provider: string, ip: string): string {
+  const cap = ispCapability(provider);
+  if (!cap?.configured()) throw new ResidentialProxyUnavailable();
+  return cap.proxyUrl(ip);
 }
 
 /**

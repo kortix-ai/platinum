@@ -41,7 +41,7 @@ import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
 type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage' | 'isp_ip' | 'isp_proxy';
 
 export type SettlementRow = {
   key: string;
@@ -213,6 +213,8 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
           : row.kind === 'volume' ? 'Volume storage usage'
           : row.kind === 'egress' ? 'Network egress'
           : row.kind === 'residential_proxy' ? 'Residential proxy'
+          : row.kind === 'isp_ip' ? 'ISP IP'
+          : row.kind === 'isp_proxy' ? 'ISP proxy traffic'
           : row.kind === 'build' ? 'Template build'
           : row.kind === 'snapshot' ? 'Snapshot storage'
           : row.kind === 'worker_storage' ? 'Worker storage' : 'sandbox usage',

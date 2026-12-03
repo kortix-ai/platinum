@@ -23,6 +23,8 @@ Platinum bills each meter below from the org balance. A month is 730 hours.
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
 | Egress | $0.04 per GiB | The data that a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, in both directions |
+| ISP IPs | $5 per IP-month | Each static ISP IP a [browser profile](browsers.md#static-isp-ips) holds, per started hour, and each full hour it then rests after you release it, up to 14 days |
+| ISP proxy traffic | $8.60 per GiB | The traffic through a static ISP IP, in both directions |
 | Template builds | $0.0018 per build-minute | The run time of each template build, per second |
 | Inference | per model | The tokens of each request. See [Inference](inference.md). |
 

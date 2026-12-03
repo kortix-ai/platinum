@@ -32,6 +32,8 @@ const create = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'string', description: 'Browser name' },
+    proxy: { type: 'string', description: 'isp: a static ISP IP the profile keeps for months; managed: the rotating residential proxy' },
+    country: { type: 'string', description: 'The proxy\'s country (ISO 3166-1 alpha-2, e.g. us); required with --proxy isp' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
     // Not --profile: that is the global flag naming the CLI config profile.
@@ -43,6 +45,7 @@ const create = defineCommand({
     if (args.headful) body.headful = true;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
+    if (args.proxy !== undefined || args.country !== undefined) body.proxy = proxyArg(args.proxy, args.country);
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args.region) body.region = args.region;
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
@@ -165,3 +168,13 @@ export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
   subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, rm, delete: rm },
 });
+
+/** --proxy isp|managed with --country: the create's `proxy`. A custom proxy carries a password, so it is API/SDK only. */
+export function proxyArg(kind: string | undefined, country: string | undefined): { type: 'isp' | 'managed'; country?: string } {
+  const type = (kind ?? 'managed').trim().toLowerCase();
+  if (type !== 'isp' && type !== 'managed') throw new CliError(`--proxy must be isp or managed, got ${JSON.stringify(kind)}`);
+  const c = country?.trim();
+  if (c !== undefined && !/^[A-Za-z]{2}$/.test(c)) throw new CliError(`--country must be an ISO 3166-1 alpha-2 code such as us, got ${JSON.stringify(country)}`);
+  if (type === 'isp' && !c) throw new CliError('--proxy isp needs --country (static ISP IPs are bought per country)');
+  return { type, ...(c ? { country: c.toUpperCase() } : {}) };
+}

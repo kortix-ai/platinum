@@ -1029,11 +1029,20 @@ export interface BrowserManagedProxy {
   /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
   country?: string;
 }
-export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
+/** A static ISP IP from Platinum's pool, the same for months. With `profile_id` the profile holds
+ *  one IP and every browser from it uses it; without, the browser holds one until it is deleted.
+ *  Billed per IP-month, prorated hourly; its traffic is billed as egress. 503 `isp_pool_exhausted`
+ *  when no IP of the country is free. */
+export interface BrowserIspProxy {
+  type: 'isp';
+  /** ISO 3166-1 alpha-2, e.g. `US`. Required: IPs are bought per country. */
+  country: string;
+}
+export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy | BrowserIspProxy;
 
 /** What reads show of a browser's proxy. */
 export interface BrowserProxyView {
-  type: 'custom' | 'managed';
+  type: 'custom' | 'managed' | 'isp';
   /** `scheme://host:port`, never with credentials; null for a managed proxy. */
   server: string | null;
   /** Whether a username was given. */
@@ -1045,6 +1054,8 @@ export interface BrowserProxyView {
   timezone: string | null;
   /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
   locale: string | null;
+  /** The static ISP IP the browser leaves from (`isp` only). Not a secret. */
+  ip?: string;
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -1096,6 +1107,8 @@ export interface BrowserProfile {
   cookie_count: number;
   /** Origins whose localStorage the profile holds. */
   origins: string[];
+  /** The static ISP IP the profile holds, on `profiles.get` only: null when none. */
+  isp?: { ip: string; country: string; claimed_at: string; last_used_at: string } | null;
   /** Size of the stored state JSON. */
   state_bytes: number;
   /** Last save or upload; null until the first. */
@@ -1610,6 +1623,10 @@ export class Platinum {
       /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */
       delete: async (id: string): Promise<{ id: string; deleted: true }> =>
         this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** DELETE /v1/browsers/profiles/:id/isp-ip — give the profile's static ISP IP back early.
+       *  A browser still running on it loses its exit within 5 minutes. `released: false` when it held none. */
+      releaseIspIp: async (id: string): Promise<{ profile_id: string; released: boolean; ip: string | null }> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/isp-ip`),
       /** PUT /v1/browsers/profiles/:id/state — replace the state with a storageState (at most 4 MiB). */
       upload: async (id: string, state: BrowserStorageState): Promise<BrowserProfile> =>
         this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`, state),
