@@ -9,9 +9,11 @@
 //
 // Groups: read = browser_list/get; manage = browser_create/delete (create
 // bills, delete is permanent); exec = everything that drives a page, plus
-// pause/resume. Driving a page wakes a paused browser, so the grant that can
-// wake one can also put it back to sleep. None register under
-// --confine-sandbox: a browser is outside the confined sandbox.
+// pause/resume and browser_captcha_detect; solve = browser_captcha_solve, opt-in
+// (solving a CAPTCHA can break a site's terms, and a browser that signs its
+// requests with Web Bot Auth never solves one). Driving a page wakes a paused
+// browser, so the grant that can wake one can also put it back to sleep. None
+// register under --confine-sandbox: a browser is outside the confined sandbox.
 //
 // Output discipline as elsewhere: page text is paged (offset/limit) and capped
 // at MAX_TEXT_BYTES; screenshots are JPEG under a byte cap (one CDP message
@@ -35,8 +37,9 @@ import { toolErrorMessage } from './errors.js';
 import { capBytes, MAX_TEXT_BYTES } from './output.js';
 import { CdpClosedError, CdpError, CdpTimeoutError, type CdpConnection, type CdpEvent } from './cdp.js';
 import { BrowserPool, BrowserToolError, type BrowserLink } from './browserPool.js';
+import { detectCdp, solveTurnstileCdp, type CdpTab, type Challenge } from '@platinum-dev/captcha-turnstile/cdp';
 
-type Permission = 'read' | 'exec' | 'write' | 'manage';
+type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
 
 type TextContent = { type: 'text'; text: string };
 type ImageContent = { type: 'image'; data: string; mimeType: string };
@@ -518,6 +521,32 @@ export function registerBrowserTools(
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
+  // browser_get's cost guardrails: the API's usage estimate and the maximum run time, as it reads them.
+  const usageShape = {
+    expires_at: z.string().nullable().optional(),
+    max_duration_minutes: z.number().int().nullable().optional(),
+    on_expire: z.string().nullable().optional(),
+    usage: z.object({
+      running_seconds: z.number(), egress_bytes: z.number(), residential_bytes: z.number(), estimated_cost_usd: z.number(),
+    }).nullable().optional(),
+  };
+  const usageOf = (b: Browser) => {
+    const u = (b as { usage?: Record<string, unknown> }).usage;
+    const num = (v: unknown) => (typeof v === 'number' ? v : 0);
+    return {
+      expires_at: b.expires_at ?? null,
+      max_duration_minutes: typeof b.max_duration_minutes === 'number' ? b.max_duration_minutes : null,
+      on_expire: b.on_expire ?? null,
+      usage: u ? { running_seconds: num(u.running_seconds), egress_bytes: num(u.egress_bytes), residential_bytes: num(u.residential_bytes),
+        estimated_cost_usd: num(u.estimated_cost_usd) } : null,
+    };
+  };
+  const usageLine = (r: ReturnType<typeof usageOf>) => [
+    ...(r.usage ? [`ran ${Math.round(r.usage.running_seconds / 60)} min, sent ${(r.usage.egress_bytes / 2 ** 20).toFixed(1)} MiB `
+      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)} so far (an estimate)`] : []),
+    ...(r.expires_at ? [`${r.on_expire === 'delete' ? 'deleted' : 'paused'} at ${r.expires_at}: it runs at most ${r.max_duration_minutes} min in one go`] : []),
+  ];
+
   const fail = (e: unknown, id?: string): ToolResult => ({
     content: [text(`Error: ${redact(browserErrorText(e, id))}`)], isError: true,
   });
@@ -600,15 +629,17 @@ export function registerBrowserTools(
           + 'desktop browser (screen size, fonts, WebGL). Same size and billing. Omit for headless.'),
       web_bot_auth: z.boolean().optional().describe('Sign every request the browser sends (Web Bot Auth), so sites that '
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
+      cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
+        + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -655,14 +686,17 @@ export function registerBrowserTools(
     title: 'Get browser',
     description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleted, or a newer one), '
       + 'idle timeout, and the last error of a failed or unresponsive browser. Unresponsive: the sandbox runs but Chromium '
-      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it.',
+      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it. '
+      + 'Also what it has used and about what it has cost so far, and when its maximum run time pauses it.',
     inputSchema: { browser_id: browserId },
-    outputSchema: { ...rowShape },
+    outputSchema: { ...rowShape, ...usageShape },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ browser_id }) => {
     try {
-      const r = row(await client.browsers.get(browser_id));
-      return out([], [rowLine(r)], r);
+      const b = await client.browsers.get(browser_id);
+      const r = row(b);
+      const u = usageOf(b);
+      return out([], [rowLine(r), ...usageLine(u)], { ...r, ...u });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
     }
@@ -739,6 +773,173 @@ export function registerBrowserTools(
         return out(['not found: already deleted'], [`deleted browser ${browser_id}`], { browser_id, deleted: true });
       }
       return fail(e, browser_id);
+    }
+  });
+
+  // ═══ CAPTCHAs ═════════════════════════════════════════════════════════════
+  // Detect is read-only and in exec. Solve is its own opt-in group: it clicks a
+  // challenge on the user's behalf. Both read the page through the DOM and Target
+  // domains only (no script runs in the page), with the methods listed in
+  // @platinum-dev/captcha-turnstile/cdp CDP_METHODS. Neither returns a token.
+
+  // pageShape and wakeNote are declared with the page tools below; these tools register first (solve without exec).
+  const capShape = { browser_id: z.string(), tab_id: z.string(), url: z.string(), title: z.string() };
+  const capWake = 'Acts on the current tab unless tab_id names another. Connects for you, and wakes a paused browser.';
+  const boxShape = z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() });
+  const challengeShape = z.object({
+    kind: z.string(), state: z.string(), frame: z.string(), box: boxShape.nullable(), text: z.string().nullable(), solvable: z.boolean(),
+  });
+  const SOLVABLE = new Set(['turnstile', 'cloudflare_challenge']);
+  const LIVE_VIEW = 'ask a person to solve it in the live view (Platinum dashboard, Browsers, this browser), then call browser_captcha_detect again';
+  const WBA_REFUSAL = (id: string) => `Browser ${id} signs its requests with Web Bot Auth: it tells sites it is an automated agent, `
+    + 'so it never solves a CAPTCHA (that would evade the site\'s choice to challenge agents). Hand the challenge to a person in the live view, '
+    + 'or use a browser created without web_bot_auth where the site allows it.';
+
+  /** The tab a CAPTCHA tool acts on: tab_id when given (the current tab is left as it is), else the current tab. */
+  async function captchaPage(link: BrowserLink, tab: string | undefined, notes: string[]): Promise<Page> {
+    if (!tab) return activePage(link, notes);
+    if (!(await pageTargets(link)).some((t) => t.targetId === tab)) {
+      throw new PageError(`No open tab ${tab} in browser ${link.browserId}. browser_tab_list shows the open tabs.`);
+    }
+    return { targetId: tab, sessionId: await session(link, tab) };
+  }
+
+  /** drive() on captchaPage's tab. */
+  async function driveTab<T>(id: string, tab: string | undefined, notes: string[], retry: boolean,
+    fn: (link: BrowserLink, page: Page) => Promise<T>): Promise<T> {
+    const once = async () => {
+      const link = await pool.link(client, id, notes);
+      return fn(link, await captchaPage(link, tab, notes));
+    };
+    try {
+      return await once();
+    } catch (e) {
+      if (!(e instanceof CdpClosedError)) throw e;
+      if (!retry) {
+        throw new BrowserToolError(`The CDP connection to browser ${id} dropped during the solve, so it may have clicked. `
+          + 'Check with browser_captcha_detect before repeating it; the next call reconnects.');
+      }
+      notes.push('the CDP connection dropped mid-call; reconnected and retried once');
+      return once();
+    }
+  }
+
+  const cdpTab = (link: BrowserLink, page: Page): CdpTab => ({
+    send: (method, params, sessionId) => link.conn.send(method, params ?? {}, { sessionId }),
+    targetId: page.targetId, sessionId: page.sessionId,
+  });
+
+  const challengeRow = (c: Challenge) => ({
+    kind: c.kind, state: c.state, frame: clip(c.frame, PAGE_URL_MAX_CHARS),
+    box: c.box ? { x: Math.round(c.box.x), y: Math.round(c.box.y), width: Math.round(c.box.width), height: Math.round(c.box.height) } : null,
+    text: c.text ? clip(c.text, 300) : null, solvable: SOLVABLE.has(c.kind),
+  });
+
+  if (can('exec')) server.registerTool('browser_captcha_detect', {
+    title: 'Detect CAPTCHA',
+    description: 'Check the current tab (or tab_id) for a CAPTCHA: Cloudflare Turnstile, the Cloudflare challenge page ("Just a moment..."), '
+      + 'reCAPTCHA v2/v3, hCaptcha or GeeTest. Returns each one\'s kind, state (unsolved, solved, unknown), frame origin and box. '
+      + 'Read-only: it clicks nothing and runs no script in the page. While one is unsolved, stop clicking and typing on the page. '
+      + 'Then hand it to a person through the live view, or, where the user allows it, call browser_captcha_solve. ' + capWake,
+    inputSchema: { browser_id: browserId, tab_id: tabId.optional() },
+    outputSchema: {
+      ...capShape, found: z.boolean(), challenges: z.array(challengeShape), web_bot_auth: z.boolean(), solve_enabled: z.boolean(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  }, async ({ browser_id, tab_id }) => {
+    const notes: string[] = [];
+    try {
+      const b = await client.browsers.get(browser_id);
+      const wba = b.web_bot_auth === true;
+      const r = await driveTab(browser_id, tab_id, notes, true, async (link, page) => {
+        const found = await detectCdp(cdpTab(link, page));
+        return { page, found, w: await where(link.conn, page) };
+      });
+      const rows = r.found.map(challengeRow);
+      const lines = [`url: ${r.w.url}`, `title: ${r.w.title || '(none)'}`];
+      if (!rows.length) lines.push('no CAPTCHA on this tab');
+      for (const c of rows) {
+        lines.push(`${c.kind}: ${c.state}, frame ${c.frame || '(page)'}`
+          + `${c.box ? ` at (${c.box.x}, ${c.box.y}) ${c.box.width}x${c.box.height}` : ''}${c.text ? `: ${JSON.stringify(clip(c.text, 120))}` : ''}`);
+      }
+      const open = rows.filter((c) => c.state !== 'solved' && c.kind !== 'recaptcha_v3');
+      if (open.length) {
+        lines.push('[a challenge is waiting: do not click or type on the page until it is gone]');
+        if (wba) lines.push(`[this browser signs its requests as an automated agent (web_bot_auth), so it does not solve CAPTCHAs: ${LIVE_VIEW}]`);
+        else if (open.some((c) => c.solvable) && can('solve')) lines.push(`[next: browser_captcha_solve can try ${open.filter((c) => c.solvable).map((c) => c.kind).join(', ')} if the user allows automated solving on this site; otherwise ${LIVE_VIEW}]`);
+        else lines.push(`[next: ${LIVE_VIEW}${open.some((c) => c.solvable) ? '. browser_captcha_solve is not enabled on this server (the operator grants the solve group)' : ''}]`);
+      }
+      if (rows.some((c) => c.kind === 'recaptcha_v3')) lines.push('[reCAPTCHA v3 scores the visit invisibly: there is nothing to click or hand off]');
+      return out(notes, lines, {
+        browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title, found: rows.length > 0, challenges: rows,
+        web_bot_auth: wba, solve_enabled: can('solve') && !wba,
+      });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('solve')) server.registerTool('browser_captcha_solve', {
+    title: 'Solve CAPTCHA',
+    description: 'Try to pass a Cloudflare Turnstile widget or the Cloudflare challenge page on the current tab (or tab_id): it waits for a pass '
+      + 'without a click, then clicks the checkbox with human-like mouse movement, up to 3 times. Use it only when the user asked you to get '
+      + 'past CAPTCHAs on this site: sites\' terms may forbid automated solving (Amazon\'s do), and the user is responsible for using it where allowed. '
+      + 'Refused on a browser created with web_bot_auth. reCAPTCHA, hCaptcha and GeeTest are not solved: hand them to a person in the live view. '
+      + 'A headful browser passes the Cloudflare challenge where a headless one is refused. Returns ok, kind, ms and clicks; never the token. ' + capWake,
+    inputSchema: {
+      browser_id: browserId, tab_id: tabId.optional(),
+      // At most 55 s: the hosted /mcp endpoint answers when the call ends, and its server closes a
+      // connection that sends nothing for 60 s (SERVER_IDLE_TIMEOUT_S in apps/api/src/limits.ts).
+      timeout_s: z.number().int().min(5).max(55).default(45).describe('Give up after this many seconds (5 to 55, default 45).'),
+    },
+    outputSchema: {
+      ...capShape, ok: z.boolean(), kind: z.string(), ms: z.number().int(), clicks: z.number().int(), widget_text: z.string().nullable(),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, tab_id, timeout_s }, extra) => {
+    const notes: string[] = [];
+    try {
+      const b = await client.browsers.get(browser_id);
+      if (b.web_bot_auth === true) return fail(new BrowserToolError(WBA_REFUSAL(browser_id)), browser_id);
+      const r = await driveTab(browser_id, tab_id, notes, false, async (link, page) => {
+        const tab = cdpTab(link, page);
+        const seen = await detectCdp(tab);
+        const other = seen.filter((c) => !SOLVABLE.has(c.kind) && c.state === 'unsolved');
+        if (other.length && !seen.some((c) => SOLVABLE.has(c.kind) && c.state !== 'solved')) {
+          throw new PageError(`This tab shows ${other.map((c) => c.kind).join(', ')}, which browser_captcha_solve does not solve `
+            + `(it passes Cloudflare Turnstile and the Cloudflare challenge page). Next: ${LIVE_VIEW}.`);
+        }
+        // Stop the solve loop as soon as the caller goes away or the connection drops.
+        const stop = new AbortController();
+        const offAbort = () => stop.abort();
+        extra.signal?.addEventListener('abort', offAbort, { once: true });
+        const offClose = link.conn.onClose(offAbort);
+        try {
+          const res = await solveTurnstileCdp(tab, { timeoutMs: timeout_s * 1000, signal: stop.signal });
+          if (link.conn.closed) throw new CdpClosedError('CDP connection closed during the solve');
+          return { page, res, w: await where(link.conn, page) };
+        } finally {
+          offClose();
+          extra.signal?.removeEventListener('abort', offAbort);
+        }
+      });
+      const { res } = r;
+      const kind = res.kind === 'challenge' ? 'cloudflare_challenge' : res.kind;
+      const widgetText = res.lastText ? clip(res.lastText, 300) : null;
+      const lines = [
+        res.ok ? `passed ${kind} in ${res.ms} ms with ${res.clicks} click(s)`
+          : kind === 'none' ? `no Turnstile widget or Cloudflare challenge appeared on the tab (waited ${res.ms} ms)`
+            : `did not pass ${kind} within ${timeout_s} s (${res.clicks} click(s))`,
+        `url: ${r.w.url}`, `title: ${r.w.title || '(none)'}`,
+      ];
+      if (!res.ok && widgetText) lines.push(`widget says: ${JSON.stringify(clip(widgetText, 160))}`);
+      if (!res.ok && kind !== 'none') lines.push(`[next: ${LIVE_VIEW}. A headless browser rarely passes the Cloudflare challenge; a headful one (browser_create headful: true) does]`);
+      return out(notes, lines, {
+        browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title,
+        ok: res.ok, kind, ms: res.ms, clicks: res.clicks, widget_text: widgetText,
+      });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
     }
   });
 

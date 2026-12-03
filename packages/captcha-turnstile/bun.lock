@@ -12,6 +12,9 @@
       "peerDependencies": {
         "playwright-core": ">=1.40",
       },
+      "optionalPeers": [
+        "playwright-core",
+      ],
     },
   },
   "packages": {

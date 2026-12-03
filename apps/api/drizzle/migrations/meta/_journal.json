@@ -1457,6 +1457,13 @@
       "when": 1795909900000,
       "tag": "0216_browser_web_bot_auth",
       "breakpoints": true
+    },
+    {
+      "idx": 218,
+      "version": "7",
+      "when": 1796231194784,
+      "tag": "0218_browser_tenancy",
+      "breakpoints": true
     }
   ]
 }

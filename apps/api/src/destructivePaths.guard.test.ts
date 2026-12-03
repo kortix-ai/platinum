@@ -45,6 +45,12 @@ const DESTRUCTIVE: [string, RegExp][] = [
   ['sandbox.delete',     /op:\s*'sandbox\.delete'/],
 ];
 
+// A whole browser deleted in-process (browsers/service.ts deleteBrowser: its sandbox through
+// DELETE /v1/sandboxes/:id, then the row). Its route, DELETE /v1/browsers/:id, passes the request's
+// own auth (c.get('auth')): the owner asking. Any other caller (a sweep, a reaper) acts with nobody
+// asking at that moment, so it is a site like any other.
+DESTRUCTIVE.push(['browser delete (in-process)', /(?<!function )\bdeleteBrowser\((?!c\.get\('auth'\))/]);
+
 // A JSON response body naming a state is a report, not a write. Excluding it is
 // what keeps `return c.json({ ...sbx, state: 'deleted' })` in the Daytona compat
 // router out of the allowlist as noise that trains people to ignore this guard.

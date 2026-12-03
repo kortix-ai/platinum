@@ -53,6 +53,13 @@ const RUN_DIR = '/run/pt-browser';
  *  `flags` (more Chromium flags, one line), `env` (TZ= and LANG= for Chromium, one line), `upstream.json` (the proxy
  *  forwarder's config with the upstream's credentials, owned by `nobody` alone). */
 export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
+/** Restricted CDP (guest/cdp-filter.cjs): the filter the CDP proxy loads for a browser created
+ *  with cdp_access "restricted". The create writes it here, root's and 0644 (the proxy runs as the
+ *  browser user and only reads it), on the root disk so a pause or a cold boot keeps it. The
+ *  sandbox env names the mode too (CDP_ACCESS_ENV), so the proxy refuses every client until the
+ *  filter is in place. Nothing writes either after the create, so the mode never weakens. */
+export const CDP_FILTER_FILE = `${LAUNCH_DIR}/cdp-filter.cjs`;
+export const CDP_ACCESS_ENV = 'PT_BROWSER_CDP_ACCESS';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
@@ -146,6 +153,9 @@ export const HEADFUL_FINGERPRINT_FLAGS = FINGERPRINT_IDENTITY_FLAGS.join(' ');
 const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
 const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
 const STEALTH_JS = guestFile('stealth.cjs');
+/** Not in the template: the create writes it into a restricted browser (CDP_FILTER_FILE). The
+ *  template's entrypoint is capped at 16384 characters and holds about 15200 already. */
+export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
  *  client asks. websocat is in the image: a static binary, a few ms of CPU per ask. */
@@ -229,6 +239,34 @@ fi`;
  *  others, so the file stays valid JSON; the rest of the policy is left as it is. */
 const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
 const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
+
+/** Restricted CDP's enforcing layer inside Chromium: a managed policy the supervisor writes before
+ *  Chromium starts, for a browser whose env names the mode (CDP_ACCESS_ENV). Its URLBlocklist
+ *  keeps every tab, frame and page script off file://, Chromium's own pages and its DevTools port
+ *  on any host (127.0.0.1, 127.1, localhost, *.localhost, [::ffff:7f00:1] all reach it). A page on
+ *  that port's origin could ask its /json/new for a tab on file:// and read the profile; the CDP
+ *  filter refuses a client's navigation there, and this stops a page that sends itself. The
+ *  DevTools HTTP and WebSocket endpoints are not navigations, so the proxy, profile capture and
+ *  the request signer still reach them. Chrome for Testing reads /etc/opt/chrome_for_testing/
+ *  policies, which the image links to /etc/chromium/policies (beside POLICY_FILE). A write that
+ *  fails ends the supervisor before Chromium starts, so the create's wait for CDP fails.
+ *
+ *  This policy is restricted CDP's enforcing layer for where a page can be; the CDP filter is
+ *  defence in depth beside it (guest/cdp-filter.cjs says where it falls short). So the filter
+ *  answers no client until it has proven the policy in force on its Chromium, and the create
+ *  writes it as well (writeRestrictedPolicyCmd: a guest restored without the create's env has
+ *  none from this supervisor), proves it from inside the guest and restarts Chromium once when it
+ *  is not in force (restrictedCdpProbeCmd, RESTART_CHROMIUM_CMD). */
+export const RESTRICTED_POLICY_FILE = '/etc/opt/chrome_for_testing/policies/managed/pt-restricted-cdp.json';
+export const restrictedPolicy = (devtoolsPort: number) => ({
+  URLBlocklist: ['file://*', 'chrome://*', 'chrome-untrusted://*', 'devtools://*', `*:${devtoolsPort}`],
+  // Chromium's own UI (the omnibox popup and other *.top-chrome bubbles) stays. Blocked, it turns
+  // into a "page" target that Playwright adopts, and its exposeFunction fails on it (measured,
+  // Chrome for Testing 159). No page or client can open one; the CDP filter refuses its session.
+  URLAllowlist: ['chrome://top-chrome'],
+});
+const WRITE_RESTRICTED_POLICY = `[ -z "$${CDP_ACCESS_ENV}" ] || { mkdir -p ${RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, '')} && echo '${JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT))}' >${RESTRICTED_POLICY_FILE}; } || exit 1
+`;
 
 /** The X display the headful browser draws on, its socket directory, and what waits for it. */
 const X_DISPLAY = ':1';
@@ -381,6 +419,12 @@ fi
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
  * The headful browser's adds its display (HEADFUL_DISPLAY) and starts Chromium on it.
  *
+ * A restricted browser (CDP_ACCESS_ENV in its env) starts Chromium on about:blank rather than
+ * its New Tab page, which is one of Chromium's own pages: its CDP filter takes no command on
+ * those (guest/cdp-filter.cjs), so a first tab that is one would be of no use to a client. Its
+ * managed policy (RESTRICTED_POLICY_FILE) is written before Chromium first starts, once the
+ * env is known (after CAPTURE_HOLD for a guest restored from the template's image).
+ *
  * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
  * restarted on its own when it exits). A browser without them starts as before. They come after
@@ -405,7 +449,7 @@ bash $R/watch.sh logs &
   if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
   sleep 1
 done) &
-${capture ? CAPTURE_HOLD : ''}${display ? HEADFUL_DISPLAY : ''}(while :; do
+${capture ? CAPTURE_HOLD : ''}${WRITE_RESTRICTED_POLICY}${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -425,7 +469,7 @@ while :; do
   fi
   x=; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${fingerprintFlags} $x &
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
@@ -572,6 +616,64 @@ export function proxyListeningCmd(waitS: number): string[] {
 export function wbaReadyCmd(waitS: number): string[] {
   const n = Math.max(1, Math.ceil(waitS * 10));
   return ['sh', '-c', `i=0; while [ $i -lt ${n} ]; do [ -f ${WBA_READY} ] && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1`];
+}
+
+/** For a create with cdp_access "restricted": the managed policy (restrictedPolicy), written by
+ *  the create as root as well as by the supervisor. A guest restored from the template's image
+ *  whose hold a probe released before the host wrote the create's env never had CDP_ACCESS_ENV, so
+ *  its supervisor wrote none. One argv, no shell parsing of the policy: a temporary file moved into
+ *  place, root's and 0644. */
+export function writeRestrictedPolicyCmd(): string[] {
+  return ['sh', '-c', 'mkdir -p "$1" && printf %s "$2" >"$3.new" && chown root:root "$3.new" && chmod 644 "$3.new" && mv -f "$3.new" "$3"',
+    'restricted-policy', RESTRICTED_POLICY_FILE.replace(/\/[^/]+$/, ''), JSON.stringify(restrictedPolicy(CHROMIUM_CDP_PORT)), RESTRICTED_POLICY_FILE];
+}
+
+/** Chromium reads its managed policy only when it starts (measured, Chrome for Testing 159: a
+ *  policy written 2 s or 8 s after the start was not applied within 60 s). A restricted create whose
+ *  proof finds the policy not in force kills Chromium, and the supervisor starts it again (within
+ *  a second) with the policy in place. The CDP proxy proves the policy again for the new one. */
+export const RESTART_CHROMIUM_CMD: string[] = ['sh', '-c',
+  'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; exit 0'];
+
+/** For a create with cdp_access "restricted", once the filter and the policy are written: the
+ *  browser's proof, from inside the guest. First Chromium itself, on its own DevTools port: a hidden
+ *  tab sent to that port and to file:// must be blocked by policy (exits 4 at once when either
+ *  loads: the policy is not in force). Then a client of the proxy asks Storage.getCookies beside
+ *  Browser.getVersion and must get the filter's refusal and the version (exits 3 at once when the
+ *  cookies come back; the proxy answers no client before it has proven the policy itself). Exits 0
+ *  when both hold, 1 when no connection is made in `waitS`. Never prints what it was sent. The
+ *  ports are the script's first statement, so a test can point it elsewhere. */
+export function restrictedCdpProbeCmd(waitS: number): string[] {
+  const s = Math.max(1, Math.ceil(waitS));
+  const js = `const P=${BROWSER_PORT},C=${CHROMIUM_CDP_PORT};const end=Date.now()+${s * 1000};`
+    + 'const sleep=(ms)=>new Promise((r)=>setTimeout(r,ms));'
+    // 1. The policy, on Chromium's own port.
+    + 'const policy=(url)=>new Promise((res)=>{const w=new WebSocket(url);let id=0,t=null;const pend=new Map();'
+    + 'const done=(v)=>{try{if(t)w.send(JSON.stringify({id:++id,method:"Target.closeTarget",params:{targetId:t}}))}catch{}setTimeout(()=>{try{w.close()}catch{}},100);res(v)};'
+    + 'const k=setTimeout(()=>done(null),8000);'
+    + 'const call=(method,params,sessionId)=>new Promise((r)=>{const i=++id;pend.set(i,r);w.send(JSON.stringify({id:i,method,params,...(sessionId?{sessionId}:{})}))});'
+    + 'w.onmessage=(m)=>{let x;try{x=JSON.parse(m.data)}catch{return}const r=pend.get(x.id);if(r){pend.delete(x.id);r(x)}};'
+    + 'w.onerror=w.onclose=()=>{clearTimeout(k);done(null)};'
+    + 'w.onopen=async()=>{let c=await call("Target.createTarget",{url:"about:blank",hidden:true,background:true});'
+    + 'if(c.error)c=await call("Target.createTarget",{url:"about:blank",background:true});t=c.result&&c.result.targetId;'
+    + 'const a=t?await call("Target.attachToTarget",{targetId:t,flatten:true}):null;const s=a&&a.result&&a.result.sessionId;if(!s){clearTimeout(k);return done(null)}'
+    + 'call("Runtime.runIfWaitingForDebugger",{},s);let ok=true;'
+    + 'for(const u of["http://127.0.0.1:"+C+"/json/version","file:///"]){const n=await call("Page.navigate",{url:u},s);'
+    + 'if(!n.result||n.result.errorText!=="net::ERR_BLOCKED_BY_ADMINISTRATOR")ok=false}clearTimeout(k);done(ok)}});'
+    // 2. A client of the proxy: the cookies refused, the version answered.
+    + 'const proxy=()=>new Promise((res)=>{let done=0;const w=new WebSocket("ws://127.0.0.1:"+P+"/");'
+    + 'const fin=(c)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}res(c)};'
+    + 'const k=setTimeout(()=>fin(1),5000);const got={};'
+    + "w.onopen=()=>{w.send(JSON.stringify({id:1,method:'Storage.getCookies'}));w.send(JSON.stringify({id:2,method:'Browser.getVersion'}))};"
+    + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(!r||!r.id)return;got[r.id]=r;if(!got[1]||!got[2])return;'
+    + 'const refused=!!got[1].error&&/cdp_access "restricted"/.test(String(got[1].error.message));'
+    + 'fin(refused&&got[2].result&&got[2].result.product?0:refused?1:3)};'
+    + 'w.onerror=w.onclose=()=>fin(1)});'
+    + '(async()=>{for(;;){let v=null;try{v=await(await fetch("http://127.0.0.1:"+C+"/json/version")).json()}catch{}'
+    + 'const ok=v&&v.webSocketDebuggerUrl?await policy(v.webSocketDebuggerUrl):null;if(ok===false)process.exit(4);if(ok)break;'
+    + `if(Date.now()>end)process.exit(1);await sleep(${CDP_PROBE_POLL_MS})}`
+    + `for(;;){const c=await proxy();if(c===0||c===3)process.exit(c);if(Date.now()>end)process.exit(1);await sleep(${CDP_PROBE_POLL_MS})}})()`;
+  return ['sh', '-c', 'exec node -e "$1"', 'restricted-cdp-probe', js];
 }
 
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {

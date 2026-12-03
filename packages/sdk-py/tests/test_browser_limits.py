@@ -1,0 +1,45 @@
+"""Browser cost guardrails in the Python SDK, offline: ``browsers.limits()`` on both clients, and
+``browsers.get()`` returning the API's ``usage`` and ``expires_at`` as they are."""
+
+import asyncio
+
+import httpx
+
+from platinum import AsyncPlatinum, Platinum
+
+LIMITS = {"running": 2, "max_running": 4, "available": 2, "default_idle_timeout_minutes": 0}
+BROWSER = {
+    "id": "brw_1", "status": "running", "max_duration_minutes": 60, "on_expire": "pause",
+    "expires_at": "2026-12-03T12:00:00Z",
+    "usage": {"estimate": True, "running_seconds": 3600, "egress_bytes": 0, "residential_bytes": 0, "estimated_cost_usd": 0.0864},
+}
+
+
+def handler(seen):
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/v1/browsers/limits":
+            return httpx.Response(200, json=LIMITS)
+        return httpx.Response(200, json=BROWSER)
+    return answer
+
+
+def test_limits_and_usage_sync():
+    seen: list = []
+    dn = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler(seen)))
+    assert dn.browsers.limits() == LIMITS
+    got = dn.browsers.get("brw_1")
+    assert got["usage"]["estimated_cost_usd"] == 0.0864
+    assert got["expires_at"] == "2026-12-03T12:00:00Z"
+    assert seen == ["GET /v1/browsers/limits", "GET /v1/browsers/brw_1"]
+
+
+def test_limits_async():
+    seen: list = []
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler(seen))) as adn:
+            return await adn.browsers.limits()
+
+    assert asyncio.run(scenario()) == LIMITS
+    assert seen == ["GET /v1/browsers/limits"]

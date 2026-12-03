@@ -50,7 +50,7 @@ mock.module('../compat/core/dispatch', () => ({
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body, service });
     if (method === 'POST' && path === '/') {
-      const { browser_id: _callerTag, ...callerMeta } = body.metadata ?? {};
+      const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
       const metadata = { ...callerMeta, ...(service ?? {}) };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
@@ -373,6 +373,27 @@ dbTest('the browser\'s tag rides on the service channel, not in the create body 
   await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
 }, 20_000);
 
+dbTest('a browser started from a profile carries the profile on the service channel, which keys its residential exit', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-key' });
+  let made: { status: number; body: any } | null = null;
+  try {
+    calls.length = 0;
+    made = await call(orgA, 'POST', '/v1/browsers', { name: 'from-profile', profile_id: pid });
+    expect(made.status).toBe(201);
+    const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+    expect(create.service).toEqual({ browser_id: made.body.id, browser_profile_id: pid });
+    expect(create.body.metadata?.browser_profile_id).toBeUndefined();
+    const [row] = await pg`SELECT metadata->>'browser_profile_id' AS p FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
+    expect(row.p).toBe(pid);
+  } finally {
+    // The saved-profile tests below count this org's profiles.
+    if (made?.body?.id) await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
+}, 20_000);
+
 dbTest('a browser whose Chromium stops answering reads unresponsive and refuses a CDP URL until it answers again', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -444,6 +465,29 @@ dbTest('a custom proxy: the browser starts on it, and no read, list or row shows
   expect(JSON.stringify(guestCalls.filter((g) => g.op !== 'write'))).not.toContain(PROXY_PASS);
   await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
+
+dbTest('the identity follows an exit in Thailand or Kazakhstan, outside the first 33 countries', async () => {
+  await setFlag(true);
+  try {
+    // Kazakhstan is in the fingerprint's table only: the lookup's zone still comes through.
+    for (const [cc, zone, lang] of [['TH', 'Asia/Bangkok', 'th'], ['KZ', 'Asia/Aqtobe', 'ru']]) {
+      bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+      proxyAnswer = JSON.stringify({ ok: true, status: 200, body: { ip: '203.0.113.8', country: cc, timezone: zone } });
+      const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: 'http://p.example:3128' } });
+      expect(r.status).toBe(201);
+      expect(r.body.proxy).toMatchObject({ country: cc, timezone: zone, locale: `${lang}-${cc}` });
+      const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+      expect(wrote('/flags')!.body!.trim()).toBe('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp '
+        + `--disable-quic --lang=${lang}-${cc} --accept-lang=${lang}-${cc},${lang},en-US,en`);
+      expect(wrote('/env')!.body!.trim()).toBe(`TZ=${zone} LANG=${lang}_${cc}.UTF-8`);
+      const followed = JSON.parse(Buffer.from(wrote('/pt-browser-launch/fp')!.body!.trim(), 'base64').toString());
+      expect(followed).toEqual(fingerprintFor(r.body.id, { country: cc, timezone: zone }));
+      await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    }
+  } finally {
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  }
+}, 30_000);
 
 dbTest('a fingerprint that names its place keeps it behind a proxy that exits elsewhere', async () => {
   await setFlag(true);
