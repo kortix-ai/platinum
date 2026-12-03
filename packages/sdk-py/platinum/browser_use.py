@@ -266,9 +266,9 @@ class PlatinumBrowser:
         if exc is None:
             raise errors[0]
         for e in errors:
-            logger.warning("PlatinumBrowser %s: %s: %s", self.id, type(e).__name__, e)
+            logger.warning("PlatinumBrowser %s: %s: %s", self.id, type(e).__name__, _redact(str(e)))
             if hasattr(exc, "add_note"):
-                exc.add_note(f"PlatinumBrowser cleanup of {self.id}: {type(e).__name__}: {e}")
+                exc.add_note(f"PlatinumBrowser cleanup of {self.id}: {type(e).__name__}: {_redact(str(e))}")
 
     async def _finish(self) -> list[BaseException]:
         errors: list[BaseException] = []
@@ -276,7 +276,7 @@ class PlatinumBrowser:
             try:
                 await self.browser.stop()  # browser-use's daemon only; the remote browser keeps running
             except Exception as e:  # noqa: BLE001 - the Platinum side must still be cleaned up
-                logger.debug("browser-use stop: %s", e)
+                logger.debug("browser-use stop: %s", _redact(str(e)))
         if self.id is None:
             return errors
         client = self.client
