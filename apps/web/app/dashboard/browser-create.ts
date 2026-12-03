@@ -313,3 +313,8 @@ export function residentialNote(prices: Partial<GibPrices> | null | undefined): 
   }
   return `Residential IP from Platinum’s proxy: ${perGib(r)} (both directions), plus egress at ${perGib(e)} sent. ${tail}`;
 }
+
+/** A start's duration as the panel shows it: tenths of a second, e.g. "1.3 s". */
+export function startSeconds(ms: number): string {
+  return `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+}

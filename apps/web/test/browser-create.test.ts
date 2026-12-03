@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
-  buildCreateBody, curlFor, fieldCount, residentialNote, type CreateForm,
+  buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -203,7 +203,9 @@ test('BrowsersTab opens the New browser panel, not the old name-only modal', () 
   assert.match(panel, /return h\(Drawer, \{/);
   assert.match(panel, /const out = buildCreateBody\(form\);/);
   assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, /);
-  assert.match(panel, /working: 'Starting… \(up to 90 s\)'/);
+  // The button counts the start up live; it never promises a worst case ("up to 90 s").
+  assert.match(panel, /working: `Starting… \$\{startSeconds\(elapsed\)\}`/);
+  assert.ok(!/up to 90/.test(panel));
   assert.match(panel, /h\(InlineError, \{ msg: err/);
   assert.match(src, /showNew && h\(NewBrowserPanel, \{/);
   // Every form field has a control in the panel.
@@ -253,4 +255,10 @@ test('the identity country list holds every supported country once, by English n
   const names = listed.map((c) => countryLabel(c).replace(/^[A-Z]{2} · /, ''));
   assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, 'en')));
   assert.equal(countryLabel('DE'), 'DE · Germany');
+});
+
+test('a start reads in tenths of a second', () => {
+  assert.equal(startSeconds(0), '0.0 s');
+  assert.equal(startSeconds(1260), '1.3 s');
+  assert.equal(startSeconds(-5), '0.0 s');
 });

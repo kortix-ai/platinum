@@ -27,7 +27,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -723,6 +723,15 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [bad, setBad] = useState('');           // the form field the error is about
+  // How long this create has run, shown live on the button: the honest number, not the API's
+  // worst-case timeout (a warm create answers in about a second).
+  const [startedAt, setStartedAt] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!busy || !startedAt) return undefined;
+    const t = setInterval(() => setElapsed(Date.now() - startedAt), 100);
+    return () => clearInterval(t);
+  }, [busy, startedAt]);
   // Closing the panel does not stop a create: once it answers, the list reloads.
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -737,11 +746,13 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
     if (busy) return;
     const out = buildCreateBody(form);
     if (out.error) return refuse(out);
+    const t0 = Date.now();
+    setStartedAt(t0); setElapsed(0);
     setBusy(true); setErr(''); setBad('');
     try {
-      // The API answers once Chromium is reachable: up to about 90 s.
+      // The API answers once the browser can take a CDP connection.
       const r = await api.post('/v1/browsers', out.body, { quiet: true });
-      toast.success('browser ready');
+      toast.success(`browser ready in ${startSeconds(Date.now() - t0)}`);
       onCreated(r, alive.current);
     } catch (e) {
       if (alive.current) { setErr(errText(e)); setBusy(false); } else toast.error(errText(e));
@@ -783,7 +794,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
       h('div', { className: 'flex-1' }),
       h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
       h(Button, { variant: 'accent', disabled: busy, onClick: create },
-        h(BusyLabel, { busy, idle: 'Create', working: 'Starting… (up to 90 s)' }))));
+        h(BusyLabel, { busy, idle: 'Create', working: `Starting… ${startSeconds(elapsed)}` }))));
 
   return h(Drawer, {
     title: 'New browser', subtitle: 'Every option has a default. Create as is for a headless browser.',
