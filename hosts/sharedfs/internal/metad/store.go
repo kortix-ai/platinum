@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -654,7 +655,7 @@ func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc 
 		return err
 	}
 	if s.peer != "" {
-		req, _ := http.NewRequest(http.MethodPut, s.peer+"/chunk/"+sha, bytes.NewReader(data))
+		req, _ := http.NewRequest(http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
 		req.Header.Set("X-Sfs-Replica", "1")
 		s.setAuth(req)
 		resp, err := s.client.Do(req)
@@ -710,8 +711,36 @@ func (s *ChunkStore) setAuth(req *http.Request) {
 	}
 }
 
+// peerURL is sha's chunk URL on the peer, in this store's org (the peer's
+// store for the same org, not its base store).
+func (s *ChunkStore) peerURL(sha, flag string) string {
+	q := url.Values{}
+	if s.org != "" {
+		q.Set("o", s.org)
+	}
+	if flag != "" {
+		q.Set(flag, "1")
+	}
+	u := s.peer + "/chunk/" + sha
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	return u
+}
+
+// peerGet reads sha from the peer's store for this org. An org store also
+// looks in the peer's base store: replicas of org chunks went there before
+// replication carried the org.
 func (s *ChunkStore) peerGet(sha string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, s.peer+"/chunk/"+sha+"?local=1", nil)
+	b, err := s.peerGetURL(sha, s.peerURL(sha, "local"))
+	if errors.Is(err, ErrNotFound) && s.org != "" {
+		b, err = s.peerGetURL(sha, s.peer+"/chunk/"+sha+"?local=1")
+	}
+	return b, err
+}
+
+func (s *ChunkStore) peerGetURL(sha, u string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
