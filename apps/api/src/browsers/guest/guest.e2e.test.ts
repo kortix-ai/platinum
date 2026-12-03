@@ -21,7 +21,9 @@ function findChrome(): string | null {
   return null;
 }
 const chrome = findChrome();
-const PORT = 41000 + Math.floor(Math.random() * 2000);
+// Below Linux's ephemeral range (32768-60999): an outgoing connection from a test running beside
+// this one takes its local port from that range, and held a port picked there (EADDRINUSE on CI).
+const PORT = 26000 + Math.floor(Math.random() * 2000);
 const procs: { kill: (s?: number) => void }[] = [];
 const profile = mkdtempSync(join(tmpdir(), 'pt-guest-test-'));
 afterAll(() => { for (const p of procs) p.kill(9); rmSync(profile, { recursive: true, force: true }); });
