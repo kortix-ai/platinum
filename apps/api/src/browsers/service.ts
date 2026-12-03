@@ -619,3 +619,50 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
   }
   return { id, status: 'deleted' };
 }
+
+// ── orphans ─────────────────────────────────────────────────────────────────
+
+/** How long a browser keeps its row after its sandbox was deleted, before the sweep marks it. */
+export const ORPHAN_GRACE_MS = 5 * 60_000;
+/** Rows marked per pass; the next pass takes the rest. */
+const ORPHAN_BATCH = 1000;
+export const ORPHAN_REASON = 'the browser sandbox was deleted outside the browsers API';
+
+/**
+ * A browser whose sandbox was deleted behind its back (through the sandbox API, an
+ * org's cleanup, a reaper) reads as `deleted` (deriveStatus) but kept its row, so it
+ * stayed in every list and in `total` for good. This marks those rows deleted, on
+ * proof only: the sandbox row exists and says it is deleted, for longer than
+ * ORPHAN_GRACE_MS. A missing sandbox row is never proof (production never removes one),
+ * and a browser that never became ready, or failed, is left as it is. The row stays
+ * readable by id with its reason; only lists stop showing it. Regional, like the table.
+ */
+export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> {
+  const cutoff = new Date(now.getTime() - ORPHAN_GRACE_MS);
+  // DESTROY(browser-orphan-row-deleted): a browsers row only; the sandbox state is read as proof.
+  const rows = await db.execute(sql`
+    UPDATE browsers SET deleted_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
+                        last_error = COALESCE(browsers.last_error, ${ORPHAN_REASON})
+     WHERE browsers.id IN (
+       SELECT b.id FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+        WHERE b.deleted_at IS NULL AND b.failed_at IS NULL AND b.ready_at IS NOT NULL
+          AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+          AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
+        LIMIT ${ORPHAN_BATCH})
+       AND browsers.deleted_at IS NULL
+    RETURNING browsers.id`) as unknown as { id: string }[];
+  const ids = Array.from(rows, (r) => r.id);
+  if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
+  return ids;
+}
+
+let orphanReaperStarted = false;
+/** Region leader only: browsers is regional. Every 5 minutes. */
+export function startBrowserOrphanReaper(isLeader: () => boolean): void {
+  if (orphanReaperStarted) return;
+  orphanReaperStarted = true;
+  setInterval(() => {
+    if (!isLeader()) return;
+    reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+  }, 5 * 60_000).unref?.();
+}

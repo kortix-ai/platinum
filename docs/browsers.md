@@ -172,6 +172,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `last_error` is set when the status is `failed` or `unresponsive`.
 
+A browser whose sandbox is deleted through the sandbox API shows as `deleted`. About 10 minutes later it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
+
 ### When a browser runs out of memory
 
 A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
@@ -205,7 +207,7 @@ You can also skip `resume`. Connecting with a valid CDP URL wakes a paused brows
 
 By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.
 
-> **Warning:** the idle timer counts new connections and HTTP requests. Traffic on a CDP connection that is already open does not count. A script that works over one long connection still gets paused when the timer runs out. Reconnect with a CDP URL to wake the browser.
+The idle timer counts new connections, HTTP requests, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. A script that only listens, sending nothing for the whole timeout, still gets paused. Reconnect with a CDP URL to wake the browser.
 
 ### What a pause keeps
 
@@ -436,6 +438,8 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
+With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+
 Notes:
 
 - Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
@@ -480,6 +484,7 @@ Errors use the standard `{ error, code }` shape.
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
+| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

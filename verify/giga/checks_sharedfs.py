@@ -12,7 +12,9 @@ Cross-host placement: create has no host pin for a tenant, so a sandbox that lan
 that already has its share is deleted and made again. The scheduler ranks a host by the depth of
 its command queue before the RAM lottery (apps/api/src/scheduler.ts hostInFlightDepth), so while
 a host runs a backup or two every create goes to its peer: the retries are spread over
-PLACE_WAIT_S (a backup runs for minutes), at most PLACE_TRIES per wanted sandbox.
+PLACE_WAIT_S (a backup runs for minutes; two back to back on the lane held one host's queue
+for 181 s), at most PLACE_TRIES per wanted sandbox. The pauses double up to 60 s, so the window,
+not the count, is what ends the wait: 6 tries used to run out at 135 s, before the backups did.
 meta.host_templates ({host_id: template}) makes it deterministic on a rig with a template kept
 on one host each.
 The checks run over every host that serves shared volumes, up to meta.shared_hosts_max (4):
@@ -29,7 +31,7 @@ from checks_load_cp import _host_of, admin_req
 from core import Fail, Skip, check, clock
 
 MNT = "/mnt/s"
-PLACE_TRIES = 6
+PLACE_TRIES = 10
 PLACE_WAIT_S = 240
 FILES_PER_SANDBOX = 250
 RACE_ROUNDS = 30

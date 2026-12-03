@@ -342,7 +342,14 @@ rss() {
 }
 
 # pick_hog: "<pid> <comm> <rss> <growth/s>" of the work process growing
-# fastest over 1 s, or the biggest when none grew. "0" when none qualifies.
+# fastest over 1 s, or the biggest when none grew by GROW_MIN. "0" when none
+# qualifies. GROW_MIN (2 MiB, more than a one-shot command such as sleep holds
+# in all) keeps out a process merely paging itself in: under a full stall the
+# processes that fill the box cannot grow, and a loop's fresh sleep, caught
+# loading its libc, was the fastest grower. It was slowed, the stall went on,
+# and a browser's capture hung 90 s with nothing killed (release gate
+# browsers.large_screenshot, 2026-11-30 and 2026-12-02).
+GROW_MIN=2097152
 pick_hog() {
 	best=0 bp= bc= big=0 gp= gc=
 	while read -r p; do
@@ -358,7 +365,7 @@ pick_hog() {
 		r=$(rss "$p")
 		eval "a=\${r0_$p:-$r}"
 		d=$((r - a))
-		[ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
+		[ "$d" -ge "$GROW_MIN" ] && [ "$d" -gt "$best" ] && { best=$d bp=$p bc=$c br=$r; }
 		[ "$r" -gt "$big" ] && { big=$r gp=$p gc=$c; }
 	done < "$CG/pt-work/cgroup.procs"
 	if [ -n "$bp" ]; then echo "$bp $bc $br $best"

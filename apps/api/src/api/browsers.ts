@@ -9,6 +9,7 @@ import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
+import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
@@ -96,6 +97,15 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
+    // region this control plane does not serve goes there whole, with the caller's own
+    // credential, before anything is made here. The in-process sandbox create cannot forward it:
+    // its request carries no Authorization and a dispatcher-local URL, so the hop reached the
+    // other region as an unauthenticated POST / and every such create failed.
+    if (parsed.data.region) {
+      const regional = await regionalCreate(c, parsed.data.region);
+      if (regional) return regional;
+    }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
       const { profile_id, ...input } = parsed.data;
