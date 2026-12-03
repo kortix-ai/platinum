@@ -11,6 +11,8 @@ import { Alert as UiAlert } from '@/components/ui/feedback';
 import { ToneBadge } from '@/components/tone-badge';
 import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
+import { keyParams, mouseParams, wheelParams } from './live-session';
+import { useLiveView } from './use-live';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -20,14 +22,14 @@ import { reportPageError } from '@/lib/page-error';
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
-  ArrowRight, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
+  ArrowLeft, ArrowRight, ArrowClockwise, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
   FloppyDisk, Globe, Lock, Memory, Pause, Play, Plus, Trash, X,
 } from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, SUPPORTED_COUNTRIES, buildCreateBody, countryLabel, curlFor } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -51,7 +53,7 @@ const errText = (e) => String(e?.body?.error || e?.message || e);
 const ICONS = {
   globe: Globe, cpu: Cpu, mem: Memory, clock: Clock, copy: Copy, rotate: ArrowsClockwise, max: CornersOut, lock: Lock,
   follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
-  trash: Trash, check: Check, save: FloppyDisk,
+  trash: Trash, check: Check, save: FloppyDisk, back: ArrowLeft, fwd: ArrowRight, reload: ArrowClockwise,
 };
 function Svg({ n, s = 14 }) {
   return h(ICONS[n], { size: s, 'aria-hidden': true });
@@ -78,32 +80,10 @@ function TopToasts() {
 const topToast = (text, sub) => pushTop?.(text, sub);
 
 // ── live view ───────────────────────────────────────────────────────────────
-// Native viewer over the browser's own CDP socket (a short-lived token minted
-// here, held only in memory and in the socket URL; never rendered or logged).
-// One browser-level socket carries everything: Target.* events drive the tab
-// list, follow mode and activity; one flattened page session at a time carries
-// Page.screencastFrame JPEGs into every mounted canvas and Input.* events back.
-//
-// Steel's own /v1/sessions/cast route cannot be used: it derives the session id
-// from "/sessions/<id>/cast" but registers only "/v1/sessions/cast", so every
-// upgrade is refused. Plain CDP needs no cooperation from that route.
-//
-// What the agent is doing is inferred (browser-tabs.ts): CDP emits NO event when
-// a tab is brought to front (Page.bringToFront / Target.activateTarget produce
-// nothing on the browser socket). The agent's tab is the one with the newest
-// open, URL or title change, or attach by another client; tabs open before the
-// view connected are dated by their page's navigation start. Clicks and typing
-// from another client are not visible over CDP at all, so the activity list
-// only carries tab and navigation events.
-const SHOT = { format: 'jpeg', quality: 72, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1 };
-const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-const b64Blob = (b64) => {
-  const bin = atob(b64), u8 = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-  return new Blob([u8], { type: 'image/jpeg' });
-};
-const TRAIL_MAX = 60;
-const PROBE_MS = 2500;
+// The viewer is the shared live session (live-session.ts, through use-live.ts), the same one
+// the embeddable page (app/live) runs. It connects with a control live link, not the browser's
+// CDP URL: the panel never holds a credential that can read cookies, and a person driving from
+// here is not held back by a handoff, as the browser's own CDP clients are.
 
 function Fav({ url }) {
   const host = /^https?:/i.test(url || '') ? hostOf(url) : '';
@@ -112,216 +92,14 @@ function Fav({ url }) {
 }
 
 function useLive(api, browser) {
-  const [state, setState] = useState('idle');          // idle | connecting | live | closed
-  const [note, setNote] = useState('');
-  const [tabs, setTabs] = useState([]);                // [{ id, title, url, t, attached }]
-  const [watched, setWatched] = useState(null);
-  const [switching, setSwitching] = useState(false);   // the watched tab has not painted yet
-  const [agent, setAgent] = useState(null);            // the tab with the newest activity
-  const [trail, setTrail] = useState([]);              // newest first
-  const [follow, setFollow] = useState(true);
-  const canvases = useRef(new Set());
-  const last = useRef(null);                           // offscreen copy of the newest frame
-  const sockRef = useRef(null);
-  const sessRef = useRef({ sid: null, w: 1920, h: 1080 });
-  const followRef = useRef(true);
-  const ctlRef = useRef({ watch: null, followAgent: null });
-  const secretRef = useRef(null);                      // { url, exp }
-  const genRef = useRef(0);                            // bumps on every start/stop: a stale start gives up
-  followRef.current = follow;
-
-  const stop = useCallback(() => {
-    genRef.current++;
-    const ws = sockRef.current; sockRef.current = null;
-    if (!ws) return;
-    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-    try { ws.close(); } catch {}
-  }, []);
-
-  const freshUrl = async () => {
-    const s = secretRef.current;
-    if (s && (!s.exp || new Date(s.exp).getTime() - Date.now() > 30000)) return s.url;
-    const r = await api.post(`/v1/browsers/${browser.id}/cdp-url`, { ttl_seconds: 900 }, { quiet: true });
-    secretRef.current = { url: r.cdp_url, exp: r.expires_at };
-    return r.cdp_url;
-  };
-
-  const start = async () => {
-    stop(); setState('connecting'); setNote(''); setSwitching(false);
-    const gen = genRef.current;
-    let url;
-    try { url = await freshUrl(); } catch (e) { if (gen === genRef.current) { setState('closed'); setNote(errText(e)); } return; }
-    if (gen !== genRef.current) return;               // stopped or restarted while the URL was minted
-    let ws;
-    try { ws = new WebSocket(url); } catch { setState('closed'); setNote('could not open socket'); return; }
-    sockRef.current = ws;
-    const sess = sessRef.current; sess.sid = null;
-    const map = new Map();                             // targetId -> tab
-    const own = new Set();                             // targets this view attaches to itself
-    const early = [];                                  // activity before the seed lines are in
-    let seq = 0, want = null, discovered = false, ready = false;
-    const cbs = {};
-    const send = (method, params, sessionId, cb) => {
-      if (ws.readyState !== 1) return;
-      const id = ++seq; if (cb) cbs[id] = cb;
-      ws.send(JSON.stringify({ id, method, params: params || {}, sessionId }));
-    };
-    const sync = () => { setTabs(Array.from(map.values())); setAgent(agentOf(map.values())?.id || null); };
-    const row = (e) => ({ ...e, k: Math.random() });
-    const log = (e) => { if (!e) return; if (ready) setTrail((l) => [row(e), ...l].slice(0, TRAIL_MAX)); else early.unshift(e); };
-    const clear = () => {
-      last.current = null;
-      for (const cv of canvases.current) cv.getContext('2d')?.clearRect(0, 0, cv.width, cv.height);
-    };
-    // A frame decoded after the view moved to another tab is dropped, never painted.
-    const paint = async (b64, sid) => {
-      const bmp = await createImageBitmap(b64Blob(b64));
-      if (sid !== sess.sid || sockRef.current !== ws) { bmp.close?.(); return; }
-      const off = last.current || (last.current = document.createElement('canvas'));
-      for (const cv of [off, ...canvases.current]) {
-        if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
-        cv.getContext('2d').drawImage(bmp, 0, 0);
-      }
-      bmp.close?.();
-      setState('live'); setNote(''); setSwitching(false);
-    };
-    // One attached session at a time: stop the old screencast and detach, then
-    // attach the new tab and start its screencast on the new session.
-    const watch = (targetId) => {
-      if (!targetId || targetId === want) return;
-      if (sess.sid) {
-        send('Page.stopScreencast', {}, sess.sid);
-        send('Target.detachFromTarget', { sessionId: sess.sid });
-      }
-      if (want) own.delete(want);
-      sess.sid = null; want = targetId; own.add(targetId);
-      setWatched(targetId); setSwitching(true); clear();
-      send('Target.attachToTarget', { targetId, flatten: true }, undefined, (r) => {
-        const sid = r.result?.sessionId;
-        if (!sid) { if (want === targetId) setNote('could not attach to the tab'); return; }
-        if (want !== targetId) { send('Target.detachFromTarget', { sessionId: sid }); return; }
-        sess.sid = sid;
-        send('Page.startScreencast', SHOT, sid);
-        // Idle pages emit no screencast frames: grab one still so the canvas is never blank.
-        send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, sid, (s) => { if (s.result?.data) paint(s.result.data, sid).catch(() => {}); });
-      });
-    };
-    const followAgent = () => {
-      if (!ready) return;
-      const a = agentOf(map.values());
-      if (a) watch(a.id);
-      else { want = null; sess.sid = null; setWatched(null); clear(); setState('connecting'); setNote('no open page'); }
-    };
-    ctlRef.current = { watch, followAgent };
-
-    // Dates each page open before the view connected by its navigation start,
-    // clamped to before now so a skewed remote clock never outranks a live event.
-    const probe = (done) => {
-      const t0 = Date.now();
-      const left = new Set(Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank').map((t) => t.id));
-      let fin = false;
-      const finish = () => { if (!fin) { fin = true; done(); } };
-      if (!left.size) return finish();
-      setTimeout(finish, PROBE_MS);
-      for (const id of left) {
-        own.add(id);
-        const end = (sid) => {
-          if (sid) send('Target.detachFromTarget', { sessionId: sid }, undefined, () => { if (id !== want) own.delete(id); });
-          else if (id !== want) own.delete(id);
-          left.delete(id); if (!left.size) finish();
-        };
-        send('Target.attachToTarget', { targetId: id, flatten: true }, undefined, (r) => {
-          const sid = r.result?.sessionId; if (!sid) return end(null);
-          send('Runtime.evaluate', { expression: 'performance.timeOrigin', returnByValue: true }, sid, (e) => {
-            const v = Number(e.result?.result?.value), cur = map.get(id);
-            if (cur && v > 0 && !fin) cur.t = Math.max(cur.t, Math.min(v, t0 - 1));
-            end(sid);
-          });
-        });
-      }
-    };
-
-    ws.onopen = () => {
-      // Discovery replays a targetCreated for every existing target before it
-      // answers; those are the open tabs, not new ones.
-      send('Target.setDiscoverTargets', { discover: true }, undefined, () => {
-        discovered = true;
-        send('Target.getTargets', {}, undefined, (m) => {
-          for (const t of m.result?.targetInfos || []) addKnown(map, t);
-          sync();
-          probe(() => {
-            if (sockRef.current !== ws || ready) return;
-            ready = true; sync();
-            setTrail([...early, ...seedEntries(map.values())].map(row).slice(0, TRAIL_MAX));
-            followAgent();
-          });
-        });
-      });
-    };
-    // Chromium reports a tab's URL change at commit but not the title the page
-    // sets afterwards, so the tab is re-read a little after each navigation.
-    const REREAD_MS = [1500, 5000];
-    const onTarget = (method, p) => {
-      const id = p.targetInfo?.targetId || p.targetId;
-      const known = map.has(id);
-      const e = applyEvent(map, method, p, Date.now(), own);
-      if (!known && !map.has(id)) return;
-      sync(); log(e);
-      if (e?.kind === 'nav' || e?.kind === 'open') {
-        for (const ms of REREAD_MS) setTimeout(() => {
-          if (sockRef.current === ws && map.has(id)) send('Target.getTargetInfo', { targetId: id }, undefined, (r) => {
-            if (r.result?.targetInfo && map.has(id)) onTarget('Target.targetInfoChanged', { targetInfo: r.result.targetInfo });
-          });
-        }, ms);
-      }
-      if (method === 'Target.targetDestroyed' && id === want) { own.delete(id); want = null; sess.sid = null; }
-      if (ready && (followRef.current || !want)) followAgent();
-    };
-    ws.onmessage = (ev) => {
-      let m; try { m = JSON.parse(ev.data); } catch { return; }
-      if (m.id && cbs[m.id]) { const f = cbs[m.id]; delete cbs[m.id]; f(m); return; }
-      const p = m.params || {};
-      switch (m.method) {
-        case 'Target.targetCreated':
-        case 'Target.targetInfoChanged':
-        case 'Target.targetDestroyed':
-          if (!discovered && m.method === 'Target.targetCreated') { addKnown(map, p.targetInfo); sync(); break; }
-          onTarget(m.method, p);
-          break;
-        case 'Page.screencastFrame': {
-          if (m.sessionId !== sess.sid) break;
-          send('Page.screencastFrameAck', { sessionId: p.sessionId }, sess.sid);
-          if (p.metadata?.deviceWidth) { sess.w = p.metadata.deviceWidth; sess.h = p.metadata.deviceHeight; }
-          paint(p.data, m.sessionId).catch(() => {});
-          break;
-        }
-        default:
-      }
-    };
-    ws.onclose = () => { if (sockRef.current === ws) { sockRef.current = null; setState('closed'); setNote((n) => n || 'disconnected'); } };
-    ws.onerror = () => {};
-  };
-
-  // The view is always on: it starts with the panel and again after a resume.
-  // A different browser, or any state other than running, drops the socket.
-  useEffect(() => () => stop(), [stop]);
-  useEffect(() => {
-    stop(); setState('idle'); setTabs([]); setWatched(null); setAgent(null); setTrail([]); setSwitching(false); secretRef.current = null; last.current = null;
-  }, [browser.id, stop]);
-  useEffect(() => {
-    if (browser.status === 'running') start(); else { stop(); setState('idle'); }
-  }, [browser.id, browser.status]);   // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Turning follow back on jumps to the agent's tab; after that the socket handler keeps it there.
-  useEffect(() => { if (follow) ctlRef.current.followAgent?.(); }, [follow]);
-
-  const restart = () => { secretRef.current = null; start(); };
-  const show = (id) => { followRef.current = false; setFollow(false); ctlRef.current.watch?.(id); };
-  const cmd = (method, params) => {
-    const ws = sockRef.current, sid = sessRef.current.sid;
-    if (ws && ws.readyState === 1 && sid) ws.send(JSON.stringify({ id: 1e9 + Math.floor(Math.random() * 1e9), method, params, sessionId: sid }));
-  };
-  return { state, note, tabs, watched, switching, agent, trail, follow, setFollow, show, restart, start, cmd, canvases, last, sess: sessRef };
+  return useLiveView({
+    key: browser.id,
+    active: browser.status === 'running',
+    mint: async () => {
+      const r = await api.post(`/v1/browsers/${browser.id}/live-url`, { mode: 'control', ttl_seconds: 900 }, { quiet: true });
+      return { url: r.cdp_url, exp: r.expires_at };
+    },
+  });
 }
 
 // A canvas that receives every frame; a newly mounted one starts on the newest frame.
@@ -361,8 +139,12 @@ function LiveScreen({ live, browser, onOpen }) {
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
         !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
         h('span', null, msg),
-        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'),
+        noPage(live, browser) && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.openTab().then(() => onOpen()); } }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))));
 }
+
+/** Running and connected, but no page to show: the browser has no tab open yet. */
+const noPage = (live, browser) => browser.status === 'running' && !live.watched && live.note === 'no open page';
 
 const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
 function Activity({ trail }) {
@@ -400,7 +182,37 @@ const FollowToggle = ({ live }) => h('button', { className: 'brw-follow' + (live
   title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 12 }), 'Follow agent');
 
 // ── enlarged view: a browser window in the middle, the page blurred behind ──
+// The live view's address bar: back, forward, reload, the shown tab's URL (type another and press
+// Enter to go there, Escape to put the URL back), and a new tab. With no tab open, typing an address
+// opens one on it. Navigation goes over the same socket as the view (live-session.ts), so a
+// restricted browser's filter decides what it may open.
+function AddressBar({ live, enabled, inputRef }) {
+  const cur = live.tabs.find((t) => t.id === live.watched);
+  const shown = cur ? (cur.url === 'about:blank' ? '' : cur.url) : '';
+  const [text, setText] = useState(shown);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => { if (!editing) setText(shown); }, [shown, editing]);
+  const go = async (e) => {
+    e.preventDefault();
+    const ok = await live.navigate(text);
+    if (ok) { setEditing(false); inputRef.current?.blur(); }
+  };
+  const nav = (label, icon, onClick, disabled) => h('button', { type: 'button', className: 'brw-nav', 'aria-label': label, title: label, disabled, onClick }, h(Svg, { n: icon, s: 13 }));
+  return h('form', { className: 'brw-url brw-addr', onSubmit: go },
+    nav('Back', 'back', () => live.history(-1), !enabled || !cur),
+    nav('Forward', 'fwd', () => live.history(1), !enabled || !cur),
+    nav('Reload', 'reload', () => live.reload(), !enabled || !cur),
+    h('input', { ref: inputRef, className: 'brw-addr-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off',
+      'aria-label': 'Address', placeholder: cur ? 'Type a URL and press Enter' : 'Open a page: type a URL and press Enter',
+      onFocus: (e) => { setEditing(true); e.target.select(); },
+      onBlur: () => setEditing(false),
+      onChange: (e) => setText(e.target.value),
+      onKeyDown: (e) => { e.stopPropagation(); if (e.key === 'Escape') { setText(shown); e.currentTarget.blur(); } } }),
+    nav('New tab', 'plus', () => live.openTab().then(() => inputRef.current?.focus()), !enabled));
+}
+
 function LiveWindow({ live, browser, onClose }) {
+  const addrRef = useRef(null);
   const [interact, setInteract] = useState(false);
   const [menu, setMenu] = useState(false);
   const interactRef = useRef(false);
@@ -425,24 +237,17 @@ function LiveWindow({ live, browser, onClose }) {
   // to the front (this also changes the agent's active tab, which is the point).
   useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Input, scaled from canvas pixels to the remote CSS viewport.
-  const pt = (e) => {
-    const r = (e.currentTarget || cvRef.current).getBoundingClientRect(), s = live.sess.current;
-    return { x: Math.round(((e.clientX - r.left) / r.width) * s.w), y: Math.round(((e.clientY - r.top) / r.height) * s.h) };
-  };
-  const BTN = ['left', 'middle', 'right'];
+  // Input, scaled from canvas pixels to the remote CSS viewport (live-session.ts).
   const mouse = (type) => (e) => {
     if (!interactRef.current) return;
     if (type !== 'mouseMoved') e.currentTarget.focus();
-    live.cmd('Input.dispatchMouseEvent', { type, ...pt(e), button: type === 'mouseMoved' ? 'none' : BTN[e.button] || 'left',
-      buttons: e.buttons, clickCount: type === 'mouseMoved' ? 0 : Math.max(1, e.detail), modifiers: mods(e) });
+    live.cmd('Input.dispatchMouseEvent', mouseParams(type, e, e.currentTarget.getBoundingClientRect(), live.sess.current));
   };
   const key = (type) => (e) => {
-    if (!interactRef.current || e.key === 'Escape') return;
+    const params = interactRef.current && keyParams(type, e);
+    if (!params) return;
     e.preventDefault();
-    const text = type === 'keyDown' && e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : (e.key === 'Enter' && type === 'keyDown' ? '\r' : undefined);
-    live.cmd('Input.dispatchKeyEvent', { type: text ? 'keyDown' : type === 'keyDown' ? 'rawKeyDown' : 'keyUp', text, key: e.key, code: e.code,
-      windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode, modifiers: mods(e) });
+    live.cmd('Input.dispatchKeyEvent', params);
   };
   // Wheel must be non-passive so the page behind does not scroll.
   useEffect(() => {
@@ -451,8 +256,7 @@ function LiveWindow({ live, browser, onClose }) {
     const onWheel = (e) => {
       if (!interactRef.current) return;
       e.preventDefault();
-      live.cmd('Input.dispatchMouseEvent', { type: 'mouseWheel', ...pt({ currentTarget: cv, clientX: e.clientX, clientY: e.clientY }),
-        deltaX: e.deltaX, deltaY: e.deltaY, modifiers: mods(e) });
+      live.cmd('Input.dispatchMouseEvent', wheelParams(e, cv.getBoundingClientRect(), live.sess.current));
     };
     cv.addEventListener('wheel', onWheel, { passive: false });
     return () => cv.removeEventListener('wheel', onWheel);
@@ -479,8 +283,7 @@ function LiveWindow({ live, browser, onClose }) {
               t.id === live.agent && h('span', { className: 'brw-agent' }, 'agent'))))),
           h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close', style: { margin: '0 0 4px' } }, '×')),
         h('div', { className: 'brw-win-addr' },
-          h('div', { className: 'brw-url' }, h(Svg, { n: 'lock', s: 12 }),
-            h('span', { className: 'brw-trunc' }, cur ? (urlLabel(cur.url) || tabName(cur)) : (live.note || 'connecting…'))),
+          h(AddressBar, { live, enabled: browser.status === 'running' && live.state !== 'closed', inputRef: addrRef }),
           h('div', { className: 'brw-seg' },
             h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
             h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
@@ -490,7 +293,10 @@ function LiveWindow({ live, browser, onClose }) {
             onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
             onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
             onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
-          interact && h('div', { className: 'brw-driving' })),
+          interact && h('div', { className: 'brw-driving' }),
+          noPage(live, browser) && h('div', { className: 'brw-msg' },
+            h('span', null, 'No tab is open.'),
+            h(Button, { variant: 'ghost', size: 'sm', onClick: () => live.openTab().then(() => addrRef.current?.focus()) }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))),
         h('div', { className: 'brw-win-foot' },
           h('span', { className: dotClass(live, browser.status) }),
           h('span', { className: 'text-zinc-300' }, label(browser)),
@@ -683,6 +489,20 @@ function useRegions(api) {
   return regions;
 }
 
+// The per-GiB prices the residential proxy bills now (GET /v1/browsers/limits `prices`, read from
+// the API's pricing config); null while they load or if the read fails, which leaves the note
+// without a number.
+function useGibPrices(api) {
+  const [prices, setPrices] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/limits', { quiet: true })
+      .then((r) => { if (!cancelled) setPrices(r?.prices ?? null); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return prices;
+}
+
 // ui.Field's label is not tied to its control, so each control carries its own name.
 const NB_LABEL = {
   name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
@@ -704,10 +524,20 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
   const regions = useRegions(api);
+  const prices = useGibPrices(api);
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [bad, setBad] = useState('');           // the form field the error is about
+  // How long this create has run, shown live on the button: the honest number, not the API's
+  // worst-case timeout (a warm create answers in about a second).
+  const [startedAt, setStartedAt] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!busy || !startedAt) return undefined;
+    const t = setInterval(() => setElapsed(Date.now() - startedAt), 100);
+    return () => clearInterval(t);
+  }, [busy, startedAt]);
   // Closing the panel does not stop a create: once it answers, the list reloads.
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -722,11 +552,13 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
     if (busy) return;
     const out = buildCreateBody(form);
     if (out.error) return refuse(out);
+    const t0 = Date.now();
+    setStartedAt(t0); setElapsed(0);
     setBusy(true); setErr(''); setBad('');
     try {
-      // The API answers once Chromium is reachable: up to about 90 s.
+      // The API answers once the browser can take a CDP connection.
       const r = await api.post('/v1/browsers', out.body, { quiet: true });
-      toast.success('browser ready');
+      toast.success(`browser ready in ${startSeconds(Date.now() - t0)}`);
       onCreated(r, alive.current);
     } catch (e) {
       if (alive.current) { setErr(errText(e)); setBusy(false); } else toast.error(errText(e));
@@ -768,7 +600,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
       h('div', { className: 'flex-1' }),
       h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
       h(Button, { variant: 'accent', disabled: busy, onClick: create },
-        h(BusyLabel, { busy, idle: 'Create', working: 'Starting… (up to 90 s)' }))));
+        h(BusyLabel, { busy, idle: 'Create', working: `Starting… ${startSeconds(elapsed)}` }))));
 
   return h(Drawer, {
     title: 'New browser', subtitle: 'Every option has a default. Create as is for a headless browser.',
@@ -794,8 +626,8 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         seg('network', 'Network', [['direct', 'Direct'], ['managed', 'Residential'], ['custom', 'Your own proxy']]),
         form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
         form.network === 'managed' && h('div', { className: 'mt-4' },
-          field('Exit country (optional)', country('managedCountry', 'Any, or a code such as US')),
-          h(Note, null, 'Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. Needs an organization that has bought credits.')),
+          field('Exit country', select('managedCountry', [['', 'Any country'], ...countriesByName(PROXY_COUNTRIES).map((c) => [c, countryLabel(c)])])),
+          h(Note, null, residentialNote(prices))),
         form.network === 'custom' && h('div', { className: 'mt-4' },
           field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
@@ -810,7 +642,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country follows the proxy’s country, else US.'),
         form.identity === 'off' && h(Note, null, 'Plain Chromium, for a client that applies a fingerprint of its own.'),
         form.identity === 'custom' && h('div', { className: 'mt-4' },
-          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...SUPPORTED_COUNTRIES.map((c) => [c, countryLabel(c)])]),
+          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...countriesByName().map((c) => [c, countryLabel(c)])]),
             'Picks the languages and the timezone. Give your proxy’s exit country.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
             field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),

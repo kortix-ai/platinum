@@ -204,7 +204,7 @@ def _lifecycle(ctx):
                             headers={"Idempotency-Key": key})
     answered = time.time()
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
+        raise Skip("the browser template is still being built on this target")
     if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
         raise Fail(f"create -> {code}: {str(made)[:200]}")
     created_ms = (clock() - t0) * 1000
@@ -1032,7 +1032,7 @@ def _create_running(ctx, extra=None):
     code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", **(extra or {})},
                             timeout=240, retry_503=False)
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
+        raise Skip("the browser template is still being built on this target")
     sid = made.get("sandbox_id") if isinstance(made, dict) else None
     if sid:
         ctx.adopt(sid)

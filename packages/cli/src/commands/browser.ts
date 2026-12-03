@@ -61,6 +61,8 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
+    'web-bot-auth': { type: 'boolean', description: 'Sign every request (Web Bot Auth) under the platform key' },
+    'web-bot-auth-key': { type: 'string', description: 'Sign every request under one of your signing keys (its id)' },
     region: { type: 'string', description: 'Region' },
     'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
     // Not --profile: that is the global flag naming the CLI config profile.
@@ -72,6 +74,8 @@ const create = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    if (args['web-bot-auth-key']) body.web_bot_auth = { key_id: resourceIdSegment(args['web-bot-auth-key'], 'signing key id') };
+    else if (args['web-bot-auth']) body.web_bot_auth = true;
     if (args.headful) body.headful = true;
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
@@ -145,6 +149,95 @@ const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a browser and its profile permanently.' },
   args: { ...GLOBAL_ARGS, id: ID },
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
+});
+
+// ── live links and the handoff: the browser's screen for someone without its CDP URL ──
+
+const oneOf = (flag: string, v: unknown, allowed: string[]) => {
+  if (v === undefined) return undefined;
+  if (!allowed.includes(String(v))) throw new CliError(`--${flag} must be ${allowed.join(' or ')}`);
+  return String(v);
+};
+/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp), so it pipes; it is a credential. */
+function printLive(ctx: { output: string }, r: any, cdp: boolean): void {
+  if (ctx.output !== 'table') return render(r, ctx.output);
+  process.stdout.write(String(cdp ? r.cdp_url : r.url) + '\n');
+}
+const liveUrl = defineCommand({
+  meta: { name: 'live-url', description: 'A link to the browser\'s screen: view (watch) or control (watch and type). Prints the page to embed.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    mode: { type: 'string', description: 'view (default) or control' },
+    ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
+    cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    const mode = oneOf('mode', args.mode, ['view', 'control']);
+    if (mode) body.mode = mode;
+    if (args.ttl) body.ttl_seconds = Number(args.ttl);
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp);
+  }),
+});
+const revokeLiveUrl = defineCommand({
+  meta: { name: 'revoke-live-url', description: 'Cut off one live link: new connections are refused and open ones close.' },
+  args: { ...GLOBAL_ARGS, id: ID, link: { type: 'positional', required: true, description: 'Live link id (lvl_…)' } },
+  run: handler(async (ctx, args) => {
+    const link = resourceIdSegment(args.link, 'live link id');
+    await ctx.client.del(`/v1/browsers/${args.id}/live-url/${link}`);
+    note(ctx, paint.green('✓') + ` revoked ${link}`);
+  }),
+});
+const handoffStart = defineCommand({
+  meta: { name: 'start', description: 'Hand the browser to a person: prints their control link; the agent\'s input is refused until it ends.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    instructions: { type: 'string', description: 'What the person should do (shown on the page)' },
+    timeout: { type: 'string', description: 'Seconds until it ends by itself (30-3600, default 600)' },
+    block: { type: 'string', description: 'input (default): the agent loses input and navigation; all: every command' },
+    cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.instructions) body.instructions = args.instructions;
+    if (args.timeout) body.timeout_seconds = Number(args.timeout);
+    const block = oneOf('block', args.block, ['input', 'all']);
+    if (block) body.block = block;
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/handoff`, body), !!args.cdp);
+  }),
+});
+const handoffStatus = defineCommand({
+  meta: { name: 'status', description: 'The active handoff, or the last one to end.' },
+  args: { ...GLOBAL_ARGS, id: ID },
+  run: handler(async (ctx, args) => {
+    const b = await ctx.client.get(`/v1/browsers/${args.id}`);
+    const r = { handoff: b.handoff ?? null };
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    const h = r.handoff;
+    process.stdout.write(h ? `${h.id}  ${h.status}  block=${h.block}  until ${h.ended_at ?? h.expires_at}\n` : 'no handoff\n');
+  }),
+});
+const handoffComplete = defineCommand({
+  meta: { name: 'complete', description: 'End the active handoff and let the agent go.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    failed: { type: 'boolean', description: 'The person could not do it (result failed)' },
+    note: { type: 'string', description: 'What happened (at most 500 characters)' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = { result: args.failed ? 'failed' : 'done' };
+    if (args.note) body.note = args.note;
+    const r = await ctx.client.post(`/v1/browsers/${args.id}/handoff/complete`, body);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` ${r.handoff.id} ${r.handoff.status}`);
+  }),
+});
+const handoff = defineCommand({
+  meta: { name: 'handoff', description: 'Hand the browser to a person (2FA, a CAPTCHA) and back.' },
+  subCommands: { start: handoffStart, status: handoffStatus, complete: handoffComplete },
 });
 
 // ── saved profiles: a browser's cookies + localStorage (Playwright storageState) ──
@@ -246,7 +339,89 @@ const saveProfile = defineCommand({
   }),
 });
 
+// ── signing keys: the organization's own Web Bot Auth keys (Ed25519) ──
+
+const KEY_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'name', get: (r) => r.name ?? '-' },
+  { key: 'status', get: (r) => (r.status === 'active' ? paint.green(r.status) : String(r.status)) },
+  { key: 'source' },
+  { key: 'signature_agent' },
+];
+const KEY_ID = { type: 'positional', required: true, description: 'Signing key id (its JWK thumbprint)' } as const;
+const KEY_FILE = { type: 'string', description: 'Upload this Ed25519 private key: a PKCS#8 PEM or JWK file, or - for stdin. Never printed.' } as const;
+
+/** The private key from a file (or stdin), as the API takes it: a JWK object or PEM text. Never echoed. */
+function readPrivateKey(path: string): unknown {
+  let text: string;
+  try { text = readFileSync(path === '-' ? 0 : path, 'utf8').trim(); } catch (e) { throw new CliError(`cannot read the private key file: ${(e as Error).message}`); }
+  if (text.startsWith('{')) {
+    try { return JSON.parse(text); } catch { throw new CliError('the private key file starts with { but is not JSON'); }
+  }
+  return text;
+}
+
+const keyCreate = defineCommand({
+  meta: { name: 'create', description: 'Create a signing key: generated by Platinum, or uploaded with --private-key-file.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'string', description: 'Key name' },
+    'signature-agent': { type: 'string', description: 'Your own directory URL (default: one Platinum hosts for your organization)' },
+    'private-key-file': KEY_FILE,
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.name) body.name = args.name;
+    if (args['signature-agent']) body.signature_agent = args['signature-agent'];
+    if (args['private-key-file']) body.private_key = readPrivateKey(args['private-key-file']);
+    render(await ctx.client.post('/v1/browsers/signing-keys', body), ctx.output);
+  }),
+});
+const keyList = defineCommand({
+  meta: { name: 'list', description: 'List signing keys.' },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get('/v1/browsers/signing-keys', { limit: args.limit, offset: args.offset });
+    render(ctx.output === 'table' ? r.rows : r, ctx.output, KEY_COLS);
+  }),
+});
+const keyGet = defineCommand({
+  meta: { name: 'get', description: 'Show one signing key (its public key, never the private one).' },
+  args: { ...GLOBAL_ARGS, id: KEY_ID },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/browsers/signing-keys/${resourceIdSegment(args.id, 'signing key id')}`), ctx.output)),
+});
+const keyRotate = defineCommand({
+  meta: { name: 'rotate', description: 'Add a new key beside this one; this one keeps signing until the overlap ends.' },
+  args: {
+    ...GLOBAL_ARGS, id: KEY_ID,
+    overlap: { type: 'string', description: 'Seconds the old key keeps signing (default 86400)' },
+    'private-key-file': KEY_FILE,
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.overlap !== undefined) body.overlap_seconds = Number(args.overlap);
+    if (args['private-key-file']) body.private_key = readPrivateKey(args['private-key-file']);
+    render(await ctx.client.post(`/v1/browsers/signing-keys/${resourceIdSegment(args.id, 'signing key id')}/rotate`, body), ctx.output);
+  }),
+});
+const keyRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a signing key. Browsers using it move to the newest key of its line, or stop signing.' },
+  args: { ...GLOBAL_ARGS, id: KEY_ID },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id, 'signing key id');
+    await ctx.client.del(`/v1/browsers/signing-keys/${id}`);
+    note(ctx, paint.green('✓') + ` deleted ${id}`);
+  }),
+});
+const signingKey = defineCommand({
+  meta: { name: 'signing-key', description: 'Manage your organization\'s Web Bot Auth signing keys.' },
+  subCommands: { create: keyCreate, list: keyList, ls: keyList, get: keyGet, rotate: keyRotate, rm: keyRm, delete: keyRm },
+});
+
 export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
-  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, rm, delete: rm },
+  subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, 'signing-key': signingKey, rm, delete: rm },
 });
+
+// Live links and the handoff (defined above, beside cdp-url).
+Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff });

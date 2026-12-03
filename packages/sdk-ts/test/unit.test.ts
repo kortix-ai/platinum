@@ -1325,6 +1325,29 @@ test('browsers.create sends a custom or managed proxy as given', async () => {
   expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'n' });
 });
 
+test('browser signing keys: create, upload, list, get, rotate, delete, and a browser signing with one', async () => {
+  const kid = 'poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U';
+  const { dn, calls } = client(() => json(200, { id: kid }));
+  await dn.browsers.signingKeys.create();
+  await dn.browsers.signingKeys.create({ name: 'agent', signature_agent: 'https://bots.example', private_key: 'pkcs8 pem text' });
+  await dn.browsers.signingKeys.list({ limit: 5 });
+  await dn.browsers.signingKeys.get(kid);
+  await dn.browsers.signingKeys.rotate(kid, { overlap_seconds: 3600 });
+  await dn.browsers.create({ web_bot_auth: { key_id: kid } });
+  await dn.browsers.signingKeys.delete(kid);
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/signing-keys', 'POST /v1/browsers/signing-keys', 'GET /v1/browsers/signing-keys',
+    `GET /v1/browsers/signing-keys/${kid}`, `POST /v1/browsers/signing-keys/${kid}/rotate`, 'POST /v1/browsers',
+    `DELETE /v1/browsers/signing-keys/${kid}`,
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({});
+  expect(JSON.parse(calls[1].body as string)).toEqual({ name: 'agent', signature_agent: 'https://bots.example', private_key: 'pkcs8 pem text' });
+  expect(calls[2].url.search).toBe('?limit=5');
+  expect(JSON.parse(calls[4].body as string)).toEqual({ overlap_seconds: 3600 });
+  expect(JSON.parse(calls[5].body as string)).toEqual({ web_bot_auth: { key_id: kid } });
+  await expect(dn.browsers.signingKeys.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
 test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
   const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
   const sbx = new Sandbox(dn, 'sbx_1');
@@ -1343,7 +1366,7 @@ test('exec, sh and runCode send ?resume=true only when asked, and allow the star
 
 test('browsers: create sends max_duration_minutes and on_expire, and limits() reads the running count', async () => {
   const { dn, calls } = client((c) => c.url.pathname === '/v1/browsers/limits'
-    ? json(200, { running: 2, max_running: 4, available: 2 })
+    ? json(200, { running: 2, max_running: 4, available: 2, prices: { residential_gib_usd: 8, egress_gib_usd: 0.04 } })
     : json(201, { id: 'brw_1', status: 'running', expires_at: '2026-12-03T12:00:00Z', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' }));
   const b = await dn.browsers.create({ max_duration_minutes: 60, on_expire: 'delete' });
   expect(b.expires_at).toBe('2026-12-03T12:00:00Z');
@@ -1351,4 +1374,5 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   const l = await dn.browsers.limits();
   expect(`${calls[1].method} ${calls[1].url.pathname}`).toBe('GET /v1/browsers/limits');
   expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
+  expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
 });

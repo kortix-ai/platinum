@@ -1501,6 +1501,15 @@ html.pt-boot-light body { background: #ffffff; }
 .brw-menu button:hover, .brw-menu button.on { color: #fafafa; background: #18181b; }
 .brw-win-addr { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid #18181b; }
 .brw-url { flex: 1; min-width: 0; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: #111113; color: #a1a1aa; font-size: 12px; }
+.brw-addr { gap: 2px; padding: 0 4px; }
+.brw-nav { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  background: none; border: 0; color: #a1a1aa; cursor: pointer; }
+.brw-nav:hover:not(:disabled) { color: #f0f0f3; background: #1c1c1f; }
+.brw-nav:disabled { opacity: .35; cursor: not-allowed; }
+.brw-addr-input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; background: transparent; border: 0; outline: none;
+  color: #e4e4e7; font: inherit; font-size: 12px; }
+.brw-addr-input::placeholder { color: #52525b; }
+.brw-addr-input:focus { background: #18181b; box-shadow: inset 0 0 0 1px #a78bfa; }
 .brw-seg { display: inline-flex; border: 1px solid #27272a; flex-shrink: 0; }
 .brw-seg button { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
   font-family: inherit; font-size: 11px; color: #71717a; background: none; border: 0; cursor: pointer; }

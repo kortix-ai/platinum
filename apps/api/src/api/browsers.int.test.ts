@@ -278,7 +278,7 @@ dbTest('a create while the template builds says to wait, without naming it or th
     const r = await call(orgA, 'POST', '/v1/browsers', {});
     expect(r.status).toBe(503);
     expect(r.body.code).toBe('browser_template_unavailable');
-    expect(r.body.error).toBe('Browsers are being set up. Try again in a minute.');
+    expect(r.body.error).toBe('Browsers are being set up for this release (a few minutes). Try again in a minute.');
     expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(60);
   } finally {
     await pg`UPDATE templates SET state = 'ready' WHERE id = ${templateId}`;
@@ -653,17 +653,30 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
 dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
   await setFlag(true);
   bootState = 'running';
-  // No headful template yet: refused, and the headless one does not stand in for it.
+  // No headful template yet: the create waits (the headless one does not stand in for it), told
+  // plainly, an admin as much as anyone, and starts the headful build itself.
   calls.length = 0;
-  const none = await call(orgA, 'POST', '/v1/browsers', { headful: true });
-  expect(none.status).toBe(503);
-  expect(none.body.code).toBe('browser_template_unavailable');
-  expect(none.body.error).toBe('Headful browsers are not available yet. Ask your administrator to finish setting them up.');
+  builds.length = 0;
+  for (const role of ['org', 'admin']) {
+    const res = await appAs(orgA, undefined, role).request('/v1/browsers', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ headful: true }),
+    });
+    const none = await res.json() as any;
+    expect(res.status).toBe(503);
+    expect(none.code).toBe('browser_template_unavailable');
+    expect(none.error).toBe('Headful browsers are being set up for this release (a few minutes). Try again in a minute.');
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThanOrEqual(60);
+    await Bun.sleep(200); // the build starts in the background
+  }
   expect(calls).toEqual([]);
+  // Once: the first create's building row stops the second from starting another.
+  expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
 
-  const headfulId = await makeTemplate(pg);
+  // The build it started finishes, and the next headful create runs on it.
+  const headfulId = builds[0].id;
   moreTemplates.push(headfulId);
-  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headfulId}`;
+  builds.length = 0;
+  await pg`UPDATE templates SET state = 'ready' WHERE id = ${headfulId}`;
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'headful', headful: true });
   expect(r.status).toBe(201);
   expect(r.body.headful).toBe(true);

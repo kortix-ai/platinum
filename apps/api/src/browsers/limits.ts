@@ -11,6 +11,8 @@
 //   names no idle_timeout_minutes gets. 0 (never) unless config says otherwise.
 // - GET /v1/browsers/limits and the X-Total-Running header on the list: the org's running
 //   browsers, and how many its pool fits (orgPool.ts, the cap every sandbox create checks).
+//   The limits also carry the per-GiB prices a browser's bytes bill at now (browserPrices), so a
+//   client shows the real price of a residential exit instead of a copy that drifts.
 //
 // The policy rides on the browser's sandbox, as metadata.browser_lifetime, written by the
 // browser's own create and reserved to it (browsers/lifetimeKey.ts). A table column would need a
@@ -33,7 +35,8 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import { BROWSER_SANDBOX } from './image';
-import { browserIdleTimeoutDefault } from '../config';
+import { K, browserIdleTimeoutDefault } from '../config';
+import { meterPrice } from '../meterCharge';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
 import type { AuthCtx } from '../auth';
 import { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN } from './lifetimeKey';
@@ -134,6 +137,20 @@ export function idleTimeoutFor(auth: AuthCtx, asked: number | undefined): number
   return asked ?? browserIdleTimeoutDefault(auth.orgId);
 }
 
+// ── per-GiB prices ──────────────────────────────────────────────────────────
+
+/**
+ * What a browser's bytes bill at now, in dollars per GiB: the same config reads the egress meter
+ * settles with (egressMetering.ts) and usage.ts estimates with. A managed (residential) proxy's
+ * bytes are counted in both directions and charged on top of egress.
+ */
+export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: number } {
+  return {
+    residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1_000_000,
+    egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1_000_000,
+  };
+}
+
 // ── running count and the org's limit ───────────────────────────────────────
 
 /** The org's browsers whose sandbox runs here now: what a list shows as `running` (or `unresponsive`). */
@@ -175,5 +192,6 @@ export async function browserLimits(auth: AuthCtx) {
     },
     default_idle_timeout_minutes: browserIdleTimeoutDefault(auth.orgId),
     max_duration_minutes_max: MAX_DURATION_MAX,
+    prices: browserPrices(),
   };
 }

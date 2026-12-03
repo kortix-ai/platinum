@@ -652,6 +652,7 @@ dbTest('X-Total-Running and GET /v1/browsers/limits count the running browsers, 
     browser_size: { cpu: 2, ram_mb: 2048, disk_gb: 10 },
     pool: { cpu: { used: 4, cap: 8 }, ram_mb: { used: 4096, cap: 16384 }, disk_gb: { used: 20, cap: 100 } },
     default_idle_timeout_minutes: 0, max_duration_minutes_max: 10080,
+    prices: { residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1e6, egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1e6 },
   });
   // Another org sees its own: none.
   expect((await call(orgs[5], 'GET', '/v1/browsers/limits')).body.running).toBe(0);

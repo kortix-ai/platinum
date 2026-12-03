@@ -73,7 +73,7 @@ The sandbox object carries the assigned `region`. Read it with [sandbox get](san
 
 Use the same dashboard, API entry point, and credentials for both regions. Select US when you create a sandbox or build a template.
 
-Organizations enabled for multiple regions receive a combined sandbox list. The dashboard names regions that fail to respond. EU-only lists stay local.
+Organizations enabled for multiple regions receive a combined sandbox list and a combined browser list. The dashboard names regions that fail to respond. EU-only lists stay local.
 
 SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region.
 
