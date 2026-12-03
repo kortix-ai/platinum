@@ -136,8 +136,10 @@ HOOK
   chmod 0755 "$base/job-started.sh"
 
   # The runner's: git refuses a repository (here the alternate) owned by
-  # someone else, and hardlinks need the runner to own the packs.
-  if [ -z "$root" ]; then chown -R runner:runner "$base"; fi
+  # someone else, and hardlinks need the runner to own the packs (and the
+  # log, which the hook writes as the runner in job mode).
+  : >> "$root/var/log/ci-git.log"
+  if [ -z "$root" ]; then chown -R runner:runner "$base" "$root/var/log/ci-git.log"; fi
 
   { grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' "$envf" 2>/dev/null || true; } > "$envf.git" && mv -f "$envf.git" "$envf" || return 1
   printf '%s\n' "GIT_TEMPLATE_DIR=$tpl" "ACTIONS_RUNNER_HOOK_JOB_STARTED=$base/job-started.sh" >> "$envf"
