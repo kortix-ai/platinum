@@ -835,17 +835,26 @@ function slots(n: number) {
 async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
   const vol = await resolveVolume(ctx.auth.orgId, bucket);
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
-  const c = { ...ctx, bucket };
+  return writeToVolume({ ...ctx, bucket }, vol, path, segments, blocks);
+}
+
+/** writeWhole once the volume is known; `c.bucket` is the volume. */
+async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: string, segments: readonly Segment[], blocks: string[] | null): Promise<string> {
   const size = segments.reduce((n, sg) => n + sg.size, 0);
-  const whole = () => concat(segments.map((sg) => sg.open));
+  // The sources' openers, taken once: the whole file reopened always reads
+  // them, never a segment list that now holds `whole` itself (that reopened
+  // itself without end and held the event loop).
+  const sources = segments.map((sg) => sg.open);
+  const whole = () => concat(sources);
   if (isSharedfs(vol) || size <= SINGLE_PUT_MAX_BYTES) {
     const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
     return String(b.version ?? b.commit_id);
   }
+  let send = segments;
   if (!blocks) {
     blocks = [];
     for await (const b of blocksOf(whole())) blocks.push(sha256(b));
-    segments = [{ open: whole, size }];
+    send = [{ open: whole, size }];
   }
   const all = blocks;
   // A plan can be lost under us (its gateway restarted, its lease lapsed): the
@@ -853,14 +862,20 @@ async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segm
   // the new plan asks only for the rest.
   for (let attempt = 1; ; attempt++) {
     try {
-      await sendPlan(c, path, size, segments, all);
+      await sendPlan(c, path, size, send, all);
       break;
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
-      console.warn(`[volume-s3] upload plan for ${logSafe(bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
+      console.warn(`[volume-s3] upload plan for ${logSafe(c.bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
-  return (await statObject(ctx, path, bucket)).version;
+  return (await statObject(c, path)).version;
+}
+
+/** writeToVolume on a stand-in files API (`dispatch`), for tests. */
+export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
+  const c = { dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers() } as unknown as Ctx;
+  return writeToVolume(c, vol, path, segments, blocks);
 }
 
 /** A plan the gateway no longer has: planning again picks up where it stopped. */
@@ -884,7 +899,7 @@ async function putBlock(c: Ctx, id: string, sha: string, b: Uint8Array): Promise
 }
 
 /** Plan the file, send the blocks the store lacks (segments read side by side), commit. */
-async function sendPlan(c: Ctx, path: string, size: number, segments: Segment[], all: string[]): Promise<void> {
+async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[]): Promise<void> {
   const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks: all }] } });
   const missing = new Set<string>(plan.missing ?? []);
   const id = encodeURIComponent(String(plan.upload_id));
