@@ -159,7 +159,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
-import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -5322,10 +5322,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
           // A shared volume on a template whose guest agent predates shared
-          // volumes (its caps, as observed, lack the share cap): the guest
-          // answers every share mount 'unknown op'. Refused up front; an
-          // optional one is held failed and the create goes on.
-          if (preparedMounts.some((p) => p.sharedfs) && guestSharesFromCaps(tpl.guestCaps) === false) {
+          // volumes (its caps, as observed, lack the share cap) and cannot be
+          // moved onto the host's agent: the guest answers every share mount
+          // 'unknown op'. Refused up front; an optional one is held failed and
+          // the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && (await templateGuestShares(tpl.guestCaps)) === false) {
             if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
               return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
             }
