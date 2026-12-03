@@ -87,7 +87,7 @@ A failed build does not throw. It returns `state: "failed"` with the end of its 
 
 ### Choose a base image
 
-Pin the base image to a version or a `@sha256:` digest. A build refuses an image with no tag, and the tags `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling`, with `400 floating_tag_rejected`.
+Pin the base image to a version or a `@sha256:` digest. A build refuses an image with no tag, and the tags `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling`.
 
 | Factory (TS / Python) | Base image |
 | --- | --- |
@@ -164,7 +164,7 @@ The first create with a spec builds it. Later creates with the same spec boot th
 
 | Rule | Behavior |
 | --- | --- |
-| `image` and `template` | Send one. Both answer `400`. |
+| `image` and `template` | Send one, not both. |
 | Cache key | `base_image`, `steps`, `entrypoint` and `ready_cmd`. A change to `size_mb` or a `default_*` reuses the cached build. |
 | Cache scope | Your organization and region. Another organization builds its own copy. |
 | Failed build | The next create with the same spec builds again. |
@@ -178,13 +178,12 @@ The first create with a spec builds it. Later creates with the same spec boot th
 | `image_build_unavailable` | 503 | The build lost its host. With `retryable: true`, the SDKs retry. |
 | `floating_tag_rejected` | 400 | The base image is not pinned. `rejected` names it. |
 | `template_size_cap_exceeded` | 400 | `size_mb` is over your organization's cap, given in `max_size_mb`. |
+| | 502 | The build was still running after 240 seconds. `build` a named template first. |
 
 ```json
 { "error": "inline-image build failed", "code": "image_build_failed", "template_id": "tpl_…",
   "build_logs": "…ERROR: unable to select packages:\n  nosuchpkg (no such package)…" }
 ```
-
-A build still running after 240 seconds fails the create with `502`.
 
 ## See also
 

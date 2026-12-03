@@ -57,7 +57,7 @@ The response is the OpenAI chat completion object. `usage.cost` is what the requ
 
 ## Pick a model
 
-Pick a model from `GET /v1/inference/models`. It lists the models your organization can call, with their limits and prices. The list changes over time, so read it rather than hard-coding a model.
+Pick a model from the models list. It lists the models your organization can call, with their limits and prices. The list changes over time, so read it rather than hard-coding a model.
 
 ```ts
 const models = await client.models.list();
@@ -234,7 +234,7 @@ Set `reasoning_effort` to one of the model's `reasoning_efforts` in the same way
 
 ## Read your usage
 
-Read your organization's usage with `GET /v1/inference/usage`. `hours` is 1 to 2160. The answer has totals, a row per model, and a series: hourly up to 48 hours, daily beyond.
+Read your organization's usage over the last `hours`. The answer has totals, a row per model, and a series: hourly up to 48 hours, daily beyond.
 
 ```ts
 // GET /v1/inference/usage (see the curl tab).
