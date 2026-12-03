@@ -63,6 +63,9 @@ if [ -d "$DEPS" ] && awk -v p="$DEPS" '$5 == p { f = 1 } END { exit !f }' /proc/
   [ "${SPCT:-0}" -ge "$SCR_URGENT" ] && { S_NOPROC=60; S_MAIN=1; }
 fi
 HAD=$WORK/.pt/placed-installed
+# A filling scratch disk trims caches too (its own: /scratch/cache, the pnpm
+# store on the deps filesystem), each still only on a disk that is full.
+[ "${CACHES:-0}" -gt 0 ] || { [ "$S_TRIM" -gt 0 ] && CACHES=$SCR_AT; }
 CACHE_TARGET=${CACHE_TARGET:-75}; AGENT_STARTED=${AGENT_STARTED:-0}
 emit() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}"; }
 kb() { timeout 120 du -sk "$@" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }

@@ -1404,6 +1404,16 @@ mod tests {
         assert!(!had.contains("/t-dirty/") && !had.contains("/t-ahead/") && had.contains("/t-busy/"), "placement does not reinstall what was trimmed: {had}");
         let log = std::fs::read_to_string(fx.work.join(".pt/clean.log")).unwrap();
         assert!(log.lines().any(|l| l.contains("\ttrim\t") && l.contains("/t-dirty\tt-dirty\t") && l.contains("on the scratch disk")), "{log}");
+        // The scratch disk's caches go least recently used first too, though /work's rules take none.
+        let npm = scr.join("cache/npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("old"), vec![1u8; 64 * 1024]).unwrap();
+        assert!(Command::new("touch").args(["-a", "-d", "30 days ago", npm.join("old").to_str().unwrap()]).status().unwrap().success());
+        let mut h = hooks("90");
+        h.extend([("PTXP_CLEAN_PCT", "90".to_string()), ("PTXP_CLEAN_CACHE_DIRS", String::new()), ("PTXP_CLEAN_LRU_NEED_KB", "10".to_string())]);
+        let r = run_in(&fx, Mode::Apply, &now(), None, &h);
+        assert!(r.with("removed").any(|i| i.kind == "cache"), "{r:#?}");
+        assert!(!npm.join("old").exists());
     }
 
     #[test]
