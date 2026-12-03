@@ -1078,6 +1078,8 @@ func main() {
 	// agent left for the VMs just recovered, bind the ones without, and start
 	// reporting (netmeter.go). AFTER recoverRunningVMs, which fills vms[].
 	netMeterReconcile()
+	// The runner cache relay for each recovered VM (runner_cache_relay.go).
+	rcRelayReconcile()
 	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
 	go func() { defer guard("cellState"); cellStateLoop() }()
 	go func() { defer guard("claimedIPs"); claimedIPsLoop() }()
@@ -1240,6 +1242,7 @@ func main() {
 			reconcileProxyInput()
 			// Egress meter self-heal: table, rules, and a counter per VM.
 			netMeterReconcile()
+			rcRelayReconcile()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -6083,6 +6086,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
 	// Egress meter: a fresh counter for this lifecycle, before CH launches.
 	meterBindTap(sandboxID, tapName, ip)
+	rcRelayEnsure(sandboxID, ip)
 	// Pin this sandbox's storage credential to the address it just got. Minted
 	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
 	// before cloud-hypervisor launches, so the unbound window never overlaps a
