@@ -55,7 +55,7 @@ The SDKs and the CLI create shared volumes. Pick **shared** when sandboxes work 
 
 ## Create a volume
 
-Create a volume by name.
+Create a volume by name. `open` returns the volume, and creates it first if it doesn't exist.
 
 1. Open the **Volumes** tab and click **New volume**.
 2. Enter a **Name**.
@@ -83,18 +83,6 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
 curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{}'
 ```
-
-`open` answers `200` with the existing volume, or `201` when it creates one. List volumes with `client.volumes.list()` or `pt vol list`. Rename one with `client.volumes.rename("data", "data-v2")` or `pt vol rename data data-v2`.
-
-### When the create fails
-
-| `code` | Status | Fix |
-| --- | --- | --- |
-| `volume_exists` | 409 | Use `open` to get the existing volume, or pick another name. |
-| `quota_exceeded` | 403 | `limit` names the limit you hit. Delete a volume, or raise your tier. |
-| `sharedfs_unavailable` | 503 | You asked for `type: "sharedfs"` and no host serves shared volumes now. Retry after `retry_after` seconds. |
-
-A create that names no type makes a block volume while no host serves shared volumes.
 
 ## Mount a volume
 
