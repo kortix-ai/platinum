@@ -603,7 +603,10 @@ const server = Bun.serve<WSData>({
       let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
       try {
         if (justWoke || !GUEST_RECHECK_MS) {
-          // The upgrade that woke the sandbox may beat the guest's listener (wakeRetry.ts).
+          // The upgrade that woke the sandbox may beat the guest's listener (wakeRetry.ts). Its
+          // retries outlast Bun's idle timeout after a long wake, so the hold is raised as the
+          // HTTP path does.
+          if (justWoke) { try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {} }
           prepared = await dialWithWakeRetry(() => prepareTo(upstreamUrl, req.signal), { justWoke, signal: req.signal, log: (l) => console.log(l) });
         } else {
           // A handshake the guest does not answer: is it still the sandbox's guest (staleRoute.ts)?
@@ -617,7 +620,9 @@ const server = Bun.serve<WSData>({
             const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
             if (!again.ok) { release(); return again.response; }
             upstreamUrl = `ws://${again.route.internalIp}:${parsed.port}${pathAndQs}`;
-            prepared = await prepareTo(upstreamUrl, req.signal);
+            // The rejudge may have woken it (a CDP client connecting while its browser paused).
+            const woken = again.justWoke === true;
+            prepared = await dialWithWakeRetry(() => prepareTo(upstreamUrl, req.signal), { justWoke: woken, signal: req.signal, log: (l) => console.log(l) });
           } else {
             prepared = out.value;
           }

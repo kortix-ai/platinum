@@ -64,10 +64,12 @@ export async function forwardWithWakeRetry(forward: () => Promise<Response>, opt
 // pause failed, the next one 3 s later worked). The raw TCP tunnel retried a
 // refused dial for 15 s and a GET for 5 s; the WebSocket path dialled once.
 //
-// Retried: only a failure before the guest said anything (the connect refused
-// or reset, the socket closed before a handshake answer), for the upgrade that
-// woke the sandbox. A guest that answered the handshake (any status) is an
-// answer, and a client that went away ends it.
+// Retried: a failure before the guest answered the handshake (the connect
+// refused or reset, the socket closed before a complete status line), for the
+// upgrade that woke the sandbox. As on the GET path, that can include a guest
+// that read the request and closed: an upgrade is a GET with no body, so a
+// retry duplicates nothing. A guest that answered (any status) is an answer,
+// and a client that went away ends it.
 export const DEFAULT_WS_WAKE_RETRY_MS = 15_000;
 
 /** A guest WebSocket dial that failed before the guest answered (guestWebSocket.ts errors). */
