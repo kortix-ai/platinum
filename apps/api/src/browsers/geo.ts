@@ -5,7 +5,11 @@
 //
 // Order: a timezone the exit-IP lookup names (it knows which of a country's zones
 // the exit is in), else the country's main zone below; languages from the country.
-// A country not in the table keeps the image's defaults (UTC, en-US).
+// A country not in the table takes the fingerprint table's main zone and first
+// language (fingerprint.ts countryPlace); one in neither keeps the image's defaults
+// (UTC, en-US).
+
+import { countryPlace, SUPPORTED_COUNTRIES } from './fingerprint';
 
 export type Geo = {
   /** ISO 3166-1 alpha-2, upper case. */
@@ -42,8 +46,15 @@ const COUNTRIES: Record<string, [string, string]> = {
 
 export const DEFAULT_GEO: Geo = { country: null, timezone: null, locale: 'en-US', languages: ['en-US', 'en'] };
 
-/** Countries the table knows. */
-export const KNOWN_COUNTRIES: readonly string[] = Object.keys(COUNTRIES);
+/** Countries the table knows, then those only the fingerprint's table knows. */
+export const KNOWN_COUNTRIES: readonly string[] = [...new Set([...Object.keys(COUNTRIES), ...SUPPORTED_COUNTRIES])];
+
+/** The table's row, else the fingerprint table's main zone and locale. */
+function rowFor(cc: string): [string, string] | undefined {
+  if (Object.hasOwn(COUNTRIES, cc)) return COUNTRIES[cc];
+  const place = countryPlace(cc);
+  return place ? [place.timezone, place.locale] : undefined;
+}
 
 const validZone = (tz: string): boolean => {
   if (!/^[A-Za-z]+(?:\/[A-Za-z0-9_+-]+){1,2}$/.test(tz) && tz !== 'UTC') return false;
@@ -66,7 +77,7 @@ function languagesFor(locale: string): string[] {
 export function launchGeo(country?: string | null, lookup?: { country?: string | null; timezone?: string | null } | null): Geo {
   const fromLookup = lookup?.country?.toUpperCase() ?? null;
   const cc = (country?.toUpperCase() ?? fromLookup) || null;
-  const row = cc ? COUNTRIES[cc] : undefined;
+  const row = cc ? rowFor(cc) : undefined;
   if (!cc || !row) return { ...DEFAULT_GEO, country: cc };
   const lookedUpZone = fromLookup === cc && lookup?.timezone && validZone(lookup.timezone) ? lookup.timezone : null;
   const [zone, locale] = row;

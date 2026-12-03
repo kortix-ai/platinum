@@ -174,7 +174,7 @@ export const COMPONENTS: Record<string, JSON> = {
           server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
           username: { type: 'string', maxLength: 255 },
           password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
-          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country. Omitted: the country an exit-IP lookup through the proxy reports.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.' },
         },
         required: ['server'],
       },
@@ -190,7 +190,9 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
       + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
-      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.',
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
+      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
+      + 'a failed lookup alone only leaves exit_ip null.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -1428,7 +1430,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default: the proxy\'s country when it names one, else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },

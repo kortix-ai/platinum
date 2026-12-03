@@ -1073,7 +1073,8 @@ export interface BrowserCreateOptions {
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Route the browser through a proxy. Its timezone and languages follow the exit country and
    *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
-   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`. */
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
+   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. */
   proxy?: BrowserProxy;
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */

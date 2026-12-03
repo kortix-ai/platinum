@@ -1396,7 +1396,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'block_all cuts ALL outbound; allow_only permits outbound ONLY to the listed CIDRs and blocks '
       + 'everything else; block blocks the listed CIDRs while leaving everything else reachable; '
       + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
-      + '10.0.0.0/8.',
+      + '10.0.0.0/8. Every action replaces the whole policy: it also drops domain and header rules and '
+      + 'turns off a residential proxy.',
     inputSchema: {
       sandbox_id: stableIdSchema.describe('Sandbox to apply the policy to.'),
       policy: z.discriminatedUnion('action', [

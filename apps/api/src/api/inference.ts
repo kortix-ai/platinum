@@ -393,6 +393,14 @@ const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409
 const STREAM_COMMIT_MS = 10_000;
 
 /**
+ * A served stream whose upstream sends nothing for this long gets an SSE
+ * comment, so no proxy on the way cuts it as idle: Cloudflare, in front of
+ * the API, ends a response after 100 s without a byte (524). Bedrock sends
+ * nothing while Ergo reasons (2026-12-02: 21 s for 9,488 reasoning tokens).
+ */
+const streamKeepaliveMs = () => Number(process.env.PT_INFERENCE_STREAM_KEEPALIVE_MS) || 15_000;
+
+/**
  * How long a streamed request waits for an upstream's response headers before
  * trying the next upstream. Streams answer headers before the prefill, so a
  * silent upstream is a hung one. The last upstream has no limit: the caller's
@@ -463,7 +471,7 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
-const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api)\b/gi;
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api|(?:amazon )?bedrock)\b/gi;
 const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**
@@ -611,13 +619,25 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
           continue;
         }
         let r: ReadResult;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          r = await (pending ?? reader.read());
+          const reading = pending ?? reader.read();
+          pending = reading;
+          const idle = new Promise<'idle'>((resolve) => { timer = setTimeout(() => resolve('idle'), streamKeepaliveMs()); });
+          const next = await Promise.race([reading, idle]);
+          if (next === 'idle') {
+            // Between whole events: `push` holds back a partial one in `tail`.
+            ctrl.enqueue(enc.encode(': keepalive\n\n'));
+            return;
+          }
+          r = next;
           pending = null;
         } catch (e) {
           report('error');
           ctrl.error(e);
           return;
+        } finally {
+          clearTimeout(timer);
         }
         if (r.done) {
           push(ctrl, dec.decode(), true);
