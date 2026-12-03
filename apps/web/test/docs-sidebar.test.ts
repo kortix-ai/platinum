@@ -208,3 +208,14 @@ test('a folder\'s own index page takes the group the folder sits in as its eyebr
   assert.match(page, /n\.type === 'folder' && n\.index\?\.url === page\.url\) return section;/);
   assert.ok(ALL.some((e) => e.kind === 'folder' && e.index), 'the sidebar has a folder that opens its own index page');
 });
+
+test('every dropdown group has its own icon, for its sidebar row and the eyebrow over its pages', () => {
+  const named = [...(SOURCE.match(/export const GROUP_ICONS[^=]*= \{([\s\S]*?)\n\};/)?.[1] ?? '').matchAll(/^\s*'?([^':]+)'?:\s*(\w+),/gm)]
+    .map((m) => [m[1], m[2]] as const);
+  const icons = new Map(named);
+  for (const h of HEADINGS.filter((x) => !ONE_PAGE_GROUPS.includes(x))) assert.ok(icons.has(h), `group "${h}" has no icon in GROUP_ICONS`);
+  const pageGlyphs = new Set(ALL.flatMap((e) => (e.icon && ICONS[e.icon] ? [ICONS[e.icon]] : [])));
+  for (const [g, glyph] of named) assert.ok(!pageGlyphs.has(glyph), `group "${g}" reuses a page's icon (${glyph})`);
+  const page = readFileSync(join(WEB, 'app/docs/(guides)/[[...slug]]/page.tsx'), 'utf8');
+  assert.match(page, /<span className="pt-docs-eyebrow">\s*\{icon \?/, 'the eyebrow shows the group\'s icon');
+});

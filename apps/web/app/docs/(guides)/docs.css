@@ -67,7 +67,7 @@
    Same idea as app/_landing/grid.css: the page is a lighter ground, and every region on it (the sidebar, the
    article, "On this page", the automation note) is a card with 8 px rounded corners, 1 px from its neighbours.
    The cards are the only rounded things; everything inside them stays square. Inter is the only face except code
-   (pre, code, kbd). Section names are `// name` eyebrows, the slashes in the accent. */
+   (pre, code, kbd). A page's group shows over its title as a small accent pill with the group's icon. */
 :root {
   --pt-docs-gap: hsl(240 7% 86%);
   --pt-docs-cell: var(--color-fd-background);
@@ -341,14 +341,32 @@
 /* API reference pages (no "On this page") lay the playground and the code sample side by side: a wider column */
 .pt-docs-root #nd-docs-layout:not(:has(#nd-toc)) { --pt-content-w: 76rem; }
 /* the page's section, over its title: `// Sandboxes` */
+/* The eyebrow over a page's title: the sidebar group's icon and name, small caps-style in the accent, on a faint
+   accent-tinted pill. One quiet line; no border, so it never reads as a box inside the article card. */
 .pt-docs-eyebrow {
-  display: block;
-  font-size: 0.9375rem;
-  line-height: 1.5rem;
-  color: var(--color-fd-muted-foreground);
-  margin-bottom: -0.25rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.1875rem 0.5625rem 0.1875rem 0.4375rem;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--pt-accent) 12%, transparent);
+  color: var(--pt-accent);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 0.125rem;
 }
-.pt-docs-eyebrow::before, .pt-eyebrow-slash::before { content: '// '; color: var(--pt-accent); }
+.pt-docs-root #nd-page > .pt-docs-eyebrow {
+  /* the article's children fill a centred reading column; the pill hugs its text at that column's left edge */
+  width: max-content;
+  max-width: min(100%, var(--pt-content-w));
+  margin-inline: max(0px, calc((100% - var(--pt-content-w)) / 2)) auto;
+}
+.pt-docs-eyebrow-icon { display: inline-flex; }
+.pt-docs-eyebrow-icon svg { width: 0.875rem; height: 0.875rem; }
+.pt-eyebrow-slash::before { content: '// '; color: var(--pt-accent); }
 .pt-docs-root #nd-page > h1 {
   font-size: clamp(1.75rem, 3vw, 2.25rem);
   line-height: 1.15;

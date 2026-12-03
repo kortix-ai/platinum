@@ -1,4 +1,6 @@
-import { source } from '@/lib/source';
+import { GROUP_ICONS, source } from '@/lib/source';
+import { BookOpenText, BracketsAngle } from '@phosphor-icons/react/dist/ssr';
+import { createElement, type ReactNode } from 'react';
 import { DocsPage, DocsBody, DocsTitle, DocsDescription } from 'fumadocs-ui/page';
 import defaultMdxComponents, { createRelativeLink } from 'fumadocs-ui/mdx';
 import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
@@ -26,24 +28,41 @@ type DocsPageEntry = NonNullable<ReturnType<typeof source.getPage>>;
 /** The page's section in the sidebar ("Sandboxes", "Inside a sandbox"…), shown over its title as a `// section` eyebrow:
  *  the nearest separator or folder above it in the page tree. A folder's own index page (Self-hosting › Architecture
  *  opens architecture/index.md) takes the section the folder sits in. */
-function sectionOf(page: DocsPageEntry): string {
-  type Node = { type: string; name?: unknown; url?: string; index?: Node; children?: Node[] };
+// The eyebrow over a page's title: the sidebar group it sits in and that group's icon (lib/source.ts GROUP_ICONS, or
+// a folder's own icon). A page at the top of the tree is a one-page group, a product: its eyebrow is "Products".
+function sectionOf(page: DocsPageEntry): { name: string; icon: ReactNode } {
+  type Node = { type: string; name?: unknown; icon?: ReactNode; url?: string; index?: Node; children?: Node[] };
+  type Section = { name: string; icon: ReactNode };
   const label = (n: Node) => (typeof n.name === 'string' ? n.name : '');
-  const find = (nodes: Node[], above: string): string | null => {
+  const products: Section = { name: 'Products', icon: createElement(GROUP_ICONS.Products) };
+  const find = (nodes: Node[], above: Section | null): Section | null => {
     let section = above;
     for (const n of nodes) {
-      if (n.type === 'separator' && label(n)) section = label(n);
-      else if (n.type === 'page' && n.url === page.url) return section;
+      if (n.type === 'separator' && label(n)) section = { name: label(n), icon: n.icon };
+      else if (n.type === 'page' && n.url === page.url) return section ?? products;
       else if (n.type === 'folder' && n.index?.url === page.url) return section;
       else if (n.type === 'folder' && n.children) {
-        const hit = find(n.children, label(n) || section);
+        const hit = find(n.children, label(n) ? { name: label(n), icon: n.icon } : section);
         if (hit !== null) return hit;
       }
     }
     return null;
   };
-  const found = find(source.pageTree.children as Node[], '');
-  return found || (page.url.startsWith('/docs/api/') ? 'API reference' : 'Documentation');
+  const found = find(source.pageTree.children as Node[], null);
+  if (found?.name) return found;
+  return page.url.startsWith('/docs/api/')
+    ? { name: 'API reference', icon: createElement(BracketsAngle) }
+    : { name: 'Documentation', icon: createElement(BookOpenText) };
+}
+
+function Eyebrow({ page }: { page: DocsPageEntry }) {
+  const { name, icon } = sectionOf(page);
+  return (
+    <span className="pt-docs-eyebrow">
+      {icon ? <span className="pt-docs-eyebrow-icon" aria-hidden>{icon}</span> : null}
+      {name}
+    </span>
+  );
 }
 
 /** The curved "On this page" rail (components/docs-toc.tsx) in place of Fumadocs' straight one. */
@@ -80,7 +99,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
       // the `// group` eyebrow names the resource, so the breadcrumb above it would say the same thing twice
       <DocsPage toc={page.data.toc} full breadcrumb={{ enabled: false }}>
         <StructuredData page={page} title={title} updated={updated} />
-        <span className="pt-docs-eyebrow">{sectionOf(page)}</span>
+        <Eyebrow page={page} />
         <DocsTitle>{page.data.title}</DocsTitle>
         <DocsBody>
           <OpenAPIPage {...(page.data as any).getOpenAPIPageProps()} />
@@ -94,7 +113,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
   return (
     <DocsPage toc={(page.data as any).toc} tableOfContent={TOC} breadcrumb={{ enabled: false }}>
       <StructuredData page={page} title={title} description={page.data.description} updated={updated} />
-      <span className="pt-docs-eyebrow">{sectionOf(page)}</span>
+      <Eyebrow page={page} />
       {page.data.title ? <DocsTitle>{page.data.title}</DocsTitle> : null}
       {page.data.description ? <DocsDescription>{page.data.description}</DocsDescription> : null}
       <LastUpdated iso={updated} />

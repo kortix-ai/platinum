@@ -5,6 +5,7 @@ import type { Root } from 'fumadocs-core/page-tree';
 import {
   Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, GithubLogo, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
+import { ArrowsLeftRight, Buildings, Command, CubeFocus, Flag, Lightbulb, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
 import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
 
@@ -114,13 +115,31 @@ export const source = loader(
   },
 );
 
+// Each sidebar group's icon (a `---Group---` in docs/meta.json), shown on its dropdown row and in the eyebrow over its
+// pages. None repeats a page's icon. A one-page group shows its page instead, with the page's own icon.
+export const GROUP_ICONS: Record<string, typeof Flag> = {
+  'Get started': Flag,
+  Sandboxes: CubeFocus,
+  'Run code': Lightning,
+  'Templates & builds': Wrench,
+  'SDKs & CLI': Command,
+  Account: Buildings,
+  Examples: Lightbulb,
+  'Agent frameworks': Robot,
+  Migrate: ArrowsLeftRight,
+  Compare: Scales,
+  // the eyebrow over a one-page group's page (Volumes, Browsers, Runners, Inference)
+  Products: SquaresFour,
+};
+
 type TreeNode = Root['children'][number];
 function groupSeparators(children: TreeNode[]): TreeNode[] {
   const out: TreeNode[] = [];
   let group: Extract<TreeNode, { type: 'folder' }> | null = null;
   for (const child of children) {
     if (child.type === 'separator') {
-      group = { type: 'folder', name: child.name ?? '', icon: child.icon, children: [], defaultOpen: false, collapsible: true, $id: `group:${String(child.$id ?? child.name)}` };
+      const Icon = typeof child.name === 'string' ? GROUP_ICONS[child.name] : undefined;
+      group = { type: 'folder', name: child.name ?? '', icon: child.icon ?? (Icon ? createElement(Icon) : undefined), children: [], defaultOpen: false, collapsible: true, $id: `group:${String(child.$id ?? child.name)}` };
       out.push(group);
     } else if (group && !(child.type === 'folder' && child.root)) {
       group.children.push(child);
