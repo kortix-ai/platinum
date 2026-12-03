@@ -10,7 +10,7 @@ Manage keys in the **API Keys** tab of the [dashboard](https://www.platinum.dev/
 
 ## Quickstart
 
-Mint a read-only key, use it, then revoke it. The SDKs have no typed key methods, so the example uses `client.request()`.
+Mint a read-only key, use it, then revoke it.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -42,7 +42,7 @@ reader.sandboxes.list()                                        # allowed
 client.request("DELETE", f"/v1/auth/api-keys/{key['id']}")    # {"ok": True}
 ```
 
-The new key can read sandboxes and nothing else. After the revoke, the same token gets `401 unauthorized`.
+The new key can read sandboxes and nothing else. After the revoke, the token stops working.
 
 ## Choose the access a key gets
 
@@ -77,8 +77,6 @@ Three account reads are open to narrower keys:
 - A key with read on `sandboxes` can call `GET /v1/runtimes`, `GET /v1/capacity`, and `GET /v1/gpu/capacity`.
 
 `secrets:write` does not include `secrets:use`. The dashboard presets never include a `secrets` scope. Build one under **Custom**. See [Secrets: rules and limits](secrets-reference.md#check-scopes-and-roles).
-
-Print the scope model the server enforces with `pt key scopes` or `GET /v1/auth/scopes`.
 
 ## Create a key
 
@@ -163,7 +161,7 @@ The scope covers one level. A grandchild is out of scope: its own parent's key r
 
 ## Hand a child sandbox its own key
 
-Mint a key for a child by calling `POST /v1/sandboxes/:id/keys` with the parent's own key. A key confined to a sandbox mints keys only for that sandbox's direct children.
+Mint a key for a child with the parent's own key. A key confined to a sandbox mints keys only for that sandbox's direct children.
 
 ```ts
 // Inside the parent sandbox, with its own sandbox key as PT_TOKEN:
@@ -190,13 +188,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$CHILD/keys" \
 | Rule | Value |
 |---|---|
 | Expiry | 24 hours by default, at most 30 days, and never later than the key that mints it |
-| Narrower only | A confined key that mints for its own sandbox gets `403 key_not_narrower` |
-| Depth | At most 15 levels below a root sandbox, else `409 delegation_too_deep` |
-| Per sandbox | At most 5 live keys, else `409 sandbox_key_limit` |
-| Per organization | At most 1,000 live sandbox keys, else `409 delegated_key_limit`. They do not count toward the 200 below. |
+| Narrower only | A confined key mints for its children, not for its own sandbox |
+| Depth | At most 15 levels below a root sandbox |
+| Per sandbox | At most 5 live keys |
+| Per organization | At most 1,000 live sandbox keys. They do not count toward the 200 below. |
 | Revocation | Revoking a key revokes every key minted from it |
-
-List a sandbox's live keys with `GET /v1/sandboxes/:id/keys`. Revoke one, and every key minted from it, with `DELETE /v1/sandboxes/:id/keys/:keyId`.
 
 A [`max_cost_usd`](billing.md#cap-one-sandbox) on any ancestor also covers the sandboxes these keys create.
 
@@ -222,7 +218,7 @@ Owners and admins see every key in the organization. A member sees only the keys
 
 ## Revoke a key
 
-Revoke a key by its id. The next request with that key gets `401 unauthorized`.
+Revoke a key by its id. The next request with that key fails.
 
 ```ts
 await client.request("DELETE", `/v1/auth/api-keys/${keyId}`);   // { ok: true }
@@ -276,7 +272,11 @@ An account route, such as `/v1/billing/limits`, needs `*`. A scoped key gets the
 | `400` | `bad_request` | `expires_at` is not in the future |
 | `403` | `oauth_forbidden` | The call came with an OAuth app's token. Mint with an API key or a dashboard session. |
 | `404` | `api_key_not_found` | The id to revoke is unknown, or it belongs to another member |
+| `403` | `key_not_narrower` | A key confined to a sandbox tried to mint a key for that same sandbox |
 | `409` | `api_key_limit` | The organization holds 200 live keys. Revoke one. |
+| `409` | `delegation_too_deep` | The sandbox is more than 15 levels below its root |
+| `409` | `sandbox_key_limit` | The sandbox holds 5 live keys |
+| `409` | `delegated_key_limit` | The organization holds 1,000 live sandbox keys |
 
 ## Limits
 

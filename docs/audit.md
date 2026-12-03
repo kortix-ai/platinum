@@ -6,7 +6,7 @@ description: "The record of who did what in your organization, and when."
 
 The audit log records the management actions in your organization: who acted, what they did, to which resource, and when. Use it to answer who created a key, changed a limit, or deleted a sandbox.
 
-Read the log in the **Audit log** tab of the [dashboard](https://www.platinum.dev/dashboard#audit). Only owners and admins can read it: a member gets `403 forbidden`. Over the API it is an account route, so a key needs the `*` scope.
+Read the log in the **Audit log** tab of the [dashboard](https://www.platinum.dev/dashboard#audit). Only owners and admins can read it, and an API key needs the `*` scope.
 
 ## Quickstart
 
@@ -28,8 +28,6 @@ client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"]
 page = client.request("GET", "/v1/audit", query={"action": "apikey.", "limit": 2})
 print(page["rows"][0]["action"])   # apikey.revoked
 ```
-
-The SDKs have no typed audit methods, so the examples use the generic request method.
 
 ## Query the log
 
@@ -56,8 +54,6 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/audit?action=sandbox.&
 | `q` | Text in the action or the resource id, at most 100 characters |
 | `since`, `until` | Time bounds, ISO 8601 |
 | `limit`, `offset` | Page size 1 to 200, default 50 |
-
-The answer is `{ rows, total, total_exact, offset, limit, has_more }`. For a large match `total` is a lower bound, and `total_exact` is `false`.
 
 ## Read an event
 
@@ -109,8 +105,6 @@ A repeated `start`, `stop`, or `expose` that changes nothing is not recorded. An
 | Age of a row | At most 90 days |
 | Page size | 1 to 200, default 50 |
 | `q` length | 100 characters |
-
-Platinum removes older and extra rows automatically.
 
 ## Capture what runs inside a sandbox
 

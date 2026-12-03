@@ -26,7 +26,7 @@ Add the server to an agent with one command.
 pt mcp init claude     # or: cursor | windsurf
 ```
 
-The command adds a `platinum` entry and leaves every other entry as it was. When the file exists, it keeps a copy as `<file>.bak` the first time. Restart the agent, then ask it to list the Platinum tools.
+The command adds a `platinum` entry and leaves the rest of the file as it was. Restart the agent, then ask it to list the Platinum tools.
 
 | Agent | File it writes |
 | --- | --- |
@@ -106,7 +106,7 @@ An automated client must put an operator contact email in its `User-Agent` heade
 User-Agent: ExampleBot/1.0 (contact: operator@example.com)
 ```
 
-Never put a credential, a token or private account data in `User-Agent`. Platinum keeps raw `User-Agent` values for operations. The full policy is at `https://www.platinum.dev/automation.md`.
+Never put a credential, a token or private account data in `User-Agent`. The full policy is at `https://www.platinum.dev/automation.md`.
 
 ## See also
 

@@ -6,7 +6,7 @@ description: "Prepaid credits, the rate for every meter, spend limits and alerts
 
 Platinum billing is prepaid: you buy credits, and metered usage draws down your organization's balance. This page is the one place that lists every rate.
 
-Manage billing in the **Billing** tab of the [dashboard](https://www.platinum.dev/dashboard#billing). Billing routes are account routes, so an API key needs the `*` scope. The SDKs have no typed billing methods: use `client.request()`, or `pt billing` in the CLI.
+Manage billing in the **Billing** tab of the [dashboard](https://www.platinum.dev/dashboard#billing). Billing routes are account routes, so an API key needs the `*` scope.
 
 ## What is billed
 
@@ -26,7 +26,6 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Inference | per model | The tokens of each request. See [Inference](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
-| Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of retired volume engines. None bill today. |
 
 GPU attachments are not charged. Requests that the sandbox proxy serves are metered at $0.
 
@@ -45,9 +44,9 @@ Disk bills the size you set in `disk_gb`, not the bytes in use. Archive a stoppe
 
 ### Snapshots and volumes
 
-Only the snapshots you take with `POST /v1/sandboxes/:id/snapshot` are billed. A snapshot bills the blocks it holds on disk, from creation until you delete it or its sandbox.
+Only the snapshots you take are billed. A snapshot bills the blocks it holds on disk, from creation until you delete it or its sandbox.
 
-A volume bills the compressed size of the unique data in its history. Platinum measures that size once a day. A volume's history includes what its mount images hold: a sandbox that mounts a `sub_path` boots from an image that keeps its commit for 7 days after its last use. `GET /v1/billing/volume-usage` reports these images per volume in `mount_image_pins`.
+A volume bills the compressed size of the unique data in its history. Platinum measures that size once a day. A volume's history includes what its mount images hold: a sandbox that mounts a `sub_path` boots from an image that keeps its commit for 7 days after its last use.
 
 ### Worker storage
 
@@ -117,7 +116,7 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Any 24 hours | At most 6 attempts and $2,000 charged |
 | Between attempts | At least 15 minutes |
 
-Without a saved card the call answers `409`: add one under **Payment methods** first. Send `{"enabled": false}` to turn auto top-up off.
+Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}` to turn auto top-up off.
 
 ## Zero balance
 
@@ -146,7 +145,7 @@ Your organization's tier caps the size of one sandbox and how many templates it 
 | t3 | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
 | t4 | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
 
-The tier also sets a pool: the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. Read your tier, caps, pool, and use now with `GET /v1/auth/orgs/quota`.
+The tier also sets a pool: the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. Read your tier, caps, and current use:
 
 ```ts
 const quota = await client.request("GET", "/v1/auth/orgs/quota");
@@ -163,13 +162,7 @@ pt api GET /v1/auth/orgs/quota
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/auth/orgs/quota"
 ```
 
-| Status | `code` | Cause |
-|---|---|---|
-| `400` | `spec_over_tier_cap` | One sandbox asks for more than the tier's per-sandbox cap |
-| `429` | `pool_exceeded` | Starting the sandbox would pass the organization's pool |
-| `429` | `org_template_quota_exceeded` | The organization already has its tier's number of ready and building templates. Delete one. |
-
-Owners and admins read the tier with `GET /v1/billing/tier`. When automatic tiers are on (`enabled: true`), the answer also lists each rung and what the next one needs. For larger shapes or pools, [contact us](https://www.platinum.dev/contact).
+For larger shapes or pools, [contact us](https://www.platinum.dev/contact).
 
 ## Set spend limits
 
@@ -178,10 +171,10 @@ Set a spend limit to block new spend past an amount, and an alert to be told fir
 | Setting | Applies to | Tells you at | Blocks at |
 |---|---|---|---|
 | `usage_alert_usd` | The organization | The amount you set: email and `org.usage_alert` webhook | Never |
-| `usage_limit_usd` | The organization | 50, 80, 90, and 100%: email and `org.usage_limit_reached` webhook | 100%: `402 usage_limit_exceeded` |
-| `limit_usd` | One member | 50, 80, 90, and 100%: email to that member | 100%: `402 user_usage_limit_exceeded` |
+| `usage_limit_usd` | The organization | 50, 80, 90, and 100%: email and `org.usage_limit_reached` webhook | 100% |
+| `limit_usd` | One member | 50, 80, 90, and 100%: email to that member | 100% |
 
-Past a limit, `POST`, `PUT`, and `PATCH` calls answer `402`. These stay open, so you can watch usage, cut cost, or raise the limit:
+Past a limit, `POST`, `PUT`, and `PATCH` calls are refused. These stay open, so you can watch usage, cut cost, or raise the limit:
 
 - reads and deletes;
 - `/v1/billing/*`, `/v1/auth/*`, and `/v1/referrals/*`;
@@ -191,7 +184,7 @@ Past a limit, `POST`, `PUT`, and `PATCH` calls answer `402`. These stay open, so
 
 ### Read current limits
 
-Any member can read `/v1/billing/limits`. It returns the organization's limit, alert, and month-to-date spend, plus the caller's own cap and spend.
+Any member can read the organization's limit, alert, and month-to-date spend, plus their own cap and spend.
 
 ```ts
 const limits = await client.request("GET", "/v1/billing/limits");
@@ -207,8 +200,6 @@ pt billing limits
 ```curl
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/billing/limits"
 ```
-
-Owners and admins list every member's cap and spend with `GET /v1/billing/user-limits`.
 
 ### Set the organization limit
 
@@ -230,9 +221,9 @@ curl -X PUT "$PT_API_URL/v1/billing/limits" -H "Authorization: Bearer $PT_TOKEN"
 
 | Rule | Value |
 |---|---|
-| `usage_limit_usd` | More than $0. `0` is refused with `400`. |
-| `usage_alert_usd` | Below the limit, else `400`. If you lower only the limit, a stored alert at or above it moves to 90% of the new limit, and the answer has `usage_alert_clamped: true`. |
-| Member caps | The limit cannot drop below the sum of member caps (`400`) |
+| `usage_limit_usd` | More than $0 |
+| `usage_alert_usd` | Below the limit. If you lower only the limit, a stored alert at or above it moves to 90% of the new limit. |
+| Member caps | The limit cannot drop below the sum of member caps |
 
 ### Cap a member
 
@@ -252,7 +243,7 @@ curl -X PUT "$PT_API_URL/v1/billing/user-limits/$USER_ID" -H "Authorization: Bea
   -H "Content-Type: application/json" -d '{"limit_usd": 50}'
 ```
 
-An owner cannot be capped. A cap of `0` is refused. When the organization has a limit, member caps together cannot pass it: the call answers `400` with what is left to give. A member's spend includes the volumes that member created.
+An owner cannot be capped. A cap of `0` is refused. When the organization has a limit, member caps together cannot pass it. A member's spend includes the volumes that member created.
 
 ### Cap one sandbox
 
@@ -277,18 +268,18 @@ curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKE
   -H "Content-Type: application/json" -d '{"max_cost_usd": 10}'     # raise it; null removes it
 ```
 
-The cap covers the sandbox's own usage over its life, the figure `GET /v1/sandboxes/:id/usage` reports. It also covers every sandbox created under it with `parent_id`, including everything a [sandbox-scoped key](api-keys.md#scope-a-key-to-one-sandbox) creates. A child can have its own cap for its own subtree.
+The cap covers the sandbox's own usage over its life. It also covers every sandbox created under it with `parent_id`, including everything a [sandbox-scoped key](api-keys.md#scope-a-key-to-one-sandbox) creates. A child can have its own cap for its own subtree.
 
 When the tree's spend reaches the cap:
 
 - every running sandbox in the tree is stopped;
-- start, resume, and a new child under it answer `402 sandbox_budget_exhausted`, with `budget_sandbox_id` naming the capped sandbox.
+- start, resume, and new children under it are refused.
 
 Usage is metered about once a minute, so a sandbox can run about two minutes past its cap. A fork or clone gets the same cap for its own spend and starts at zero.
 
 ## Query usage
 
-Read the balance with `pt billing account` (`GET /v1/billing/account`). Read metered usage with `GET /v1/billing/usage`, which covers the last 30 days by default.
+Read metered usage for the organization or for one sandbox. It covers the last 30 days by default.
 
 ```ts
 const usage = await client.request("GET", "/v1/billing/usage?group=sandbox");
@@ -345,3 +336,16 @@ curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=5
 Each `id` is stable, so use it as your idempotency key. A charge appears 2 minutes after it settles.
 
 Stored resources appear as `volume.storage` events, one per resource per UTC day. `size_class` names the kind (`volume`, `scratch`, `worker_storage`, `volume_snapshot`), `quantity` is GiB-hours, and `unit_price_micros` is µ$ per GiB-hour. `resource` names what was billed. The events of one resource and day add up to that day's receipt in `/v1/billing/volume-usage`.
+
+## Errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | `spec_over_tier_cap` | One sandbox asks for more than the tier's per-sandbox cap |
+| `402` | `insufficient_credits` | The balance is $0 or less |
+| `402` | `usage_limit_exceeded` | The organization reached its spend limit this month |
+| `402` | `user_usage_limit_exceeded` | The member reached their cap this month |
+| `402` | `sandbox_budget_exhausted` | The sandbox tree reached its `max_cost_usd`. `budget_sandbox_id` names the capped sandbox. |
+| `409` | | Auto top-up was turned on without a saved card |
+| `429` | `pool_exceeded` | Starting the sandbox would pass the organization's pool |
+| `429` | `org_template_quota_exceeded` | The organization already has its tier's number of ready and building templates. Delete one. |
