@@ -23,7 +23,9 @@
 // downloading it, and the runner gets GitHub's environment (ImageOS,
 // ImageVersion, AGENT_TOOLSDIRECTORY, JAVA_HOME_17_X64, ...). Pre-warmed:
 // Chromium for the pinned Playwright, pnpm and yarn in corepack's cache, the
-// image's Bun where setup-bun looks first. 22.04 and 24.04 get the same
+// image's Bun where setup-bun looks first, and the most used actions'
+// archives where the runner's "Set up job" looks before downloading one
+// (bake-actions.sh). 22.04 and 24.04 get the same
 // toolchain; only the package names that changed between releases differ.
 //
 // Integrity: apt packages by apt's signed archive; git, Azure and Google
@@ -77,6 +79,21 @@ export const TESTS_JOB_COMPLETED = '/opt/platinum/tests/job-completed.sh';
 /** The static Node wrapper run-job.actions.sh puts in place of the runner's Node, and its source (built in the template). */
 export const RELEASE_REDIRECT_NODE = '/opt/ci/release-redirect-node';
 const RELEASE_REDIRECT_SRC = '/opt/ci/release-redirect-node.c';
+/**
+ * Action archives baked into the image (bake-actions.sh), where the runner's
+ * ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE points: "Set up job" copies an action
+ * from here instead of downloading it from GitHub when the job uses the
+ * commit a seed resolved to at build time.
+ */
+export const ACTION_ARCHIVES = '/opt/ci/action-archives';
+/** The actions baked in, at their current majors: the host cache's default seeds (apps/runner-cache actions.ts). */
+export const ACTION_SEEDS = [
+  'actions/checkout@v4', 'actions/checkout@v5', 'actions/setup-node@v4', 'actions/setup-python@v5', 'actions/setup-go@v5',
+  'actions/setup-java@v4', 'actions/cache@v4', 'actions/upload-artifact@v4', 'actions/download-artifact@v4',
+  'actions/github-script@v7', 'oven-sh/setup-bun@v2', 'pnpm/action-setup@v4',
+  'docker/setup-buildx-action@v3', 'docker/setup-qemu-action@v3', 'docker/login-action@v3',
+  'docker/build-push-action@v6', 'docker/metadata-action@v5',
+];
 
 const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
   // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
@@ -427,6 +444,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     `PATH=${RUNNER_PATH}`,
     // After every job: upload the test reports it wrote (a no-op without the controller's upload token).
     `ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${TESTS_JOB_COMPLETED}`,
+    // "Set up job" takes the baked actions from here (bake-actions.sh).
+    `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=${ACTION_ARCHIVES}`,
   ];
   run(
     'useradd -m -s /bin/bash runner',
@@ -516,6 +535,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     // ESLint result cache: the preload and its wiring; a no-op unless the controller lists the VM's repository.
     { path: '/opt/ci/eslint-cache.cjs', mode: '0644', body: file('eslint-cache.cjs') },
     { path: '/opt/ci/run-job.eslint.sh', mode: '0644', body: file('run-job.eslint.sh') },
+    // Bakes the seed actions' archives in, below.
+    { path: '/opt/ci/bake-actions.sh', mode: '0755', body: file('bake-actions.sh') },
     // TCP buffers and congestion control as on GitHub's runner; run-job.sh applies them.
     { path: '/etc/sysctl.d/60-ci-net.conf', mode: '0644', body: TCP_SYSCTL },
     { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
@@ -544,6 +565,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   copy(b.gz, BUNDLE_DST);
   run(`${unpackCmd()} && chown runner:runner ${BUILDX_SHIM}`, `${RUN_JOB} </dev/null; test $? -eq 2`);
   run(`cc -O2 -static -o ${RELEASE_REDIRECT_NODE} ${RELEASE_REDIRECT_SRC}`, `rm -f ${RELEASE_REDIRECT_SRC}`, `chmod 0755 ${RELEASE_REDIRECT_NODE}`);
+  // The seed actions' archives, each at the commit its ref names today.
+  run(`/opt/ci/bake-actions.sh ${ACTION_ARCHIVES} ${ACTION_SEEDS.join(' ')}`);
 
   // Docker Hub mirror for dockerd (merged into any existing daemon.json) and
   // for BuildKit builders that buildx creates. Both fall back to Docker Hub.
