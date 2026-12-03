@@ -295,17 +295,24 @@ const REFUSED = 'this browser was created with cdp_access "restricted"';
 const answer = (id, sessionId, code, message) =>
   JSON.stringify({ id, error: { code, message }, ...(typeof sessionId === 'string' ? { sessionId } : {}) });
 
+/** What a connection may send: exact methods, parameter checks, and the reason a refusal names.
+ *  This file's own is the restricted browser's; a live link's view and control scopes are
+ *  narrower ones built from the same parts (apps/api/src/browsers/liveScope.ts). */
+const RESTRICTED = { methods: METHODS, checks: CHECKS, refused: REFUSED };
+
 /** One client message: what goes on to Chromium, or the error the client gets instead.
  *  `sessions`: this connection's sessions as their attach announced them (sessionId -> target);
- *  `st`: the rest of what the connection has seen (newState). */
-function command(text, sessions, st = newState(sessions)) {
+ *  `st`: the rest of what the connection has seen (newState); `policy`: what it may send, this
+ *  file's RESTRICTED or a live link's scope, whose `webTarget` (if any) replaces the one here. */
+function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
+  const isWeb = policy.webTarget || webTarget;
   let m;
   try { m = JSON.parse(text); } catch { return { reply: answer(0, undefined, -32700, 'Message is not valid JSON') }; }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return { reply: answer(0, undefined, -32600, 'Message must be an object') };
   const id = Number.isSafeInteger(m.id) ? m.id : 0;
   if (id !== m.id) return { reply: answer(0, m.sessionId, -32600, "Message must have an integer 'id' property") };
   if (typeof m.method !== 'string') return { reply: answer(id, m.sessionId, -32600, "Message must have a string 'method' property") };
-  if (!METHODS.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${REFUSED}`) };
+  if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
     if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${JSON.stringify(m.sessionId)} on this connection`) };
@@ -313,18 +320,18 @@ function command(text, sessions, st = newState(sessions)) {
     // going, and the target as the discovery session sees it now: any one of them closes it.
     const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
     const going = t.pending !== undefined ? { type: t.type, url: t.pending } : undefined;
-    const closed = !webTarget(t) ? t : going && !webTarget(going) ? going : now && !webTarget(now) ? now : null;
+    const closed = !isWeb(t) ? t : going && !isWeb(going) ? going : now && !isWeb(now) ? now : null;
     if (closed && !ON_CLOSED.has(m.method)) {
-      return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused on ${closed.url || closed.type}, which is not a web page: ${REFUSED}`) };
+      return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused on ${closed.url || closed.type}, which is not a web page: ${policy.refused}`) };
     }
     if (PAGE_READS.has(m.method) && t.navigating > Date.now()) {
-      return { reply: answer(id, m.sessionId, -32000, `${m.method} is refused while this page navigates; ask again once it has: ${REFUSED}`) };
+      return { reply: answer(id, m.sessionId, -32000, `${m.method} is refused while this page navigates; ask again once it has: ${policy.refused}`) };
     }
   }
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
-  const check = CHECKS.get(m.method);
-  if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${REFUSED}`) };
+  const check = policy.checks.get(m.method);
+  if (check && !check(p, m, st)) return { reply: answer(id, m.sessionId, -32602, `${m.method} with these parameters is refused: ${policy.refused}`) };
   if (m.method === 'Browser.setDownloadBehavior') {
     // Pinned: a client's path (Playwright sends one of its own machine's) is replaced.
     if (p.behavior === 'allow' || p.behavior === 'allowAndName') p.downloadPath = DOWNLOAD_DIR; else delete p.downloadPath;
@@ -348,7 +355,8 @@ const SCRUBBED = /^(?:Network|Fetch|Audits)\./;
 const HEADERS = new Set(['cookie', 'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
 const KEYS = new Set([...HEADERS, 'cookies', 'associatedcookies', 'blockedcookies', 'exemptedcookies', 'rawcookieline', 'cookieline',
   'headerstext', 'requestheaderstext', 'postdata', 'postdataentries']);
-/** Text that names none of these is no message this filter reads (base64 has no dot). */
+/** Methods whose events this filter changes or records (event); the relay reads every message,
+ *  these name the ones that matter. */
 const NEEDLES = ['Network.', 'Fetch.', 'Audits.', 'Target.', 'Page.frame', 'Page.navigatedWithinDocument'];
 /** The main frame's navigation events, as the client's own session reports them. */
 const NAV_START = new Set(['Page.frameStartedNavigating', 'Page.frameRequestedNavigation']);
@@ -680,14 +688,15 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
     else toClient(frame(TEXT, Buffer.from(r.reply), false));
   }), (opcode, raw) => inOrder(() => send(upstream, client, [raw])));
 
+  // Every Chromium message is read as JSON and judged on the parsed object (event, historyAnswer),
+  // text or binary frame alike: no decision rests on a search of the frame's bytes, so no JSON
+  // escape changes one. A message that comes back as it went on goes as Chromium framed it.
   const fromServer = reader(false, (kind, payload, single) => {
-    if (kind === TEXT && st.asked.size && payload.includes('"entries"')) historyAnswer(payload.toString('utf8'), st);
-    if (kind === TEXT && NEEDLES.some((n) => payload.includes(n))) {
-      const text = payload.toString('utf8');
-      const out = event(text, st.sessions, st);
-      if (out === null) return;
-      if (out !== text) return toClient(frame(TEXT, Buffer.from(out), false));
-    }
+    const text = payload.toString('utf8');
+    if (st.asked.size) historyAnswer(text, st);
+    const out = event(text, st.sessions, st);
+    if (out === null) return;
+    if (out !== text) return toClient(frame(TEXT, Buffer.from(out), false));
     toClient(single ? [single] : frame(kind, payload, false));
   }, (opcode, raw) => toClient([raw]));
 
@@ -734,6 +743,6 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 }
 
 module.exports = {
-  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl,
-  METHODS, CHECKS, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
+  relay, command, event, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
+  METHODS, CHECKS, RESTRICTED, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, DEVTOOLS_PORT,
 };

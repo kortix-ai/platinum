@@ -1,0 +1,289 @@
+// Live links and the handoff: a browser's screen, shared with someone who must not hold its CDP URL.
+//
+// A live link is a CDP WebSocket URL on the browser's own preview host whose token is not a
+// preview token. The control plane, which already relays every preview WebSocket message by
+// message (sandboxProxy.ts), takes the link's connection itself (liveRelay.ts): it checks the
+// token, opens the browser's CDP port with a preview token of its own that never leaves the
+// process, and filters every command to the link's scope (liveScope.ts). Whoever holds a link
+// holds no credential for the CDP port, so the scope cannot be dropped by connecting another way.
+//
+// The token: `lv1.<payload>.<signature>`, payload {s: sandbox, b: browser, o: org, m: mode,
+// k: link id, g: the CDP port's generation, x: expiry, h?: handoff}, signed with a key derived
+// from the preview secret for this use only. The edge's verifier wants two parts, so a live
+// token never opens the port as a preview token, on any process of any version. Changing the
+// mode (or any claim) breaks the signature. A link dies at its expiry (for new connections,
+// as a CDP URL does), on rotate (POST /cdp-url {rotate}: the generation moves), when revoked
+// (token_revocations, by link), and, for a handoff's link, when the handoff ends.
+//
+// The handoff: a person takes the browser for a while. POST /handoff mints a control link bound
+// to it, and until it ends (complete, or its timeout) the connections made with the browser's CDP
+// URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
+// one region_state row per browser sandbox, `browser.handoff.<sandbox id>`, which every
+// control-plane process reads (liveRelay.ts polls it each second while it holds a CDP connection
+// to some browser).
+
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { ulid } from 'ulid';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { tokenRevocations } from '../db/schema';
+import { browsers } from './schema';
+import { orgScope } from '../api/_helpers';
+import { previewTokenSecret } from '../hmac';
+import { publicAppOrigin } from '../publicUrl';
+import { auditRaw } from '../audit';
+import type { AuthCtx } from '../auth';
+import { BrowserError, cdpUrl } from './service';
+import type { HandoffBlock, LiveMode } from './liveScope';
+
+export const LIVE_TTL_DEFAULT_S = 3600;
+export const LIVE_TTL_MIN_S = 60;
+export const LIVE_TTL_MAX_S = 86400;
+export const HANDOFF_TIMEOUT_DEFAULT_S = 600;
+export const HANDOFF_TIMEOUT_MIN_S = 30;
+export const HANDOFF_TIMEOUT_MAX_S = 3600;
+export const HANDOFF_INSTRUCTIONS_MAX = 2000;
+export const HANDOFF_NOTE_MAX = 500;
+
+// ── the token ───────────────────────────────────────────────────────────────
+
+export type LiveClaims = { s: string; b: string; o: string; m: LiveMode; k: string; g: number; x: number; h?: string };
+const PREFIX = 'lv1';
+
+const b64u = (b: Buffer) => b.toString('base64url');
+function key(): Buffer | null {
+  const root = previewTokenSecret();
+  return root ? createHmac('sha256', root).update('pt-live-link/v1').digest() : null;
+}
+const sign = (k: Buffer, payload: string) => b64u(createHmac('sha256', k).update(payload).digest());
+
+export const isLiveToken = (t: string | null | undefined): t is string => typeof t === 'string' && t.startsWith(`${PREFIX}.`);
+
+export function mintLiveToken(c: LiveClaims): string {
+  const k = key();
+  if (!k) throw new BrowserError(503, 'live_links_unavailable', 'live links need the preview secret, which this installation has not set');
+  const payload = b64u(Buffer.from(JSON.stringify(c)));
+  return `${PREFIX}.${payload}.${sign(k, payload)}`;
+}
+
+/** The claims of a token this control plane signed and that has not expired; null otherwise. */
+export function readLiveToken(token: string, nowSec = Math.floor(Date.now() / 1000)): LiveClaims | null {
+  const k = key();
+  if (!k || token.length > 2048) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== PREFIX || !/^[A-Za-z0-9_-]+$/.test(parts[1]!) || !/^[A-Za-z0-9_-]+$/.test(parts[2]!)) return null;
+  const want = Buffer.from(sign(k, parts[1]!)), got = Buffer.from(parts[2]!);
+  if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
+  let c: any;
+  try { c = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')); } catch { return null; }
+  const str = (v: unknown) => typeof v === 'string' && v.length > 0 && v.length < 128;
+  if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || (c.m !== 'view' && c.m !== 'control')) return null;
+  if (!Number.isInteger(c.g) || !Number.isInteger(c.x) || c.x < nowSec) return null;
+  if (c.h !== undefined && !str(c.h)) return null;
+  return c as LiveClaims;
+}
+
+/** The revocation catalogue's key for one link: a browser's link, so only its owner can name it. */
+export const revocationKey = (browserId: string, linkId: string) => `live:${browserId}:${linkId}`;
+
+// ── links ───────────────────────────────────────────────────────────────────
+
+export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; expires_at: string };
+
+/** The page that shows a link (apps/web app/live): the CDP URL rides in the fragment, which no
+ *  server sees, so the token is never in an access log or a Referer. */
+export const livePageUrl = (cdp: string) => `${publicAppOrigin().replace(/\/+$/, '')}/live#${cdp}`;
+
+type BrowserRow = typeof browsers.$inferSelect;
+/** The caller's browser row, not deleted and with its sandbox; 404 otherwise. */
+export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserRow> {
+  const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
+  if (!row || !row.sandboxId) throw new BrowserError(404, 'not_found', 'browser not found');
+  return row;
+}
+
+/** The generation a preview token was minted at (its payload's `g`): this control plane minted it. */
+function generationOf(previewUrl: string): { host: URL; g: number } {
+  const u = new URL(previewUrl);
+  const t = u.searchParams.get('t') ?? '';
+  const g = JSON.parse(Buffer.from(t.split('.')[0] ?? '', 'base64url').toString('utf8')).g ?? 0;
+  return { host: u, g: Number(g) };
+}
+
+/**
+ * A live link for a browser this caller owns. Asks for a CDP URL first, as a client would, which
+ * checks the browser's state and puts the CDP port back if it was unexposed; the link takes that
+ * URL's host and generation, never its token.
+ */
+export async function createLiveUrl(
+  auth: AuthCtx, id: string, mode: LiveMode, ttlS: number, handoff?: { id: string; expiresAt: number },
+): Promise<LiveUrl> {
+  const row = await getBrowserRow(auth, id);
+  const minted = await cdpUrl(auth, id, LIVE_TTL_MIN_S, false);
+  const { host, g } = generationOf(minted.cdp_url);
+  const linkId = `lvl_${ulid()}`;
+  const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
+  host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
+  const cdp = host.toString();
+  return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, expires_at: new Date(x * 1000).toISOString() };
+}
+
+/**
+ * Cuts off one link: new connections are refused, and open ones close (liveRelay.ts): on this
+ * process at once, on the others at their next poll. token_revocations is a GLOBAL table
+ * (db/ownership.ts), read-only on a regional control plane, so the row is written through
+ * dbGlobal and read back from `db`, the region's replicated copy (within replication lag).
+ */
+export async function revokeLiveUrl(auth: AuthCtx, id: string, linkId: string): Promise<{ id: string; revoked: true }> {
+  if (!/^lvl_[0-9A-HJKMNP-TV-Z]{26}$/.test(linkId)) throw new BrowserError(400, 'bad_request', 'not a live link id (lvl_…)');
+  const row = await getBrowserRow(auth, id);
+  await dbGlobal.insert(tokenRevocations).values({ token: revocationKey(row.id, linkId), reason: 'live link revoked' }).onConflictDoNothing();
+  onRevoked?.(row.sandboxId!, linkId);
+  return { id: linkId, revoked: true };
+}
+
+// ── the handoff ─────────────────────────────────────────────────────────────
+
+export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
+export type HandoffRecord = {
+  id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
+  instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
+};
+/** What a read shows: no link id, no org. */
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
+export const handoffView = (r: HandoffRecord): HandoffView => ({
+  id: r.id, status: r.status, block: r.block, instructions: r.instructions,
+  started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
+});
+
+export const handoffKey = (sandboxId: string) => `browser.handoff.${sandboxId}`;
+export const HANDOFF_KEY_PREFIX = 'browser.handoff.';
+
+/** Told of every handoff start and end, and every revoke, this process makes (liveRelay.ts). */
+let onStarted: ((r: HandoffRecord) => void) | undefined;
+let onEnded: ((r: HandoffRecord) => void) | undefined;
+let onRevoked: ((sandboxId: string, linkId: string) => void) | undefined;
+export function onHandoffChange(h: { started: typeof onStarted; ended: typeof onEnded; revoked: typeof onRevoked }) {
+  onStarted = h.started; onEnded = h.ended; onRevoked = h.revoked;
+}
+
+const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
+const asRecord = (v: unknown): HandoffRecord | null => {
+  const o = typeof v === 'string' ? JSON.parse(v) : v;
+  return o && typeof o === 'object' && typeof (o as HandoffRecord).id === 'string' ? (o as HandoffRecord) : null;
+};
+
+/** An active handoff past its timeout ends as `timeout`; one process wins the update and records it. */
+export async function expireHandoff(sandboxId: string): Promise<HandoffRecord | null> {
+  const now = new Date().toISOString();
+  const r = rowsOf(await db.execute(sql`
+    UPDATE region_state SET value = value || jsonb_build_object('status', 'timeout', 'ended_at', value->>'expires_at'),
+                            updated_at = now(), updated_by = 'browsers'
+    WHERE key = ${handoffKey(sandboxId)} AND value->>'status' = 'active' AND (value->>'expires_at') < ${now}
+    RETURNING value`));
+  const ended = r[0] ? asRecord(r[0].value) : null;
+  if (ended) {
+    await auditRaw({
+      orgId: ended.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: ended.browser_id,
+      actorType: 'system', status: 'ok', metadata: { handoff_id: ended.id, status: 'timeout' },
+    });
+    onEnded?.(ended);
+  }
+  return ended;
+}
+
+/** The browser's handoff as it stands: the active one, or the last one to end. Null when none. */
+export async function readHandoff(sandboxId: string, browserId: string): Promise<HandoffRecord | null> {
+  const r = rowsOf(await db.execute(sql`SELECT value FROM region_state WHERE key = ${handoffKey(sandboxId)}`));
+  let rec = r[0] ? asRecord(r[0].value) : null;
+  if (rec?.status === 'active' && rec.expires_at < new Date().toISOString()) rec = (await expireHandoff(sandboxId)) ?? rec;
+  return rec && rec.browser_id === browserId ? rec : null;
+}
+
+/** Every active handoff of this region (liveRelay.ts polls it). Few rows: one per browser at most. */
+export async function activeHandoffs(): Promise<HandoffRecord[]> {
+  const r = rowsOf(await db.execute(sql`
+    SELECT value FROM region_state WHERE key LIKE ${`${HANDOFF_KEY_PREFIX}%`} AND value->>'status' = 'active'`));
+  return r.map((x) => asRecord(x.value)).filter((x): x is HandoffRecord => !!x);
+}
+
+export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock };
+
+/** A person takes the browser: one active handoff per browser, 409 handoff_active otherwise. */
+export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInput): Promise<{ handoff: HandoffView } & LiveUrl> {
+  const row = await getBrowserRow(auth, id);
+  const sid = row.sandboxId!;
+  await expireHandoff(sid);
+  const hid = `hnd_${ulid()}`;
+  const started = new Date();
+  const expiresAt = Math.floor(started.getTime() / 1000) + input.timeout_seconds;
+  // The link first: a create that fails leaves no handoff without a way in.
+  const link = await createLiveUrl(auth, id, 'control', input.timeout_seconds, { id: hid, expiresAt });
+  const rec: HandoffRecord = {
+    id: hid, browser_id: row.id, org_id: row.orgId, sandbox_id: sid, status: 'active', block: input.block,
+    instructions: input.instructions?.trim() || null, link_id: link.id,
+    started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
+  };
+  const won = rowsOf(await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${handoffKey(sid)}, ${JSON.stringify(rec)}::jsonb, 'browsers', now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+      WHERE region_state.value->>'status' IS DISTINCT FROM 'active'
+    RETURNING key`));
+  if (!won.length) {
+    const cur = await readHandoff(sid, row.id);
+    throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
+  }
+  onStarted?.(rec);
+  return { handoff: handoffView(rec), ...link };
+}
+
+export type HandoffResult = 'done' | 'failed';
+
+/**
+ * Ends the active handoff (by the API, or the person's Done on the link's page). `handoffId`
+ * pins which one: a page left open from an earlier handoff cannot end a later one.
+ */
+export async function endHandoff(
+  sandboxId: string, handoffId: string | null, result: HandoffResult, note: string | undefined,
+  actor: { orgId?: string; auth?: AuthCtx; via: 'api' | 'live_link' },
+): Promise<HandoffRecord | null> {
+  const patch = { status: result, ended_at: new Date().toISOString(), note: note?.trim().slice(0, HANDOFF_NOTE_MAX) || null };
+  const r = rowsOf(await db.execute(sql`
+    UPDATE region_state SET value = value || ${JSON.stringify(patch)}::jsonb, updated_at = now(), updated_by = 'browsers'
+    WHERE key = ${handoffKey(sandboxId)} AND value->>'status' = 'active'
+      AND (${handoffId}::text IS NULL OR value->>'id' = ${handoffId})
+    RETURNING value`));
+  const ended = r[0] ? asRecord(r[0].value) : null;
+  if (!ended) return null;
+  await auditRaw({
+    orgId: ended.org_id, action: 'browser.handoff_complete', resourceType: 'browser', resourceId: ended.browser_id,
+    apiKeyId: actor.auth?.apiKeyId ?? null, actorUserId: actor.auth?.userId ?? null,
+    actorType: actor.auth ? (actor.auth.apiKeyId ? 'api_key' : 'user') : 'system', status: 'ok',
+    metadata: { handoff_id: ended.id, status: result, via: actor.via },
+  });
+  onEnded?.(ended);
+  return ended;
+}
+
+export async function completeHandoff(auth: AuthCtx, id: string, result: HandoffResult, note?: string): Promise<{ handoff: HandoffView }> {
+  const row = await getBrowserRow(auth, id);
+  await expireHandoff(row.sandboxId!);
+  const ended = await endHandoff(row.sandboxId!, null, result, note, { auth, via: 'api' });
+  if (!ended) throw new BrowserError(409, 'no_active_handoff', 'this browser has no active handoff');
+  return { handoff: handoffView(ended) };
+}
+
+/** GET /v1/browsers/:id's `handoff` field. */
+export async function handoffField(view: { id: string; sandbox_id: string | null }): Promise<HandoffView | null> {
+  if (!view.sandbox_id) return null;
+  try {
+    const rec = await readHandoff(view.sandbox_id, view.id);
+    return rec ? handoffView(rec) : null;
+  } catch (e) {
+    // A read must not fail because this row could not be read.
+    console.warn('[browsers] handoff read failed:', (e as Error).message);
+    return null;
+  }
+}

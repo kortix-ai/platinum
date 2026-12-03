@@ -560,12 +560,47 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class _AsyncBrowserHandoff:
+    """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
+    While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
+    what would race the person: ``block="input"`` (default) refuses Input, navigation,
+    tab and dialog commands; ``block="all"`` refuses everything but what keeps the
+    browser responsive. Each refusal is a CDP error naming the handoff."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def start(self, browser_id: str, instructions: Optional[str] = None,
+              timeout_seconds: Optional[int] = None, block: Optional[str] = None) -> dict[str, Any]:
+        """A control link for the person (``url``, ``cdp_url``) and the ``handoff``.
+        One at a time: a second answers 409 ``handoff_active``. It ends by
+        ``complete``, by the person's Done on the page, or after ``timeout_seconds``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff",
+            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block})))
+
+    async def get(self, browser_id: str) -> dict[str, Any]:
+        """``{"handoff": ...}`` from the browser (``GET /v1/browsers/{id}``): the active handoff,
+        or the last to end; ``None`` when none."""
+        b = cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        return {"handoff": b.get("handoff")}
+
+    async def complete(self, browser_id: str, result: Optional[str] = None,
+                 note: Optional[str] = None) -> dict[str, Any]:
+        """Ends the active handoff (``result`` ``"done"`` or ``"failed"``) and lets the agent go.
+        409 ``no_active_handoff`` when none is active."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff/complete",
+            json=_compact({"result": result, "note": note})))
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
+        self.signing_keys = _AsyncBrowserSigningKeys(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
@@ -574,7 +609,7 @@ class _AsyncBrowsers:
                proxy: Optional[dict[str, Any]] = None,
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
-               web_bot_auth: Optional[bool] = None,
+               web_bot_auth: Union[bool, dict[str, str], None] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
@@ -593,7 +628,9 @@ class _AsyncBrowsers:
         (httpOnly included), request bodies or the browser's files. Default ``"full"``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
-        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
+        platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
+        (``browsers.signing_keys``).
         ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
         ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", await self._c.request(
@@ -650,6 +687,26 @@ class _AsyncBrowsers:
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
             json={"profile_id": profile_id}))
 
+    async def live_url(self, browser_id: str, mode: Optional[str] = None,
+                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
+        for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
+        mouse, keys and text. Neither runs script, reads cookies or navigates to a new URL:
+        the control plane enforces it. ``cdp_url(rotate=True)`` revokes every link."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+
+    async def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
+        """New connections on the link are refused, and open ones close."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url/{_resource_id_segment(link_id, 'live link id')}"))
+
+    @property
+    def handoff(self) -> "_AsyncBrowserHandoff":
+        """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
+        return _AsyncBrowserHandoff(self._c)
+
 
 class _AsyncBrowserProfiles:
     """Saved browser profiles. A profile holds live session cookies: treat it as a credential."""
@@ -694,6 +751,41 @@ class _AsyncBrowserProfiles:
         """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
         (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _AsyncBrowserSigningKeys:
+    """Your organization's own Web Bot Auth signing keys (Ed25519). Reads show the public key
+    only; a private key is stored sealed and never returned. Sign with one:
+    ``browsers.create(web_bot_auth={"key_id": key["id"]})``."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: Optional[str] = None, signature_agent: Optional[str] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """Generate a key, or upload ``private_key`` (PKCS#8 PEM text, or a JWK with
+        ``kty="OKP"``, ``crv="Ed25519"`` and ``d``). ``signature_agent`` is your own
+        directory URL; omitted, Platinum hosts a directory for your organization."""
+        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/signing-keys", json=_compact(
+            {"name": name, "signature_agent": signature_agent, "private_key": private_key})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/signing-keys", query={"limit": limit, "offset": offset}))
+
+    async def get(self, key_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
+
+    async def rotate(self, key_id: str, overlap_seconds: Optional[int] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """A new key beside this one, which keeps signing until ``overlap_seconds`` pass (default 86400)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}/rotate",
+            json=_compact({"overlap_seconds": overlap_seconds, "private_key": private_key})))
+
+    async def delete(self, key_id: str) -> dict[str, Any]:
+        """Browsers using it move to the newest key of its rotation line, or stop signing."""
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
 
 
 class _AsyncRegions:
