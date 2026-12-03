@@ -17,8 +17,8 @@ const withProbe = (probes: VendorProbe[], p: VendorProbe) => probes.map((x) => (
 describe('what is probed', () => {
   test('every vendor a chain or an audio model routes to, with its models in routing order; never Groq', () => {
     const v = vendorsInUse();
-    expect([...v.keys()].sort()).toEqual(['bedrock', 'google', 'inworld', 'morph', 'openrouter', 'zen']);
-    expect(v.get('bedrock')).toEqual(['ergo-1.0']);
+    expect([...v.keys()].sort()).toEqual(['google', 'inworld', 'morph', 'openrouter', 'zen']);
+    expect(v.get('morph')).toContain('ergo-1.0');
     expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
     expect(v.get('inworld')).toEqual(AUDIO_MODELS.map((m) => m.id));
     expect(v.get('google')).toEqual(['gemini-3.5-flash-lite', ...AUDIO_MODELS.map((m) => m.id)]);
@@ -27,7 +27,8 @@ describe('what is probed', () => {
   test('the probe asks each chat vendor for the model Platinum routes there, with one tiny completion', () => {
     expect(probeModel('zen')).toBe('deepseek-v4.1-flash');
     expect(probeModel('morph')).toBe('morph-dsv41flash-1017');
-    expect(probeModel('bedrock')).toBe('us.amazon.ergo-1.0');
+    // Bedrock is wired but no chain routes there (Ergo is Morph-only for now): nothing to probe.
+    expect(probeModel('bedrock')).toBeUndefined();
     expect(probeModel('google')).toBe('gemini-3.5-flash-lite');
     const zen = probeRequest('zen', { url: 'https://zen.test/v1', key: 'zk' })!;
     expect(zen.url).toBe('https://zen.test/v1/chat/completions');
@@ -69,7 +70,7 @@ describe('what is probed', () => {
     expect(by.google.detail).not.toContain('AIza');
     expect(by.inworld).toMatchObject({ verdict: 'ok', status: 200 });
     expect(by.openrouter).toMatchObject({ verdict: 'unconfigured' });
-    expect(seen.sort()).toEqual(['https://bedrock.test/chat/completions', 'https://google.test/chat/completions', 'https://inworld.test/tts/v1/voices', 'https://morph.test/chat/completions', 'https://zen.test/chat/completions']);
+    expect(seen.sort()).toEqual(['https://google.test/chat/completions', 'https://inworld.test/tts/v1/voices', 'https://morph.test/chat/completions', 'https://zen.test/chat/completions']);
   });
 
   test('vendorMessage keeps the vendor\'s words, short, and never a credential', () => {
@@ -138,17 +139,16 @@ describe('the alerts', () => {
     expect(alerts[0]!.message).toContain('whisper-large-v3 (google)');
   });
 
-  test('every model is designed with the minimum number of vendors, but a private singleVendor one', () => {
+  test('every model is designed with the minimum number of vendors, but a named singleVendor one', () => {
     expect(MIN_VENDORS_PER_MODEL).toBe(2);
     for (const m of INFERENCE_MODELS) {
       const vendors = new Set(m.chain.map((s) => s.upstream)).size;
-      if (m.singleVendor) {
-        expect(m.private, m.id).toBe(true);
-        expect(vendors, m.id).toBe(1);
-      } else expect(vendors, m.id).toBeGreaterThanOrEqual(MIN_VENDORS_PER_MODEL);
+      if (m.singleVendor) expect(vendors, m.id).toBe(1);
+      else expect(vendors, m.id).toBeGreaterThanOrEqual(MIN_VENDORS_PER_MODEL);
     }
+    // Each exception is the owner's call: adding one is a deliberate edit here.
     expect(INFERENCE_MODELS.filter((m) => m.singleVendor).map((m) => m.id))
-      .toEqual(['kimi-k3.1-pro-abliterated', 'deepseek-v4.1-flash-abliterated']);
+      .toEqual(['ergo-1.0', 'deepseek-v4.1-flash-abliterated']);
   });
 
   test('a single-vendor model is warned only when its one vendor is unusable', () => {
@@ -156,7 +156,7 @@ describe('the alerts', () => {
     expect(quiet.find((a) => a.key === 'inference_redundancy_lost')?.message ?? '').not.toContain('abliterated');
     const down = inferenceVendorAlerts(withProbe(allOk(), { upstream: 'morph', verdict: 'refused', detail: '401', ms: 0 }), [], [], cfg);
     const thin = down.find((a) => a.key === 'inference_redundancy_lost')!;
-    expect(thin.message).toContain('kimi-k3.1-pro-abliterated (no vendor)');
+    expect(thin.message).toContain('ergo-1.0 (no vendor)');
     expect(thin.message).toContain('deepseek-v4.1-flash-abliterated (no vendor)');
   });
 });

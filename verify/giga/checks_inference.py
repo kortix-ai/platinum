@@ -12,10 +12,10 @@ runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 
   inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0, not first,
                                    (1,000,000 context, text input only, efforts low/medium/high/xhigh/max,
-                                   $1.50 / $0.04 / $3.75 per 1M) and no kimi-k3.1-pro, and one tiny
+                                   $1.50 / $0.04 / $3.75 per 1M) and no Kimi K3.1 Pro or its abliterated twin, and one tiny
                                    completion answers 200 under the public id with a positive
-                                   usage.cost, whichever vendor served it (Bedrock US, then Bedrock Global, then Morph behind
-                                   it). One completion of at most 256 output tokens: under $0.01 a run.
+                                   usage.cost, served by Morph (morph-ergo). One completion of at most
+                                   256 output tokens: under $0.01 a run.
 """
 import base64
 import contextlib
@@ -300,8 +300,9 @@ def ergo_served(ctx):
         raise Skip(f"inference is not enabled for this key on this target ({code})")
     if code != 200 or not isinstance(b, dict):
         raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
-    if any(isinstance(m, dict) and m.get("id") == RETIRED for m in b.get("data") or []):
-        raise Fail(f"{RETIRED} is still in /v1/inference/models")
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if any(isinstance(m, dict) and m.get("id") == gone for m in b.get("data") or []):
+            raise Fail(f"{gone} is still in /v1/inference/models")
     public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
               and (m.get("pricing") or {}).get("input") is not None]
     entry = next((m for m in public if m.get("id") == ERGO), None)
@@ -343,7 +344,6 @@ def ergo_served(ctx):
 
 
 ABLITERATED = {
-    "kimi-k3.1-pro-abliterated": {"input": 6, "cached_input": 0.7, "output": 34},
     "deepseek-v4.1-flash-abliterated": {"input": 0.36, "cached_input": 0.036, "output": 1.44},
 }
 

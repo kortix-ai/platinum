@@ -95,9 +95,9 @@ export type InferenceModel = {
    */
   zdr?: false;
   /**
-   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL,
-   * for private models only, so it goes down with that vendor
-   * (inferenceVendorHealth.test.ts).
+   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL, so
+   * the model goes down with that vendor (inferenceVendorHealth.test.ts lists
+   * every one). Each is the owner's call.
    */
   singleVendor?: string;
   /**
@@ -162,40 +162,24 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   },
   // Amazon Ergo 1.0 (Amazon, Bedrock and open weights 2026-12-01). It
   // replaced Kimi K3.1 Pro on 2026-12-02 (owner's call). Listed after DeepSeek:
-  // Kortix up to v0.16.9 takes Platinum's first-listed model as its platform
+  // Kortix up to v0.16.10 takes Platinum's first-listed model as its platform
   // default, and the default stays the cheap model.
-  // Amazon Bedrock first, through the US geo profile: Ergo has no in-Region
-  // inference, and the US profile keeps every request in US Regions. AWS's US
-  // price is $1.10 / $0.033 / $3.30, and $1.375 for a cache write. Then the
-  // Global profile ($1 / $0.03 / $3, $1.25 a cache write), which may route to
-  // any Region and has its own token limit, so it takes what the US profile
-  // throttles (owner's call, 2026-12-02). Bedrock caches
-  // every prompt by itself: an 18,422-token prompt reported 18,418
-  // cache_write_tokens on its first request and 18,418 cached_tokens on the
-  // next two (2026-12-02), so uncached input costs about $1.375. Morph second
-  // as morph-ergo, $1 / $0.03 / $3 (Morph, 2026-12-02). Sold above both, as
-  // Kimi was, so every request earns margin whichever vendor serves it. Text
-  // only: both vendors answer an image with 400. It always reasons: Bedrock
-  // answers `none` and `minimal` with 400.
+  // Morph alone serves it, as morph-ergo at $1 / $0.03 / $3 (Morph,
+  // 2026-12-02), sold above that. Amazon Bedrock (`bedrock` upstream, keys in
+  // every lane) is wired but out of the chain until AWS raises the account's
+  // Ergo token limit: Bedrock counts each request's max_tokens against it, and
+  // 120 concurrent ~48k-token requests at max_tokens 131,072 got 36 429s
+  // (2026-12-02). Text only: Morph answers an image with 400.
   {
     id: 'ergo-1.0',
     name: 'Amazon Ergo',
     contextLength: 1_000_000,
-    // Bedrock counts a request's max_tokens against the account's per-minute
-    // token limit when it starts, and Kortix asks for the whole limit listed
-    // here. 2026-12-02, us.amazon.ergo-1.0, ~48k-token prompts, fresh window:
-    // 120 concurrent at max_tokens 131,072 got 36 429s (84 passed); 150 at
-    // 65,536 and 120 at 4,096 all passed. The longest Ergo answer measured,
-    // reasoning included, was 27,378 tokens.
-    maxOutputTokens: 65_536,
+    maxOutputTokens: 131_072,
     vision: false,
     reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     price: price(1.5, 0.04, 3.75),
-    chain: [
-      { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375) },
-      { upstream: 'bedrock', model: 'global.amazon.ergo-1.0', cost: price(1, 0.03, 3, 1.25) },
-      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
-    ],
+    chain: [{ upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) }],
+    singleVendor: "Morph alone until Bedrock's Ergo token limit is raised (owner's call, 2026-12-03)",
   },
   {
     id: 'glm-5.3-flash',
@@ -294,25 +278,13 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // Abliterated: the same weights with their refusal directions removed
   // (morphllm.com/models, 2026-11-27). Private, granted per org by a Platinum
   // admin and never listed to anyone else (owner's call, 2026-11-27). Morph
-  // serves them only to accounts it approved by hand; Platinum's prod key is
-  // approved (200 on both, 2026-11-27). Morph is the only vendor, so they go
-  // down with it (`singleVendor`). Morph states no zero retention for them,
-  // so /models claims none. Sold about 20% above Morph's list (owner's call,
-  // 2026-11-27). Both read images and take the base model's efforts (prod
-  // key, 2026-11-27: "Red" for a red square; every listed effort 200).
-  {
-    id: 'kimi-k3.1-pro-abliterated',
-    name: 'Kimi K3.1 Pro Abliterated',
-    contextLength: 1_048_576,
-    maxOutputTokens: 131_072,
-    vision: true,
-    reasoningEfforts: ['low', 'high', 'max'],
-    price: price(6, 0.7, 34),
-    chain: [{ upstream: 'morph', model: 'morph-kimik3-abliterated', cost: price(5, 0.58, 28) }],
-    private: true,
-    zdr: false,
-    singleVendor: 'Morph alone serves the abliterated weights',
-  },
+  // serves it only to accounts it approved by hand; Platinum's prod key is
+  // approved (200, 2026-11-27). Morph is the only vendor, so it goes down with
+  // it (`singleVendor`). Morph states no zero retention for it, so /models
+  // claims none. Sold about 20% above Morph's list (owner's call, 2026-11-27).
+  // It reads images and takes the base model's efforts (prod key, 2026-11-27:
+  // "Red" for a red square; every listed effort 200). Kimi K3.1 Pro
+  // Abliterated left with Kimi K3.1 Pro on 2026-12-03 (owner's call).
   {
     id: 'deepseek-v4.1-flash-abliterated',
     name: 'DeepSeek V4.1 Flash Abliterated',

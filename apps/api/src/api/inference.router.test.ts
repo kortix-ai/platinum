@@ -1,11 +1,11 @@
 // Named-model routing through /v1/inference, driven over HTTP against fake
-// Morph, Zen, OpenRouter and Bedrock upstreams. No database: the caller is an admin
+// Morph, Zen and OpenRouter upstreams. No database: the caller is an admin
 // (no spend gate) and config is never loaded, so the meter records nothing.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
-import { costMicros, inferenceModel, tokenCounts, upstreamSession } from '../inferenceModels';
+import { costMicros, inferenceModel, tokenCounts, upstreamRequest, upstreamSession } from '../inferenceModels';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
@@ -74,10 +74,10 @@ const chat = (body: Record<string, unknown>, headers: Record<string, string> = {
     body: JSON.stringify({ messages: [{ role: 'user', content: 'hi', reasoning: 'prior' }], reasoning: { effort: 'high' }, ...body }),
   });
 
-beforeAll(() => { for (const n of ['morph', 'zen', 'openrouter', 'bedrock']) fakeUpstream(n); });
+beforeAll(() => { for (const n of ['morph', 'zen', 'openrouter']) fakeUpstream(n); });
 afterAll(() => {
   for (const s of servers) s.stop(true);
-  for (const n of ['MORPH', 'ZEN', 'OPENROUTER', 'BEDROCK']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
+  for (const n of ['MORPH', 'ZEN', 'OPENROUTER']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
 });
 beforeEach(() => { hits = []; plan = {}; __resetBreakersForTest(); });
 
@@ -204,48 +204,43 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
 // ergo-1.0 at µ$/1M 1_500_000 in, 40_000 cached, 3_750_000 out.
 const ERGO_COST = (600 * 1.5 + 400 * 0.04 + 200 * 3.75) / 1e6;
 
-test('Amazon Ergo: Bedrock serves it as us.amazon.ergo-1.0; Bedrock Global takes a US 429; on Bedrock 5xx Morph serves morph-ergo; one price', async () => {
-  const res = await chat({ model: 'ergo-1.0', reasoning_effort: 'none', top_k: 20, frequency_penalty: 0.1, presence_penalty: 0.1, parallel_tool_calls: false,
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }], reasoning: 'prior' }] });
+test('Amazon Ergo: Morph serves it as morph-ergo; the caller sees the public id and pays one price above Morph', async () => {
+  const res = await chat({ model: 'ergo-1.0' });
   expect(res.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0']]);
-  // Bedrock gets only what it accepts (each of these answered 400 there on 2026-12-02): no `none` effort, no
-  // top_k, no nonzero penalty, no parallel_tool_calls without tools; no cache_control; prior reasoning as reasoning_content.
-  const sent = hits[0]!.body;
-  for (const field of ['reasoning_effort', 'reasoning', 'top_k', 'frequency_penalty', 'presence_penalty', 'parallel_tool_calls']) expect(sent[field]).toBeUndefined();
-  expect(sent.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }], reasoning_content: 'prior' }]);
-  expect(hits[0]!.headers.get('authorization')).toBe('Bearer bedrock-key');
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-ergo']]);
   const j = await res.json() as any;
   expect(j.model).toBe('ergo-1.0');
   expect(j.usage.cost).toBeCloseTo(ERGO_COST, 12);
+});
 
-  // With tools, parallel_tool_calls reaches Bedrock; a supported effort passes through.
-  hits = [];
-  const tools = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: {} } } }];
-  await chat({ model: 'ergo-1.0', reasoning_effort: 'xhigh', tools, parallel_tool_calls: false });
-  expect(hits[0]!.body).toMatchObject({ reasoning_effort: 'xhigh', parallel_tool_calls: false });
-
-  // The US profile's token limit throttles: the Global profile, with its own limit, serves.
-  hits = []; plan['bedrock:us.amazon.ergo-1.0'] = 429;
-  const throttled = await chat({ model: 'ergo-1.0' });
-  expect(throttled.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0'], ['bedrock', 'global.amazon.ergo-1.0']]);
-  expect(((await throttled.json()) as any).usage.cost).toBeCloseTo(ERGO_COST, 12);
-  __resetBreakersForTest(); plan = {};
-
-  hits = []; plan.bedrock = 503;
-  const failed = await chat({ model: 'ergo-1.0' });
-  expect(failed.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['bedrock', 'us.amazon.ergo-1.0'], ['bedrock', 'global.amazon.ergo-1.0'], ['morph', 'morph-ergo']]);
-  const f = await failed.json() as any;
-  expect(f.model).toBe('ergo-1.0');
-  expect(f.usage.cost).toBeCloseTo(ERGO_COST, 12);
+test('a Bedrock step (wired, in no chain for now) gets only what Bedrock accepts, with the Bedrock API key', () => {
+  process.env.PT_INFERENCE_BEDROCK_API_KEY = 'bedrock-key';
+  try {
+    const step = { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: { input: 1_100_000, cachedInput: 33_000, output: 3_300_000, cacheWrite: 1_375_000 } } as const;
+    // Each of these answered 400 on Bedrock (2026-12-02): `none` effort, top_k, a nonzero penalty, parallel_tool_calls without tools.
+    const req = upstreamRequest(step, {
+      model: 'ergo-1.0', reasoning_effort: 'none', top_k: 20, frequency_penalty: 0.1, presence_penalty: 0.1, parallel_tool_calls: false, reasoning: { effort: 'high' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }], reasoning: 'prior' }],
+    }, 's', '2026-12-03')!;
+    expect(req.url).toBe('https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1/chat/completions');
+    expect(req.headers.authorization).toBe('Bearer bedrock-key');
+    expect(req.body.model).toBe('us.amazon.ergo-1.0');
+    for (const field of ['reasoning', 'top_k', 'frequency_penalty', 'presence_penalty', 'parallel_tool_calls']) expect(req.body[field]).toBeUndefined();
+    // toStrictChat moved reasoning.effort to reasoning_effort ('high'); the explicit 'none' wins first and is dropped.
+    expect(req.body.reasoning_effort).toBeUndefined();
+    expect(req.body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }], reasoning_content: 'prior' }]);
+    const tools = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: {} } } }];
+    expect(upstreamRequest(step, { model: 'ergo-1.0', reasoning_effort: 'xhigh', tools, parallel_tool_calls: false, messages: [] }, 's', '2026-12-03')!.body)
+      .toMatchObject({ reasoning_effort: 'xhigh', parallel_tool_calls: false });
+  } finally {
+    delete process.env.PT_INFERENCE_BEDROCK_API_KEY;
+  }
 });
 
 test('a served stream whose upstream goes silent gets SSE keepalive comments, then the rest of the answer', async () => {
   process.env.PT_INFERENCE_STREAM_KEEPALIVE_MS = '50';
   try {
-    plan.bedrock = 'pause';
+    plan.morph = 'pause';
     const res = await chat({ model: 'ergo-1.0', stream: true });
     expect(res.status).toBe(200);
     const text = await res.text();
@@ -259,36 +254,35 @@ test('a served stream whose upstream goes silent gets SSE keepalive comments, th
   }
 });
 
-test('Amazon Ergo is priced above what either vendor charges, cache writes included, so every request earns margin', () => {
+test('Amazon Ergo is priced above what Morph charges, so every request earns margin', () => {
   const ergo = inferenceModel('ergo-1.0')!;
   for (const step of ergo.chain) {
     if (step.upstream === 'openrouter' || step.upstream === 'self') throw new Error(`unexpected step ${step.upstream}`);
     for (const k of ['input', 'cachedInput', 'output'] as const) expect(ergo.price[k]).toBeGreaterThan(step.cost[k]);
-    expect(ergo.price.input).toBeGreaterThan(step.cost.cacheWrite ?? step.cost.input);
   }
 });
 
-test('Bedrock cache writes cost $1.375 per 1M: what Bedrock reported for an 18,422-token prompt, first and second request', () => {
-  const bedrock = inferenceModel('ergo-1.0')!.chain[0]!;
-  if (bedrock.upstream !== 'bedrock') throw new Error('Bedrock is not first');
+test('an upstream that reports cache writes is costed at its cache-write price: what Bedrock reported for an 18,422-token prompt', () => {
+  const bedrockUs = { input: 1_100_000, cachedInput: 33_000, output: 3_300_000, cacheWrite: 1_375_000 };
   const first = tokenCounts({ prompt_tokens: 18_422, completion_tokens: 75, prompt_tokens_details: { cache_write_tokens: 18_418, cached_tokens: 0 } })!;
   expect(first).toEqual({ input: 18_422, cachedInput: 0, output: 75, cacheWrite: 18_418 });
-  expect(costMicros(first, bedrock.cost)).toBeCloseTo(4 * 1.1 + 18_418 * 1.375 + 75 * 3.3, 6);
+  expect(costMicros(first, bedrockUs)).toBeCloseTo(4 * 1.1 + 18_418 * 1.375 + 75 * 3.3, 6);
   const second = tokenCounts({ prompt_tokens: 18_422, completion_tokens: 47, prompt_tokens_details: { cache_write_tokens: 0, cached_tokens: 18_418 } })!;
   expect(second).toEqual({ input: 4, cachedInput: 18_418, output: 47 });
-  expect(costMicros(second, bedrock.cost)).toBeCloseTo(4 * 1.1 + 18_418 * 0.033 + 47 * 3.3, 6);
+  expect(costMicros(second, bedrockUs)).toBeCloseTo(4 * 1.1 + 18_418 * 0.033 + 47 * 3.3, 6);
 });
 
 test('/models lists Amazon Ergo: 1M context, text only, thinking always on, $1.50 / $0.04 / $3.75', async () => {
   const j = await (await app.request('/v1/inference/models')).json() as any;
   expect(j.data.find((m: any) => m.id === 'ergo-1.0')).toMatchObject({ name: 'Amazon Ergo', owned_by: 'platinum',
-    context_length: 1_000_000, max_output_tokens: 65_536, pricing: { input: 1.5, cached_input: 0.04, output: 3.75 },
+    context_length: 1_000_000, max_output_tokens: 131_072, pricing: { input: 1.5, cached_input: 0.04, output: 3.75 },
     modalities: { input: ['text'], output: ['text'] }, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'], zdr: true, data_collection: 'deny' });
 });
 
-test('Kimi K3.1 Pro is no longer served: a request for it answers as for a model that does not exist', async () => {
+test('Kimi K3.1 Pro and its abliterated twin are no longer served: a request for one answers as for a model that does not exist', async () => {
   const j = await (await app.request('/v1/inference/models')).json() as any;
   expect(j.data.map((m: any) => m.id)).not.toContain('kimi-k3.1-pro');
+  expect(j.data.map((m: any) => m.id)).not.toContain('kimi-k3.1-pro-abliterated');
   const res = await chat({ model: 'kimi-k3.1-pro' });
   expect(res.status).not.toBe(200);
   expect(hits).toEqual([]);

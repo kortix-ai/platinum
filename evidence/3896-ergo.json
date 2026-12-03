@@ -3,8 +3,16 @@
   "feature": "ergo",
   "pr": 3896,
   "commit": "66c0ed70f37e664ecf6f5a6f021cd7d8357a829c",
-  "claim": "Amazon Ergo replaces Kimi K3.1 Pro on /v1/inference: Bedrock US, Bedrock Global, then Morph, $1.50 / $0.04 / $3.75 per 1M, with 15 s stream keepalives.",
+  "claim": "Amazon Ergo replaces Kimi K3.1 Pro and its abliterated twin on /v1/inference: Morph serves it at $1.50 / $0.04 / $3.75 per 1M; streams get 15 s keepalives.",
   "metrics": [
+    {
+      "name": "ergo-1.0 requests the real router served from Morph, Ergo on Morph alone",
+      "unit": "HTTP 200s",
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "bun scratch script mounting inferenceRoute (admin caller, no meter) with Production's PT_INFERENCE_MORPH_API_KEY (Development's and Staging's answer 401), 2026-12-03: basic, stream, agent-shaped (tools, top_k, penalties, parallel_tool_calls, cache_control), effort none: all 200, upstream=morph attempts=1; /models tail deepseek-v4.1-flash, ergo-1.0, glm-5.3-flash, no kimi-k3.1-pro; image 400; vendor probe morph ok 200"
+    },
     {
       "name": "ergo-1.0 requests the real router served from real Bedrock",
       "unit": "HTTP 200s",
@@ -141,9 +149,13 @@
     {
       "what": "whether Bedrock counts cached prompt tokens against the Ergo token limit",
       "why": "the cached burst met 503s (AWS capacity) before 429s, so it could not separate the two; AWS publishes no Ergo quota in Service Quotas and the account has no support plan to ask"
+    },
+    {
+      "what": "Ergo served from Bedrock in production",
+      "why": "Bedrock is out of Ergo's chain (owner's call, 2026-12-03) until AWS raises the account's Ergo token limit; the Bedrock metrics above are the record for re-adding it"
     }
   ],
-  "rollback": "git revert this PR's merge commit: kimi-k3.1-pro returns to /v1/inference/models, ergo-1.0 leaves, and Kortix picks up the lineup within its 5 min refresh; PT_INFERENCE_BEDROCK_API_KEY can stay (unused)",
+  "rollback": "git revert this PR's merge commit: kimi-k3.1-pro and kimi-k3.1-pro-abliterated return to /v1/inference/models, ergo-1.0 leaves, and Kortix picks up the lineup within its 5 min refresh; PT_INFERENCE_BEDROCK_API_KEY can stay (unused)",
   "links": [
     "docs/internal/inference-router.md"
   ]
