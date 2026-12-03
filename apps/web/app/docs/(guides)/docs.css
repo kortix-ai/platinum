@@ -956,3 +956,45 @@
 /* A table wider than its column is a focusable region (components/scroll-table.tsx): the ring above, plus a
    transparent outline that forced-colors mode paints in the system colour. */
 .pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid transparent !important; outline-offset: 2px; }
+
+/* ── callouts ──
+   A card like every other: 8 px corners, a hairline in the callout's colour and the faintest wash of it. The icon
+   sits in a solid round dot (as in the page eyebrow chip), the label is small caps in the callout's colour, and the
+   text reads at body colour. Fumadocs' side bar and drop shadow are gone. */
+.pt-docs-root #nd-page div[style*='--callout-color'] {
+  position: relative;
+  gap: 0.875rem;
+  margin-block: 1.5rem;
+  padding: 0.95rem 1.1rem 1rem 1rem;
+  border-radius: var(--pt-docs-r) !important;
+  border: 1px solid color-mix(in oklab, var(--callout-color) 32%, var(--pt-docs-line));
+  background:
+    linear-gradient(100deg, color-mix(in oklab, var(--callout-color) 9%, transparent), transparent 60%),
+    var(--pt-docs-cell-2, var(--pt-docs-cell));
+  box-shadow: none;
+  font-size: 0.9rem;
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div[role='none'] { display: none; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > svg {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0 !important;
+  padding: 0.3rem;
+  border-radius: 999px !important;
+  background: var(--callout-color);
+  color: var(--pt-docs-cell);
+  fill: none !important;
+  stroke-width: 2.5;
+  box-shadow: 0 0 0 4px color-mix(in oklab, var(--callout-color) 14%, transparent);
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > p:first-child {
+  margin-top: 0.15rem !important;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--callout-color);
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > div { color: var(--color-fd-foreground); opacity: 0.86; line-height: 1.6; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > div code { font-size: 0.8125rem; }
