@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "1e2df7e7874320e7255a3d2ceae7adb7dcfb150e",
+  "commit": "82deb76cb1a9b9e66208e2698fb8c1f5f648b609",
   "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
@@ -60,18 +60,18 @@
     {
       "id": "apps/api/src/vol/driveHistory.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 24 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 30 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on 18851fffda (the previous head): 10 pass, 14 fail: a renew after another move claimed and released the lease returned true; a stalled stop was not stopped; the flip read the shared head with both rows locked (55P03); a rollback ran while a move held the lease. The lease tests kill R1-renew-upsert, X1 and X3"
+      "without_change": "with this round's test file on e76e9f12d6 (the previous head): 22 pass, 8 fail: a put that failed with a 503 was sent again after the lease was lost; the client took no signal, so an aborted put stayed in flight; the lease had no signal; the lease counted as lost only at the row's limit, not 120 s before. Kills the review's Y1 and Y3"
     },
     {
       "id": "apps/api/src/vol/purgeRevive.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 8 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 9 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on 18851fffda (the previous head): 3 pass, 5 fail: the reaper deleted a purged row and left its 4 files; a take-back left expired_at set on a deleted volume's unexpired commit; a tag put after a purge claimed a commit set expired_at NULL on the purged row; the purge seam did not exist"
+      "without_change": "with this round's test file on e76e9f12d6 (the previous head): 8 pass, 1 fail: with a store that answers 404 for a missing key, the purge took back its claim on a commit with no boot trace and the reaper kept a purged row for good"
     },
     {
       "id": "apps/api/src/vol/retention.test.ts",
