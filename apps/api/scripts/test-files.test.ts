@@ -1,0 +1,66 @@
+// scripts/test-files.sh: longest files start first, shards partition the list,
+// and the printed output keeps input order. A stub `bun` on PATH stands in for
+// `bun test`, recording which file each process ran.
+import { afterAll, expect, test } from 'bun:test';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+const script = join(import.meta.dir, 'test-files.sh');
+const dir = mkdtempSync(join(tmpdir(), 'test-files-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const stub = join(dir, 'bun');
+writeFileSync(stub, '#!/bin/bash\nf="${@: -1}"\necho "ran $f"\necho "$f" >> "$START_LOG"\n');
+chmodSync(stub, 0o755);
+const hints = join(dir, 'hints.txt');
+writeFileSync(hints, '# comment\n50 c.test.ts\n40 d.test.ts\n1 a.test.ts\n2 b.test.ts\n9 e.test.ts\n');
+
+// The suite itself runs under test-files.sh: none of its TEST_* settings may leak in.
+const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TEST_')));
+let n = 0;
+function run(files: string[], jobs: number, env: Record<string, string> = {}) {
+  const id = ++n;
+  const started = join(dir, `started-${id}`);
+  writeFileSync(started, '');
+  const r = Bun.spawnSync(['bash', script, join(dir, `logs-${id}`), String(jobs)], {
+    stdin: new TextEncoder().encode(files.join('\n') + '\n'),
+    env: { ...base, PATH: `${dir}:${process.env.PATH}`, START_LOG: started, TEST_DURATIONS: hints, ...env },
+  });
+  const out = r.stdout.toString();
+  const printed = out.split('── full output, in file order ──')[1]?.match(/^ran (\S+)$/gm)?.map((l) => l.slice(4)) ?? [];
+  return { code: r.exitCode, out, started: readFileSync(started, 'utf8').split('\n').filter(Boolean), printed };
+}
+
+const files = ['a.test.ts', 'b.test.ts', 'c.test.ts', 'd.test.ts', 'e.test.ts', 'new.test.ts'];
+
+test('files start longest first, unlisted files before all, and print in input order', () => {
+  const r = run(files, 1);
+  expect(r.code).toBe(0);
+  expect(r.started).toEqual(['new.test.ts', 'c.test.ts', 'd.test.ts', 'e.test.ts', 'b.test.ts', 'a.test.ts']);
+  expect(r.printed).toEqual(files);
+});
+
+test('without hints the input order is kept', () => {
+  expect(run(['b.test.ts', 'a.test.ts'], 1, { TEST_DURATIONS: '' }).started).toEqual(['b.test.ts', 'a.test.ts']);
+});
+
+test('shards partition the list, balance it, and keep the serial files in shard 1', () => {
+  const env = { TEST_SERIAL_FILES: 'a.test.ts' };
+  const s1 = run(files, 1, { ...env, TEST_SHARD: '1/2' });
+  const s2 = run(files, 1, { ...env, TEST_SHARD: '2/2' });
+  expect(s1.code).toBe(0);
+  expect(s2.code).toBe(0);
+  expect([...s1.started, ...s2.started].sort()).toEqual([...files].sort());
+  // Dealt in start order to the least loaded slot: new (5 s) to 1, c (50) to 2,
+  // d (40) and e (9) to 1, b (2) to 2.
+  expect(s1.started).toEqual(['new.test.ts', 'd.test.ts', 'e.test.ts', 'a.test.ts']); // serial last
+  expect(s2.started).toEqual(['c.test.ts', 'b.test.ts']);
+});
+
+test('a shard dealt nothing passes; a bad shard spec fails', () => {
+  const empty = run(['c.test.ts'], 1, { TEST_SHARD: '2/2' });
+  expect(empty.code).toBe(0);
+  expect(empty.started).toEqual([]);
+  expect(run(['c.test.ts'], 1, { TEST_SHARD: '3/2' }).code).toBe(1);
+});

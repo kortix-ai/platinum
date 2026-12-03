@@ -34,6 +34,17 @@
 #   <dir>/<file path with / as _>/lcov.info, one directory per file, so
 #   concurrent files never write the same report (quality.yml's api-coverage
 #   merges them).
+#
+# TEST_DURATIONS (default scripts/test-durations.txt, empty to turn it off):
+#   "<seconds> <path>" per file. The parallel batch starts the longest files
+#   first, so the run does not end on one long file while the other slots sit
+#   idle; files it does not list start before all of them. Output order is
+#   unchanged.
+#
+# TEST_SHARD=<i>/<n>: run only shard i of n. Files are dealt longest first to
+#   the least loaded of n×jobs slots (TEST_DURATIONS), so each shard gets about
+#   1/n of the time; every file lands in exactly one shard, and the serial files
+#   all in shard 1. A shard dealt no file passes; an empty list still fails.
 set -uo pipefail
 
 logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
@@ -44,8 +55,21 @@ if [ "${TEST_DATABASE_TEMPLATE_URL+x}" = x ] || [ "${TEST_SLOT_DATABASE_URL+x}" 
   test_database_isolation=1
   [ "$jobs" -le 4 ] || jobs=4
 fi
-test_database_reset_script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/test-database-reset.ts"
+scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+test_database_reset_script="$scriptdir/test-database-reset.ts"
 export test_database_reset_script test_database_isolation
+durations="${TEST_DURATIONS-$scriptdir/test-durations.txt}"
+
+# stdin: file paths. stdout: "<sort key>\t<seconds>\t<path>", longest first;
+# a file the hints do not name sorts first and weighs 5 s. Ties keep input order.
+weigh() {
+  awk -v hints="$durations" 'BEGIN {
+      OFS = "\t"
+      if (hints != "") while ((getline l < hints) > 0) if (l !~ /^#/ && split(l, a, " ") == 2) d[a[2]] = a[1] + 0
+    }
+    { if ($0 in d) print d[$0], d[$0], $0; else print 999999999, 5, $0 }' |
+    sort -s -t "$(printf '\t')" -k1,1nr
+}
 
 mkdir -p "$logdir/slots"
 list="$logdir/files.txt"
@@ -54,7 +78,26 @@ n=$(wc -l < "$list" | tr -d ' ')
 [ "$n" -gt 0 ] || { echo "::error::test-files.sh received no test files — a glob or rename slipped"; exit 1; }
 : > "$logdir/failed.txt"
 printf '%s\n' ${TEST_SERIAL_FILES:-} > "$logdir/serial.txt"
-grep -vxF -f "$logdir/serial.txt" "$list" > "$logdir/parallel.txt" || true
+shard_note=""
+if [ -n "${TEST_SHARD:-}" ]; then
+  shard="${TEST_SHARD%/*}" shards="${TEST_SHARD#*/}"
+  { [ "$shards" -ge 1 ] && [ "$shard" -ge 1 ] && [ "$shard" -le "$shards" ]; } 2>/dev/null ||
+    { echo "::error::TEST_SHARD must be <i>/<n> with 1 <= i <= n, got '$TEST_SHARD'"; exit 1; }
+  grep -vxF -f "$logdir/serial.txt" "$list" | weigh |
+    awk -F '\t' -v k="$shards" -v j="$jobs" -v me="$shard" '{
+      best = 0
+      for (s = 1; s < k * j; s++) if (load[s] < load[best]) best = s
+      load[best] += $2
+      if (int(best / j) + 1 == me) print $3
+    }' > "$logdir/shard.txt"
+  [ "$shard" -ne 1 ] || grep -xF -f "$logdir/serial.txt" "$list" >> "$logdir/shard.txt"
+  grep -xF -f "$logdir/shard.txt" "$list" > "$logdir/files-shard.txt" || true
+  mv "$logdir/files-shard.txt" "$list"
+  shard_note=" (shard $shard of $shards, of $n)"
+  n=$(wc -l < "$list" | tr -d ' ')
+  [ "$n" -gt 0 ] || { echo "shard $shard of $shards: no files dealt to it"; exit 0; }
+fi
+grep -vxF -f "$logdir/serial.txt" "$list" | weigh | cut -f3 > "$logdir/parallel.txt" || true
 grep -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || true
 
 # One file: claim a database slot if asked to, run it, keep its output in its
@@ -96,7 +139,7 @@ run_one() {
 }
 export -f run_one
 
-echo "running $n test file(s), $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
+echo "running $n test file(s)$shard_note, $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
 start=$(date +%s)
 tr '\n' '\0' < "$logdir/parallel.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_one "$1" "$2" "$3"' _ "$logdir" "$jobs"
 while IFS= read -r f; do run_one "$logdir" 1 "$f"; done < "$logdir/serial-present.txt"
