@@ -12,12 +12,13 @@ and cost; the limits count the new browser as running; a policy that cannot act 
 before any browser exists. Then the expiry sweep: a browser made with max_duration_minutes 1
 must be paused by the control plane within EXPIRY_WAIT_S, with no call from the check.
 """
+import contextlib
 import time
 import urllib.request
 from datetime import datetime, timezone
 
-from checks_browsers import _create_running, browsers_on, failure_metric
-from core import Fail, check
+from checks_browsers import FLAG, FLAG_OPEN_S, _create_running, _operator_key, _set_flag, browsers_on, failure_metric
+from core import Fail, Skip, check
 
 # One minute of policy, the sweep's 60 s period, and the stop itself.
 EXPIRY_WAIT_S = 240
@@ -34,6 +35,29 @@ def _limits(ctx):
     return b
 
 
+@contextlib.contextmanager
+def _namespace_on(ctx):
+    """The /v1/browsers namespace on for the check, without waiting for a template (the light check
+    makes no browser). Off with an operator credential: on, then back. Off without one: Skip."""
+    code, _, _ = ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)
+    if code != 404:
+        yield
+        return
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("browsers are switched off on this target and it gives no operator credential to switch them on")
+    old = _set_flag(ctx, key, True)
+    try:
+        end = time.monotonic() + FLAG_OPEN_S
+        while ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)[0] == 404:
+            if time.monotonic() > end:
+                raise Fail(f"{FLAG} is on but /v1/browsers still answers 404 after {FLAG_OPEN_S} s")
+            time.sleep(2)
+        yield
+    finally:
+        _set_flag(ctx, key, bool(old) if isinstance(old, bool) else False)
+
+
 def _running_header(ctx):
     """X-Total-Running of GET /v1/browsers (ctx.req returns no headers)."""
     req = urllib.request.Request(ctx.t.api + "/v1/browsers?limit=1",
@@ -45,7 +69,7 @@ def _running_header(ctx):
 
 @check("browsers.cost_contract", "browsers", kind="correctness", cost="light", serial=True)
 def browsers_cost_contract(ctx):
-    with browsers_on(ctx), failure_metric(ctx):
+    with _namespace_on(ctx), failure_metric(ctx):
         lim = _limits(ctx)
         size = lim.get("browser_size") or {}
         if size != {"cpu": 2, "ram_mb": 2048, "disk_gb": 10}:
