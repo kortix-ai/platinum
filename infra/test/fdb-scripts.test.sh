@@ -117,7 +117,8 @@ cat > "$T/bin/ssh" <<EOF
 #!/usr/bin/env bash
 box=\$1; shift; [ "\$1" = sudo ] && shift
 echo "\$box" >> "$T/ssh.boxes"
-PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" PT_FDB_LOG_DIR="$T/log/\$box" "\$@"
+[ -f "$T/ssh_down.\$box" ] && { echo "ssh: connect to host \$box: Connection refused" >&2; exit 255; }
+PATH="$T/bin:\$PATH" PT_FDB_DATA_DIR="$T/data/\$box" PT_FDB_LOG_DIR="$T/log/\$box" PT_FDB_CLUSTER_FILE="$T/clusters/\$box" "\$@"
 EOF
 cat > "$T/bin/fdbcli" <<EOF
 #!/usr/bin/env bash
@@ -135,13 +136,18 @@ EOF
 cat > "$T/bin/systemctl" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/systemctl.calls"
-[ "\$1" = is-active ] && { [ -f "$T/metad_active" ]; exit; }
+if [ "\$1" = is-active ]; then
+  [ -f "$T/systemctl_broken" ] && exit 1
+  if [ -f "$T/metad_active" ]; then echo active; exit 0; fi
+  echo inactive; exit 3
+fi
 exit 0
 EOF
 chmod +x "$T/bin/"*
 avail='{"client":{"database_status":{"available":true}},"cluster":{"configuration":{"redundancy_mode":"double"},"layers":{"backup":{"instances_running":3}}}}'
 reset_run() { PATH="$T/bin:$PATH" PT_FDB_SSH="$T/bin/ssh" bash "$F/fdb-reset.sh" --boxes a,b,c "$@" 2>&1; }
-prep_reset() { rm -f "$T/ssh.boxes" "$T/fdbcli.calls" "$T/systemctl.calls" "$T/metad_active" "$T/keys"; echo "$avail" > "$T/status"; echo 12345 > "$T/version"
+prep_reset() { rm -f "$T/ssh.boxes" "$T/fdbcli.calls" "$T/systemctl.calls" "$T/metad_active" "$T/systemctl_broken" "$T/keys" "$T"/ssh_down.*; echo "$avail" > "$T/status"; echo 12345 > "$T/version"
+  mkdir -p "$T/clusters"; for b in a b c; do cp "$T/fdb.cluster" "$T/clusters/$b"; done
   for b in a b c; do mkdir -p "$T/data/$b/foundationdb/4503" "$T/log/$b/foundationdb/4502"; echo x > "$T/data/$b/foundationdb/4503/storage.redwood"; echo x > "$T/log/$b/foundationdb/4502/log.fdq"; done; }
 prep_reset; out=$(reset_run); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'yes-wipe-fdb-cluster' && pass "reset refuses without --yes-wipe-fdb-cluster" || fail "reset flag: $out"
 prep_reset; touch "$T/metad_active"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/a/foundationdb/4503" ] && echo "$out" | grep -q 'runs platinum-sharedfs-metad-fdb' && pass "reset refuses while a metad serves the cluster" || fail "reset metad: $out"
@@ -149,6 +155,16 @@ prep_reset; printf '\nRange limited to 1 keys\n`\\x02sfs\\x00\\x02v\\x00'"'"'\n'
 [ -d "$T/data/b/foundationdb/4503" ] && echo "$out" | grep -q 'holds sharedfs keys' && pass "reset refuses a cluster holding sharedfs keys" || fail "reset keys: $out"
 grep -q 'getrangekeys "\\x02" "\\x03" 1' "$T/fdbcli.calls" && pass "the key check reads the metad tuple-string range [\\x02, \\x03)" || fail "range: $(cat "$T/fdbcli.calls")"
 prep_reset; echo 'not json' > "$T/status"; out=$(reset_run --yes-wipe-fdb-cluster); [ -d "$T/data/c/foundationdb/4503" ] && echo "$out" | grep -q 'cannot prove' && pass "reset refuses a cluster it cannot read" || fail "reset unreadable: $out"
+untouched() { for b in a b c; do [ -e "$T/data/$b/foundationdb/4503/storage.redwood" ] && [ -e "$T/log/$b/foundationdb/4502/log.fdq" ] || return 1; done
+  ! grep -q 'stop foundationdb' "$T/systemctl.calls" 2>/dev/null; }
+prep_reset; cp "$T/other.cluster" "$T/clusters/c"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'mixes clusters' && pass "reset refuses a box list that mixes clusters, and wipes no box" || fail "reset mixed: $out"
+prep_reset; rm -f "$T/clusters/b"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'b: no cluster file' && pass "reset refuses when a box has no cluster file, and wipes no box" || fail "reset no cluster file: $out"
+prep_reset; touch "$T/ssh_down.c"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'c: cannot read the box' && pass "reset refuses when a box cannot be reached, and wipes no box" || fail "reset unreachable: $out"
+prep_reset; touch "$T/systemctl_broken"; out=$(reset_run --yes-wipe-fdb-cluster)
+untouched && echo "$out" | grep -q 'cannot read the state of platinum-sharedfs-metad-fdb' && pass "reset counts an unreadable metad state as running" || fail "reset systemctl: $out"
 prep_reset; for b in a b c; do mkdir -p "$T/etc"; done; out=$(reset_run --yes-wipe-fdb-cluster); rc=$?
 [ $rc = 0 ] && [ ! -e "$T/data/a/foundationdb/4503" ] && [ ! -e "$T/data/c/foundationdb/4503" ] && [ ! -e "$T/log/b/foundationdb/4502" ] \
   && grep -q 'configure new double ssd-redwood-1 logs=3 commit_proxies=2 grv_proxies=1 resolvers=1' "$T/fdbcli.calls" \
