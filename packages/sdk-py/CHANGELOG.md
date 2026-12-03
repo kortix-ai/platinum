@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `volumes.open(name, type=...)` opens or creates a volume of the given type (`"sharedfs"` or `"block"`), sent as `create`
+  sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`. The async client takes it too.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.
