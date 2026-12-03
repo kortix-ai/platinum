@@ -43,6 +43,38 @@ control plane's side), `infra/systemd/platinum-runner-cache.service`,
   Upstream `actions/runner` takes the URL from the job message; with it
   (`PT_RUNNER_FLAVOR=upstream`) the cache simply goes unused.
 
+### Over vsock (preferred when available)
+
+The bridge path goes through the guest NIC, and every guest NIC carries the
+host's per-VM speed cap (`PT_VM_NET_MBPS`, `vm_ratelimit.go`). That cap is for
+the uplink, but it also throttles cache bytes that never leave the host: on
+the rig (500 Mb/s cap) a 276 MiB `actions/cache` archive downloaded at
+63 MB/s. So a runner VM reaches the cache over its vsock device, which has no
+limiter:
+
+```
+ job ──► http://<VM address>:7470/ ── socat ──► vsock CID 2 :18060
+     ──► CH ──► <jail>/vsock.sock_18060 (host-agent, internal/rcrelay)
+     ──► /var/platinum/data/runner-cache/relay.sock (this service)
+```
+
+- `run-job.sh` starts `socat` from the VM's own address (so container jobs
+  reach it too) to vsock port 18060, and uses that URL only once `/healthz`
+  answers through it; otherwise the bridge, as above. `CI_RUNNER_CACHE_VSOCK=0`
+  keeps a job on the bridge.
+- The host agent serves `<jail>/vsock.sock_18060` for every VM on a host
+  whose cache has its relay socket (`PT_RUNNER_CACHE_RELAY_SOCKET`, default
+  `/var/platinum/data/runner-cache/relay.sock`, `0` turns it off on either
+  side). It passes each HTTP request to the relay socket with the VM's guest
+  address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
+  connections per VM.
+- The cache believes that header on the relay socket only (mode 0600, the
+  host agent is its only client); on the bridge listener the TCP peer is the
+  VM, as before. Binding, tokens, tenancy and blob signatures are unchanged.
+- Measured on the rig (2 vCPU runner VM, 500 Mb/s NIC cap): a 289 MB blob
+  in 0.35-0.39 s instead of 3.7-4.6 s; `actions/cache` save of a Go
+  module + build cache 5.1 s to 1.6 s, restore 6.0 s to 3.9 s.
+
 ## Who is calling: the VM binding
 
 The cache sees a VM as the source address of its requests on the bridge. The

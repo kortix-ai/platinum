@@ -209,7 +209,7 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   steps.push({ op: 'apt', packages: [
     'ca-certificates', 'curl', 'wget', 'gnupg', 'jq', 'unzip', 'zip', 'zstd', 'xz-utils',
     'sudo', 'rsync', 'make', 'build-essential', 'pkg-config', 'openssh-client', 'iproute2',
-    'procps', 'file', 'time', 'lsb-release', 'tzdata', 'locales', 'kmod', 'util-linux',
+    'procps', 'file', 'time', 'lsb-release', 'tzdata', 'locales', 'kmod', 'util-linux', 'socat',
     'python3', 'python3-pip', 'python3-venv', 'postgresql-client', 'nftables', 'xfsprogs',
     'docker.io', 'iptables', 'libkrb5-3', 'zlib1g', ...rel.pkgs,
   ] });

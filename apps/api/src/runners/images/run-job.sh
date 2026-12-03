@@ -15,6 +15,7 @@
 # Environment (all optional; the controller sets none):
 #   CI_RUNNER_CACHE_URL    the cache to use instead of http://<gateway>:7470/
 #   CI_RUNNER_CACHE=0      no cache for this job
+#   CI_RUNNER_CACHE_VSOCK=0  reach the cache over the bridge, not vsock
 #   CI_ARCHIVE_STEER=0     no package archive steering (run-job.archive.sh)
 # The caches beside actions/cache, each off unless turned on (in the
 # environment, or by the controller after the JIT config on stdin), and each
@@ -74,27 +75,59 @@ cd "$ROOT/home/runner/actions-runner"
 # ignores both, so with it the cache goes unused and nothing else changes.
 # Container jobs and docker actions reach the same address through the VM.
 # Once it answers, CI_CACHE_URL is its URL, for the caches sourced below.
+#
+# Over vsock first: the bridge carries the VM's NIC speed cap (the host's
+# PT_VM_NET_MBPS), which caps cache restores and saves too, though their
+# bytes never leave the host. The host agent relays vsock port 18060 to the
+# same cache (hosts/host-agent/internal/rcrelay), and socat carries the
+# job's connections there from this VM's own address on the same port, an
+# address the job's containers reach as well. Only when that answers
+# /healthz; otherwise the bridge, as before. CI_RUNNER_CACHE_VSOCK=0: bridge only.
 CI_CACHE_URL=
+ci_cache_healthy() { # url: 0 when it is the runner cache; prints its answer otherwise
+  local body=
+  for _ in 1 2 3; do
+    body="$(curl -fsS --max-time 2 "${1}healthz" 2>/dev/null)" || body=
+    [ "$body" = "platinum-runner-cache ok" ] && return 0
+    [ -n "$body" ] && break
+    sleep 0.3
+  done
+  printf '%s' "$body"
+  return 1
+}
+ci_cache_vsock() { # gw port: prints the relayed URL once it answers
+  [ "${CI_RUNNER_CACHE_VSOCK:-1}" != 0 ] && [ -e "$ROOT/dev/vsock" ] || return 1
+  command -v socat >/dev/null 2>&1 || return 1
+  local gw="$1" port="$2" src pid
+  src="$(ip -4 route get "$gw" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')"
+  [[ "$src" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  setsid socat "TCP-LISTEN:$port,bind=$src,reuseaddr,fork,backlog=256" "VSOCK-CONNECT:2:${CI_RUNNER_CACHE_VSOCK_PORT:-18060}" \
+    </dev/null >/dev/null 2>&1 &
+  pid=$!
+  if ci_cache_healthy "http://$src:$port/" >/dev/null; then
+    echo "http://$src:$port/"
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  echo "run-job: no runner cache over vsock; trying the bridge" >&2
+  return 1
+}
 ci_runner_cache() {
   [ "${CI_RUNNER_CACHE:-1}" != 0 ] || return 0
   command -v curl >/dev/null 2>&1 || return 0
-  local url="${CI_RUNNER_CACHE_URL:-}" gw ok=0
+  local url="${CI_RUNNER_CACHE_URL:-}" gw port="${CI_RUNNER_CACHE_PORT:-7470}" ok=0 vs
   if [ -z "$url" ]; then
     gw="$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')"
     [[ "$gw" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 0
-    url="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}/"
+    url="http://$gw:$port/"
+    if vs="$(ci_cache_vsock "$gw" "$port")"; then url="$vs"; fi
   fi
   url="${url%/}/"
   # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
   # passes artifact calls on to GitHub. Anything else on the port, an older
   # cache that does not, must not become the job's results URL.
   local body=
-  for _ in 1 2 3; do
-    body="$(curl -fsS --max-time 2 "${url}healthz" 2>/dev/null)" || body=
-    if [ "$body" = "platinum-runner-cache ok" ]; then ok=1; break; fi
-    [ -n "$body" ] && break
-    sleep 0.3
-  done
+  if body="$(ci_cache_healthy "$url")"; then ok=1; fi
   if [ "$ok" != 1 ]; then
     if [ -n "$body" ]; then
       echo "run-job: $url is not the runner cache (healthz: ${body:0:60}); results go to GitHub" >&2

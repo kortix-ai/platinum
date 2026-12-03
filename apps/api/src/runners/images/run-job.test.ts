@@ -2,7 +2,7 @@
 // docker, sudo and the runner stubbed: how the runner is started and with
 // what, the host cache's results URL, /tmp, and a warm template's images.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES_DIR, makeVmRoot, runJob } from './testVm';
 
@@ -113,6 +113,59 @@ describe('run-job.sh: the host runner cache', () => {
       expect(r.runnerEnv).not.toContain('RESULTS_URL');
     }
   }, 30_000);
+
+  // The vsock relay: socat (stubbed) from the VM's own address on the cache
+  // port to vsock 18060. The fake cache stands in for socat + the host relay.
+  const vsockVm = (src: string) => {
+    const v = vm();
+    mkdirSync(join(v.root, 'dev'), { recursive: true });
+    writeFileSync(join(v.root, 'dev/vsock'), '');
+    v.exe('bin/ip', [
+      'case "$*" in',
+      '  "-4 route show default") echo "default via 127.0.0.1 dev eth0 proto static" ;;',
+      `  "-4 route get 127.0.0.1") echo "local 127.0.0.1 dev lo src ${src} uid 0" ;;`,
+      'esac',
+      'exit 0',
+    ].join('\n'));
+    v.exe('bin/socat', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/socat.args"');
+    return v;
+  };
+
+  test('with a vsock device and socat, the cache is reached over vsock from the VM\'s own address', async () => {
+    const c = fakeCache();
+    const v = vsockVm('127.0.0.1');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'socat.args')).toBe(`TCP-LISTEN:${c.port},bind=127.0.0.1,reuseaddr,fork,backlog=256\nVSOCK-CONNECT:2:18060\n`);
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+    expect(r.stderr).not.toContain('over vsock; trying the bridge');
+  });
+
+  test('no answer over vsock: the bridge gateway, as before', async () => {
+    const c = fakeCache();
+    // Nothing listens on 127.0.0.2: the relayed probe fails.
+    const v = vsockVm('127.0.0.2');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'socat.args')).toContain('bind=127.0.0.2');
+    expect(r.stderr).toContain('no runner cache over vsock; trying the bridge');
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+  }, 30_000);
+
+  test('CI_RUNNER_CACHE_VSOCK=0, no vsock device, or a URL given: socat never starts', async () => {
+    const c = fakeCache();
+    const off = vsockVm('127.0.0.1');
+    await runJob(off.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port), CI_RUNNER_CACHE_VSOCK: '0' } });
+    expect(existsSync(join(off.root, 'socat.args'))).toBe(false);
+    const nodev = vsockVm('127.0.0.1');
+    rmSync(join(nodev.root, 'dev/vsock'));
+    const r = await runJob(nodev.root, '', { env: { CI_RUNNER_CACHE_PORT: String(c.port) } });
+    expect(existsSync(join(nodev.root, 'socat.args'))).toBe(false);
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=http://127.0.0.1:${c.port}/\n`);
+    const given = vsockVm('127.0.0.1');
+    await runJob(given.root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${c.port}/` } });
+    expect(existsSync(join(given.root, 'socat.args'))).toBe(false);
+  });
 
   test('another service on the port that answers /healthz (one that does not pass artifacts on): results stay GitHub\'s', async () => {
     const other = fakeCache(true, 'ok\n');
