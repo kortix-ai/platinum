@@ -16,7 +16,8 @@ own connection: it never ends the remote browser. :class:`PlatinumBrowser`
 owns the Platinum side of the run:
 
 - On enter it creates the Platinum browser with the options given (the same
-  as ``browsers.create``), mints a CDP URL that lives ``ttl_seconds``, prints
+  as ``browsers.create``), mints a CDP URL that lives ``ttl_seconds``, waits
+  until that URL answers (browser-use's daemon tries to connect once), prints
   the browser's dashboard link to stderr and returns a
   ``browser_use.Browser(cdp_url=...)`` for the agent.
 - On exit, also when the agent raised or the task was cancelled, it stops
@@ -37,6 +38,7 @@ browser-use process that runs a new connection needs the URL to be valid, so
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -47,6 +49,7 @@ from types import TracebackType
 from typing import Any, Optional, Union
 
 try:
+    import websockets
     from browser_use import Browser
 except ImportError as _import_error:  # pragma: no cover - exercised only without the extra
     raise ImportError(
@@ -54,10 +57,10 @@ except ImportError as _import_error:  # pragma: no cover - exercised only withou
         "(Python 3.11+). Install it with: pip install 'platinum-sdk[browser-use]'"
     ) from _import_error
 
-from . import ConflictError, NotFoundError
+from . import ConflictError, NotFoundError, PlatinumError
 from .aio import AsyncPlatinum
 
-__all__ = ["DEFAULT_TTL_SECONDS", "PlatinumBrowser"]
+__all__ = ["CDP_READY_TIMEOUT_S", "DEFAULT_TTL_SECONDS", "PlatinumBrowser", "dashboard_url", "wait_for_cdp"]
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,42 @@ _ON_EXIT = ("delete", "pause")
 _CDP_ACCESS = ("full", "restricted")
 # The api label of an API host, with an optional lane: api.<dom>, api-<lane>.<dom>, <region>.api.<dom>.
 _API_LABEL = re.compile(r"^api(?:-([a-z0-9-]+))?$", re.IGNORECASE)
+#: Seconds the adapter waits for a new browser's CDP URL to answer before it hands the URL to browser-use.
+#: browser-use's daemon makes one connection attempt with a 10 s opening handshake, and the first
+#: connection to a just-created browser on Dev took longer than that (2026-12-03).
+CDP_READY_TIMEOUT_S = 90.0
+_HANDSHAKE_TIMEOUT_S = 30.0
+# A CDP URL carries its credential in the query (wss://...?t=<token>).
+_TOKEN = re.compile(r"([?&]t=)[^&\s'\"]+")
+
+
+def _redact(text: str) -> str:
+    return _TOKEN.sub(r"\1<redacted>", text)
+
+
+async def wait_for_cdp(url: str, timeout: float = CDP_READY_TIMEOUT_S) -> float:
+    """Until the CDP URL accepts a connection and answers ``Browser.getVersion``, trying again
+    every second for up to ``timeout`` seconds. Returns the seconds it took. Raises
+    :class:`~platinum.PlatinumError` (without the URL) when it never answers."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    deadline = start + timeout
+    last = "no attempt"
+    while True:
+        left = deadline - loop.time()
+        if left <= 0:
+            raise PlatinumError(0, None, f"the browser's CDP URL did not answer within {timeout:g} s: {_redact(last)}")
+        try:
+            async with websockets.connect(url, open_timeout=min(left, _HANDSHAKE_TIMEOUT_S), close_timeout=2,
+                                          max_size=None, compression=None) as ws:
+                await ws.send(json.dumps({"id": 1, "method": "Browser.getVersion"}))
+                while True:  # events may arrive before the answer
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), max(deadline - loop.time(), 0.1)))
+                    if isinstance(msg, dict) and msg.get("id") == 1:
+                        return loop.time() - start
+        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException, ValueError) as e:
+            last = f"{type(e).__name__}: {e}"
+        await asyncio.sleep(min(1.0, max(deadline - loop.time(), 0.0)))
 
 
 def dashboard_url(api_url: str) -> str:
@@ -167,6 +206,8 @@ class PlatinumBrowser:
         self.id: Optional[str] = None
         self.info: dict[str, Any] = {}
         self.browser: Optional[Browser] = None
+        #: Seconds the new browser's CDP URL took to answer.
+        self.cdp_ready_s: Optional[float] = None
         self._entered = False
 
     def __repr__(self) -> str:  # never the CDP URL
@@ -188,6 +229,7 @@ class PlatinumBrowser:
             self.id = str(made["id"])
             self.info = {k: v for k, v in made.items() if k not in ("cdp_url", "cdp_url_expires_at")}
             minted = await client.browsers.cdp_url(self.id, ttl_seconds=self.ttl_seconds)
+            self.cdp_ready_s = await wait_for_cdp(minted["cdp_url"])
             self.browser = Browser(cdp_url=minted["cdp_url"], **self._options)
         except BaseException as e:
             await self._close(e)

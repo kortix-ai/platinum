@@ -7,6 +7,10 @@
   cookies, request bodies or files. The create's answer carries `cdp_access`. The async client takes it too.
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `platinum.browser_use` (extra `browser-use`, browser-use 1.0.9, Python 3.11+): `PlatinumBrowser` creates a Platinum
+  browser, returns a `browser_use.Browser` on a CDP URL that lives `ttl_seconds`, and on exit, also after an error or a
+  cancel, saves the profile when asked and deletes or pauses the browser. A browser from a saved profile is restricted
+  by default. `import platinum` does not import `browser_use`.
 
 ## 0.8.0
 

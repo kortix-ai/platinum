@@ -50,6 +50,7 @@ async def _one(client: AsyncPlatinum, on_exit: str, workspace: str) -> dict[str,
     t = time.perf_counter()
     async with pb as browser:
         out["create_ms"] = round(1000 * (time.perf_counter() - t))
+        out["cdp_ready_ms"] = round(1000 * (pb.cdp_ready_s or 0))  # part of create_ms: the URL answering
         print("CREATED", pb.id, pb.info.get("sandbox_id") or "-", flush=True)
         out["browser_id"] = pb.id
         out["is_browser_use_browser"] = type(browser) is Browser and browser.kind == "cdp"

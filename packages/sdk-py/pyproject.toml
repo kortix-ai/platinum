@@ -39,8 +39,8 @@ adk = ["google-adk>=2.14,<3"]  # PlatinumEnvironment implements BaseEnvironment,
 # `import platinum` never imports it. browser-use itself needs Python 3.11+.
 # Pinned to the tested release: browser-use pins each of its own dependencies exactly and changes its
 # Browser options between 1.0.x releases. Its pydantic-ai-slim==2.66.0 pin cannot share an environment
-# with the pydantic-ai extra.
-browser-use = ["browser-use==1.0.9"]
+# with the pydantic-ai extra. websockets (browser-use installs it too) waits for a new browser's CDP URL.
+browser-use = ["browser-use==1.0.9", "websockets>=15"]
 
 [project.urls]
 Homepage = "https://www.platinum.dev"

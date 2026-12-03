@@ -96,6 +96,7 @@ def browsers_browser_use_adapter(ctx):
                 raise Fail(f"browser-use flow exit {p.returncode}: {_CDP_TOKEN.sub('?t=<redacted>', ' | '.join(tail))[:400]}")
             for x in result.get("runs") or []:
                 ctx.time("browser_use_create_ms", x.get("create_ms", 0))
+                ctx.time("browser_use_cdp_ready_ms", x.get("cdp_ready_ms", 0))
                 ctx.time("browser_use_agent_ms", x.get("agent_ms", 0))
             ctx.metric("titles", [x.get("title") for x in result.get("runs") or []])
             ctx.metric("status_after_exit", {x.get("on_exit"): x.get("status_after_exit") for x in result.get("runs") or []})

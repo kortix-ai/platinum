@@ -15,15 +15,19 @@ import subprocess
 import sys
 from typing import Any, Optional
 
+from http import HTTPStatus
+
 import httpx
 import pytest
 
 pytest.importorskip("browser_use")
 
+from websockets.asyncio.server import serve  # noqa: E402  (installed with browser-use)
+
 from browser_use import Browser  # noqa: E402
 
 import platinum.browser_use as pbu  # noqa: E402
-from platinum import ServerError  # noqa: E402
+from platinum import PlatinumError, ServerError  # noqa: E402
 from platinum.aio import AsyncPlatinum  # noqa: E402
 from platinum.browser_use import PlatinumBrowser, dashboard_url  # noqa: E402
 
@@ -93,9 +97,19 @@ class FakeBrowsers:
         return httpx.Response(400, json={"code": "bad_request", "error": f"unexpected {req.method} {path}"})
 
 
+REAL_WAIT_FOR_CDP = pbu.wait_for_cdp
+
+
 @pytest.fixture
-def fake() -> FakeBrowsers:
-    return FakeBrowsers()
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeBrowsers:
+    """The browsers API, and a CDP URL that answers at once (the real wait is tested on a real socket below)."""
+    f = FakeBrowsers()
+
+    async def answers(url: str, timeout: float = pbu.CDP_READY_TIMEOUT_S) -> float:
+        f.calls.append(("CDP", url, None))
+        return 0.25
+    monkeypatch.setattr(pbu, "wait_for_cdp", answers)
+    return f
 
 
 async def _session(fake: FakeBrowsers, **kw: Any) -> tuple[PlatinumBrowser, Browser]:
@@ -110,7 +124,9 @@ async def _session(fake: FakeBrowsers, **kw: Any) -> tuple[PlatinumBrowser, Brow
 def test_create_mints_a_url_for_the_run_and_exit_deletes(fake: FakeBrowsers) -> None:
     pb, browser = run(_session(fake, headful=True, proxy={"type": "managed", "country": "DE"}, region="eu",
                                idle_timeout_minutes=0, name="bu", ttl_seconds=7200))
-    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", "DELETE /v1/browsers/brw_1"]
+    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", f"CDP {MINTED_URL}",
+                            "DELETE /v1/browsers/brw_1"]
+    assert pb.cdp_ready_s == 0.25  # browser-use got the URL only once it answered
     assert fake.body("POST", "/v1/browsers") == {"name": "bu", "headful": True, "proxy": {"type": "managed", "country": "DE"},
                                                  "region": "eu", "idle_timeout_minutes": 0}
     assert fake.body("POST", "/cdp-url") == {"ttl_seconds": 7200}
@@ -136,7 +152,8 @@ def test_browser_use_rejects_what_1_0_removed_before_any_browser_is_made(fake: F
 
 def test_on_exit_pause_pauses_and_never_deletes(fake: FakeBrowsers) -> None:
     run(_session(fake, on_exit="pause"))
-    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", "POST /v1/browsers/brw_1/pause"]
+    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", f"CDP {MINTED_URL}",
+                            "POST /v1/browsers/brw_1/pause"]
     assert fake.status == {"brw_1": "paused"}
 
 
@@ -150,7 +167,7 @@ def test_pause_of_a_browser_its_idle_timeout_paused_is_not_an_error(fake: FakeBr
 
 def test_save_profile_saves_into_the_profile_before_the_delete(fake: FakeBrowsers) -> None:
     run(_session(fake, profile_id="bpf_1", save_profile=True))
-    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url",
+    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", f"CDP {MINTED_URL}",
                             "POST /v1/browsers/brw_1/save-profile", "DELETE /v1/browsers/brw_1"]
     assert fake.body("POST", "/save-profile") == {"profile_id": "bpf_1"}
 
@@ -187,10 +204,10 @@ def test_exit_pauses_when_the_task_is_cancelled(fake: FakeBrowsers) -> None:
                 await asyncio.sleep(60)
 
         task = asyncio.ensure_future(body())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, 10)
     run(go())
     assert fake.paths()[-1] == "POST /v1/browsers/brw_1/pause" and fake.status == {"brw_1": "paused"}
 
@@ -206,14 +223,16 @@ def test_a_second_cancel_during_the_cleanup_waits_for_it(fake: FakeBrowsers) -> 
                 await asyncio.sleep(60)
 
         task = asyncio.ensure_future(body())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 10)
         task.cancel()
-        await deleting.wait()
-        task.cancel()  # Ctrl-C twice: the DELETE in flight still finishes
-        await asyncio.sleep(0.05)
-        release.set()
+        try:
+            await asyncio.wait_for(deleting.wait(), 10)
+            task.cancel()  # Ctrl-C twice: the DELETE in flight still finishes
+            await asyncio.sleep(0.05)
+        finally:
+            release.set()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, 10)
     run(go())
     assert fake.status == {}
 
@@ -222,6 +241,17 @@ def test_a_failure_after_the_create_still_deletes(fake: FakeBrowsers) -> None:
     fake.fail[("POST", "/cdp-url")] = httpx.Response(503, json={"code": "browser_not_ready", "error": "not ready"})
     with pytest.raises(ServerError):
         run(_session(fake))
+    assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1" and fake.status == {}
+
+
+def test_a_url_that_never_answers_deletes_the_browser_and_says_so_without_the_url(
+        fake: FakeBrowsers, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(url: str, timeout: float = 0) -> float:
+        return await REAL_WAIT_FOR_CDP("ws://127.0.0.1:9/?t=" + TOKEN, timeout=0.3)  # a port nothing listens on
+    monkeypatch.setattr(pbu, "wait_for_cdp", never)
+    with pytest.raises(PlatinumError, match="did not answer within") as e:
+        run(_session(fake))
+    assert TOKEN not in str(e.value)
     assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1" and fake.status == {}
 
 
@@ -284,6 +314,65 @@ def test_the_cdp_url_is_never_printed_or_logged(fake: FakeBrowsers, capfd: pytes
     seen = out + err + caplog.text + "\n".join(getattr(e.value, "__notes__", []))
     assert TOKEN not in seen and "?t=" not in seen
     assert "Platinum browser brw_1: https://dev.example.test/dashboard#browsers" in err
+
+
+# ── waiting for the CDP URL, on a real WebSocket ──
+
+class _CdpServer:
+    """A WebSocket server that answers Browser.getVersion after an event, refusing the first `refuse` upgrades."""
+
+    def __init__(self, refuse: int = 0) -> None:
+        self.refuse, self.upgrades, self.server = refuse, 0, None
+
+    def refuse_some(self, connection: Any, request: Any) -> Any:
+        self.upgrades += 1
+        if self.upgrades <= self.refuse:
+            return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "browser_not_ready\n")
+        return None
+
+    async def handler(self, ws: Any) -> None:
+        msg = json.loads(await ws.recv())
+        await ws.send(json.dumps({"method": "Target.targetCreated", "params": {}}))
+        await ws.send(json.dumps({"id": msg["id"], "result": {"product": "Chrome/159"}}))
+        await ws.wait_closed()
+
+    async def __aenter__(self) -> str:
+        self.server = await serve(self.handler, "127.0.0.1", 0, process_request=self.refuse_some)
+        port = self.server.sockets[0].getsockname()[1]
+        return f"ws://127.0.0.1:{port}/?t={TOKEN}"
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+
+
+def test_wait_for_cdp_returns_once_the_url_answers() -> None:
+    async def go() -> tuple[float, int]:
+        cdp = _CdpServer()
+        async with cdp as url:
+            took = await REAL_WAIT_FOR_CDP(url, timeout=10)
+        return took, cdp.upgrades
+    took, upgrades = run(go())
+    assert upgrades == 1 and 0 <= took < 5
+
+
+def test_wait_for_cdp_tries_again_until_the_browser_is_ready() -> None:
+    async def go() -> int:
+        cdp = _CdpServer(refuse=2)
+        async with cdp as url:
+            await REAL_WAIT_FOR_CDP(url, timeout=15)
+        return cdp.upgrades
+    assert run(go()) == 3  # two 503s, then the answer
+
+
+def test_wait_for_cdp_gives_up_without_naming_the_token() -> None:
+    with pytest.raises(PlatinumError, match="did not answer within 0.5 s") as e:
+        run(REAL_WAIT_FOR_CDP(f"ws://127.0.0.1:9/?t={TOKEN}", timeout=0.5))
+    assert TOKEN not in str(e.value)
+    # websockets names the whole URL when it refuses one: the error keeps the reason, not the token
+    with pytest.raises(PlatinumError, match="scheme isn't ws or wss") as e:
+        run(REAL_WAIT_FOR_CDP(f"https://127.0.0.1:9/?t={TOKEN}", timeout=0.3))
+    assert TOKEN not in str(e.value) and "?t=<redacted>" in str(e.value)
 
 
 def test_dashboard_url_pairs_the_api_host_with_the_web_host(monkeypatch: pytest.MonkeyPatch) -> None:
