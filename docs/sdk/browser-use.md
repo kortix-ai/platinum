@@ -46,7 +46,11 @@ PY
 
 When the block starts, the adapter waits until the browser's CDP URL answers, then prints the browser's id and a link to the **Browsers** tab of the dashboard to stderr. It never prints the CDP URL, which is a credential.
 
-When the block ends, also when the agent raises or the task is cancelled, the adapter deletes the browser. Pass `on_exit="pause"` to pause it instead.
+When the block ends, also when the agent raises or the task is cancelled, the adapter deletes the browser. Pass `on_exit="pause"` to pause it instead. Before it pauses the browser, the adapter rotates the browser's CDP URL, so no URL handed out during the run can wake the paused browser.
+
+If the start fails or is cancelled, the browser is deleted whatever `on_exit` says. A Ctrl-C that comes while the browser is still being created waits for the create to finish, then deletes the browser. When the create's answer never arrives, as after a read timeout, the adapter finds the browser by its `platinum_browser_use` metadata tag and deletes it.
+
+The browser also has a limit on the server. It is created with `max_duration_minutes`, by default the CDP URL's lifetime plus 10 minutes, so it is paused or deleted even when your process dies or a second Ctrl-C stops the cleanup.
 
 The browser-use MCP server (`browser-use --cli-mcp`) reads the same `BU_CDP_WS`. A CDP URL expires, so start the server from a script that creates the browser and deletes it after. Platinum's own [MCP server](../agents.md#drive-a-browser) has browser tools that never show the agent a CDP URL.
 
@@ -61,15 +65,17 @@ The browser-use MCP server (`browser-use --cli-mcp`) reads the same `BU_CDP_WS`.
 | `proxy` | Your own proxy, or `{"type": "managed", "country": "DE"}`. See [Use a proxy](../browsers.md#use-a-proxy). |
 | `profile_id` | Start signed in from a [saved profile](../browsers.md#saved-profiles). |
 | `cdp_access` | `"restricted"` or `"full"`. Default `"restricted"` when `profile_id` is set, else `"full"`. |
-| `idle_timeout_minutes` | Pause after this many idle minutes. Default `0`, never. |
+| `idle_timeout_minutes` | Pause after this many idle minutes. Default: your organization's, `0` (never) unless your operator set one. |
 | `web_bot_auth` | `True` signs every request the browser sends. |
-| `on_exit` | `"delete"` (default) or `"pause"`. |
-| `save_profile` | `True` saves the browser into `profile_id` before it is deleted or paused. |
+| `on_exit` | `"delete"` (default) or `"pause"`. A failed start always deletes. |
+| `save_profile` | `True` saves the browser into `profile_id` before it is deleted or paused, only when the block ended without an exception. |
 | `ttl_seconds` | Lifetime of the CDP URL, 60 to 86400. Default 3600. |
+| `max_duration_minutes` | The server pauses or deletes the browser once it has run this long, 1 to 10080. Default `ttl_seconds` in minutes, rounded up, plus 10. See [Cap how long a browser runs](../browsers.md#cap-how-long-a-browser-runs). |
+| `on_expire` | What the server does then: `"pause"` or `"delete"`. Default: the same as `on_exit`. |
 | `browser_options` | More `browser_use.Browser` options, such as `allowed_domains` or `keep_alive`. |
 | `client` | An `AsyncPlatinum` to use instead of `PT_TOKEN` and `PT_API_URL`. |
 
-After the block starts, `id` holds the browser's id and `info` its create answer without the CDP URL.
+After the block starts, the `PlatinumBrowser`'s `id` holds the browser's id and `info` its create answer without the CDP URL. Its `tag` is the value of the browser's `platinum_browser_use` metadata, which `browsers.list(metadata=...)` filters on.
 
 ### Create the browser yourself
 
@@ -121,7 +127,13 @@ async with PlatinumBrowser(profile_id="bpf_01...", save_profile=True, on_exit="p
     await Agent("Download last month's invoice.", llm="anthropic:claude-sonnet-5-5", browser=browser).run()
 ```
 
-In browser-use 1.0 the model writes Python, raw CDP calls included. On a restricted browser the agent's page work runs as usual, and a call such as `cdp("Network.getAllCookies")` gets a CDP error instead of the session cookies. `save_profile=True` writes the browser's cookies and localStorage back into the profile before the exit. Pass `cdp_access="full"` only when the agent must read cookies itself.
+In browser-use 1.0 the model writes Python, raw CDP calls included. On a restricted browser the agent's page work runs as usual, and a call such as `cdp("Network.getAllCookies")` gets a CDP error instead of the session cookies. Pass `cdp_access="full"` only when the agent must read cookies itself.
+
+Restricted CDP does not hide what the page's own script can read. `js("document.cookie")` returns the cookies that are not httpOnly, and `localStorage` is readable too. See [what restricted CDP cannot stop](../browsers.md#restricted-cdp).
+
+A restricted agent can still write cookies, with `Network.setCookie`, `Network.deleteCookies` or `document.cookie`. With `save_profile=True`, the adapter writes the browser's cookies and localStorage back into the profile only when the block ended without an exception. A run that raised or was cancelled never saves. A cookie the agent set during a run that ended normally is saved with the rest.
+
+Restricted CDP protects the cookies only while the agent cannot reach a Platinum API key, and with this adapter it usually can. browser-use runs the Python its model writes as your user, in a child of the process that runs `PlatinumBrowser`, and that process holds a key. The agent's code can read your files, your environment and `/proc/<parent pid>/environ`, so it can read `PT_TOKEN` from any of them. An API key gives full control of the browser. For a session the agent must not take, [create the browser yourself](#create-the-browser-yourself) in a process the agent cannot read, and run the agent where no API key is, such as a Platinum [sandbox](../sandboxes.md) given only the CDP URL. [Seal the profile](../browsers.md#saved-profiles) (`exportable=False`) too, so that no key can download it.
 
 ## Get past bot checks
 
@@ -137,7 +149,9 @@ The managed residential proxy gives the browser an exit in the country you name.
 
 Every new browser-use connection needs a CDP URL that has not expired. Set `ttl_seconds` to cover the whole `async with` block, not one run: each `Agent.run()` without `keep_alive` opens a new connection. `Agent.run()` stops after 1700 seconds by default, which the default 3600 covers.
 
-Every message browser-use sends on its connection counts as activity, so an [idle timeout](../browsers.md#set-an-idle-timeout) does not pause a browser the agent is driving. Model turns send nothing, so set the timeout longer than your slowest turn. An idle timeout also pauses the browser if your process dies before the block ends.
+The server ends the browser after `max_duration_minutes`, by default `ttl_seconds` plus 10 minutes. A block that runs longer than its CDP URL needs a larger `ttl_seconds`, which raises the default limit with it. Pass `max_duration_minutes` yourself to set it apart. With `on_exit="pause"`, the limit applies again each time you resume the browser.
+
+The idle timeout is your organization's default unless you pass one, and that is `0`, never, unless your operator set it. If the browser has one, every message browser-use sends on its connection counts as activity, so an [idle timeout](../browsers.md#set-an-idle-timeout) does not pause a browser the agent is driving. Model turns send nothing, so set the timeout longer than your slowest turn.
 
 ## What browser-use options do not apply
 
@@ -148,7 +162,7 @@ browser-use refuses its options for its own hosted browsers on a `cdp_url` brows
 | `headless` | Raises. Pass `headful` to `PlatinumBrowser`. |
 | `cloud_profile_id` | Raises. Pass `profile_id`. |
 | `cloud_proxy_country_code` | Raises. Pass `proxy={"type": "managed", "country": ...}`. |
-| `cloud_timeout` | Raises. The adapter ends the browser on exit; `idle_timeout_minutes` is the backstop. |
+| `cloud_timeout` | Raises. The adapter ends the browser on exit, and `max_duration_minutes` limits it on the server. |
 | `live_view` | Raises. Watch the browser in the dashboard's **Browsers** tab. |
 | `captcha_solver`, `solve_captcha()` | `captcha_solver` raises. `solve_captcha()` reports that no solver is available, and the agent handles a CAPTCHA itself. |
 | `rotate_proxy()` | Not offered. The proxy is fixed at create; create a new browser for another exit. |

@@ -27,7 +27,7 @@ from websockets.asyncio.server import serve  # noqa: E402  (installed with brows
 from browser_use import Browser  # noqa: E402
 
 import platinum.browser_use as pbu  # noqa: E402
-from platinum import PlatinumError, ServerError  # noqa: E402
+from platinum import PlatinumError, PlatinumTimeoutError, ServerError  # noqa: E402
 from platinum.aio import AsyncPlatinum  # noqa: E402
 from platinum.browser_use import PlatinumBrowser, dashboard_url  # noqa: E402
 
@@ -46,11 +46,20 @@ class FakeBrowsers:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, Any]] = []
+        self.requests: list[httpx.Request] = []
         self.status: dict[str, str] = {}
+        self.meta: dict[str, dict[str, str]] = {}
+        #: The CDP URLs of each browser that still work: a mint with rotate=True ends every earlier one.
+        self.live: dict[str, set[str]] = {}
+        self.mints = 0
         #: (method, path suffix) -> a response to answer instead.
         self.fail: dict[tuple[str, str], httpx.Response] = {}
         #: (started, release): a DELETE sets `started`, then waits for `release` before it answers.
         self.hold_delete: Optional[tuple[asyncio.Event, asyncio.Event]] = None
+        #: The same for the create, which makes its browser only once released.
+        self.hold_create: Optional[tuple[asyncio.Event, asyncio.Event]] = None
+        #: The create makes its browser, then the client's read times out before the answer.
+        self.create_times_out = False
 
     def client(self) -> AsyncPlatinum:
         return AsyncPlatinum(token="tok", api_url=API, transport=httpx.MockTransport(self.handler), retries=0)
@@ -58,15 +67,20 @@ class FakeBrowsers:
     def paths(self) -> list[str]:
         return [f"{m} {p}" for m, p, _ in self.calls]
 
-    def body(self, method: str, suffix: str) -> Any:
-        return next(b for m, p, b in self.calls if m == method and p.endswith(suffix))
+    def body(self, method: str, suffix: str, n: int = 0) -> Any:
+        return [b for m, p, b in self.calls if m == method and p.endswith(suffix)][n]
 
     async def handler(self, req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content) if req.content else None
         path = req.url.path
         self.calls.append((req.method, path, body))
+        self.requests.append(req)
         if req.method == "DELETE" and self.hold_delete:
             started, release = self.hold_delete
+            started.set()
+            await release.wait()
+        if req.method == "POST" and path == "/v1/browsers" and self.hold_create:
+            started, release = self.hold_create
             started.set()
             await release.wait()
         for (method, suffix), answer in self.fail.items():
@@ -74,14 +88,28 @@ class FakeBrowsers:
                 return answer
         if req.method == "POST" and path == "/v1/browsers":
             self.status["brw_1"] = "running"
+            self.meta["brw_1"] = (body or {}).get("metadata") or {}
+            self.live["brw_1"] = {CREATE_URL}
+            if self.create_times_out:
+                raise httpx.ReadTimeout("timed out", request=req)
             return httpx.Response(201, json={
                 "id": "brw_1", "status": "running", "sandbox_id": "sbx_1", "cdp_url": CREATE_URL,
                 "cdp_url_expires_at": "2026-12-03T13:00:00Z", "cdp_access": (body or {}).get("cdp_access", "full")})
+        if req.method == "GET" and path == "/v1/browsers":
+            want = {k[len("metadata["):-1]: v for k, v in req.url.params.items() if k.startswith("metadata[")}
+            rows = [{"id": b, "status": s, "metadata": self.meta.get(b, {})} for b, s in self.status.items()
+                    if want.items() <= self.meta.get(b, {}).items()]
+            return httpx.Response(200, json={"rows": rows, "total": len(rows), "has_more": False})
         bid = path.split("/")[3] if path.count("/") >= 3 else ""
         if bid not in self.status:
             return httpx.Response(404, json={"code": "not_found", "error": "not found"})
         if req.method == "POST" and path.endswith("/cdp-url"):
-            return httpx.Response(200, json={"cdp_url": MINTED_URL, "expires_at": "2026-12-03T14:00:00Z"})
+            self.mints += 1
+            url = MINTED_URL if self.mints == 1 else f"wss://3000-sbx_1.example.test/?t=rotated-{self.mints}"
+            if (body or {}).get("rotate"):
+                self.live[bid] = set()
+            self.live.setdefault(bid, set()).add(url)
+            return httpx.Response(200, json={"cdp_url": url, "expires_at": "2026-12-03T14:00:00Z"})
         if req.method == "POST" and path.endswith("/save-profile"):
             return httpx.Response(200, json={"profile_id": body["profile_id"], "cookie_count": 3, "origins": ["https://a.test"]})
         if req.method == "POST" and path.endswith("/pause"):
@@ -91,6 +119,7 @@ class FakeBrowsers:
             return httpx.Response(200, json={"id": bid, "status": "paused"})
         if req.method == "DELETE":
             del self.status[bid]
+            self.live.pop(bid, None)
             return httpx.Response(200, json={"id": bid, "status": "deleted"})
         if req.method == "GET":
             return httpx.Response(200, json={"id": bid, "status": self.status[bid]})
@@ -127,9 +156,11 @@ def test_create_mints_a_url_for_the_run_and_exit_deletes(fake: FakeBrowsers) -> 
     assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", f"CDP {MINTED_URL}",
                             "DELETE /v1/browsers/brw_1"]
     assert pb.cdp_ready_s == 0.25  # browser-use got the URL only once it answered
-    assert fake.body("POST", "/v1/browsers") == {"name": "bu", "headful": True, "proxy": {"type": "managed", "country": "DE"},
-                                                 "region": "eu", "idle_timeout_minutes": 0}
-    assert fake.body("POST", "/cdp-url") == {"ttl_seconds": 7200}
+    assert fake.body("POST", "/v1/browsers") == {
+        "name": "bu", "headful": True, "proxy": {"type": "managed", "country": "DE"}, "region": "eu", "idle_timeout_minutes": 0,
+        "max_duration_minutes": 130, "on_expire": "delete", "metadata": {"platinum_browser_use": pb.tag}}
+    assert fake.requests[0].headers["idempotency-key"] == f"platinum-browser-use-{pb.tag}"
+    assert fake.body("POST", "/cdp-url") == {"ttl_seconds": 7200, "rotate": True}
     # a real browser-use 1.0 Browser on the minted URL, not the create's 1-hour one
     assert type(browser) is Browser and browser.kind == "cdp" and browser.cdp_url == MINTED_URL
     assert not browser.use_cloud and not browser.local
@@ -137,10 +168,38 @@ def test_create_mints_a_url_for_the_run_and_exit_deletes(fake: FakeBrowsers) -> 
     assert fake.status == {}
 
 
+def test_the_minted_url_ends_the_creates_own(fake: FakeBrowsers) -> None:
+    async def go() -> set[str]:
+        async with PlatinumBrowser(client=fake.client()):
+            return set(fake.live["brw_1"])
+    assert run(go()) == {MINTED_URL}  # the create's 1-hour URL died with the rotation
+
+
+def test_each_browser_gets_a_tag_and_a_key_of_its_own() -> None:
+    a, b = PlatinumBrowser(token="t", api_url=API), PlatinumBrowser(token="t", api_url=API)
+    assert a.tag != b.tag and len(a.tag) == 24
+    assert a._create["idempotency_key"] != b._create["idempotency_key"]
+
+
 def test_default_ttl_is_an_hour_and_browser_options_reach_browser_use(fake: FakeBrowsers) -> None:
     _, browser = run(_session(fake, browser_options={"keep_alive": True, "allowed_domains": ["example.com"]}))
-    assert fake.body("POST", "/cdp-url") == {"ttl_seconds": pbu.DEFAULT_TTL_SECONDS} == {"ttl_seconds": 3600}
+    assert fake.body("POST", "/cdp-url") == {"ttl_seconds": pbu.DEFAULT_TTL_SECONDS, "rotate": True} == {
+        "ttl_seconds": 3600, "rotate": True}
     assert browser.keep_alive is True and browser.domains
+
+
+@pytest.mark.parametrize("kw,want", [
+    ({}, (70, "delete")),  # ceil(3600 / 60) + 10
+    ({"ttl_seconds": 7200}, (130, "delete")),
+    ({"ttl_seconds": 61, "on_exit": "pause"}, (12, "pause")),
+    ({"ttl_seconds": 86400}, (1450, "delete")),
+    ({"max_duration_minutes": 30, "on_expire": "pause"}, (30, "pause")),
+    ({"on_exit": "pause", "on_expire": "delete"}, (70, "delete")),
+])
+def test_the_server_caps_the_lifetime(fake: FakeBrowsers, kw: dict[str, Any], want: tuple[int, str]) -> None:
+    pb, _ = run(_session(fake, **kw))
+    body = fake.body("POST", "/v1/browsers")
+    assert (body["max_duration_minutes"], body["on_expire"]) == want == (pb.max_duration_minutes, pb.on_expire)
 
 
 def test_browser_use_rejects_what_1_0_removed_before_any_browser_is_made(fake: FakeBrowsers) -> None:
@@ -150,11 +209,15 @@ def test_browser_use_rejects_what_1_0_removed_before_any_browser_is_made(fake: F
     assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1" and fake.status == {}
 
 
-def test_on_exit_pause_pauses_and_never_deletes(fake: FakeBrowsers) -> None:
-    run(_session(fake, on_exit="pause"))
+def test_on_exit_pause_rotates_the_url_then_pauses_and_never_deletes(fake: FakeBrowsers) -> None:
+    _, browser = run(_session(fake, on_exit="pause"))
     assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", f"CDP {MINTED_URL}",
-                            "POST /v1/browsers/brw_1/pause"]
+                            "POST /v1/browsers/brw_1/cdp-url", "POST /v1/browsers/brw_1/pause"]
+    assert fake.body("POST", "/cdp-url", 1) == {"ttl_seconds": 60, "rotate": True}
     assert fake.status == {"brw_1": "paused"}
+    # connecting to a paused browser's URL wakes it: none handed out before the exit still works
+    assert browser.cdp_url not in fake.live["brw_1"] and CREATE_URL not in fake.live["brw_1"]
+    assert fake.live["brw_1"] == {"wss://3000-sbx_1.example.test/?t=rotated-2"}  # the exit's own, dropped unread
 
 
 def test_pause_of_a_browser_its_idle_timeout_paused_is_not_an_error(fake: FakeBrowsers) -> None:
@@ -174,7 +237,8 @@ def test_save_profile_saves_into_the_profile_before_the_delete(fake: FakeBrowser
 
 def test_save_profile_then_pause(fake: FakeBrowsers) -> None:
     run(_session(fake, profile_id="bpf_1", save_profile=True, on_exit="pause"))
-    assert fake.paths()[-2:] == ["POST /v1/browsers/brw_1/save-profile", "POST /v1/browsers/brw_1/pause"]
+    assert fake.paths()[-3:] == ["POST /v1/browsers/brw_1/save-profile", "POST /v1/browsers/brw_1/cdp-url",
+                                 "POST /v1/browsers/brw_1/pause"]
 
 
 def test_no_save_without_save_profile(fake: FakeBrowsers) -> None:
@@ -184,22 +248,24 @@ def test_no_save_without_save_profile(fake: FakeBrowsers) -> None:
 
 # ── exit runs whatever happened ──
 
-def test_exit_deletes_when_the_agent_raises(fake: FakeBrowsers) -> None:
+def test_exit_deletes_when_the_agent_raises_and_never_saves(fake: FakeBrowsers) -> None:
+    # A restricted agent can still set cookies: a run that failed, maybe to a prompt injection, never writes the profile.
     async def go() -> None:
         async with PlatinumBrowser(client=fake.client(), profile_id="bpf_1", save_profile=True):
             raise RuntimeError("the agent failed")
     with pytest.raises(RuntimeError, match="the agent failed"):
         run(go())
-    assert fake.paths()[-2:] == ["POST /v1/browsers/brw_1/save-profile", "DELETE /v1/browsers/brw_1"]
+    assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1"
+    assert not any(p.endswith("/save-profile") for p in fake.paths())
     assert fake.status == {}
 
 
-def test_exit_pauses_when_the_task_is_cancelled(fake: FakeBrowsers) -> None:
+def test_exit_pauses_when_the_task_is_cancelled_and_never_saves(fake: FakeBrowsers) -> None:
     async def go() -> None:
         entered = asyncio.Event()
 
         async def body() -> None:
-            async with PlatinumBrowser(client=fake.client(), on_exit="pause"):
+            async with PlatinumBrowser(client=fake.client(), on_exit="pause", profile_id="bpf_1", save_profile=True):
                 entered.set()
                 await asyncio.sleep(60)
 
@@ -210,31 +276,136 @@ def test_exit_pauses_when_the_task_is_cancelled(fake: FakeBrowsers) -> None:
             await asyncio.wait_for(task, 10)
     run(go())
     assert fake.paths()[-1] == "POST /v1/browsers/brw_1/pause" and fake.status == {"brw_1": "paused"}
+    assert not any(p.endswith("/save-profile") for p in fake.paths())
 
 
-def test_a_second_cancel_during_the_cleanup_waits_for_it(fake: FakeBrowsers) -> None:
-    async def go() -> None:
-        entered, deleting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        fake.hold_delete = (deleting, release)
+async def _cancel_twice_during_the_delete(fake: FakeBrowsers, notes: list[str]) -> None:
+    """Cancel the block, then cancel it again while its DELETE is in flight. The second cancel here comes from
+    task.cancel() only. A real second Ctrl-C under asyncio.run cancels the shielded cleanup task too, and then the
+    server's lifetime cap (max_duration_minutes) is what ends the browser."""
+    entered, deleting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fake.hold_delete = (deleting, release)
 
-        async def body() -> None:
+    async def body() -> None:
+        try:
             async with PlatinumBrowser(client=fake.client()):
                 entered.set()
                 await asyncio.sleep(60)
+        except asyncio.CancelledError as e:
+            notes.extend(getattr(e, "__notes__", []))
+            raise
+
+    task = asyncio.ensure_future(body())
+    await asyncio.wait_for(entered.wait(), 10)
+    task.cancel()
+    try:
+        await asyncio.wait_for(deleting.wait(), 10)
+        task.cancel()  # the DELETE in flight still finishes
+        await asyncio.sleep(0.05)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+
+
+def test_a_second_cancel_during_the_cleanup_waits_for_it(fake: FakeBrowsers) -> None:
+    notes: list[str] = []
+    run(_cancel_twice_during_the_delete(fake, notes))
+    assert fake.status == {} and notes == []
+
+
+def test_a_second_cancel_still_reports_a_failed_delete(fake: FakeBrowsers, caplog: pytest.LogCaptureFixture) -> None:
+    fake.fail[("DELETE", "/brw_1")] = httpx.Response(500, json={"code": "internal", "error": "boom"})
+    caplog.set_level(logging.WARNING, logger="platinum.browser_use")
+    notes: list[str] = []
+    run(_cancel_twice_during_the_delete(fake, notes))
+    assert fake.status == {"brw_1": "running"}  # the DELETE failed: it must be seen, not dropped by the cancel
+    assert any("brw_1" in r.getMessage() and "boom" in r.getMessage() for r in caplog.records)
+    assert any("brw_1" in n and "boom" in n for n in notes)
+
+
+# ── a create that is cancelled or never answers ──
+
+@pytest.mark.parametrize("on_exit", ["delete", "pause"])
+def test_a_cancel_while_the_create_waits_deletes_what_it_made(fake: FakeBrowsers, on_exit: str) -> None:
+    async def go() -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        fake.hold_create = (started, release)
+
+        async def body() -> None:
+            async with PlatinumBrowser(client=fake.client(), on_exit=on_exit):
+                raise AssertionError("the block never runs")
 
         task = asyncio.ensure_future(body())
-        await asyncio.wait_for(entered.wait(), 10)
-        task.cancel()
-        try:
-            await asyncio.wait_for(deleting.wait(), 10)
-            task.cancel()  # Ctrl-C twice: the DELETE in flight still finishes
-            await asyncio.sleep(0.05)
-        finally:
-            release.set()
+        await asyncio.wait_for(started.wait(), 10)
+        task.cancel()  # Ctrl-C while the server is still making the browser
+        await asyncio.sleep(0.05)
+        assert not task.done()  # the cleanup waits for the create
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
     run(go())
+    assert fake.paths() == ["POST /v1/browsers", "DELETE /v1/browsers/brw_1"]  # deleted, whatever on_exit says
     assert fake.status == {}
+
+
+def test_a_create_whose_answer_timed_out_is_found_by_its_tag_and_deleted(fake: FakeBrowsers) -> None:
+    fake.create_times_out = True
+    fake.status["brw_0"], fake.meta["brw_0"] = "running", {"platinum_browser_use": "another-run"}
+    pb = PlatinumBrowser(client=fake.client())
+
+    async def go() -> None:
+        async with pb:
+            raise AssertionError("the block never runs")
+    with pytest.raises(PlatinumTimeoutError):
+        run(go())
+    assert fake.paths() == ["POST /v1/browsers", "GET /v1/browsers", "DELETE /v1/browsers/brw_1"]
+    create, listed = fake.requests[0], fake.requests[1]
+    assert create.headers["idempotency-key"] == f"platinum-browser-use-{pb.tag}"
+    assert json.loads(create.content)["metadata"] == {"platinum_browser_use": pb.tag}
+    assert listed.url.params["metadata[platinum_browser_use]"] == pb.tag
+    assert fake.status == {"brw_0": "running"}  # only this run's browser
+
+
+@pytest.mark.parametrize("status,looked", [(400, False), (403, False), (503, True)])
+def test_a_create_that_answered_an_error_looks_for_a_browser_only_after_a_5xx(
+        fake: FakeBrowsers, status: int, looked: bool) -> None:
+    fake.fail[("POST", "/v1/browsers")] = httpx.Response(status, json={"code": "x", "error": "refused"})
+    with pytest.raises(PlatinumError, match="refused"):
+        run(_session(fake))
+    assert fake.paths() == ["POST /v1/browsers"] + (["GET /v1/browsers"] if looked else [])
+
+
+def test_a_failed_enter_deletes_even_with_on_exit_pause_and_never_saves(fake: FakeBrowsers) -> None:
+    fake.fail[("POST", "/cdp-url")] = httpx.Response(503, json={"code": "browser_not_ready", "error": "not ready"})
+    with pytest.raises(ServerError):
+        run(_session(fake, on_exit="pause", profile_id="bpf_1", save_profile=True))
+    assert fake.paths() == ["POST /v1/browsers", "POST /v1/browsers/brw_1/cdp-url", "DELETE /v1/browsers/brw_1"]
+    assert fake.status == {}
+
+
+def test_a_broken_stderr_does_not_leak_the_browser(fake: FakeBrowsers, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken:
+        def write(self, s: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError(32, "Broken pipe")
+    monkeypatch.setattr(sys, "stderr", Broken())
+    run(_session(fake))  # the block ran
+    assert fake.paths()[-1] == "DELETE /v1/browsers/brw_1" and fake.status == {}
+
+
+def test_exit_twice_is_a_no_op(fake: FakeBrowsers) -> None:
+    async def go() -> int:
+        pb = PlatinumBrowser(client=fake.client(), profile_id="bpf_1", save_profile=True)
+        async with pb:
+            pass
+        n = len(fake.calls)
+        await pb.__aexit__(None, None, None)  # neither re-saves a deleted browser nor raises NotFoundError
+        return n
+    n = run(go())
+    assert len(fake.calls) == n and fake.paths()[-1] == "DELETE /v1/browsers/brw_1"
 
 
 def test_a_failure_after_the_create_still_deletes(fake: FakeBrowsers) -> None:
@@ -389,6 +560,10 @@ def test_dashboard_url_pairs_the_api_host_with_the_web_host(monkeypatch: pytest.
 
 @pytest.mark.parametrize("kw,err", [
     ({"on_exit": "stop"}, "on_exit"),
+    ({"on_expire": "stop"}, "on_expire"),
+    ({"max_duration_minutes": 0}, "max_duration_minutes"),
+    ({"max_duration_minutes": 10081}, "max_duration_minutes"),
+    ({"max_duration_minutes": True}, "max_duration_minutes"),
     ({"cdp_access": "read-only"}, "cdp_access"),
     ({"save_profile": True}, "profile_id"),
     ({"ttl_seconds": 30}, "ttl_seconds"),

@@ -329,9 +329,14 @@ async with PlatinumBrowser(headful=True) as browser:   # PT_TOKEN / PT_API_URL
 ```
 
 browser-use never ends a browser it reached by `cdp_url`. On exit, also when
-the agent raised or the task was cancelled, the adapter saves the browser into
-`profile_id` when `save_profile=True`, then deletes it (`on_exit="delete"`, the
-default) or pauses it (`on_exit="pause"`). It takes the browser create options
+the agent raised or the task was cancelled, the adapter deletes the browser
+(`on_exit="delete"`, the default) or rotates its CDP URL and pauses it
+(`on_exit="pause"`). `save_profile=True` saves it into `profile_id` first, only
+when the block ended without an exception. A failed or cancelled start deletes
+the browser, a create that timed out included (found by its
+`platinum_browser_use` metadata tag), and the server ends it after
+`max_duration_minutes` (default `ttl_seconds` plus 10 minutes, `on_expire` as
+`on_exit`) whatever happens to your process. It takes the browser create options
 (`profile_id`, `headful`, `proxy`, `fingerprint`, `region`,
 `idle_timeout_minutes`, `cdp_access`, `web_bot_auth`, `name`); with
 `profile_id` set, `cdp_access` defaults to `"restricted"`. It prints the

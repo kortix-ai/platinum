@@ -16,9 +16,14 @@
 - `browsers.create(max_duration_minutes=60, on_expire="delete")` caps how long a browser runs in one go: at
   `expires_at` the server pauses it, or deletes it with `on_expire="delete"`. The async client takes both too.
 - `platinum.browser_use` (extra `browser-use`, browser-use 1.0.9, Python 3.11+): `PlatinumBrowser` creates a Platinum
-  browser, returns a `browser_use.Browser` on a CDP URL that lives `ttl_seconds`, and on exit, also after an error or a
-  cancel, saves the profile when asked and deletes or pauses the browser. A browser from a saved profile is restricted
-  by default. `import platinum` does not import `browser_use`.
+  browser, returns a `browser_use.Browser` on a CDP URL that lives `ttl_seconds` (minted with `rotate=True`, so the
+  create's own URL stops working), and on exit, also after an error or a cancel, deletes the browser or rotates its CDP
+  URL and pauses it. `save_profile=True` saves the profile first, only after a block that ended without an exception.
+  A failed or cancelled start deletes the browser, a create still in flight or timed out included: the create carries
+  an Idempotency-Key and a `platinum_browser_use` metadata tag the cleanup finds it by. The browser is created with
+  `max_duration_minutes` (default `ttl_seconds` plus 10 minutes) and `on_expire` as `on_exit`, so the server ends it
+  when the process cannot. A browser from a saved profile is restricted by default. `import platinum` does not import
+  `browser_use`.
 
 ## 0.8.0
 
