@@ -32,7 +32,7 @@ const secret = process.argv[2];
 http.createServer((q, r) => {
   r.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sid=' + secret + '; HttpOnly; Path=/' });
   r.end('<title>giga</title><button id=b onclick="this.textContent=\'clicked\'">go</button><form method=post action=/login><input name=password value=' + secret + '></form>');
-}).listen(%d, '127.0.0.1');
+}).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-rcdp.ready', ''));
 setTimeout(() => process.exit(0), 300000);
 """ % PORT
 
@@ -136,8 +136,17 @@ def browsers_restricted_cdp(ctx):
                 raise Fail(f"the create's answer says cdp_access={made.get('cdp_access')!r}")
             secret = os.urandom(12).hex()
             script = base64.b64encode(_SERVER.encode()).decode()
-            ctx.exec(sid, f"echo {script} | base64 -d > /tmp/giga-rcdp.js && (nohup node /tmp/giga-rcdp.js {secret} >/dev/null 2>&1 &)"
-                     f" && (grep -q ' {HOST}$' /etc/hosts || echo '127.0.0.1 {HOST}' >> /etc/hosts)", timeout_ms=30000)
+            # setsid: the server outlives the exec session that starts it (a plain background job is
+            # ended with the session, and every load below then lands on chrome-error://). Then wait
+            # until it listens: it writes the ready file from its listen callback.
+            out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-rcdp.ready && echo {script} | base64 -d > /tmp/giga-rcdp.js"
+                                 f" && (grep -q ' {HOST}$' /etc/hosts || echo '127.0.0.1 {HOST}' >> /etc/hosts)"
+                                 f" && (setsid node /tmp/giga-rcdp.js {secret} </dev/null >/tmp/giga-rcdp.out 2>&1 &)"
+                                 " && i=0; until [ -f /tmp/giga-rcdp.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
+                                 " [ -f /tmp/giga-rcdp.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-rcdp.out)",
+                                 timeout_ms=30000, check_rc=False)
+            if "up" not in str(out).split():
+                raise Fail(f"the guest's page server is not listening on {PORT}: {str(out)[:300]}")
             c = _Cdp(made["cdp_url"])
             target = c.call("Target.createTarget", {"url": "about:blank"})
             if not target:
@@ -169,7 +178,11 @@ def browsers_restricted_cdp(ctx):
             got = json.loads(((page or {}).get("result") or {}).get("value") or "null")
             ctx.metric("page_work", {"evaluate": got, "screenshot_bytes": len(shot.get("data", "")), "input_ok": click == {}})
             if not got or got[0] != 2 or secret in str(got[1]) or len(shot.get("data", "")) < 100 or click != {}:
-                raise Fail(f"page work through the restricted proxy: evaluate={got!r} screenshot={len(shot.get('data', ''))} input={click!r}")
+                # Where the page went and why a load failed: the events say it, the refusal does not.
+                went = [((e.get("params") or {}).get("frame") or {}).get("url") for e in c.events if e.get("method") == "Page.frameNavigated"]
+                lost = [(e.get("params") or {}).get("errorText") for e in c.events if e.get("method") == "Network.loadingFailed"]
+                raise Fail(f"page work through the restricted proxy: evaluate={got!r} screenshot={len(shot.get('data', ''))} input={click!r}"
+                           f" · navigated {went[-4:]} · load errors {lost[-4:]}")
             leaked = [e.get("method") for e in c.events if secret in json.dumps(e)]
             ctx.metric("events_with_cookie", len(leaked))
             ctx.metric("events_seen", len(c.events))
