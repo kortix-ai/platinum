@@ -18,6 +18,8 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 let onDelete: ((key: string) => Promise<void>) | null = null;
 /** Keys whose DELETE answers 500. */
 const refuse = new Set<string>();
+/** A store that answers 404 to a DELETE of a key it does not hold (AWS and MinIO answer 204). */
+let missing404 = false;
 const store = new Map<string, Uint8Array>();
 const server = Bun.serve({
   port: 0,
@@ -25,6 +27,7 @@ const server = Bun.serve({
     const key = new URL(req.url).pathname.split('/').slice(2).map(decodeURIComponent).join('/');
     if (req.method === 'DELETE') {
       if (refuse.has(key)) return new Response('<Error><Code>InternalError</Code></Error>', { status: 500 });
+      if (missing404 && !store.has(key)) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
       if (onDelete) { const f = onDelete; onDelete = null; await f(key); }
       store.delete(key);
       return new Response(null, { status: 204 });
@@ -228,4 +231,19 @@ dbTest('a tag put on a commit that a purge claimed since the tag read it does no
   } finally {
     await pg`DELETE FROM volume_tags WHERE volume_id = ${volumeId}`;
   }
+}, 60_000);
+
+dbTest('a store that answers 404 for a missing key: the purge and the reaper count it as deleted', async () => {
+  const { runRetention } = await import('./gc');
+  const { commits: [expired, purged], keys } = await expiredCommits(2);
+  // Neither commit has a boot trace; the purged one lost all but commit.json to an earlier purge.
+  store.delete(keys(expired!)[3]!);
+  for (const k of keys(purged!).slice(1)) store.delete(k);
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '31 days' WHERE id = ${purged!}`;
+  missing404 = true;
+  try { await runRetention(Date.now(), noVisit); } finally { missing404 = false; }
+  expect(await state(expired!)).toEqual({ expired: true, purged: true });
+  expect(files(keys(expired!))).toBe(0);
+  expect(await state(purged!)).toBeUndefined();
+  expect(files(keys(purged!))).toBe(0);
 }, 60_000);

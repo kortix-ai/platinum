@@ -28,7 +28,7 @@ import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs
 import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
 import { historyPolicy, rpoPolicy } from './policy';
 import { retentionOpts, sameRetention, type RetentionOpts, type VolumeRetention } from './retention';
-import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, isNotFound, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
@@ -935,7 +935,7 @@ async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number
   await eachLimit(rows, 16, async (r) => {
     const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
     try {
-      await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteObject(s3, `${dir}${f}`)));
+      await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteCommitFile(s3, `${dir}${f}`)));
       gone.push(r.id);
     } catch (e: any) {
       console.warn(`[vol-gc] reap purged commit ${r.id}: its files: ${e?.message ?? e}`);
@@ -999,6 +999,13 @@ let purgeFaults: PurgeFaults | null = null;
 export function __purgeFaults(f: PurgeFaults | null): void { purgeFaults = f; }
 /** A commit's own files in its dir (commitDir): what a purge deletes, and the reaper again before the row. */
 const PURGED_COMMIT_FILES = ['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE];
+/**
+ * Delete one of a purged commit's files. A key that is not there is deleted:
+ * many commits have no boot trace, and the reaper deletes again what the
+ * purge already deleted. AWS and MinIO answer 204 for a missing key; a store
+ * that answers 404 kept the reaper's row for good.
+ */
+const deleteCommitFile = (s3: VolS3, key: string) => deleteObject(s3, key).catch((e) => { if (!isNotFound(e)) throw e; });
 async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
@@ -1058,7 +1065,7 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
         // purged commit's files before its row (reapPurgedCommits).
         if (purgeFaults?.afterClaim) await purgeFaults.afterClaim(r.id);
         try {
-          await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteObject(s3, `${dir}${f}`)));
+          await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteCommitFile(s3, `${dir}${f}`)));
         } catch (e) {
           // As before the claim: a failed delete leaves the commit unpurged
           // and as expired as the read found it (an expired_at the claim
