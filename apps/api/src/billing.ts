@@ -36,6 +36,7 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
+import { noteBillingSamplerHere, refreshBillingCycleGauges } from './billingCycleGauges';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
@@ -123,6 +124,7 @@ let workerStorageRunning = false;
 export function startBillingSampler(): void {
   if (started) return;
   started = true;
+  noteBillingSamplerHere();
   const boot = billingSinks();
   console.log(boot.metering
     ? `[billing] uptime sampler starting (cycle=60s, mode=${boot.mode})`
@@ -191,6 +193,10 @@ export function startBillingSampler(): void {
             .finally(() => { workerStorageRunning = false; });
         }
       }
+      // The two /metrics billing gauges too slow to compute per scrape, read once
+      // this cycle's settlement has landed (billingCycleGauges.ts). Beside the
+      // loop, not awaited: a slow read must never delay the next settlement.
+      void refreshBillingCycleGauges(db);
       // Absorbed work per org (internalCosts.ts): not metering, so it runs in
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
