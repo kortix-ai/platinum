@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // errOutside is a read or write past the image. The block device never sends
@@ -51,6 +52,36 @@ type Scratch struct {
 	path  string
 	units map[int64]struct{}
 	max   int64
+	stats ReplayStats
+}
+
+// ReplayStats is what the journal replay into a scratch cost, for the
+// commit's log line: where a slow crash-consistent save spent its replay.
+type ReplayStats struct {
+	// Reads, ReadBytes and ReadTime: the image reads the host answered for
+	// the helper, and its time answering them. Writes: the image writes the
+	// helper sent (each block home once, plus the journal's superblocks).
+	Reads, ReadBytes int64
+	ReadTime         time.Duration
+	Writes           int64
+}
+
+// AddReplayStats adds what one helper run of the replay into s cost (a
+// replay from a mark the helper refuses runs it twice).
+func (s *Scratch) AddReplayStats(st ReplayStats) {
+	s.mu.Lock()
+	s.stats.Reads += st.Reads
+	s.stats.ReadBytes += st.ReadBytes
+	s.stats.ReadTime += st.ReadTime
+	s.stats.Writes += st.Writes
+	s.mu.Unlock()
+}
+
+// ReplayStats is what AddReplayStats recorded.
+func (s *Scratch) ReplayStats() ReplayStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
 }
 
 // NewScratch returns an empty scratch overlay over img, backed by a sparse

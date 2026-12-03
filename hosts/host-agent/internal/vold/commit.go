@@ -1009,6 +1009,23 @@ func (m *Mount) copyUpShield(e *epoch, keep []int64, pb []byte) (int, error) {
 	return n, nil
 }
 
+// replayTimes is where a crash epoch's journal replay spent its time: the
+// wait for a live replay slot, the helper (its walk of the log and the
+// host's answers to its reads), and the settle pass (settleReplay, the
+// shield included); cold is the base reads of the mount that missed the
+// host's cache meanwhile.
+type replayTimes struct {
+	start                time.Time
+	slot, helper, shield time.Duration
+	cold                 int64
+}
+
+func (t replayTimes) text(st ReplayStats) string {
+	r := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+	return fmt.Sprintf("slot %s, helper %s, settle %s; host answered %d reads (%d MiB) in %s, %d cold; %d writes",
+		r(t.slot), r(t.helper), r(t.shield), st.Reads, st.ReadBytes>>20, r(st.ReadTime), t.cold, st.Writes)
+}
+
 // liveReplays bounds the journal replays of live crash epochs that run at
 // once on this host (each is a pt-volfs run and a shield pass).
 var liveReplays = make(chan struct{}, liveReplayMax)
@@ -2172,6 +2189,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	base := m.ls.Load().base
 	if e.crash && e.rp() == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
+		tr := replayTimes{start: time.Now(), cold: m.coldReads.Load()}
 		// The replay becomes part of the base once this commit lands. A VM
 		// that is down reads none of it; a running guest's (e.live) is kept
 		// off its device by shieldReplay.
@@ -2184,6 +2202,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 			defer release()
 		}
+		tr.slot = time.Since(tr.start)
 		// The epoch as the guest wrote it, without any replay.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
 		pv := view{ls: pin, br: commitReader{m}}
@@ -2195,7 +2214,6 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// one (replaymark.go): only the transactions since the last replay.
 		var out *volimg.ReplayOutcome
 		var from *volimg.JournalMark
-		tHelper := time.Now()
 		rerr := safely(func() error {
 			jm, ok := m.d.cfg.Journal.(JournalMarker)
 			if !ok {
@@ -2210,7 +2228,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			sc.Remove()
 			return failIntent(m.replayFailed(e, rerr))
 		}
-		dHelper := time.Since(tHelper)
+		tr.helper = time.Since(tr.start) - tr.slot
 		rewrote, carried := sc.Len(), 0
 		e.mark = nil
 		if out != nil {
@@ -2224,17 +2242,20 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 			e.mark = out.Next
 		}
+		tSettle := time.Now()
 		shielded, dropped, serr := m.settleReplay(ctx, e, sc, pv, e.live.Load())
 		if serr != nil {
 			sc.Remove()
 			return failIntent(fmt.Errorf("journal replay: %w", serr))
 		}
+		tr.shield = time.Since(tSettle)
+		tr.cold = m.coldReads.Load() - tr.cold
 		how := "the whole log"
 		if out != nil && out.FromMark {
 			how = fmt.Sprintf("from the mark (transactions %d-%d, %d carried blocks still in the log, %d laid back)", from.Seq, out.EndSeq, len(out.Eligible), carried)
 		}
-		log.Printf("[vold] %s commit %s: journal replay of %s rewrote %d units in %s; %d unchanged, %d kept off the running guest's device",
-			m.key(), e.commitID, how, rewrote, dHelper.Round(time.Millisecond), dropped, shielded)
+		log.Printf("[vold] %s commit %s: journal replay of %s rewrote %d units in %s; %d unchanged, %d kept off the running guest's device (%s)",
+			m.key(), e.commitID, how, rewrote, tr.helper.Round(time.Millisecond), dropped, shielded, tr.text(sc.ReplayStats()))
 		if sc.Len() == 0 {
 			sc.Remove()
 		} else {
