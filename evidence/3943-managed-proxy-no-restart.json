@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "managed-proxy-no-restart",
   "pr": 3943,
-  "commit": "bd9cf3a0901d07767f9db11d40df00520e086dbb",
+  "commit": "eedd9fd075e663d07b7f0ee53a6623c99a2dd47d",
   "claim": "A managed-proxy browser with the fingerprint on and a named country starts with its proxy switches, seen in the running Chromium, and takes the restored path with no restart.",
   "rollback": "Revert this commit on main. The previous recipe's templates are rebuilt by the keeper (#3940) or the next create, and managed creates restart Chromium again.",
   "metrics": [
