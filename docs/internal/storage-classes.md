@@ -325,7 +325,8 @@ Before `EXISTING_BOXES` is turned on: (1) a pnpm `node_modules` (one with a
 (clones) instead of a copy, and only with no process in its worktree; (2)
 idle worktrees' placed build output on the scratch disk is trimmed when the
 deps filesystem fills, by the rules of the Housekeeping table; (3) #3974 and
-#3978 have run on main2 for a day. New boxes are not affected: they place
+#3978 have run on main2 for a day. (1) and (2) are #3992, proven on a
+throwaway box; (3) waits for the release. New boxes are not affected: they place
 `node_modules` before the first install, so nothing is ever copied.
 
 ## Why bind mounts, not links (measured)
