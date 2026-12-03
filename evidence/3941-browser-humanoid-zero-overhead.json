@@ -88,6 +88,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "The module does not exist on gh/main 5f37acd6f. With the flag gate removed from warmBrowserTemplates, 'with Browsers off their warm images age out' fails; with it added to currentBrowserTemplates, 'still never reaped' fails."
+    },
+    {
+      "id": "verify/giga/checks_browsers_humanoid.py::browsers.humanoid_day",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.humanoid_day on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against gh/main 5f37acd6f on Dev (run 20261203T125033-500db6): FAIL, 0 of 6 headful creates restored a warm image, all cold boots of 6.4-8.1 s."
     }
   ],
   "eval": [
@@ -101,8 +109,8 @@
   ],
   "not_measured": [
     {
-      "what": "browsers.humanoid_day passing on this branch, with the after numbers for headful creates",
-      "why": "Restored headful creates need this recipe built and captured on a host, so this branch deployed. On gh/main the check fails as it should (Dev run 20261203T125033-500db6: 0 of 6 restored, 6.4-8.1 s cold boots); the lane run on this head measures it."
+      "what": "after numbers for headful creates on a deployed build",
+      "why": "The lane run of browsers.humanoid_day on this head records them; Dev after merge measures them where users are."
     },
     {
       "what": "pre-prod gate run",

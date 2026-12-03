@@ -336,12 +336,14 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  *  waiting for a warm-up Chromium that died; it is marked ready either way, and says so loudly when
  *  the warm-up never answered: that image lacks only the warm page cache and still restores, while
  *  refusing it would abort the capture, and three aborts set the shared template's capture to
- *  'none' (seedBaker.ts), a cold boot for every headful create. The headless text is unchanged,
- *  so its template name is too. */
+ *  'none' (seedBaker.ts), a cold boot for every headful create. The kernel makes its boot_id on
+ *  first read; the hold reads it before the image is taken, so every copy of one image shares it
+ *  (giga browsers.humanoid_day pairs restores by it). The headless text is unchanged, so its
+ *  template name is too. */
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
 const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
-const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: the warm-up Chromium never answered on the display; captured without its warm page cache"\n  : >${CAPTURE_READY}\n`;
+const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"\n  cat /proc/sys/kernel/random/boot_id >/dev/null\n  : >${CAPTURE_READY}\n`;
 function captureHold(display: boolean): string {
   return `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}

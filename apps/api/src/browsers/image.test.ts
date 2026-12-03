@@ -357,8 +357,9 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(hWarm).toContain('|| ! kill -0 $c 2>/dev/null ||');
   // It is marked ready either way, loudly when the warm-up never answered: refusing would abort
   // the capture, and three aborts turn warm starts off for the shared template (seedBaker.ts).
-  expect(HEADFUL_SUPERVISOR).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: the warm-up Chromium never answered');
-  expect(HEADFUL_SUPERVISOR.slice(HEADFUL_SUPERVISOR.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  : >\/run\/pt-browser\/warm\n/);
+  expect(HEADFUL_SUPERVISOR).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"');
+  // boot_id is read before the image is taken, so every copy of one image shares it.
+  expect(HEADFUL_SUPERVISOR.slice(HEADFUL_SUPERVISOR.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
   expect(BROWSER_SUPERVISOR).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
   expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
