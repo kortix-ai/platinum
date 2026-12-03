@@ -33,7 +33,13 @@ export const RETENTION_WINDOW_KEEP_LAST = { min: 1, max: 100_000 } as const;
 /** The smallest max_stored_bytes a never_expire volume may name: about 146 versions at 7 MiB each. */
 export const NEVER_EXPIRE_MIN_STORED_BYTES = 1024 ** 3;
 
-/** The most a never_expire volume may store, and its budget when it names none (limits.vol_never_expire_stored_bytes). */
+/**
+ * limits.vol_never_expire_stored_bytes, read live: the largest max_stored_bytes
+ * a request may name, and a never_expire volume's budget unless its size cap x
+ * vol.stored_bytes_factor is larger (vol/limits.ts volumeStoredBudget). A
+ * max_stored_bytes stored before the operator lowered it counts only up to the
+ * new budget.
+ */
 export const neverExpireStoredCeiling = (): number => cfgNumber(K.VOL_NEVER_EXPIRE_STORED_BYTES);
 
 const bad = (m: string) => new VolConflict(400, 'bad_request', m);

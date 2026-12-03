@@ -1676,23 +1676,32 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
  * refusal would drop them rather than defer them.
  */
 export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
-  const cap = volumeStoredBudget(vol, volStoredBytesFactor());
+  const factor = volStoredBytesFactor();
+  const cap = volumeStoredBudget(vol, factor);
   const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {
-    // A never_expire volume keeps every commit: waiting expires nothing, so
-    // the way out is a bigger budget or a retention that expires. A PATCH can
-    // raise the budget only while it is a max_stored_bytes below the platform
-    // limit; otherwise only the operator can (limits.vol_never_expire_stored_bytes).
+    // A never_expire volume keeps every commit: waiting expires nothing. Its
+    // way out is the one that raises the budget: a PATCH of max_stored_bytes
+    // when that value is what holds the budget down (withoutMax, the budget
+    // without it, is higher), else a retention that expires, or the operator.
+    // A PATCH may raise the value only up to the platform limit
+    // (parseRetention); one at or past it can only be removed.
+    const r = vol.retention;
+    const withoutMax = r?.mode === 'never_expire' && r.max_stored_bytes != null ? volumeStoredBudget({ ...vol, retention: { mode: 'never_expire' } }, factor) : cap;
     const ceiling = neverExpireStoredCeiling();
-    const raisable = vol.retention?.mode === 'never_expire' && vol.retention.max_stored_bytes != null && cap < ceiling;
-    const expires = 'set a window retention (or null): the next retention run then expires the commits outside it';
-    const why = !neverExpires(vol.retention)
+    const patch = r?.mode === 'never_expire' && Number(r.max_stored_bytes) < ceiling
+      ? `Raise retention.max_stored_bytes (at most ${ceiling}) or remove it with PATCH`
+      : 'Remove retention.max_stored_bytes with PATCH';
+    const keeps = `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}`;
+    const why = !neverExpires(r)
       ? `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`
-      : raisable
-        ? `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Raise retention.max_stored_bytes with PATCH (at most ${ceiling}), or ${expires}`
-        : `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}, which a PATCH cannot raise (the platform limit limits.vol_never_expire_stored_bytes is ${ceiling}). Either ${expires}, or ask the operator to raise that limit`;
-    throw new VolConflict(403, 'quota_exceeded', why,
-      { limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding), ...(neverExpires(vol.retention) ? { retention: 'never_expire' } : {}) });
+      : withoutMax > cap
+        ? `${keeps}, its retention.max_stored_bytes. ${patch} (without it the budget is ${withoutMax})`
+        : `${keeps}. Set a window retention (the next retention run expires the commits outside it), or ask the operator (limits.vol_never_expire_stored_bytes)`;
+    throw new VolConflict(403, 'quota_exceeded', why, {
+      limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding),
+      ...(neverExpires(r) ? { retention: 'never_expire' } : {}), ...(withoutMax > cap ? { max_without_max_stored_bytes: withoutMax } : {}),
+    });
   }
   const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
   if (storedGiB === null) return;
