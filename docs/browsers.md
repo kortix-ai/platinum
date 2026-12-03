@@ -326,7 +326,7 @@ const capped = await client.browsers.create({ max_duration_minutes: 60 });
 console.log(capped.expires_at);
 ```
 ```python
-capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+capped = client.browsers.create(max_duration_minutes=60)
 print(capped["expires_at"])
 ```
 ```bash
