@@ -95,6 +95,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `max_duration_minutes` | Pause the browser once it has run this long in one go, 1 to 10080. See [Cost and limits](#cost-and-limits). CLI: `--max-duration`. |
 | `on_expire` | `pause` (the default) or `delete`, at `expires_at`. Needs `max_duration_minutes`. CLI: `--on-expire`. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`. CLI: `--cdp-access`. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
@@ -134,6 +135,60 @@ Reuse the first context to see the cookies and storage already in the profile. A
 ## Drive a browser from an AI agent
 
 The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can create a browser, open pages, read them, click, type, and take screenshots without writing CDP or Playwright code. The server keeps the CDP URL to itself and never puts it in a tool result.
+
+## Restricted CDP
+
+A CDP URL normally gives full control, cookies included. One call such as `Network.getAllCookies` returns every cookie, httpOnly session cookies too. Create the browser with `cdp_access: "restricted"` before you hand its CDP URL to an AI agent. The agent can still drive every page. It cannot export the browser's session cookies or stored data through CDP.
+
+```ts
+const browser = await client.browsers.create({ profile_id: profile.id, cdp_access: "restricted" });
+// Give browser.cdp_url to the agent.
+```
+```python
+browser = client.browsers.create(profile_id=profile["id"], cdp_access="restricted")
+# Give browser["cdp_url"] to the agent.
+```
+```bash
+pt browser create --browser-profile bpf_01... --cdp-access restricted
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01...", "cdp_access": "restricted"}'
+```
+
+The create's answer says `"cdp_access": "restricted"`. The mode is fixed at create and applies to every CDP URL of the browser, the dashboard's live view included. A browser's mode cannot be changed later.
+
+What a restricted browser refuses:
+
+- Reading cookies: `Network.getCookies`, `Network.getAllCookies` and `Storage.getCookies`. Playwright's `context.cookies()` and `storageState()` fail with a protocol error.
+- Cookie and auth headers in network events. `Cookie`, `Set-Cookie`, `Authorization` and `Proxy-Authorization` are removed, with the cookie lists of the `ExtraInfo` events.
+- Request bodies: `postData` is removed from network events, and `Network.getRequestPostData` is refused. A login form's password stays out of network logs.
+- Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
+- The browser's files: file uploads by path (`DOM.setFileInputFiles`) and navigation to `file://`.
+- The browser's own machine. Navigation, new tabs and rewritten requests cannot go to `localhost`, loopback, private or link-local addresses.
+- Chromium's DevTools port, on any host, and Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
+- Response bodies of anything but the public web, and sessions on a page that moved off it.
+- Downloads outside one fixed folder. A client's `downloadPath` is replaced.
+- History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
+- Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
+
+Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
+
+The filter lists the methods it allows, not the ones it blocks. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
+
+What it cannot stop:
+
+- A page script reads what the page itself can. `document.cookie` returns the cookies that are not httpOnly. `localStorage` and tokens kept in the page are readable too.
+- While it holds the URL, the agent acts as the signed-in user. It can browse, buy and send as them.
+- A site that shows its own session cookie in a page gives it away.
+- An API key with access to the browser's sandbox controls it fully. Keep API keys away from the agent; give it the CDP URL only.
+
+A restricted browser cannot open `localhost` or a private address, so test it against a public URL.
+
+So the guarantee is narrow: httpOnly cookies and stored credentials cannot be exported through CDP. Restricted CDP does not stop an agent from misusing a session it is driving.
+
+Playwright and Puppeteer work as usual. Navigate, click, type, fill forms, take screenshots, print PDFs, intercept requests and open new pages and contexts. Raw CDP sessions work too, within the same rules.
 
 ## List and get browsers
 
@@ -718,7 +773,7 @@ With the managed proxy, browsers started from one [saved profile](#saved-profile
 
 ## Security
 
-A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
+A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control. To hand one to an AI agent, create the browser with [restricted CDP](#restricted-cdp).
 
 - Mint short-lived URLs with `ttl_seconds`.
 - Rotate to cut off every URL you handed out earlier, and every connection already open with one (closed with code 1008).
@@ -759,6 +814,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
+| `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
 | `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |

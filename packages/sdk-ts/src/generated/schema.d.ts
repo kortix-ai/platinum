@@ -1761,6 +1761,11 @@ export interface components {
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+            /**
+             * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+             * @enum {string}
+             */
+            cdp_access?: "full" | "restricted";
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -4614,6 +4619,12 @@ export interface operations {
                     on_expire?: "pause" | "delete";
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /**
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @default full
+                     * @enum {string}
+                     */
+                    cdp_access?: "full" | "restricted";
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */

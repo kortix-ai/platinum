@@ -28,6 +28,7 @@ import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
+  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -190,7 +191,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
   const previous = await previousTemplate(kind);
   if (previous) {
     if (!t) startUpgradeBuild(kind);
-    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy or request signing are being set up. Try again in a minute.', 60);
+    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy, request signing or restricted CDP are being set up. Try again in a minute.', 60);
     return previous;
   }
   if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
@@ -326,6 +327,8 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
+export type CdpAccess = 'full' | 'restricted';
+
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
   /** Omitted: the default fingerprint (fingerprint.ts); false: none. */
@@ -336,6 +339,8 @@ type CreateInput = {
   max_duration_minutes?: number; on_expire?: OnExpire;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
   proxy?: ProxyRequest;
+  /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
+  cdp_access?: CdpAccess;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
@@ -369,8 +374,8 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy and request signing both need the current recipe's supervisor.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth);
+  // A proxy, request signing and restricted CDP all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
@@ -441,11 +446,16 @@ async function initialize(
         ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
         : null
       : undefined;
-    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}) };
+    const restricted = input.cdp_access === 'restricted';
+    // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
+    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
-      expose: [{ port: BROWSER_PORT, public: false }],
+      // A restricted browser's CDP port is exposed only once its filter is in and proven (the
+      // mint at the end exposes it): a guest restored without the create's env serves full CDP
+      // until the filter is written, and no URL can reach it before then.
+      expose: restricted ? undefined : [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
       // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
@@ -480,21 +490,24 @@ async function initialize(
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
     // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
-    // waits for Chromium as before.
+    // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && !proxy && await proxyListening(sid);
+      && !input.prepare && !proxy && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
-        if (!exposed) {
+        if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
+        if (restricted) await restrictCdp(auth, id, sid, 'write');
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow);
       });
     }
+    // Proven before a profile's cookies go in: a client of the proxy cannot read them.
+    if (restricted) await restrictCdp(auth, id, sid, 'prove');
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -520,7 +533,50 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S));
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+}
+
+/** How long the proof waits for a client to get through the filter (Chromium may be starting). */
+const RESTRICT_PROVE_WAIT_S = 20;
+/** The proof's exit when Chromium does not enforce the managed policy (image.ts restrictedCdpProbeCmd). */
+const RESTRICT_POLICY_NOT_IN_FORCE = 4;
+
+// Restricted CDP (guest/cdp-filter.cjs, and the managed policy that is its enforcing layer).
+// `write`: the filter goes into the guest as a temporary file moved into place, so the proxy never
+// loads half of one (the launch directory is the supervisor's, made at boot); then the policy
+// (image.ts writeRestrictedPolicyCmd), which the supervisor also writes when the create's env
+// reaches it, and a guest restored from the template's image may not have had that. `prove`: from
+// inside the guest, Chromium must block its DevTools port and file:// by policy, and a client of
+// the proxy must be refused the cookies. Chromium reads the policy only when it starts, so a proof
+// that finds it not in force restarts Chromium once and asks again. A create that asked for it
+// fails rather than hand out a browser whose CDP is not restricted.
+async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: 'write' | 'prove'): Promise<void> {
+  let ok = false;
+  try {
+    if (step === 'write') {
+      const tmp = `${CDP_FILTER_FILE}.new`;
+      const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
+      if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
+      await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+      const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`], 15_000);
+      if ((r?.exit_code ?? 1) !== 0) throw new Error('the filter was not moved into place');
+      const p = await execInvm(sandboxId, writeRestrictedPolicyCmd(), 15_000);
+      ok = (p?.exit_code ?? 1) === 0;
+    } else {
+      const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+      let r = await prove();
+      if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
+        await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+        r = await prove();
+      }
+      ok = (r?.exit_code ?? 1) === 0;
+    }
+  } catch { /* reported below */ }
+  if (ok) return;
+  const why = step === 'write' ? 'the restricted CDP filter could not be written into the browser'
+    : 'the browser\'s CDP could not be proven restricted';
+  await failAndClean(auth, id, why);
+  throw new BrowserError(502, 'browser_cdp_restrict_failed', why);
 }
 
 /** Wait for the in-guest signer to intercept before Chromium's first request. */

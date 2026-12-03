@@ -192,6 +192,14 @@ class BrowserCdpUrl(BaseModel):
     expires_at: str
 
 
+class CdpAccess(Enum):
+    """
+    On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+    """
+    full = 'full'
+    restricted = 'restricted'
+
+
 class BrowserProfile(BaseModel):
     """
     A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
@@ -1503,6 +1511,7 @@ class Browser(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+    cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
 
 
 class RootDisk(BaseModel):

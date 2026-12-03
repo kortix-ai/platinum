@@ -236,7 +236,10 @@ export const COMPONENTS: Record<string, JSON> = {
   BrowserWithCdpUrl: {
     allOf: [ref('Browser'), {
       type: 'object',
-      properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
+      properties: {
+        cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
+      },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
   },
@@ -1527,6 +1530,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      cdp_access: {
+        type: 'string', enum: ['full', 'restricted'], default: 'full',
+        description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
+          + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
+          + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+      },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
         oneOf: [

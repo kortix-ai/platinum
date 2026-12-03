@@ -1311,6 +1311,7 @@ class _Browsers:
                profile_id: Optional[str] = None,
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
+               cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Optional[bool] = None,
                metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
@@ -1328,6 +1329,8 @@ class _Browsers:
         For your own proxy, ``country`` routes nothing: your proxy picks the exit.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
+        ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
+        (httpOnly included), request bodies or the browser's files. Default ``"full"``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
@@ -1335,7 +1338,7 @@ class _Browsers:
         ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
-            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
