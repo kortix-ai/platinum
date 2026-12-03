@@ -231,7 +231,7 @@ pt sandbox create -t pt-base --secret search-api
 | `pt secret bind <secret> --sandbox <id> [--alias name]` / `pt secret unbind <binding>` | Lets one sandbox spend a secret / revokes that |
 | `pt sandbox secrets <id>` | Shows the secrets a sandbox carries |
 
-A secret name matches `^[a-z][a-z0-9_-]{0,63}$`. A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
+A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
 
 ## Manage keys, webhooks, billing and audit
 

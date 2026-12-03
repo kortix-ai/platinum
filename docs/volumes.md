@@ -55,7 +55,7 @@ The SDKs and the CLI create shared volumes. Pick **shared** when sandboxes work 
 
 ## Create a volume
 
-Create a volume by name. A name is 1 to 63 letters, numbers, dots, dashes or underscores.
+Create a volume by name.
 
 1. Open the **Volumes** tab and click **New volume**.
 2. Enter a **Name**.
@@ -269,6 +269,7 @@ Some limits depend on your tier. Read your organization's values and usage with 
 
 | Limit | Value |
 | --- | --- |
+| Name | 1 to 63 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | Volumes per organization | Depends on your tier: `max_volumes` (`null` is no limit) |
 | Size of one volume | Depends on your tier: `max_bytes_per_volume` |
 | Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
