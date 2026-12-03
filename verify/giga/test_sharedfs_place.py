@@ -59,7 +59,14 @@ class PlaceTest(unittest.TestCase):
     def test_gives_up_within_the_bounds(self):
         with self.assertRaises(Fail) as e:
             self.run_place(["A"] * 50)
-        self.assertIn("could not place 1 sandbox(es) on B in 6 tries", str(e.exception))
+        # the pauses (5, 10, 20, 40, 60, 60, then the 45 s left) fill the window: 7 tries over 240 s
+        self.assertIn("could not place 1 sandbox(es) on B in 7 tries over 240 s", str(e.exception))
+
+    def test_outlasts_a_host_busy_past_two_minutes(self):
+        # B passed over for six creates, 135 s (two backups back to back): the seventh, at 195 s, lands
+        ctx, clk, got = self.run_place(["A"] * 7 + ["B"])
+        self.assertEqual(got, {"A": ["sbx_1"], "B": ["sbx_8"]})
+        self.assertEqual(clk.slept, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0])
 
 
 if __name__ == "__main__":

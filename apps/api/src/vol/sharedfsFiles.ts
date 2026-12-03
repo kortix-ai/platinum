@@ -152,7 +152,8 @@ async function withFailover(c: Conf, idempotent: boolean, canResend: () => boole
 /**
  * A request body that can be offered to several addresses: each attempt gets
  * its own stream over one reader of `src`, and the body can be resent while
- * no attempt has read from it (Bun reads it only once connected).
+ * no attempt has read from it (Bun reads it only once connected, and each attempt
+ * connects afresh: call() never offers it a pooled connection).
  */
 function resendable(src: ReadableStream<Uint8Array>) {
   const reader = src.getReader();
@@ -245,6 +246,12 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
+        // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
+        // lost its failover: a socket left from an earlier call to an address that has since gone
+        // away takes the body, then resets, which reads as a write that address may have received
+        // (not resent). A fresh connect to that address is refused before any byte, and the upload
+        // goes to the next one.
+        ...(stream ? { keepalive: false } : {}),
         // a streamed request body
         ...(stream ? { duplex: 'half' } : {}),
       } as RequestInit).catch((e) => { attempt.stop(); throw e; });

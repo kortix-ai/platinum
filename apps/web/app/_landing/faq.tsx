@@ -21,9 +21,10 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Can I migrate from my current provider?',
-    a: 'Yes. Coming from Daytona, the SDK is a drop-in: point it at Platinum with a Platinum API key, no code changes. From E2B, Modal, or anywhere else, any Docker image becomes a bootable template and the SDK shapes will feel familiar. We subsidize all migration costs and take over your existing contract when you move.',
+    a: 'Yes. Coming from Daytona or E2B, the SDK is a drop-in: point it at Platinum with a Platinum API key, no code changes. From Modal or anywhere else, any Docker image becomes a bootable template and the SDK shapes will feel familiar. We subsidize all migration costs and take over your existing contract when you move.',
     links: [
       { href: '/docs/sdk/daytona', label: 'Daytona drop-in docs →' },
+      { href: '/docs/sdk/e2b', label: 'E2B drop-in docs →' },
       { href: '/contact', label: 'Talk to us about migrating →' },
     ],
   },

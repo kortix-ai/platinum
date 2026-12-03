@@ -28,7 +28,6 @@
 // error for a full TTL.
 
 import { sql } from 'drizzle-orm';
-import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 
 type Executor = { execute: (q: any) => Promise<any> };
 
@@ -71,39 +70,9 @@ export async function readBillingHealth(
             -- (billing.ts candidate query), so their watermark stays at
             -- creation; counting them reports the pool's age, not a backlog.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_compute_s,
-        -- THE HALF THE COMPUTE GAUGE CANNOT SEE.
-        --
-        -- oldest_unsettled_compute_s scopes to running/stopping, which is right
-        -- for compute: a stopped sandbox burns no vCPU. But with
-        -- flags.bill_storage on, a STOPPED sandbox's rootfs still accrues GB-hours
-        -- against storage_billed_through, and that watermark is invisible to
-        -- every gauge here. A sandbox stranded in 'stopped' — beyond the
-        -- sampler's scan budget, or skipped by a wedged cycle — accumulates
-        -- unbilled storage with nothing watching, which is exactly the failure
-        -- the compute gauge's own HELP text claims to cover.
-        --
-        -- Reported unconditionally rather than behind the flag: this module has
-        -- no config, the number is meaningful either way (with the flag off it
-        -- simply measures how long storage has not been billed, which is true),
-        -- and a gauge that silently disappears when a flag flips is worse than
-        -- one an operator has to interpret.
-        --
-        -- Archived boxes are settled only every ARCHIVED_SETTLE_SECS (billing.ts),
-        -- so their watermark is credited with that cadence: a healthy archived
-        -- box reads as current, not as ten minutes behind.
-        (SELECT COALESCE(GREATEST(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
-                                                                 COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
-                                                        + CASE WHEN s.state = 'archived'
-                                                               THEN ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)}
-                                                               ELSE interval '0' END))), 0)::int, 0)
-           FROM sandbox_billing_watermark w
-           JOIN sandboxes s ON s.id = w.sandbox_id
-          WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
-            AND s.state IN ('running', 'stopping', 'stopped', 'archived')
-            AND COALESCE(s.disk_gb, 0) > 0
-            -- Root-volume sandboxes stay in: the sampler settles their storage
-            -- at zero (billing.ts rootVolumeSbx), so their watermark moves too.
-            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_storage_s,
+        -- The storage half (oldest_unsettled_storage_s) is not read here: it
+        -- walks every archived sandbox's watermark, ~9 s on prod, so the uptime
+        -- sampler computes it once per cycle (billingCycleGauges.ts).
         -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
         -- been analysed, and a gauge that reports -1 rows reads as a bug in the
         -- exporter rather than as "not yet known".

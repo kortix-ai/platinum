@@ -45,6 +45,7 @@ from . import (
     _run_code_result,
     _key_body,
     _browser_wait,
+    _metadata_query,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -565,14 +566,17 @@ class _AsyncBrowsers:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.profiles = _AsyncBrowserProfiles(client)
+        self.signing_keys = _AsyncBrowserSigningKeys(client)
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
                profile_id: Optional[str] = None,
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
+               cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
-               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
+               web_bot_auth: Union[bool, dict[str, str], None] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -586,22 +590,40 @@ class _AsyncBrowsers:
         the proxy's) and WebRTC never sends UDP around the proxy.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
+        ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
+        (httpOnly included), request bodies or the browser's files. Default ``"full"``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
-        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
+        platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
+        (``browsers.signing_keys``).
+        ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
+        ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
-            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
-    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the browsers whose tags hold every pair."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     async def get(self, browser_id: str) -> dict[str, Any]:
+        """One browser. Carries ``usage``: an estimate of what it has used and cost since it was
+        created, and ``expires_at`` when it has a ``max_duration_minutes``."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    async def limits(self) -> dict[str, Any]:
+        """The organization's running browsers against how many its pool fits, in this region,
+        the idle timeout a create that names none gets, and ``prices``: dollars per GiB through
+        the managed proxy (``residential_gib_usd``, both directions) on top of egress
+        (``egress_gib_usd``)."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/limits"))
 
     async def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""
@@ -637,17 +659,30 @@ class _AsyncBrowserProfiles:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str) -> dict[str, Any]:
-        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
-        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
-
-    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``."""
+    async def create(self, name: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    async def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good) or replace its metadata.
+        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
+            json=_compact({"exportable": exportable, "metadata": metadata})))
 
     async def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""
@@ -659,8 +694,44 @@ class _AsyncBrowserProfiles:
             "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
 
     async def download(self, profile_id: str) -> dict[str, Any]:
-        """The state, ready for ``new_context(storage_state=...)``."""
+        """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
+        (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _AsyncBrowserSigningKeys:
+    """Your organization's own Web Bot Auth signing keys (Ed25519). Reads show the public key
+    only; a private key is stored sealed and never returned. Sign with one:
+    ``browsers.create(web_bot_auth={"key_id": key["id"]})``."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: Optional[str] = None, signature_agent: Optional[str] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """Generate a key, or upload ``private_key`` (PKCS#8 PEM text, or a JWK with
+        ``kty="OKP"``, ``crv="Ed25519"`` and ``d``). ``signature_agent`` is your own
+        directory URL; omitted, Platinum hosts a directory for your organization."""
+        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/signing-keys", json=_compact(
+            {"name": name, "signature_agent": signature_agent, "private_key": private_key})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/signing-keys", query={"limit": limit, "offset": offset}))
+
+    async def get(self, key_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
+
+    async def rotate(self, key_id: str, overlap_seconds: Optional[int] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """A new key beside this one, which keeps signing until ``overlap_seconds`` pass (default 86400)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}/rotate",
+            json=_compact({"overlap_seconds": overlap_seconds, "private_key": private_key})))
+
+    async def delete(self, key_id: str) -> dict[str, Any]:
+        """Browsers using it move to the newest key of its rotation line, or stop signing."""
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
 
 
 class _AsyncRegions:

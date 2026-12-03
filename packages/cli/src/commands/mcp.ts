@@ -60,7 +60,7 @@ const start = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     readonly: { type: 'boolean', description: 'Register only read tools (list/read/search) — no exec, write, create, delete, or expose' },
-    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); default: ${DEFAULT_PERMISSIONS.join(',')} (manage is opt-in); env: PT_MCP_PERMISSIONS` },
+    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); default: ${DEFAULT_PERMISSIONS.join(',')} (manage and solve are opt-in); env: PT_MCP_PERMISSIONS` },
     sandbox: { type: 'string', description: 'Pin all default-sandbox tools to this sandbox id (never auto-creates); env: PT_MCP_SANDBOX' },
     'confine-sandbox': { type: 'string', description: 'HARD-scope every tool to this sandbox id: explicit foreign ids are rejected, create/delete are not registered; env: PT_MCP_CONFINE_SANDBOX' },
     'allow-public-expose': { type: 'boolean', description: 'Permit sandbox_expose public:true (default: private tokenized URLs only); env: PT_MCP_ALLOW_PUBLIC_EXPOSE' },
