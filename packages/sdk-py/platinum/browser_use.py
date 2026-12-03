@@ -27,8 +27,12 @@ owns the Platinum side of the run:
   browser-use's connection, then deletes the browser (``on_exit="delete"``,
   the default) or pauses it (``on_exit="pause"``). Before a pause it rotates
   the CDP URL once more, so no URL handed out earlier can wake the paused
-  browser. ``save_profile=True`` saves the browser into ``profile_id`` first,
-  and only when the block ended without an exception.
+  browser. The API rotates only a running browser: when the idle timeout or
+  ``max_duration_minutes`` already paused it during the block, the earlier
+  URLs stay valid until they expire (this run's ``ttl_seconds`` after it was
+  minted), and the adapter logs a warning. ``save_profile=True`` saves the
+  browser into ``profile_id`` first, and only when the block ended without an
+  exception.
 - When the enter fails or is cancelled, the browser is deleted whatever
   ``on_exit`` says, and never saved. A cancel while the create is still
   waiting waits for the create, then deletes what it made. A create whose
@@ -410,15 +414,33 @@ class PlatinumBrowser:
         except Exception as e:  # noqa: BLE001
             errors.append(e)
 
-    @staticmethod
-    async def _pause(client: AsyncPlatinum, browser_id: str, errors: list[BaseException]) -> None:
+    async def _pause(self, client: AsyncPlatinum, browser_id: str, errors: list[BaseException]) -> None:
         """Rotate the CDP URL, then pause. Connecting to a paused browser's URL wakes it, and a
-        rotation ends every earlier URL and open socket; the URL it mints is dropped unread. A
-        browser its idle timeout already paused counts as paused."""
+        rotation ends every earlier URL and open socket; the URL it mints is dropped unread.
+
+        The API rotates only a running browser (409 ``browser_not_running``). A browser that its
+        idle timeout or its ``max_duration_minutes`` already paused during the block counts as
+        paused, but its earlier URLs stay valid until they expire: logged as a warning, not raised."""
         try:
             await client.browsers.cdp_url(browser_id, ttl_seconds=_TTL_MIN, rotate=True)
         except NotFoundError:
             return  # already gone
+        except ConflictError as e:
+            try:
+                status = (await client.browsers.get(browser_id)).get("status")
+            except NotFoundError:
+                return
+            except Exception as e2:  # noqa: BLE001 - still pause
+                errors.append(e2)
+                status = None
+            if status in ("paused", "pausing"):
+                logger.warning(
+                    "PlatinumBrowser %s was already %s, so its CDP URL could not be rotated: the URLs handed out "
+                    "earlier stay valid until they expire (this run's %d s after it was minted), and connecting to one "
+                    "wakes the browser", browser_id, status, self.ttl_seconds)
+                return
+            if status is not None:
+                errors.append(e)
         except Exception as e:  # noqa: BLE001 - still pause
             errors.append(e)
         try:

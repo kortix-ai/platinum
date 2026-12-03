@@ -27,7 +27,7 @@ from websockets.asyncio.server import serve  # noqa: E402  (installed with brows
 from browser_use import Browser  # noqa: E402
 
 import platinum.browser_use as pbu  # noqa: E402
-from platinum import PlatinumError, PlatinumTimeoutError, ServerError  # noqa: E402
+from platinum import ConflictError, PlatinumError, PlatinumTimeoutError, ServerError  # noqa: E402
 from platinum.aio import AsyncPlatinum  # noqa: E402
 from platinum.browser_use import PlatinumBrowser, dashboard_url  # noqa: E402
 
@@ -104,6 +104,11 @@ class FakeBrowsers:
         if bid not in self.status:
             return httpx.Response(404, json={"code": "not_found", "error": "not found"})
         if req.method == "POST" and path.endswith("/cdp-url"):
+            # As apps/api/src/browsers/service.ts cdpUrl: a rotation needs a running browser; a plain mint also
+            # works while paused (connecting then wakes the browser).
+            if self.status[bid] not in (("running",) if (body or {}).get("rotate") else ("running", "paused", "pausing")):
+                return httpx.Response(409, json={"code": "browser_not_running",
+                                                 "error": "rotating the CDP URL needs a running browser"})
             self.mints += 1
             url = MINTED_URL if self.mints == 1 else f"wss://3000-sbx_1.example.test/?t=rotated-{self.mints}"
             if (body or {}).get("rotate"):
@@ -220,12 +225,34 @@ def test_on_exit_pause_rotates_the_url_then_pauses_and_never_deletes(fake: FakeB
     assert fake.live["brw_1"] == {"wss://3000-sbx_1.example.test/?t=rotated-2"}  # the exit's own, dropped unread
 
 
-def test_pause_of_a_browser_its_idle_timeout_paused_is_not_an_error(fake: FakeBrowsers) -> None:
-    async def go() -> None:
-        async with PlatinumBrowser(client=fake.client(), on_exit="pause", idle_timeout_minutes=1):
+@pytest.mark.parametrize("kw", [{"idle_timeout_minutes": 1}, {"max_duration_minutes": 5}], ids=["idle", "lifetime-cap"])
+def test_pause_of_a_browser_already_paused_during_the_block_warns_that_its_urls_live_on(
+        fake: FakeBrowsers, caplog: pytest.LogCaptureFixture, kw: dict[str, Any]) -> None:
+    # The idle timeout or max_duration_minutes paused it: the API refuses the rotation (409 browser_not_running).
+    caplog.set_level(logging.WARNING, logger="platinum.browser_use")
+
+    async def go() -> str:
+        async with PlatinumBrowser(client=fake.client(), on_exit="pause", ttl_seconds=900, **kw) as browser:
             fake.status["brw_1"] = "paused"
-    run(go())
-    assert fake.paths()[-2:] == ["POST /v1/browsers/brw_1/pause", "GET /v1/browsers/brw_1"]
+            return str(browser.cdp_url)
+    url = run(go())  # a clean exit: nothing raised
+    assert fake.paths()[-2:] == ["POST /v1/browsers/brw_1/cdp-url", "GET /v1/browsers/brw_1"]
+    assert not any(p.endswith("/pause") for p in fake.paths()) and fake.status == {"brw_1": "paused"}
+    assert url in fake.live["brw_1"]  # not rotated: it still works, and says so
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("brw_1" in m and "already paused" in m and "stay valid until they expire" in m and "900 s" in m
+               for m in warned)
+    assert not any("?t=" in m for m in warned)
+
+
+def test_a_refused_rotation_of_a_running_browser_still_pauses_and_is_raised(fake: FakeBrowsers) -> None:
+    async def go() -> None:
+        async with PlatinumBrowser(client=fake.client(), on_exit="pause"):
+            fake.fail[("POST", "/cdp-url")] = httpx.Response(409, json={"code": "conflict", "error": "refused"})
+    with pytest.raises(ConflictError, match="refused"):
+        run(go())
+    assert fake.paths()[-3:] == ["POST /v1/browsers/brw_1/cdp-url", "GET /v1/browsers/brw_1", "POST /v1/browsers/brw_1/pause"]
+    assert fake.status == {"brw_1": "paused"}
 
 
 def test_save_profile_saves_into_the_profile_before_the_delete(fake: FakeBrowsers) -> None:

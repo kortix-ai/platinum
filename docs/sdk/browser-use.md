@@ -48,6 +48,8 @@ When the block starts, the adapter waits until the browser's CDP URL answers, th
 
 When the block ends, also when the agent raises or the task is cancelled, the adapter deletes the browser. Pass `on_exit="pause"` to pause it instead. Before it pauses the browser, the adapter rotates the browser's CDP URL, so no URL handed out during the run can wake the paused browser.
 
+The API rotates the URL of a running browser only. If the browser was already paused during the run, by its idle timeout or its `max_duration_minutes`, the URLs handed out stay valid until they expire, the adapter's own `ttl_seconds` after it was minted. Connecting to one of them wakes the browser. The adapter logs a warning when this happens. To end those URLs sooner, resume the browser, rotate its URL with `browsers.cdp_url(id, rotate=True)` and pause it again, or delete it.
+
 If the start fails or is cancelled, the browser is deleted whatever `on_exit` says. A Ctrl-C that comes while the browser is still being created waits for the create to finish, then deletes the browser. When the create's answer never arrives, as after a read timeout, the adapter finds the browser by its `platinum_browser_use` metadata tag and deletes it.
 
 The browser also has a limit on the server. It is created with `max_duration_minutes`, by default the CDP URL's lifetime plus 10 minutes, so it is paused or deleted even when your process dies or a second Ctrl-C stops the cleanup.
