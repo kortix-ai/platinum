@@ -74,16 +74,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     ],
   },
   {
-    label: 'Agent frameworks',
-    items: [
-      { href: '/docs/sdk/adk', title: 'Google ADK', desc: 'Shell, code, and file tools for an ADK agent.' },
-      { href: '/docs/sdk/deepagents', title: 'LangChain Deep Agents', desc: 'A sandbox backend for deepagents.' },
-      { href: '/docs/sdk/mastra', title: 'Mastra', desc: 'A sandbox provider for a Mastra workspace.' },
-      { href: '/docs/sdk/openai-agents', title: 'OpenAI Agents SDK', desc: 'Sandbox agents in Platinum microVMs.' },
-      { href: '/docs/sdk/pydantic-ai', title: 'Pydantic AI', desc: 'A sandbox as a Pydantic AI agent\'s workspace.' },
-    ],
-  },
-  {
     label: 'Migrate',
     items: [
       { href: '/docs/sdk/daytona', title: 'From Daytona', desc: 'Run the Daytona SDK against Platinum, unchanged.' },

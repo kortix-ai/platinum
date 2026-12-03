@@ -52,7 +52,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-20', kind: 'New', area: 'Python SDK', title: 'Agent framework integrations in platinum-sdk 0.8.0.',
     body: 'Run OpenAI Agents SDK, Deep Agents, Pydantic AI and Google ADK agents with their tools in a Platinum sandbox, not on your machine.',
-    prs: [3612], link: { href: '/docs/sdk/openai-agents', label: 'OpenAI Agents SDK' },
+    prs: [3612], link: { href: '/docs/frameworks/openai-agents', label: 'OpenAI Agents SDK' },
   },
   {
     date: '2026-11-22', kind: 'Fixed', area: 'Browsers', title: 'A browser that stops answering restarts itself.',

@@ -14,7 +14,7 @@ npm install @platinum-dev/sdk
 
 The package needs Node 18 or later. Use it on a server, because the client holds your API key.
 
-To run Mastra agent tools in a sandbox, install `@platinum-dev/mastra` too. See [Mastra](mastra.md).
+To run Mastra agent tools in a sandbox, install `@platinum-dev/mastra` too. See [Mastra](../frameworks/mastra.md).
 
 ## Create a client
 

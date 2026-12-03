@@ -1,0 +1,13 @@
+{
+  "title": "Agent frameworks",
+  "icon": "Robot",
+  "root": true,
+  "pages": [
+    "index",
+    "adk",
+    "deepagents",
+    "mastra",
+    "openai-agents",
+    "pydantic-ai"
+  ]
+}

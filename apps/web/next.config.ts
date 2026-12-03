@@ -68,6 +68,8 @@ const nextConfig: NextConfig = {
       { source: "/docs/claude-code", destination: "/docs/agents", permanent: true },
       { source: "/docs/codex", destination: "/docs/agents", permanent: true },
       { source: "/docs/dev-sandbox", destination: "/docs/sandboxes", permanent: true },
+      // The agent-framework pages moved to their own tab (2026-12-04).
+      { source: "/docs/sdk/:fw(adk|deepagents|mastra|openai-agents|pydantic-ai)", destination: "/docs/frameworks/:fw", permanent: true },
       // /pricing is a page of its own (app/pricing) since 2026-11-30; the old redirect to /#pricing is gone.
     ];
   },

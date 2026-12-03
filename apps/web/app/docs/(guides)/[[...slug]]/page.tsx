@@ -1,5 +1,5 @@
 import { GROUP_ICONS, source } from '@/lib/source';
-import { BookOpenText, BracketsAngle } from '@phosphor-icons/react/dist/ssr';
+import { BookOpenText, BracketsAngle, HardDrives } from '@phosphor-icons/react/dist/ssr';
 import { createElement, type ReactNode } from 'react';
 import { DocsPage, DocsBody, DocsTitle, DocsDescription } from 'fumadocs-ui/page';
 import defaultMdxComponents, { createRelativeLink } from 'fumadocs-ui/mdx';
@@ -54,9 +54,11 @@ function sectionOf(page: DocsPageEntry): Section {
   };
   const found = find(source.pageTree.children as Node[], null);
   if (found?.name) return found;
-  return page.url.startsWith('/docs/api/')
-    ? { name: 'API reference', icon: createElement(BracketsAngle) }
-    : { name: 'Documentation', icon: createElement(BookOpenText) };
+  // the tabs other than Documentation: their pages sit in a root folder, which the walk above does not name
+  if (page.url.startsWith('/docs/api/')) return { name: 'API reference', icon: createElement(BracketsAngle) };
+  if (page.url.startsWith('/docs/frameworks')) return { name: 'Agent frameworks', icon: createElement(GROUP_ICONS['Agent frameworks']) };
+  if (page.url.startsWith('/docs/self-hosting')) return { name: 'Self-hosting', icon: createElement(HardDrives) };
+  return { name: 'Documentation', icon: createElement(BookOpenText) };
 }
 
 function Eyebrow({ page }: { page: DocsPageEntry }) {
