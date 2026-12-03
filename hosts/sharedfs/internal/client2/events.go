@@ -273,6 +273,9 @@ func (c *Client) resync(head string) {
 		c.putInodeL(wire2.RootIno, root)
 	}
 	c.dirs = map[uint64]*dirc{}
+	c.xc.mu.Lock()
+	c.xc.m = nil // xattr changes in the gap logged events this mount never saw
+	c.xc.mu.Unlock()
 	c.resetBudgetsL()
 	var files []*fileData
 	for _, fd := range c.files {
