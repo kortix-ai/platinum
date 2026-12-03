@@ -1,8 +1,9 @@
 import { docs } from '@/.source/server';
 import { openapi } from '@/lib/openapi';
 import { loader } from 'fumadocs-core/source';
+import type { Root } from 'fumadocs-core/page-tree';
 import {
-  Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
+  Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, GithubLogo, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
 import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
@@ -33,6 +34,7 @@ const DOC_ICONS = {
   FileTs: FileTs,
   FolderTree: TreeStructure,
   Gift: Gift,
+  GithubLogo: GithubLogo,
   Globe: Globe,
   Hammer: Hammer,
   HardDrive: HardDrive,
@@ -94,7 +96,12 @@ export const source = loader(
           // The generated API pages sit in one folder under the "API reference" heading. With no meta file of its
           // own, Fumadocs named it after its directory: the sidebar read "API reference", then "Api".
           folder(node, folderPath) {
-            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle) } : node;
+            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle), root: true } : node;
+          },
+          // Each `---Group---` separator and the pages under it become one collapsible folder, closed by default;
+          // the folder holding the current page opens itself.
+          root(node) {
+            return { ...node, children: groupSeparators(node.children) };
           },
         },
       ],
@@ -106,3 +113,21 @@ export const source = loader(
     },
   },
 );
+
+type TreeNode = Root['children'][number];
+function groupSeparators(children: TreeNode[]): TreeNode[] {
+  const out: TreeNode[] = [];
+  let group: Extract<TreeNode, { type: 'folder' }> | null = null;
+  for (const child of children) {
+    if (child.type === 'separator') {
+      group = { type: 'folder', name: child.name ?? '', icon: child.icon, children: [], defaultOpen: false, collapsible: true, $id: `group:${String(child.$id ?? child.name)}` };
+      out.push(group);
+    } else if (group && !(child.type === 'folder' && child.root)) {
+      group.children.push(child);
+    } else {
+      out.push(child);
+    }
+  }
+  // A group of one page is a product, not a section: show the page itself as a top-level link.
+  return out.map((n) => (n.type === 'folder' && !n.root && n.children.length === 1 && n.children[0].type === 'page' ? n.children[0] : n));
+}

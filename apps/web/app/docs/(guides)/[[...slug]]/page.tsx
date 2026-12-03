@@ -92,7 +92,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
   const MDX = (page.data as any).body;
   const mdUrl = `/md/${slug.join('/')}`;
   return (
-    <DocsPage toc={(page.data as any).toc} tableOfContent={TOC}>
+    <DocsPage toc={(page.data as any).toc} tableOfContent={TOC} breadcrumb={{ enabled: false }}>
       <StructuredData page={page} title={title} description={page.data.description} updated={updated} />
       <span className="pt-docs-eyebrow">{sectionOf(page)}</span>
       {page.data.title ? <DocsTitle>{page.data.title}</DocsTitle> : null}

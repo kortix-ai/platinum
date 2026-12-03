@@ -23,20 +23,21 @@ const START = [
 ];
 
 // The sidebar's groups, in its order, under its names (docs/meta.json), and each card titled as its page is in the
-// sidebar: test/docs-sidebar.test.ts fails when the two drift apart. Compare, API reference and Self-hosting are left
-// out: the API reference is a start card above, and the other two are for readers who already know where to look.
+// sidebar: test/docs-sidebar.test.ts fails when the two drift apart. The one-page groups (Volumes, Browsers, Runners,
+// Inference) share one "Products" row. Get started, Compare, API reference and Self-hosting are left out: the start
+// cards above cover the first and third, and the others are for readers who already know where to look.
 const SECTIONS: { label: string; items: { href: string; title: string; desc: string }[] }[] = [
   {
     label: 'Sandboxes',
     items: [
       { href: '/docs/sandboxes', title: 'Create & manage', desc: 'Create, stop, resume, resize, archive, and delete.' },
       { href: '/docs/snapshots', title: 'Snapshots & forks', desc: 'Snapshot, restore, clone, fork, and back up a sandbox.' },
-      { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
       { href: '/docs/networking', title: 'Networking & ports', desc: 'Expose ports with signed preview URLs; control egress.' },
+      { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
     ],
   },
   {
-    label: 'Inside a sandbox',
+    label: 'Run code',
     items: [
       { href: '/docs/exec', title: 'Commands & code', desc: 'Run one-shot commands and code snippets.' },
       { href: '/docs/processes', title: 'Managed processes', desc: 'Keep servers and builds running after the request returns.' },
@@ -45,30 +46,48 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     ],
   },
   {
-    label: 'Templates & volumes',
+    label: 'Templates & builds',
     items: [
       { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
       { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define a template image as code and build it from the SDK.' },
-      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.' },
     ],
   },
   {
-    label: 'Guides',
+    label: 'Products',
+    items: [
+      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.' },
+      { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.' },
+      { href: '/docs/runners', title: 'Runners', desc: 'GitHub Actions jobs, each in its own fresh sandbox.' },
+      { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models at one fixed price per model.' },
+    ],
+  },
+  {
+    label: 'SDKs & CLI',
+    items: [
+      { href: '/docs/sdk/typescript', title: 'TypeScript SDK', desc: 'Client reference for @platinum-dev/sdk.' },
+      { href: '/docs/sdk/python', title: 'Python SDK', desc: 'Sync and async clients for platinum-sdk.' },
+      { href: '/docs/cli', title: 'CLI', desc: 'The pt command: sandboxes, templates, volumes, and more.' },
+      { href: '/docs/agents', title: 'MCP server & skill', desc: 'Connect a tool-calling agent with MCP, the skill, or llms.txt.' },
+    ],
+  },
+  {
+    label: 'Account',
+    items: [
+      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
+      { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
+      { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
+      { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
+      { href: '/docs/referrals', title: 'Referral program', desc: 'Earn 10% of what the people you refer pay, for 12 months.' },
+    ],
+  },
+  {
+    label: 'Examples',
     items: [
       { href: '/docs/code-interpreter', title: 'Build a code interpreter', desc: 'A Python interpreter for a model, with state between calls.' },
       { href: '/docs/docker', title: 'Run Docker', desc: 'Docker and Compose in a sandbox, with no privileged container.' },
       { href: '/docs/claude-code', title: 'Run Claude Code', desc: 'Claude Code headless, one sandbox per task.' },
       { href: '/docs/codex', title: 'Run Codex', desc: 'The Codex CLI headless, one sandbox per task.' },
       { href: '/docs/dev-sandbox', title: 'Develop inside a sandbox', desc: 'A persistent development machine with an agent inside.' },
-    ],
-  },
-  {
-    label: 'SDKs & tools',
-    items: [
-      { href: '/docs/sdk/typescript', title: 'TypeScript SDK', desc: 'Client reference for @platinum-dev/sdk.' },
-      { href: '/docs/sdk/python', title: 'Python SDK', desc: 'Sync and async clients for platinum-sdk.' },
-      { href: '/docs/cli', title: 'CLI', desc: 'The pt command: sandboxes, templates, volumes, and more.' },
-      { href: '/docs/agents', title: 'MCP server & skill', desc: 'Connect a tool-calling agent with MCP, the skill, or llms.txt.' },
     ],
   },
   {
@@ -79,24 +98,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/sdk/mastra', title: 'Mastra', desc: 'A sandbox provider for a Mastra workspace.' },
       { href: '/docs/sdk/openai-agents', title: 'OpenAI Agents SDK', desc: 'Sandbox agents in Platinum microVMs.' },
       { href: '/docs/sdk/pydantic-ai', title: 'Pydantic AI', desc: 'A sandbox as a Pydantic AI agent\'s workspace.' },
-    ],
-  },
-  {
-    label: 'Organization',
-    items: [
-      { href: '/docs/api-keys', title: 'API keys & auth', desc: 'Mint keys, scopes, and bearer auth.' },
-      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
-      { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
-      { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
-      { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
-      { href: '/docs/referrals', title: 'Referral program', desc: 'Earn 10% of what the people you refer pay, for 12 months.' },
-    ],
-  },
-  {
-    label: 'More products',
-    items: [
-      { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.' },
-      { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models at one fixed price per model.' },
     ],
   },
   {
