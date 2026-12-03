@@ -1635,7 +1635,32 @@ describe('runner controller alert', () => {
   test('a last pass over 10 minutes old → the controller stopped; no mark yet, or a fresh one → nothing', () => {
     expect(run(0)).toBeUndefined();
     expect(run(590)).toBeUndefined();
-    expect(run(900)).toMatchObject({ severity: 'warning', count: 15 });
+    expect(run(900)).toMatchObject({ severity: 'warning', count: 0 });
+    // The age grows every tick while the controller stays down: counted in hours,
+    // so the gate re-pages once per hour of growth, not on every 2-minute run.
+    expect(run(2 * 3600 + 900)).toMatchObject({ count: 2 });
+  });
+});
+
+describe('runner queue p90 alert', () => {
+  const run = (sec: number) => evaluate({ ...zero, runnerQueueP90Sec: sec } as Metrics, cfg, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_queue_p90');
+  test('counts doublings over the threshold, so a wandering p90 is one incident', () => {
+    expect(run(300)).toBeUndefined();
+    expect(run(449)).toMatchObject({ count: 1 });
+    expect(run(461)).toMatchObject({ count: 1 });
+    expect(run(599)).toMatchObject({ count: 1 });
+    expect(run(600)).toMatchObject({ count: 2 });
+    expect(run(1300)).toMatchObject({ count: 3 });
+    expect(run(449)!.message).toContain('449s');
+  });
+  test('the gate holds a wandering p90 and re-pages when it doubles', () => {
+    const first = decideDeliveries([run(449)!], {}, 0);
+    expect(first.send).toHaveLength(1);
+    const again = decideDeliveries([run(461)!], first.next, 2 * 60_000);
+    expect(again.send).toHaveLength(0);
+    const doubled = decideDeliveries([run(700)!], again.next, 4 * 60_000);
+    expect(doubled.send).toHaveLength(1);
   });
 });
 

@@ -130,7 +130,7 @@ describe('runner alerts: evaluate', () => {
 
     expect(fired({ runnerWebhookSilentSec: 3599 })).toEqual([]);
     const w = fired({ runnerWebhookSilentSec: 3 * 3600 });
-    expect(w.map((a) => [a.key, a.severity, a.count])).toEqual([['runner_webhooks_silent', 'critical', 180]]);
+    expect(w.map((a) => [a.key, a.severity, a.count])).toEqual([['runner_webhooks_silent', 'critical', 3]]);
   });
 });
 

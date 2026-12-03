@@ -2425,6 +2425,9 @@ export const WAL_SLOT_INACTIVE_WARN_MIN = 10, WAL_SLOT_INACTIVE_CRIT_MIN = 60;
  *  the reminder); sizes count in doublings. The message keeps the exact number. */
 export const ageHours = (sec: number) => Math.floor(Math.max(0, sec) / 3600);
 export const sizeDoublings = (mb: number) => Math.floor(Math.log2(Math.max(1, mb)));
+/** runner_queue_p90's gate count: 1 while p90 is within 2x its threshold, then one more per doubling. */
+export const queueP90Doublings = (sec: number, threshold: number) =>
+  1 + Math.floor(Math.log2(Math.max(1, sec / Math.max(1, threshold))));
 
 /** The fleet-capacity box, as a person reads it: '16 vCPU/64 GB/100 GB'. */
 export function boxShape(cfg: Pick<Config, 'boxCpu' | 'boxRamMb' | 'boxDiskGb'>): string {
@@ -2972,7 +2975,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `the capacity plan is ${Math.round(m.capacityPlanAgeSec / 60)} minutes old (refreshed every 5): the region leader's planner is not running. `
         + `Its '[capacity]' log lines on the leader CP say why; the admin Capacity page and the buy alert are stale until it runs` });
   if (m.runnerControllerAgeSec > 600)
-    alerts.push({ key: 'runner_controller_stale', severity: 'warning', count: Math.round(m.runnerControllerAgeSec / 60),
+    alerts.push({ key: 'runner_controller_stale', severity: 'warning', count: ageHours(m.runnerControllerAgeSec),
       message: `the runner controller last finished a pass ${Math.round(m.runnerControllerAgeSec / 60)} minutes ago (one every 10 s on the region leader): `
         + `queued CI jobs get no runner VM. region_state 'runners.controller' holds its last error; its '[runners]' log lines on the leader CP say more` });
   if (m.volMetaFlushLag > 0)
@@ -3065,12 +3068,16 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `after their job completed: each holds a sandbox and a slot under its org's runner cap. SELECT sandbox_id, org_id, state, created_at, reason `
         + `FROM runner_vms WHERE state IN ('creating', 'booting', 'idle', 'busy', 'reaping') ORDER BY created_at` });
   if (m.runnerWebhookSilentSec >= cfg.runnerWebhookSilentMin * 60)
-    alerts.push({ key: 'runner_webhooks_silent', severity: 'critical', count: Math.floor(m.runnerWebhookSilentSec / 60),
+    alerts.push({ key: 'runner_webhooks_silent', severity: 'critical', count: ageHours(m.runnerWebhookSilentSec),
       message: `no runner webhook delivery for ${Math.floor(m.runnerWebhookSilentSec / 60)}m, longer than any gap in the last 14 days, `
         + `with repositories enabled: queued jobs are not reaching the controller, so runner_queue_stuck cannot see them. `
         + `Check the GitHub App's Recent Deliveries (a 401 is a webhook secret mismatch) and the CP's runner webhook logs` });
+  // count is how many times over the threshold p90 has doubled (1 = up to 2x,
+  // 2 = up to 4x, ...), not raw seconds: a p90 that wanders 449 -> 452 -> 461 s
+  // while the backlog persists is the same incident, and raw seconds re-paged it
+  // (and, with the seconds in the message, opened a new issue) on every 2-minute run.
   if (m.runnerQueueP90Sec > cfg.runnerQueueP90Sec)
-    alerts.push({ key: 'runner_queue_p90', severity: 'warning', count: m.runnerQueueP90Sec,
+    alerts.push({ key: 'runner_queue_p90', severity: 'warning', count: queueP90Doublings(m.runnerQueueP90Sec, cfg.runnerQueueP90Sec),
       message: `runner jobs wait ${m.runnerQueueP90Sec}s for a runner at p90 over the last ${cfg.runnerQueueP90WindowMin}m `
         + `(threshold ${cfg.runnerQueueP90Sec}s): runners start, but slowly. The leader CP's '[runners]' lines show spawn times; `
         + `SELECT label, count(*), percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - created_at)) FROM runner_jobs `
