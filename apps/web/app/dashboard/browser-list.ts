@@ -40,3 +40,17 @@ export function moreLabel(shown: number, total: number): string {
 
 /** How many more rows the next step asks for. */
 export const nextStep = (shown: number, total: number): number => Math.max(0, Math.min(PAGE_STEP, total - shown));
+
+/** A browser's start as the dashboard shows it: tenths of a second ("1.3 s"), or an em dash while it
+ *  has none (still starting, or never ready). From the API's started_in_ms. */
+export function startLabel(ms: number | null | undefined): string {
+  return typeof ms === 'number' && ms >= 0 ? `${(ms / 1000).toFixed(1)} s` : '—';
+}
+
+/** The median start of the browsers that have one, and how many that is; null when none has. */
+export function medianStart(rows: Array<{ started_in_ms?: number | null }>): { ms: number; n: number } | null {
+  const v = rows.map((r) => r.started_in_ms).filter((x): x is number => typeof x === 'number' && x >= 0).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const mid = v.length >> 1;
+  return { ms: v.length % 2 ? v[mid] : Math.round((v[mid - 1] + v[mid]) / 2), n: v.length };
+}

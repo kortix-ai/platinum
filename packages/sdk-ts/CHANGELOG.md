@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
+  starts, or when it never became ready).
 - `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
