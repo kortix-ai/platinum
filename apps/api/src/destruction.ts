@@ -214,6 +214,11 @@ export const DESTROY_SITES = {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
   },
+  'browser-orphan-row-deleted': {
+    file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'marks browsers rows deleted whose sandbox row already says deleted (reapOrphanedBrowsers); the flagged line is the '
+       + 'read of that sandbox state, used as proof. It writes no sandbox row and enqueues nothing; the browser row stays readable by id.',
+  },
   'org-tombstone-upsert': {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',

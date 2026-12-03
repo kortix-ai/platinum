@@ -174,6 +174,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `last_error` is set when the status is `failed` or `unresponsive`.
 
+A browser whose sandbox is deleted through the sandbox API shows as `deleted`. About 10 minutes later it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
+
 ### When a browser runs out of memory
 
 A browser whose Chromium exits restarts it within a few seconds; one that stops answering is restarted within about a minute. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
@@ -207,7 +209,7 @@ You can also skip `resume`. Connecting with a valid CDP URL wakes a paused brows
 
 By default a browser never pauses by itself. Set `idle_timeout_minutes` to pause it after that many idle minutes.
 
-> **Warning:** the idle timer counts new connections and HTTP requests. Traffic on a CDP connection that is already open does not count. A script that works over one long connection still gets paused when the timer runs out. Reconnect with a CDP URL to wake the browser.
+The idle timer counts new connections, HTTP requests, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. A script that only listens, sending nothing for the whole timeout, still gets paused. Reconnect with a CDP URL to wake the browser.
 
 ### What a pause keeps
 
@@ -494,10 +496,16 @@ otherwise. So every browser you start from one profile is the same machine.
 
 | Field | Meaning |
 |---|---|
-| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's `country`, else `US`. |
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
 | `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+
+The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
+of the EU and EEA. Each country leads with its main language, then English. Its timezones are
+weighted by population. The data comes from Unicode CLDR, the IANA tz database and GeoNames. A
+`country` outside the list is a 400 whose message lists every supported code. Behind a proxy that
+exits outside it, the fingerprint stays as drawn: a US desktop unless you named a place.
 
 ```bash
 curl -X POST https://api.platinum.dev/v1/browsers \
@@ -516,7 +524,7 @@ while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives a
 
 ## Use a proxy
 
-Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's exit country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
 
 Bring your own HTTP, HTTPS, or SOCKS5 proxy:
 
@@ -544,17 +552,30 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 | `type` | `custom` (the default when `server` is given) or `managed`. |
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
-| `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
+With the managed proxy, a failed lookup alone does not fail the create. The browser then sends a second HTTPS request through the same exit, to `www.cloudflare.com`. If that request gets any answer, the exit works and the browser starts. Its `exit_ip` then reads `null`, and its timezone and languages follow the `country` you pass. If neither request gets an answer, the exit is down. The create then fails with `proxy_exit_unreachable` and leaves nothing behind. Create the browser again to get a new exit.
+
 Notes:
 
-- Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
+- Reads show `proxy` without the username or password. Platinum stores them encrypted and never logs or returns them. Inside the browser's VM, they sit unencrypted in a file only the proxy's forwarding process can read.
 - Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
 - Chromium's own background requests also go through the proxy.
 - The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 - The proxy is set at create and cannot be changed. Create a new browser to use a different one.
+
+### One exit IP per profile
+
+With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
+
+- The browsers keep that exit while the provider keeps it.
+- The provider can replace it, on average after days.
+- Two browsers from one profile running at once share the IP.
+- Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
+- A browser without a profile gets its own exit IP.
+- Your own proxy chooses its exit IP itself; this changes nothing for it.
 
 ## Security
 
@@ -755,6 +776,7 @@ Errors use the standard `{ error, code }` shape.
 | `signing_key_limit` | 409 | Your organization holds 20 signing keys. Delete a retired one first. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
+| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

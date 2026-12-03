@@ -26,10 +26,13 @@ import {
 import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
-import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/choice';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, SUPPORTED_COUNTRIES, buildCreateBody, countryLabel, curlFor } from './browser-create';
+import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
 import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
+import { PAGE_STEP, fetchUpTo, moreLabel, nextStep } from './browser-list';
 
 const h = React.createElement as any;
 
@@ -662,45 +665,174 @@ function SaveProfileModal({ api, ui, browser, onClose }) {
   );
 }
 
-// ── new browser modal ───────────────────────────────────────────────────────
-function NewBrowserModal({ api, ui, onClose, onCreated }) {
-  const { Modal, Field, toast } = ui;
-  const [name, setName] = useState('');
+// ── new browser panel ───────────────────────────────────────────────────────
+// A side panel with every option POST /v1/browsers takes, one section each. The
+// form → body mapping and its checks live in browser-create.ts (pure, tested);
+// this is only the controls. docs/browsers.md describes each option.
+
+// The regions a browser can run in (GET /v1/regions: [{ region, label }]); empty while
+// they load or if the call fails, which leaves only "let the platform choose".
+function useRegions(api) {
+  const [regions, setRegions] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/regions', { quiet: true })
+      .then((r) => { if (!cancelled) setRegions(Array.isArray(r) ? r : []); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return regions;
+}
+
+// ui.Field's label is not tied to its control, so each control carries its own name.
+const NB_LABEL = {
+  name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
+  proxyUsername: 'Proxy username', proxyPassword: 'Proxy password', proxyCountry: 'Proxy country',
+  fpCountry: 'Identity country', fpTimezone: 'Timezone', fpLocale: 'Locale', fpPlatform: 'Platform',
+  region: 'Region', idle: 'Idle timeout', idleCustom: 'Idle timeout in minutes',
+};
+const PLATFORM_LABEL = { linux: 'Linux (default, the browser’s real OS)', windows: 'Windows', mac: 'macOS' };
+
+function PanelSection({ title, first, children }) {
+  return h('section', { className: first ? '' : 'mt-6 pt-6 border-t border-zinc-900' },
+    h('h3', { className: 'text-[14px] font-medium text-zinc-100 mb-3' }, title),
+    children);
+}
+
+const Note = ({ children }) => h('p', { className: 'text-[12px] text-zinc-500 mt-2' }, children);
+
+function NewBrowserPanel({ api, ui, onClose, onCreated }) {
+  const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
-  const [profile, setProfile] = useState('');
+  const regions = useRegions(api);
+  const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const [bad, setBad] = useState('');           // the form field the error is about
+  // Closing the panel does not stop a create: once it answers, the list reloads.
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  const create = async () => {
-    setBusy(true); setErr('');
-    try {
-      const body = { ...(name.trim() ? { name: name.trim() } : {}), ...(profile ? { profile_id: profile } : {}) };
-      // Creation waits server-side (up to ~90 s) for Chromium to be reachable.
-      const r = await api.post('/v1/browsers', body, { quiet: true });
-      toast.success('browser ready');
-      onCreated(r);
-    } catch (e) { setErr(errText(e)); setBusy(false); }
+  const set = (patch) => { setForm((f) => ({ ...f, ...patch })); if (err && !busy) { setErr(''); setBad(''); } };
+  const refuse = (out) => {
+    setErr(out.error); setBad(out.field);
+    setTimeout(() => document.getElementById('nb-' + out.field)?.focus(), 0);
   };
 
-  return h(Modal, {
-    title: 'New browser',
-    onClose: busy ? () => {} : onClose,
-    footer: h(React.Fragment, null,
+  const create = async () => {
+    if (busy) return;
+    const out = buildCreateBody(form);
+    if (out.error) return refuse(out);
+    setBusy(true); setErr(''); setBad('');
+    try {
+      // The API answers once Chromium is reachable: up to about 90 s.
+      const r = await api.post('/v1/browsers', out.body, { quiet: true });
+      toast.success('browser ready');
+      onCreated(r, alive.current);
+    } catch (e) {
+      if (alive.current) { setErr(errText(e)); setBusy(false); } else toast.error(errText(e));
+    }
+  };
+
+  // The same create as a curl command; the proxy password stays in $PROXY_PASSWORD.
+  const copyCode = async () => {
+    const out = buildCreateBody(form);
+    if (out.error) return refuse(out);
+    try {
+      await navigator.clipboard.writeText(curlFor(out.body));
+      topToast('cURL copied', out.body.proxy?.password ? 'set $PROXY_PASSWORD before you run it' : undefined);
+    } catch { toast.error('the clipboard refused the copy'); }
+  };
+
+  const enter = (e) => { if (e.key === 'Enter') { e.preventDefault(); create(); } };
+  // A text field bound to one form key; `id` lets a refusal focus it.
+  const text = (key, props = {}) => h(Input, {
+    id: 'nb-' + key, 'aria-label': NB_LABEL[key], className: 'w-full', value: form[key], disabled: busy, autoComplete: 'off', spellCheck: false,
+    'aria-invalid': bad === key ? true : undefined, onChange: (e) => set({ [key]: e.target.value }), onKeyDown: enter, ...props,
+  });
+  const select = (key, options, props = {}) => h(NativeSelect, {
+    id: 'nb-' + key, 'aria-label': NB_LABEL[key], className: 'w-full', value: form[key], disabled: busy,
+    'aria-invalid': bad === key ? true : undefined, onChange: (e) => set({ [key]: e.target.value }), ...props,
+  }, options.map(([value, label]) => h('option', { key: value, value }, label)));
+  const seg = (key, label, options) => h(Segmented, {
+    name: 'nb-' + key, label, value: form[key], onChange: (v) => set({ [key]: v }),
+    options: options.map(([value, lbl]) => ({ value, label: lbl, disabled: busy })),
+  });
+  const field = (label, control, hint) => h(Field, { label, hint, className: 'last:mb-0' }, control);
+  const country = (key, placeholder) => text(key, { maxLength: 2, placeholder, onChange: (e) => set({ [key]: e.target.value.toUpperCase() }) });
+
+  const footer = h('div', { className: 'flex flex-col gap-3 w-full' },
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' }),
+    h('div', { className: 'flex items-center gap-2' },
+      h(Button, { variant: 'ghost', size: 'sm', disabled: busy, onClick: copyCode, title: 'Copy this create as a curl command' },
+        h(Svg, { n: 'copy', s: 13 }), 'Copy as cURL'),
+      h('div', { className: 'flex-1' }),
       h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
-      h(Button, { variant: 'accent', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
-    ),
+      h(Button, { variant: 'accent', disabled: busy, onClick: create },
+        h(BusyLabel, { busy, idle: 'Create', working: 'Starting… (up to 90 s)' }))));
+
+  return h(Drawer, {
+    title: 'New browser', subtitle: 'Every option has a default. Create as is for a headless browser.',
+    onClose, width: 'min(560px, 94vw)', footer,
   },
-    h(Field, { label: 'Name (optional)' },
-      h(Input, { className: 'w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
-        placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
-        onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
-    profiles.length > 0 && h(Field, { label: 'Start from profile' },
-      h(NativeSelect, { className: 'w-full', value: profile, disabled: busy, onChange: (e) => setProfile(e.target.value) },
-        h('option', { value: '' }, 'None'),
-        profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
-    // Always shown: a hint that mounted only while busy snapped the modal open and shut.
-    h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
-    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
+    h('fieldset', { disabled: busy, className: 'm-0 p-0 border-0 min-w-0' },
+      h(PanelSection, { title: 'Name', first: true },
+        field('A label for the list (optional)', text('name', { maxLength: 64, autoFocus: true, placeholder: 'checkout-bot' }), 'Up to 64 characters. Without one, the list shows the browser’s id.')),
+
+      h(PanelSection, { title: 'Profile' },
+        field('Start from a saved profile',
+          select('profileId', [['', 'None: start with an empty profile'], ...profiles.map((p) => [p.id, p.name])]),
+          profiles.length ? null : 'No saved profiles yet. Save one from a running browser’s panel.'),
+        h(Note, null, 'A profile carries cookies and localStorage, so the browser starts signed in without a password. Keep profiles private.')),
+
+      h(PanelSection, { title: 'Display' },
+        seg('display', 'Display', [['headless', 'Headless'], ['headful', 'Headful']]),
+        h(Note, null, form.display === 'headful'
+          ? 'A real Chromium window on a virtual 1920x1080 display, with desktop fonts and WebGL. Same size and price as headless.'
+          : 'Chromium with no window. The default.')),
+
+      h(PanelSection, { title: 'Network' },
+        seg('network', 'Network', [['direct', 'Direct'], ['managed', 'Residential'], ['custom', 'Your own proxy']]),
+        form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
+        form.network === 'managed' && h('div', { className: 'mt-4' },
+          field('Exit country (optional)', country('managedCountry', 'Any, or a code such as US')),
+          h(Note, null, 'Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. Needs an organization that has bought credits.')),
+        form.network === 'custom' && h('div', { className: 'mt-4' },
+          field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
+          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
+            field('Username (optional)', text('proxyUsername', { maxLength: 255 })),
+            field('Password (optional)', text('proxyPassword', { type: 'password', autoComplete: 'new-password', maxLength: 255 }))),
+          field('Country (optional)', country('proxyCountry', 'From an exit-IP lookup, or a code such as DE'),
+            'Sets the timezone and languages. Without it, they follow the country the proxy’s exit IP is in.'),
+          h(Note, null, 'The username and password are stored encrypted. They are never shown again, logged or returned.'))),
+
+      h(PanelSection, { title: 'Identity (fingerprint)' },
+        seg('identity', 'Identity', [['auto', 'Automatic'], ['custom', 'Custom'], ['off', 'Off']]),
+        form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country follows the proxy’s country, else US.'),
+        form.identity === 'off' && h(Note, null, 'Plain Chromium, for a client that applies a fingerprint of its own.'),
+        form.identity === 'custom' && h('div', { className: 'mt-4' },
+          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...SUPPORTED_COUNTRIES.map((c) => [c, countryLabel(c)])]),
+            'Picks the languages and the timezone. Give your proxy’s exit country.'),
+          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
+            field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),
+            field('Locale (optional)', text('fpLocale', { placeholder: 'de-DE' }))),
+          field('Platform', select('fpPlatform', PLATFORMS.map((p) => [p, PLATFORM_LABEL[p] || p]))))),
+
+      h(PanelSection, { title: 'Region' },
+        field('Run in', select('region', [['', 'Let the platform choose'],
+          ...regions.map((r) => [r.region, r.label && r.label !== r.region ? `${r.label} (${r.region})` : r.region])]))),
+
+      h(PanelSection, { title: 'Idle timeout' },
+        field('Pause when idle', select('idle', [['never', 'Never (default)'], ...IDLE_PRESETS.map((m) => [m, `After ${m} minutes`]), ['custom', 'Custom']]),
+          'Pauses the browser after this long with no requests. A paused browser bills only its disk.'),
+        form.idle === 'custom' && h('div', { className: 'mt-4' },
+          field('Minutes', text('idleCustom', { type: 'number', inputMode: 'numeric', min: 0, max: IDLE_MAX, step: 1, placeholder: '30' }),
+            `0 (never) to ${IDLE_MAX}.`))),
+
+      h(PanelSection, { title: 'Request signing' },
+        h(Checkbox, { label: 'Sign requests (Web Bot Auth)', checked: form.webBotAuth, disabled: busy,
+          onChange: (e) => set({ webBotAuth: !!e.target.checked }),
+          help: 'Signs every http(s) request the browser sends with Platinum’s key (RFC 9421), so sites that verify signed agents can recognise it.' })),
+    ),
   );
 }
 
@@ -714,17 +846,20 @@ export function BrowsersTab({ api, me, ui }) {
   const [showNew, setShowNew] = useState(false);
   const [openId, setOpenId] = useState(null);
   const [pending, setPending] = useState({});   // id -> 'pausing…' | 'resuming…' | 'deleting…'
+  // The newest `want` browsers, read page by page (browser-list.ts); `total` is every one.
+  const [want, setWant] = useState(PAGE_STEP);
+  const [total, setTotal] = useState(0);
 
   const reload = useCallback(() => setTick((x) => x + 1), []);
 
   useEffect(() => {
     let cancelled = false;
-    api.get('/v1/browsers?limit=100', { quiet: true })
-      .then((r) => { if (!cancelled) { setRows(r?.rows || []); setErr(''); } })
+    fetchUpTo((url) => api.get(url, { quiet: true }), '/v1/browsers', want)
+      .then((r) => { if (!cancelled) { setRows(r.rows); setTotal(r.total); setErr(''); } })
       .catch((e) => { if (!cancelled) setErr(reportPageError(e, errText(e))); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [api, tick]);
+  }, [api, tick, want]);
 
   // Poll while any row is in flight.
   useEffect(() => {
@@ -795,8 +930,15 @@ export function BrowsersTab({ api, me, ui }) {
                       ));
                   })))),
 
-    showNew && h(NewBrowserModal, { api, ui, onClose: () => setShowNew(false),
-      onCreated: () => { setShowNew(false); reload(); } }),
+    // A list longer than what is shown says so, and how to see more.
+    !err && moreLabel(rows.length, total) && h('div', { className: 'flex items-center justify-between mt-3 text-[12px] text-zinc-500' },
+      h('span', null, moreLabel(rows.length, total) + ' · newest first'),
+      h(Button, { variant: 'ghost', size: 'sm', onClick: () => setWant((w) => w + nextStep(rows.length, total)) },
+        `Show ${nextStep(rows.length, total)} more`)),
+
+    showNew && h(NewBrowserPanel, { api, ui, onClose: () => setShowNew(false),
+      // A panel still open closes on the new browser's own panel; one closed while it started stays closed.
+      onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) setOpenId(b.id); } reload(); } }),
     openId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
       onClose: () => setOpenId(null), onChanged: reload }),
   );

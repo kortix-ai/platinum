@@ -192,7 +192,6 @@ test('the abliterated models are served by Morph under its ids, priced above Mor
   const data = ((await (await admin.request('/v1/inference/models')).json()) as any).data;
   const byId = new Map(data.map((m: any) => [m.id, m]));
   for (const [id, upstream, pricing] of [
-    ['kimi-k3.1-pro-abliterated', 'morph-kimik3-abliterated', { input: 6, cached_input: 0.7, output: 34 }],
     ['deepseek-v4.1-flash-abliterated', 'morph-dsv41flash-abliterated', { input: 0.36, cached_input: 0.036, output: 1.44 }],
   ] as const) {
     const m = byId.get(id) as any;
@@ -209,6 +208,8 @@ test('the abliterated models are served by Morph under its ids, priced above Mor
     expect(((await res.json()) as any).model).toBe(id);
     expect(hits.map((h) => h.json?.model)).toEqual([upstream]);
   }
+  // Kimi K3.1 Pro Abliterated left with Kimi K3.1 Pro (owner's call, 2026-12-03).
+  expect(byId.has('kimi-k3.1-pro-abliterated')).toBe(false);
 });
 
 // Groq's key answered 401 on 2026-11-11 and Groq was dropped: the voice's two fast
@@ -633,8 +634,8 @@ test('the fallback voice follows the Inworld catalog\'s described gender; unknow
   expect(geminiVoiceFor('Saanvi')).toBe('Kore');
 });
 
-test('every model and audio model has a second vendor, but a private singleVendor one', () => {
-  for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((x) => x.upstream)).size, m.id).toBeGreaterThanOrEqual(m.singleVendor && m.private ? 1 : 2);
+test('every model and audio model has a second vendor, but a named singleVendor one', () => {
+  for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((x) => x.upstream)).size, m.id).toBeGreaterThanOrEqual(m.singleVendor ? 1 : 2);
   for (const m of AUDIO_MODELS) expect(m.fallback.upstream, m.id).not.toBe(m.upstream);
 });
 

@@ -9,7 +9,7 @@
 // host that asks (POST /internal/hosts/:id/residential-proxy) and is never
 // persisted: not in sandboxes.metadata, not in host_commands, not in a log.
 //
-// A provider is one function from (sandbox, options) to a proxy URL. Adding a
+// A provider is one function from (session id, options) to a proxy URL. Adding a
 // provider is adding one entry to PROVIDERS; the host does not change.
 
 // Pure on purpose: no config, no db. api/network.ts imports it, and network.ts is
@@ -20,19 +20,42 @@ import { createHash } from 'node:crypto';
 interface ResidentialOptions {
   /** ISO 3166-1 alpha-2, lowercase. null = the provider's pool, any country. */
   country: string | null;
+  /** The saved browser profile the sandbox's browser was started from, and the
+   *  sandbox's org (residentialGrants.ts browserProfileOf). null or absent: the
+   *  sandbox is its own session. */
+  profile?: { orgId: string; profileId: string } | null;
 }
 
 type Provider = {
   configured: () => boolean;
-  proxyUrl: (sandboxId: string, opts: ResidentialOptions) => string;
+  proxyUrl: (session: string, opts: ResidentialOptions) => string;
 };
 
-/** A sticky session id per sandbox: the provider keeps one exit IP for it while
- *  that residential device stays online, which a browser session needs (a login
- *  that changes IP mid-flow is a bot signal), and moves it to another when the
- *  device drops (measured 2026-10-30: one change within ~10 min of a session). */
-function sessionId(sandboxId: string): string {
-  return createHash('sha256').update(`pt-resi:${sandboxId}`).digest('hex').slice(0, 8);
+/**
+ * The sticky session id: the provider keeps one exit IP for it while that
+ * residential device stays online, which a browser session needs (a login that
+ * changes IP mid-flow is a bot signal), and moves it to another when the device
+ * drops (measured 2026-10-30: one change within ~10 min of a session). Always
+ * 8 hex characters: IPRoyal's session rule is exactly 8 alphanumerics.
+ *
+ * A browser started from a saved profile is keyed by (org, profile, country), so
+ * every browser started from that profile leaves from the same IP. The profile
+ * already makes them the same machine (browsers/fingerprint.ts, seeded by the
+ * profile id) carrying the same cookies; arriving from a new IP on every run
+ * read as a new location and drew challenges and logouts. The country is part of
+ * the key so a profile reused with another country never asks the provider to
+ * move one session across countries. Two such browsers running at once share
+ * the IP.
+ *
+ * Anything else (a browser without a profile, a plain sandbox) is keyed by its
+ * sandbox, exactly as before: the same input, so a running sandbox keeps its
+ * session across this change.
+ */
+export function residentialSessionId(sandboxId: string, opts: ResidentialOptions): string {
+  const seed = opts.profile
+    ? `pt-resi-profile:${JSON.stringify([opts.profile.orgId, opts.profile.profileId, opts.country ?? ''])}`
+    : `pt-resi:${sandboxId}`;
+  return createHash('sha256').update(seed).digest('hex').slice(0, 8);
 }
 
 const PROVIDERS: Record<string, Provider> = {
@@ -41,12 +64,12 @@ const PROVIDERS: Record<string, Provider> = {
   // pairs. Session: exactly 8 alphanumerics; lifetime: one unit, 1s..7d.
   iproyal: {
     configured: () => !!process.env.IPROYAL_PROXY_USERNAME && !!process.env.IPROYAL_PROXY_PASSWORD,
-    proxyUrl: (sandboxId, { country }) => {
+    proxyUrl: (session, { country }) => {
       const user = encodeURIComponent(process.env.IPROYAL_PROXY_USERNAME!);
       const pass = encodeURIComponent(
         process.env.IPROYAL_PROXY_PASSWORD!
         + (country ? `_country-${country}` : '')
-        + `_session-${sessionId(sandboxId)}_lifetime-7d`,
+        + `_session-${session}_lifetime-7d`,
       );
       return `http://${user}:${pass}@geo.iproyal.com:12321`;
     },
@@ -78,7 +101,7 @@ export function residentialProxyConfigured(): boolean {
 export function residentialProxyUrl(sandboxId: string, opts: ResidentialOptions): string {
   const p = provider();
   if (!p?.configured()) throw new ResidentialProxyUnavailable();
-  return p.proxyUrl(sandboxId, opts);
+  return p.proxyUrl(residentialSessionId(sandboxId, opts), opts);
 }
 
 /**
