@@ -24,6 +24,7 @@ import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, 
 import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
+import { cfgBool, K } from '../config';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
@@ -154,50 +155,94 @@ async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: 
 }
 
 /** Between automatic retries of a failed build of the current template. */
-const FAILED_BUILD_RETRY_MS = 10 * 60_000;
+export const FAILED_BUILD_RETRY_MS = 10 * 60_000;
 
-// An upgrade that changed the recipe: a create served by the previous template
-// starts the build of the current one, as the operator. Never two at once per kind
-// (the building row stops a second), and a failed build is retried by the next create
-// once FAILED_BUILD_RETRY_MS has passed since it was made, each failure logged,
-// so a build that failed once does not leave creates on the previous image for good.
+// The one way a template gets built without an operator asking: the current template of a kind,
+// as the operator, when it is missing (never built, or a recipe this deploy changed), or when its
+// last build failed FAILED_BUILD_RETRY_MS or longer ago, each failure logged. A no-op while it is
+// ready or building. Never two at once per kind in this process (the map), nor across control
+// planes (the building row stops a second). The region leader's keeper calls it at boot and
+// every TEMPLATE_CHECK_MS, switching Browsers on calls it, and so does a create that finds the
+// current template missing. Resolves once the templates route took the build (it runs ~1-2 min).
 const upgrading = new Map<BrowserKind, Promise<void>>();
-function startUpgradeBuild(kind: BrowserKind): void {
-  if (upgrading.has(kind)) return;
+function startUpgradeBuild(kind: BrowserKind): Promise<void> {
+  const running = upgrading.get(kind);
+  if (running) return running;
   const name = BROWSER_KINDS[kind].template;
-  upgrading.set(kind, (async () => {
+  const build = (async () => {
     const [last] = await db.select({ state: templates.state, createdAt: templates.createdAt }).from(templates)
       .where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(1);
     if (last && (last.state !== 'failed' || Date.now() - last.createdAt.getTime() < FAILED_BUILD_RETRY_MS)) return;
     if (last) console.warn(`[browsers] template ${name}: the last build failed; building it again`);
+    else console.log(`[browsers] template ${name} is not built; building it`);
     const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' }, kind);
     if (r.status >= 400) console.warn(`[browsers] template ${name} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
   })().catch((e) => console.warn(`[browsers] template ${name} build: ${(e as Error).message}`))
-    .finally(() => { upgrading.delete(kind); }));
+    .finally(() => { upgrading.delete(kind); });
+  upgrading.set(kind, build);
+  return build;
 }
 
-// A building template is the normal first minutes after browsers are switched
-// on: the caller only waits. After an upgrade the previous recipe's template
-// serves creates until the current one is ready; browsers made from it keep
-// running on it. A missing one needs an operator, so only an admin reads the
-// template and the route that builds it.
+/** Start the build of every kind's current template that needs one (startUpgradeBuild). Turning
+ *  Browsers on calls it, so the headful template is built with the headless one. */
+export async function buildBrowserTemplates(): Promise<void> {
+  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).map(startUpgradeBuild));
+}
+
+/** One pass of the region leader's keeper: every kind's current template is built before any
+ *  create asks for it. Templates are regional (each region's control plane and database), so each
+ *  region's leader builds its own. Nothing while Browsers are off, or on a follower. Whether it ran. */
+export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<boolean> {
+  if (!isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
+  await buildBrowserTemplates();
+  return true;
+}
+
+/** How often the region leader checks every kind's current template. */
+export const TEMPLATE_CHECK_MS = 10 * 60_000;
+/** How soon a pass follows boot, a won election, or Browsers switched on. A tick that is not due costs nothing. */
+const TEMPLATE_TICK_MS = 15_000;
+
+let templateKeeperStarted = false;
+/** Region leader only. A deploy that changed a recipe has both kinds' templates building within
+ *  seconds of its leader coming up, so no create is the one that waits for a build. */
+export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
+  if (templateKeeperStarted) return;
+  templateKeeperStarted = true;
+  let nextAt = 0;
+  const tick = () => {
+    if (Date.now() < nextAt) return;
+    ensureBrowserTemplates(isLeader)
+      .then((ran) => { if (ran) nextAt = Date.now() + TEMPLATE_CHECK_MS; })
+      .catch((e: any) => console.warn(`[browsers] template keeper failed: ${e?.message ?? e}`));
+  };
+  tick();
+  setInterval(tick, TEMPLATE_TICK_MS).unref?.();
+}
+
+/** What every caller reads while a kind's current template is missing or building: the same
+ *  for an admin, and nobody is told to build anything (it builds itself, startUpgradeBuild). */
+const settingUp = (kind: BrowserKind) => new BrowserError(503, 'browser_template_unavailable',
+  `${kind === 'headful' ? 'Headful browsers' : 'Browsers'} are being set up for this release (a few minutes). Try again in a minute.`, 60);
+
+// A ready current template is the whole hot path: one read, nothing started, nothing waited for.
+// A building one is the first minutes after a deploy that changed the recipe, or after Browsers
+// were switched on: the caller only waits. Meanwhile the previous recipe's template serves
+// creates; browsers made from it keep running on it. A missing one with no previous template
+// starts its build here too (the region leader normally started it at boot) and the caller waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
+async function readyTemplate(kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
   if (t?.state === 'ready') return { id: t.id, name };
+  if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
   if (previous) {
-    if (!t) startUpgradeBuild(kind);
     if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy or request signing are being set up. Try again in a minute.', 60);
     return previous;
   }
-  if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
-  const route = kind === 'headful' ? 'POST /v1/browsers/template with {"headful":true}' : 'POST /v1/browsers/template';
-  throw new BrowserError(503, 'browser_template_unavailable', auth.role === 'admin'
-    ? `the browser template ${name} is not built; build it with ${route}`
-    : `${kind === 'headful' ? 'Headful browsers' : 'Browsers'} are not available yet. Ask your administrator to finish setting them up.`);
+  throw settingUp(kind);
 }
 
 /** The operator path: build the pinned global template of a kind through the real templates route (admin only, checked there too). */
@@ -370,7 +415,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
   // A proxy and request signing both need the current recipe's supervisor.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth);
+  const template = await readyTemplate(kind, !!input.proxy || !!input.web_bot_auth);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
