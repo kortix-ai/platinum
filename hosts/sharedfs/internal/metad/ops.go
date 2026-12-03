@@ -1277,7 +1277,7 @@ func (c *txc) withBytes(in *wire2.Inode) *wire2.Inode {
 	cp := *in
 	if c1Only(in) && in.Size <= wire2.InlineMax {
 		if raw, err := hex.DecodeString(in.C1); err == nil && len(raw) == 32 {
-			if b := must(c.tx.SnapGet(c.v.srv.blobKey(raw))); b != nil {
+			if b := c.blobSnap(raw); b != nil {
 				if data, err := dedupe.Verify(in.C1, b); err == nil && int64(len(data)) == in.Size {
 					cp.Inline = data
 				}
