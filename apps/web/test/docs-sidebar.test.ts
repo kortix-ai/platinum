@@ -218,4 +218,6 @@ test('every dropdown group has its own icon, for its sidebar row and the eyebrow
   for (const [g, glyph] of named) assert.ok(!pageGlyphs.has(glyph), `group "${g}" reuses a page's icon (${glyph})`);
   const page = readFileSync(join(WEB, 'app/docs/(guides)/[[...slug]]/page.tsx'), 'utf8');
   assert.match(page, /<span className="pt-docs-eyebrow">\s*\{icon \?/, 'the eyebrow shows the group\'s icon');
+  assert.match(page, /position && position\.of > 1 \? <span className="pt-docs-eyebrow-pos">· \{position\.at\} of \{position\.of\}/,
+    'the eyebrow says where the page sits in its group, and nothing for a one-page group');
 });

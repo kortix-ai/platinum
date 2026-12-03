@@ -28,18 +28,22 @@ type DocsPageEntry = NonNullable<ReturnType<typeof source.getPage>>;
 /** The page's section in the sidebar ("Sandboxes", "Inside a sandbox"…), shown over its title as a `// section` eyebrow:
  *  the nearest separator or folder above it in the page tree. A folder's own index page (Self-hosting › Architecture
  *  opens architecture/index.md) takes the section the folder sits in. */
-// The eyebrow over a page's title: the sidebar group it sits in and that group's icon (lib/source.ts GROUP_ICONS, or
-// a folder's own icon). A page at the top of the tree is a one-page group, a product: its eyebrow is "Products".
-function sectionOf(page: DocsPageEntry): { name: string; icon: ReactNode } {
+// The eyebrow over a page's title: the sidebar group it sits in, that group's icon (lib/source.ts GROUP_ICONS, or a
+// folder's own icon), and where the page sits in the group ("1 of 2"). A page at the top of the tree is a one-page
+// group, a product: its eyebrow is "Products", with no position.
+type Section = { name: string; icon: ReactNode; position?: { at: number; of: number } };
+function sectionOf(page: DocsPageEntry): Section {
   type Node = { type: string; name?: unknown; icon?: ReactNode; url?: string; index?: Node; children?: Node[] };
-  type Section = { name: string; icon: ReactNode };
   const label = (n: Node) => (typeof n.name === 'string' ? n.name : '');
   const products: Section = { name: 'Products', icon: createElement(GROUP_ICONS.Products) };
+  // `siblings` are the entries of the group `section` names: a folder's children (separators never remain at the top)
   const find = (nodes: Node[], above: Section | null): Section | null => {
     let section = above;
+    const siblings = nodes.filter((n) => n.type !== 'separator');
+    const at = (n: Node) => ({ at: siblings.indexOf(n) + 1, of: siblings.length });
     for (const n of nodes) {
       if (n.type === 'separator' && label(n)) section = { name: label(n), icon: n.icon };
-      else if (n.type === 'page' && n.url === page.url) return section ?? products;
+      else if (n.type === 'page' && n.url === page.url) return section ? { ...section, position: at(n) } : products;
       else if (n.type === 'folder' && n.index?.url === page.url) return section;
       else if (n.type === 'folder' && n.children) {
         const hit = find(n.children, label(n) ? { name: label(n), icon: n.icon } : section);
@@ -56,11 +60,12 @@ function sectionOf(page: DocsPageEntry): { name: string; icon: ReactNode } {
 }
 
 function Eyebrow({ page }: { page: DocsPageEntry }) {
-  const { name, icon } = sectionOf(page);
+  const { name, icon, position } = sectionOf(page);
   return (
     <span className="pt-docs-eyebrow">
       {icon ? <span className="pt-docs-eyebrow-icon" aria-hidden>{icon}</span> : null}
-      {name}
+      <span>{name}</span>
+      {position && position.of > 1 ? <span className="pt-docs-eyebrow-pos">· {position.at} of {position.of}</span> : null}
     </span>
   );
 }
