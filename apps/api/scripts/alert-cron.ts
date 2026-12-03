@@ -577,8 +577,11 @@ export interface Metrics {
   runnerWebhookSilentSec: number;
   /** Seconds since the runner controller last finished a pass (region_state 'runners.controller'.passed_at); 0 before the first one. */
   runnerControllerAgeSec: number;
-  /** p90 seconds runner jobs waited for a runner in runnerQueueP90WindowMin (started ones, and ones still queued), with at least 3 jobs; else 0. */
+  /** p90 seconds runner jobs waited for a runner in runnerQueueP90WindowMin (started ones, and ones still queued), with at least 3 jobs; else 0.
+   *  Jobs of orgs at their runner cap are left out: they wait on their own limit (runnerOrgsAtCap), not on a slow start. */
   runnerQueueP90Sec: number;
+  /** Orgs the runner controller last saw holding their whole runner cap with jobs still waiting (region_state 'runners.controller' capped). */
+  runnerOrgsAtCap: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -703,7 +706,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail' | 'capacityDetail' | 'runnerQueueDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail' | 'capacityDetail' | 'runnerQueueDetail' | 'runnerCapDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -731,6 +734,8 @@ export interface GatherResult {
   capacityDetail: string;
   /** 'org repo label (N queued, oldest Mm)' for up to three stuck runner queues, else ''. */
   runnerQueueDetail: string;
+  /** 'org: L/C runners busy, N jobs waiting' for up to three orgs at their runner cap, else ''. */
+  runnerCapDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -2131,19 +2136,29 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['runnerQueueP90Sec', sql`SELECT COALESCE((SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY w) FROM (
           SELECT extract(epoch FROM started_at - created_at) AS w FROM runner_jobs
            WHERE started_at > now() - make_interval(mins => ${cfg.runnerQueueP90WindowMin}) AND started_at >= created_at
+             AND org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
           UNION ALL
           SELECT extract(epoch FROM now() - j.created_at) FROM runner_jobs j
             JOIN runner_repos r ON r.org_id = j.org_id AND r.full_name = j.repo AND r.enabled
            WHERE j.status = 'queued' AND j.created_at > now() - interval '1 day'
              AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
+             AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
         ) x HAVING count(*) >= 3), 0)::int AS n`],
+    // Orgs the controller saw at their runner cap with jobs waiting, from its
+    // last pass (only if that pass is recent: a stopped controller is
+    // runner_controller_stale's to report).
+    ['runnerOrgsAtCap', sql`SELECT (SELECT count(*) FROM jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))::int AS n`],
+    ['runnerCapDetail', sql`SELECT COALESCE((SELECT string_agg(x, '; ') FROM (
+          SELECT k || ': ' || (v->>'live') || '/' || (v->>'cap') || ' runners busy, ' || (v->>'waiting') || ' jobs waiting' AS x
+            FROM jsonb_each(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)) AS e(k, v)
+           ORDER BY (v->>'waiting')::int DESC LIMIT 3) d), '') AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
-  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '', runnerQueue = '';
+  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '', runnerQueue = '', runnerCap = '';
   // Every check shares one run budget, settled in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
   // counted failed, so the rest of the run still evaluates and delivers. They
@@ -2183,6 +2198,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       else if (key === 'volSweepAbortedDetail') sweepAborted = typeof n === 'string' ? n : '';
       else if (key === 'capacityDetail') capDetail = typeof n === 'string' ? n : '';
       else if (key === 'runnerQueueDetail') runnerQueue = typeof n === 'string' ? n : '';
+      else if (key === 'runnerCapDetail') runnerCap = typeof n === 'string' ? n : '';
       // Returned as text so 'Infinity' survives the wire; a malformed value
       // degrades to Infinity, i.e. no alert.
       else if (key === 'diskDaysToValve') {
@@ -2197,7 +2213,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     }
   });
   foldDerived(m);
-  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, keys: all.map((c) => c[0]), checkMs, elapsedMs };
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -2562,7 +2578,7 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
 /** Minutes a fenced mount may stay fenced before vol_mount_fenced pages critical: the host's own handoff bound (volWedgedMax, vol_liveness.go). */
 export const VOL_FENCED_CRIT_MIN = 10;
 
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = '', runnerQueueDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = '', runnerQueueDetail: string = '', runnerCapDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -3079,9 +3095,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.runnerQueueP90Sec > cfg.runnerQueueP90Sec)
     alerts.push({ key: 'runner_queue_p90', severity: 'warning', count: queueP90Doublings(m.runnerQueueP90Sec, cfg.runnerQueueP90Sec),
       message: `runner jobs wait ${m.runnerQueueP90Sec}s for a runner at p90 over the last ${cfg.runnerQueueP90WindowMin}m `
-        + `(threshold ${cfg.runnerQueueP90Sec}s): runners start, but slowly. The leader CP's '[runners]' lines show spawn times; `
+        + `(threshold ${cfg.runnerQueueP90Sec}s, orgs at their runner cap left out): runners start, but slowly. The leader CP's '[runners]' lines show spawn times; `
         + `SELECT label, count(*), percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - created_at)) FROM runner_jobs `
         + `WHERE started_at > now() - interval '${cfg.runnerQueueP90WindowMin} minutes' GROUP BY 1` });
+  // An org at its own runner cap: its jobs start as its runners free up. Not a
+  // slow start (runner_queue_p90 leaves these jobs out) and not broken; the
+  // remedy is the org's maxRunners or its CI load. count = orgs at cap, so the
+  // gate pages once per org that hits it, not on every tick of the backlog.
+  if (m.runnerOrgsAtCap > 0)
+    alerts.push({ key: 'runner_org_at_cap', severity: 'warning', count: m.runnerOrgsAtCap,
+      message: `${m.runnerOrgsAtCap} org(s) have every runner VM their cap allows busy and jobs still waiting`
+        + `${runnerCapDetail ? `: ${runnerCapDetail}` : ''}. Jobs start as runners free up. Raise the org's maxRunners `
+        + `(limits.org_overrides[org].maxRunners) if the hosts have room, or cut its CI load; these waits are left out of runner_queue_p90` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
@@ -3510,7 +3535,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     const lastGood = await loadLastGood(sql);
     const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
     enterPhase('checks');
-    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
@@ -3546,7 +3571,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
       const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);
       metrics.guestDiskFull = guestDisk.count;
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail);
       alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }

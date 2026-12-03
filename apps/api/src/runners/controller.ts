@@ -715,7 +715,9 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // Room: this process's spawn cap, and the spawn rate limits (abuseResponse.ts:
   // per minute for a restricted org, and for the region), which count what starts.
   const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
-  const plan = planSpawns(demand, rows.length - gone, room, orgMaxRunners(orgId, ORG_MAX_RUNNERS));
+  const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
+  const plan = planSpawns(demand, rows.length - gone, room, cap);
+  noteCap(orgId, rows.length - gone, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0));
   grantSpawns(orgId, plan.reduce((n, p) => n + p.n, 0));
   const decidedAt = new Date(now);
   for (const p of plan) {
@@ -782,6 +784,20 @@ async function pass(orgs: string[]): Promise<string | null> {
 // the last error beside it. Never fatal: the pass's work is done either way.
 
 export const HEARTBEAT_KEY = 'runners.controller';
+
+/**
+ * Orgs whose queued jobs wait only because they hold their whole runner cap:
+ * live runner VMs at orgMaxRunners with jobs still unserved. Kept per org across
+ * passes (a woken-org pass visits only some) and written with every heartbeat as
+ * `capped` { orgId: { live, cap, waiting } }, so alert-cron can tell an org
+ * waiting on its own limit from runners that start slowly.
+ */
+const capped = new Map<string, { live: number; cap: number; waiting: number }>();
+export function noteCap(orgId: string, live: number, cap: number, waiting: number): void {
+  if (waiting > 0 && live >= cap) capped.set(orgId, { live, cap, waiting });
+  else capped.delete(orgId);
+}
+export const cappedOrgs = (): Record<string, { live: number; cap: number; waiting: number }> => Object.fromEntries(capped);
 /** The longest error text kept. */
 const ERROR_MAX = 500;
 
@@ -791,7 +807,7 @@ const ERROR_MAX = 500;
  */
 async function heartbeat(passed: boolean, error: string | null): Promise<void> {
   const at = new Date().toISOString();
-  const v: Record<string, string> = passed ? { passed_at: at } : {};
+  const v: Record<string, unknown> = passed ? { passed_at: at, capped: cappedOrgs() } : {};
   if (error) Object.assign(v, { error_at: at, error: error.slice(0, ERROR_MAX) });
   await db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
