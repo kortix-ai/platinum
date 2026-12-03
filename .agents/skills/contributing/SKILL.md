@@ -13,6 +13,6 @@ Use the existing ready-for-test admission and required gate. No preview/test lab
 manual deployment, Production write, alternate merge gate or new required evidence job.
 A green PR is not a merged PR. Own it until merged or close with a reason.
 
-Media: prefer native gh 2.101 `pr edit --attach`; report a GraphQL permission refusal rather than
-broadening token permissions. Keep media outside git, synthetic and
+Media: prefer native gh 2.101 `pr edit --attach`; on a GraphQL read:org refusal use the secure REST fallback
+in create-pr, never broaden token permissions. Keep media outside git, synthetic and
 frame-checked. Re-read the live body before editing to preserve uploaded URLs.

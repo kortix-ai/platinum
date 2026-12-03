@@ -46,8 +46,12 @@ Task approval covers ordinary branch, commit, push, PR and gated merge.
 7. Attach media with `gh pr edit <pr> --body-file output/pr/body.md --attach <file>`
    (gh 2.101); local inline Markdown references are replaced with asset URLs.
    Read the body back and GET each `https://github.com/user-attachments/assets/...` URL.
-   If GraphQL refuses read:org, stop and report the attachment blocker; do not broaden
-   token permissions. Preserve uploaded URLs on later body edits.
+   If GraphQL refuses read:org, use a small reviewed REST helper: POST raw bytes to
+   `https://uploads.github.com/user-attachments/assets?name=...&content_type=...&repository_id=...`.
+   Pass Authorization only through curl config on stdin or a 0600 file, never argv.
+   Validate the returned asset URL, splice it into the latest body and PATCH using
+   `gh api -X PATCH repos/kortix-ai/platinum/pulls/<pr> -F body=@<body-file>`.
+   Test the helper before use; never broaden token permissions. Preserve uploaded URLs.
 8. Watch `gh pr checks <pr>` and `gh pr view <pr> --json state,mergeCommit` until MERGED.
    Read the gate's evidence report. Fix every failing job on a new SHA; never toggle
    admission labels or rerun a failed head to obtain green. Gate can be temporarily red
