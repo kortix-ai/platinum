@@ -4550,7 +4550,7 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
-                    /** @description The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit. */
+                    /** @description The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit. */
                     max_duration_minutes?: number;
                     /**
                      * @description pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.

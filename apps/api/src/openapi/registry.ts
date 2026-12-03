@@ -1499,7 +1499,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       max_duration_minutes: {
         type: 'integer', minimum: 1, maximum: 10080,
         description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
-          + 'At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit.',
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },

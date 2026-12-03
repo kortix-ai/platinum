@@ -36,13 +36,39 @@ export function serviceLifetime(json: unknown): { max_duration_minutes: number; 
 /**
  * The SET clause the sandbox start claims add (api/sandboxes.ts: POST /:id/start, and POST
  * /:id/resume, which the edge's auto-resume calls): an explicit start starts a browser's
- * maximum-run-time clock again, and clears a delete the expiry sweep left pending. Never during a
- * restart (metadata.restart: auto-heal and /restart start through /start too), and never on any
- * other way to running (a migration, crash recovery, a failed stop): those touch no claim here.
+ * maximum-run-time clock again, and cancels a delete the expiry sweep left pending. Never during
+ * an active restart (metadata.restart.phase stopping or starting: auto-heal and /restart start
+ * through /start too; a finished record stays and blocks nothing), and never on any other way to
+ * running (a migration, crash recovery, a failed stop): those touch no claim here.
  */
 export function clockRestartSql(): SQL {
-  return sql`metadata = CASE WHEN jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object' AND (metadata -> 'restart') IS NULL
+  return sql`metadata = CASE WHEN jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object'
+           AND (metadata -> 'restart' ->> 'phase') IS DISTINCT FROM 'stopping' AND (metadata -> 'restart' ->> 'phase') IS DISTINCT FROM 'starting'
       THEN jsonb_set(metadata #- ${`{${LIFETIME_KEY},delete_pending}`}::text[], ${`{${LIFETIME_KEY},started_ms}`}::text[],
                      to_jsonb(floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint))
       ELSE metadata END`;
+}
+
+/** How long the sweep's delete mark holds off starts: a mark older than this was left by a pass that died. */
+export const DELETING_HOLD_MS = 5 * 60_000;
+
+/**
+ * True while the expiry sweep holds a pending delete of the browser: metadata.browser_lifetime.deleting,
+ * the epoch ms it took the mark (browsers/expiry.ts), for DELETING_HOLD_MS. `p` qualifies the columns.
+ */
+export function deletingSql(p: '' | 's.' = ''): SQL {
+  const mark = sql`(${sql.raw(`${p}metadata`)} -> ${LIFETIME_KEY} -> 'deleting')`;
+  return sql`(CASE WHEN jsonb_typeof(${mark}) = 'number'
+      THEN (${mark})::text::numeric >= EXTRACT(EPOCH FROM clock_timestamp()) * 1000 - ${DELETING_HOLD_MS}
+      ELSE false END)`;
+}
+
+/**
+ * The WHERE term the sandbox start claims add: no start while the expiry sweep holds a pending
+ * delete of the browser. The sweep takes that mark only on a stopped or archived sandbox whose
+ * delete is still pending, then deletes. A start that came first cancelled the pending delete
+ * (clockRestartSql), so the mark is never taken; a start that comes second loses its claim.
+ */
+export function notDeletingSql(): SQL {
+  return sql`NOT ${deletingSql()}`;
 }

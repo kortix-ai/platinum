@@ -12,10 +12,14 @@
 // first, and the browser is marked deleted only once that answered (destruction.ts
 // 'browser-expired-delete'). A sandbox the sandbox API will not delete while it has a live child
 // (409 sandbox_has_children: a fork or child sandbox) is paused instead, so the cap still holds,
-// and marked delete_pending: each pass retries the delete of such paused browsers (a bounded
-// batch) until the child is gone. A start of the sandbox clears the mark (lifetimeKey.ts
-// clockRestartSql). Any other refusal (a transient 409 such as memory_fork_in_progress, a 5xx)
-// leaves the browser running and past its policy, so the next pass tries again.
+// and its delete is left pending (delete_pending: the epoch ms of the last try). Each pass retries
+// the pending deletes of paused browsers, least recently tried first (a bounded batch), until the
+// child is gone. Any start of the sandbox cancels the pending delete (lifetimeKey.ts
+// clockRestartSql). A retry first takes the `deleting` mark, atomically, only on a sandbox still
+// stopped or archived and still pending; the start claims refuse while that mark holds
+// (notDeletingSql), so an owner's resume and the sweep's delete never both win. Any other refusal
+// (a transient 409 such as memory_fork_in_progress, a 5xx) leaves the browser as it was, so the
+// next pass tries again.
 //
 // Region leader only, every minute, one pass at a time: browsers and sandboxes are regional.
 
@@ -26,11 +30,14 @@ import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, deleteBrowser } from './service';
 import { LIFETIME_KEY, expiredSql, readLifetime } from './limits';
+import { deletingSql } from './lifetimeKey';
 
 /** Expired browsers acted on per pass; the next pass takes the rest. */
 const EXPIRY_BATCH = 500;
 /** Paused browsers whose expiry delete waits on a child, retried per pass. */
 const PENDING_BATCH = 100;
+/** Test seams: the pending batch, and a step run between the pending read and each claim. */
+export const __expiryTest: { pendingBatch: number; beforeTake?: (sandboxId: string) => Promise<void> } = { pendingBatch: PENDING_BATCH };
 export const EXPIRY_SWEEP_MS = 60_000;
 /** last_error of a browser the sweep deleted. */
 export const EXPIRED_DELETE = 'deleted at its max_duration_minutes (on_expire "delete")';
@@ -86,14 +93,17 @@ async function pass(): Promise<ExpiryPass> {
       FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
      WHERE b.ready_at IS NOT NULL AND b.failed_at IS NULL AND b.deleted_at IS NULL
        AND s.deleted_at IS NULL AND s.state IN ('stopped', 'archived')
-       AND (s.metadata -> ${LIFETIME_KEY} -> 'delete_pending') = 'true'::jsonb
+       AND jsonb_typeof(s.metadata -> ${LIFETIME_KEY} -> 'delete_pending') = 'number'
        AND (s.metadata -> ${LIFETIME_KEY} ->> 'on_expire') = 'delete'
-     ORDER BY b.id
-     LIMIT ${PENDING_BATCH}`) as unknown as Expired[];
+     ORDER BY (s.metadata -> ${LIFETIME_KEY} -> 'delete_pending')::text::numeric, b.id
+     LIMIT ${__expiryTest.pendingBatch}`) as unknown as Expired[];
   for (const r of pending) {
     try {
-      if (await expireByDelete(r, { pausedAlready: true }) === 'deleted') out.deleted.push(r.id);
+      await __expiryTest.beforeTake?.(r.sandbox_id);
+      if (!await takeDeleting(r.sandbox_id)) continue;   // resumed (or taken) since the read
+      if (await expireByDelete(r, { pending: true }) === 'deleted') out.deleted.push(r.id);
     } catch (e: any) {
+      await releaseDeleting(r.sandbox_id);
       console.warn(`[browsers] pending expiry delete of ${r.id} failed (retried next pass): ${e?.message ?? e}`);
     }
   }
@@ -118,7 +128,24 @@ async function expireByPause(r: Expired, why?: string): Promise<boolean> {
   return true;
 }
 
-async function expireByDelete(r: Expired, opts: { pausedAlready?: boolean } = {}): Promise<'deleted' | 'paused' | null> {
+const nowMs = sql`to_jsonb(floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)`;
+
+/** The pending delete's mark, taken only on a sandbox still stopped or archived, still pending, and not held by another pass. */
+async function takeDeleting(sandboxId: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE sandboxes SET metadata = jsonb_set(metadata, ${`{${LIFETIME_KEY},deleting}`}::text[], ${nowMs})
+     WHERE id = ${sandboxId} AND deleted_at IS NULL AND state IN ('stopped', 'archived')
+       AND jsonb_typeof(metadata -> ${LIFETIME_KEY} -> 'delete_pending') = 'number'
+       AND NOT ${deletingSql()}
+    RETURNING id`) as unknown as { id: string }[];
+  return rows.length > 0;
+}
+async function releaseDeleting(sandboxId: string): Promise<void> {
+  await db.execute(sql`UPDATE sandboxes SET metadata = metadata #- ${`{${LIFETIME_KEY},deleting}`}::text[]
+                        WHERE id = ${sandboxId} AND (metadata -> ${LIFETIME_KEY} -> 'deleting') IS NOT NULL`);
+}
+
+async function expireByDelete(r: Expired, opts: { pending?: boolean } = {}): Promise<'deleted' | 'paused' | null> {
   // deleteBrowser stamps deleted_at with this process's clock, after its sandbox delete answered.
   const before = new Date();
   try {
@@ -126,12 +153,16 @@ async function expireByDelete(r: Expired, opts: { pausedAlready?: boolean } = {}
     await deleteBrowser(ownerOf(r.org_id), r.id);
   } catch (e) {
     if (!(e instanceof BrowserError) || e.code !== 'sandbox_has_children') throw e;
-    // A live child keeps the sandbox: pause it (unless it is paused already) so the cap holds,
-    // and leave the delete pending for the next passes.
+    // A live child keeps the sandbox: the delete stays pending, stamped with this try, only while
+    // the sandbox is still in the state this path read (a resume since then cancelled it), and a
+    // running one is paused so the cap holds.
     await db.execute(sql`
-      UPDATE sandboxes SET metadata = jsonb_set(metadata, ${`{${LIFETIME_KEY},delete_pending}`}::text[], 'true'::jsonb)
+      UPDATE sandboxes
+         SET metadata = CASE WHEN state IN ${opts.pending ? sql`('stopped', 'archived')` : sql`('running', 'stopping')`}
+               THEN jsonb_set(metadata #- ${`{${LIFETIME_KEY},deleting}`}::text[], ${`{${LIFETIME_KEY},delete_pending}`}::text[], ${nowMs})
+               ELSE metadata #- ${`{${LIFETIME_KEY},deleting}`}::text[] END
        WHERE id = ${r.sandbox_id} AND jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object'`);
-    if (opts.pausedAlready) return null;
+    if (opts.pending) return null;
     return await expireByPause(r, 'delete refused: sandbox_has_children') ? 'paused' : null;
   }
   // Only a row this pass marked deleted gets the reason, the count and the audit row.

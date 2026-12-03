@@ -50,4 +50,6 @@ test('the /start and /resume claims, and only they, restart a browser\'s clock',
   const at = [...src.matchAll(/\$\{clockRestartSql\(\)\}/g)].map((m) => m.index!);
   expect(at.filter((i) => i > start && i < start + 12_000)).toHaveLength(1);
   expect(at.filter((i) => i > resume && i < resume + 12_000)).toHaveLength(1);
+  // ...and both refuse while the expiry sweep holds a pending delete of the browser.
+  expect(src.match(/deleted_at IS NULL AND \$\{notDeletingSql\(\)\}/g) ?? []).toHaveLength(2);
 });

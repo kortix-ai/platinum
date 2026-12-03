@@ -87,7 +87,7 @@ mock.module('../invmAgent', () => ({
 }));
 
 const { browsersRoute } = await import('../api/browsers');
-const { reapExpiredBrowsers, EXPIRED_DELETE } = await import('./expiry');
+const { reapExpiredBrowsers, EXPIRED_DELETE, __expiryTest } = await import('./expiry');
 const { browserUsage } = await import('./usage');
 const { getSandboxUsage } = await import('../billing');
 const { chargeMicros, meterPrice } = await import('../meterCharge');
@@ -95,10 +95,18 @@ const { K, __setConfigValueForTest, cfgJson } = await import('../config');
 const { flushAudit } = await import('../audit');
 const { db } = await import('../db/client');
 const { sql } = await import('drizzle-orm');
-const { clockRestartSql } = await import('./lifetimeKey');
+const { clockRestartSql, notDeletingSql } = await import('./lifetimeKey');
 /** What the /start and /resume claims do to the row (api/sandboxes.ts), minus the state move. */
 async function claimStart(sandboxId: string) {
   await db.execute(sql`UPDATE sandboxes SET lifecycle_claimed_at = NOW(), ${clockRestartSql()} WHERE id = ${sandboxId}`);
+}
+/** The /resume claim as the route runs it on a paused sandbox: true when it won. */
+async function resumeClaim(sandboxId: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE sandboxes SET state = 'starting', lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+     WHERE id = ${sandboxId} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
+    RETURNING id`) as unknown as unknown[];
+  return rows.length > 0;
 }
 
 function app(orgId: string) {
@@ -255,11 +263,17 @@ dbTest('max_duration_minutes rides on the sandbox, and expires_at is its start p
   // A migration: stopped on the source (stopped_at), started on the target (started_at).
   await pg`UPDATE sandboxes SET stopped_at = now(), started_at = now() + interval '1 second' WHERE id = ${sbx.id}`;
   expect((await call(org, 'GET', `/v1/browsers/${created.body.id}`)).body.expires_at).toBe(want);
-  // Auto-heal and /restart: a stop, then a start through /start, with the restart record set.
-  await pg`UPDATE sandboxes SET metadata = metadata || '{"restart": {"reason": "heal"}}'::jsonb WHERE id = ${sbx.id}`;
+  // Auto-heal and /restart: a stop, then a start through /start while the restart is active.
+  await pg`UPDATE sandboxes SET metadata = metadata || '{"restart": {"reason": "heal", "phase": "starting"}}'::jsonb WHERE id = ${sbx.id}`;
   await claimStart(sbx.id);
-  await pg`UPDATE sandboxes SET stopped_at = now(), started_at = now() + interval '2 seconds', metadata = metadata - 'restart' WHERE id = ${sbx.id}`;
+  await pg`UPDATE sandboxes SET stopped_at = now(), started_at = now() + interval '2 seconds' WHERE id = ${sbx.id}`;
   expect(await clock()).toBe(startedMs);
+  // The record stays once the restart finished (boxRestart.ts finish): it no longer holds the clock.
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{restart,phase}', '"done"') WHERE id = ${sbx.id}`;
+  await claimStart(sbx.id);
+  const afterRestart = await clock();
+  expect(afterRestart).toBeGreaterThan(startedMs);
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata - 'restart', '{browser_lifetime,started_ms}', to_jsonb(${startedMs}::bigint)) WHERE id = ${sbx.id}`;
   // Crash recovery: a synthetic death or a reap stamps stopped_at = now(), then a heal starts it.
   await pg`UPDATE sandboxes SET state = 'failed-start', stopped_at = now() WHERE id = ${sbx.id}`;
   await pg`UPDATE sandboxes SET state = 'running', started_at = now() + interval '3 seconds' WHERE id = ${sbx.id}`;
@@ -416,7 +430,7 @@ dbTest('a transient 409 leaves the delete for the next pass; a delete that waite
   await pg`UPDATE sandboxes SET parent_id = ${parent.sid} WHERE id = ${child}`;
   const paused = await reapExpiredBrowsers();
   expect(paused.paused).toContain(parent.id);
-  expect((await sandboxOf(parent.id)).metadata.browser_lifetime.delete_pending).toBe(true);
+  expect(typeof (await sandboxOf(parent.id)).metadata.browser_lifetime.delete_pending).toBe('number');   // the last try, epoch ms
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${parent.sid}`;   // the stop landed
   const still = await reapExpiredBrowsers();                                     // the child is still there
   expect(still.deleted).not.toContain(parent.id);
@@ -433,6 +447,100 @@ dbTest('a transient 409 leaves the delete for the next pass; a delete that waite
   await claimStart(woken.sid);
   expect((await sandboxOf(woken.id)).metadata.browser_lifetime.delete_pending).toBeUndefined();
 }, 60_000);
+
+dbTest('a pending delete never takes a browser its owner resumed, and a resume during the delete loses whole', async () => {
+  const org = orgs[6];
+  const pendingWithChild = async (name: string) => {
+    const r = await call(org, 'POST', '/v1/browsers', { name, max_duration_minutes: 1, on_expire: 'delete' });
+    expect(r.status).toBe(201);
+    const sbx = await sandboxOf(r.body.id);
+    await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 600_000}::bigint)) WHERE id = ${sbx.id}`;
+    const child = await makeSandbox(pg, { orgId: org, templateId, hostId }, { state: 'running' });
+    mySandboxes.push(child);
+    await pg`UPDATE sandboxes SET parent_id = ${sbx.id} WHERE id = ${child}`;
+    expect((await reapExpiredBrowsers()).paused).toContain(r.body.id);   // paused, delete pending
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx.id}`;
+    return { id: r.body.id as string, sid: sbx.id as string, child };
+  };
+  try {
+    // Resumed after the sweep read it, before it took the mark: not deleted, and the child still being
+    // there re-marks nothing, so a later pause does not bring the delete back.
+    const a = await pendingWithChild('resumed-before');
+    __expiryTest.beforeTake = async (sid) => { if (sid === a.sid) expect(await resumeClaim(a.sid)).toBe(true); };
+    const p1 = await reapExpiredBrowsers();
+    expect(p1.deleted).not.toContain(a.id);
+    expect((await sandboxOf(a.id)).metadata.browser_lifetime.delete_pending).toBeUndefined();
+    __expiryTest.beforeTake = undefined;
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.sid}`;           // the owner pauses it again
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.child}`;
+    const p2 = await reapExpiredBrowsers();
+    expect(p2.deleted).not.toContain(a.id);
+    expect((await pg`SELECT deleted_at FROM browsers WHERE id = ${a.id}`)[0].deleted_at).toBeNull();
+
+    // The same with the child already gone: the resumed browser is not deleted.
+    const a2 = await pendingWithChild('resumed-before-childless');
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a2.child}`;
+    __expiryTest.beforeTake = async (sid) => { if (sid === a2.sid) expect(await resumeClaim(a2.sid)).toBe(true); };
+    const p1b = await reapExpiredBrowsers();
+    __expiryTest.beforeTake = undefined;
+    expect(p1b.deleted).not.toContain(a2.id);
+    expect((await pg`SELECT deleted_at FROM browsers WHERE id = ${a2.id}`)[0].deleted_at).toBeNull();
+    expect((await sandboxOf(a2.id)).state).toBe('starting');
+
+    // A resume that comes while the sweep holds the mark loses its claim; the delete goes through.
+    const b = await pendingWithChild('resumed-during');
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${b.child}`;
+    let won: unknown = null;
+    duringDelete = async () => { won = await resumeClaim(b.sid); };
+    const p3 = await reapExpiredBrowsers();
+    expect(won).toBe(false);
+    expect(p3.deleted).toContain(b.id);
+
+    // A start that does not go through a claim (a heal) while the child is still there: the
+    // pending path re-marks nothing on a running sandbox, and the mark is released.
+    const c = await pendingWithChild('healed-during');
+    const markBefore = (await sandboxOf(c.id)).metadata.browser_lifetime.delete_pending as number;
+    duringDelete = async () => { await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${c.sid}`; };
+    const p4 = await reapExpiredBrowsers();
+    expect(p4.deleted).not.toContain(c.id);
+    const lt = (await sandboxOf(c.id)).metadata.browser_lifetime;
+    expect(lt.deleting).toBeUndefined();
+    expect(lt.delete_pending).toBe(markBefore);   // the running box is not re-marked
+    // A mark left by a pass that died holds starts off for 5 minutes only.
+    await pg`UPDATE sandboxes SET state = 'stopped', metadata = jsonb_set(metadata, '{browser_lifetime,deleting}', to_jsonb(${Date.now() - 600_000}::bigint)) WHERE id = ${c.sid}`;
+    expect(await resumeClaim(c.sid)).toBe(true);
+  } finally {
+    __expiryTest.beforeTake = undefined;
+    duringDelete = null;
+  }
+}, 60_000);
+
+dbTest('pending deletes are retried least recently tried first', async () => {
+  const org = orgs[6];
+  const make = async (name: string, triedMsAgo: number) => {
+    const r = await call(org, 'POST', '/v1/browsers', { name, max_duration_minutes: 1, on_expire: 'delete' });
+    const sbx = await sandboxOf(r.body.id);
+    const child = await makeSandbox(pg, { orgId: org, templateId, hostId }, { state: 'running' });
+    mySandboxes.push(child);
+    await pg`UPDATE sandboxes SET parent_id = ${sbx.id} WHERE id = ${child}`;
+    await pg`UPDATE sandboxes SET state = 'stopped',
+               metadata = jsonb_set(metadata, '{browser_lifetime,delete_pending}', to_jsonb(${Date.now() - triedMsAgo}::bigint)) WHERE id = ${sbx.id}`;
+    return sbx.id as string;
+  };
+  const first = await make('lru-a', 60_000);      // made first (smaller id), tried a minute ago
+  const second = await make('lru-b', 3_600_000);  // made second, tried an hour ago
+  const pendingOf = async (sid: string) => Number((await pg`SELECT metadata -> 'browser_lifetime' -> 'delete_pending' AS v FROM sandboxes WHERE id = ${sid}`)[0].v);
+  const [a0, b0] = [await pendingOf(first), await pendingOf(second)];
+  const prev = __expiryTest.pendingBatch;
+  __expiryTest.pendingBatch = 1;
+  try {
+    await reapExpiredBrowsers();
+    expect(await pendingOf(second)).toBeGreaterThan(b0);   // the least recently tried went first
+    expect(await pendingOf(first)).toBe(a0);
+    await reapExpiredBrowsers();
+    expect(await pendingOf(first)).toBeGreaterThan(a0);    // then the other
+  } finally { __expiryTest.pendingBatch = prev; }
+}, 30_000);
 
 dbTest('the clock starts when the browser is ready, not when its create was called', async () => {
   const org = orgs[6];
