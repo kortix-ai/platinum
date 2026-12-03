@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "bf5347495fc9d9793c7f1cd557c6726ed77eddd5",
+  "commit": "1e2df7e7874320e7255a3d2ceae7adb7dcfb150e",
   "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 56,
       "n": 56,
       "where": "local",
-      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = bf5347495fc9: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
+      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 1e2df7e78743: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
     },
     {
       "name": "a named merge commit older than 1 h, outside the newest 50, kept by a retention run",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = bf5347495fc9: kept (52 of 53), the unnamed one still expires"
+      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 1e2df7e78743: kept (52 of 53), the unnamed one still expires"
     }
   ],
   "tests": [
@@ -60,18 +60,18 @@
     {
       "id": "apps/api/src/vol/driveHistory.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 12 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 24 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on afe757b6d4 (the previous head) plus the beforeFlip seam alone: 5 pass, 7 fail: a second move of the volume ran; a move flipped onto a copy another move had emptied (converted); 5 of 1,005 root entries stayed; a partial remove failure said NOT removed; a failed retention read threw"
+      "without_change": "with this round's test file on 18851fffda (the previous head): 10 pass, 14 fail: a renew after another move claimed and released the lease returned true; a stalled stop was not stopped; the flip read the shared head with both rows locked (55P03); a rollback ran while a move held the lease. The lease tests kill R1-renew-upsert, X1 and X3"
     },
     {
       "id": "apps/api/src/vol/purgeRevive.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 3 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 8 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on afe757b6d4 (the previous head): 1 pass, 2 fail: a revive that landed while the purge deleted a commit's files kept the commit (1 row), then the purge deleted its files and marked it purged; the first case has no seam there (__onPurgeRead is not a function)"
+      "without_change": "with this round's test file on 18851fffda (the previous head): 3 pass, 5 fail: the reaper deleted a purged row and left its 4 files; a take-back left expired_at set on a deleted volume's unexpired commit; a tag put after a purge claimed a commit set expired_at NULL on the purged row; the purge seam did not exist"
     },
     {
       "id": "apps/api/src/vol/retention.test.ts",
@@ -116,9 +116,9 @@
   "eval": [
     {
       "kind": "bench",
-      "commit": "bf5347495fc9d9793c7f1cd557c6726ed77eddd5",
+      "commit": "1e2df7e7874320e7255a3d2ceae7adb7dcfb150e",
       "result": "pass",
-      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against bf5347495fc9: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
+      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against 1e2df7e78743: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
       "source": "scratch probe, not in the repo, run with ROOT set to the apps/api folder of each tree; DATABASE_URL on a local postgres:16 container; the probe deletes its rows after the run. The committed tests volumeRetention.int.test.ts and gc.test.ts assert the same outcomes"
     }
   ],
