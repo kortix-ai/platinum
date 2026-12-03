@@ -20,8 +20,8 @@ import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
-import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, type OnExpire } from './limits';
-import { browserUsage } from './usage';
+import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
+import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
@@ -36,7 +36,7 @@ import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
-  cpu?: number | null; startedAt?: Date | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
+  cpu?: number | null; startedAt?: Date | null; stoppedAt?: Date | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -546,11 +546,14 @@ async function replay(auth: AuthCtx, b: Row) {
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
-export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView & { usage: Awaited<ReturnType<typeof browserUsage>> }> {
+export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView & { usage: Awaited<ReturnType<typeof browserUsage>> | null }> {
   const { row, sbx } = await load(auth, id);
   // Usage (usage.ts) is two indexed reads, run while the guest is asked whether Chromium answers.
-  const [v, usage] = await Promise.all([checkedView(row, sbx), browserUsage(row, sbx?.cpu ?? null)]);
-  return { ...v, usage };
+  // A failed read is `usage: null`, never a failed get; a request another region forwards (its
+  // ownership probe or a forwarded call, usage.ts withoutUsage) skips it.
+  const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
+  const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
+  return { ...v, usage: u };
 }
 
 /** The view right after an operation that already knows where Chromium stands. */
@@ -593,6 +596,8 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   const res = await sbxCall(auth, 'POST', `/${sid}/resume`, {}, { wait_for_state: 'running', wait_timeout_ms: 60_000 });
   if (res.status === 409 && res.body?.code === 'sandbox_not_paused') throw new BrowserError(409, 'browser_not_paused', 'browser is not paused');
   if (res.status >= 400) throw passthrough(res);
+  // An explicit resume starts a maximum run time's clock again (limits.ts CLOCK).
+  await restartClock(sid);
   await touch(id);
   // A resumed box is not ready until Chromium answers again. It is left
   // running on a timeout: the profile is the customer's, never ours to drop.

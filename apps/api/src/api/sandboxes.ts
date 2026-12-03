@@ -56,6 +56,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { LIFETIME_KEY, dropLifetime, serviceLifetime } from '../browsers/lifetimeKey';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -796,7 +797,7 @@ const CreateBody = z.object({
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
   ).transform((m) => {
-    return stripReservedMetadata(m as Record<string, unknown>);
+    return dropLifetime(stripReservedMetadata(m as Record<string, unknown>));
   }),
   envVars: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).optional(),   // E2B-style key
@@ -2221,6 +2222,7 @@ const UNCARRIED_METADATA = new Set([
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
+  LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'probationProbe',
 ]);
@@ -4271,6 +4273,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
+    const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {

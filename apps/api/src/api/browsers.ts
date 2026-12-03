@@ -163,6 +163,12 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { browserLimits } = await import('../browsers/limits');
     return c.json(await browserLimits(c.get('auth')));
   })
+  // A request another region forwarded (x-pt-proxied, crossRegionProxy.ts PROXY_HEADER) reads no usage.
+  .use('/:id', async (c, next) => {
+    if (c.req.header('x-pt-proxied') !== '1') return next();
+    const { withoutUsage } = await import('../browsers/usage');
+    return withoutUsage(next);
+  })
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
 

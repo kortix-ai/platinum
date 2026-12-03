@@ -15,6 +15,7 @@
 // every 10 minutes, so the newest minute or two is not in it, and an hourly egress row is
 // dropped 30 days after it was settled (egressMetering.ts pruneEgressMetering).
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { getSandboxUsage } from '../billing';
@@ -33,6 +34,15 @@ export type BrowserUsage = {
   estimated_cost_usd: number;
   breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
 };
+
+// A request another region forwards here (crossRegionProxy.ts PROXY_HEADER: its ownership probe
+// of GET /v1/browsers/:id, or a forwarded call) reads no usage: the probe only needs the id, and a
+// billing read per hop would be paid on every cross-region pause, delete and cdp-url.
+const skip = new AsyncLocalStorage<true>();
+/** Runs `fn` with every browser read inside it leaving usage out (`usage: null`). */
+export const withoutUsage = <T>(fn: () => T): T => skip.run(true, fn);
+/** False inside withoutUsage. */
+export const usageWanted = (): boolean => skip.getStore() !== true;
 
 const usd = (micros: number) => +(micros / 1_000_000).toFixed(6);
 const toMicros = (dollars: number) => Math.round(dollars * 1_000_000);

@@ -25,7 +25,13 @@ const mySandboxes: string[] = [];
 
 // Each mock keeps the real module's other exports and replaces only what this file controls
 // (as browsers.regioncreate.test.ts does), so a new import elsewhere never breaks this file at load.
-const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent') };
+const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent'), billing: await import('../billing') };
+// Set to make the billing read behind a browser's usage fail. The real reader is kept before the
+// mock below replaces the module's export.
+let failUsage = false;
+const realGetSandboxUsage = real.billing.getSandboxUsage;
+// Runs inside the faked sandbox delete before it answers, once: a pass that is still deleting.
+let duringDelete: (() => Promise<void>) | null = null;
 
 // The sandbox layer: a create lands a running row of the browser's size on our host, with the
 // caller's metadata and the private port-3000 exposure the real create writes; delete tombstones it.
@@ -45,10 +51,25 @@ mock.module('../compat/core/dispatch', () => ({
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
+      if (duringDelete) { const f = duringDelete; duringDelete = null; await f(); }
+      // As the real route: a sandbox with a live child is not deleted.
+      const children = await pg`SELECT id FROM sandboxes WHERE parent_id = ${path.slice(1)} AND deleted_at IS NULL`;
+      if (children.length) return { status: 409, body: { error: 'sandbox has children', code: 'sandbox_has_children' } };
       await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${path.slice(1)}`;
       return { status: 200, body: { ok: true } };
     }
+    if (method === 'POST' && path.endsWith('/resume')) {
+      await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${path.slice(1, -'/resume'.length)}`;
+      return { status: 200, body: { state: 'running' } };
+    }
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
+  },
+}));
+mock.module('../billing', () => ({
+  ...real.billing,
+  getSandboxUsage: async (...a: Parameters<typeof real.billing.getSandboxUsage>) => {
+    if (failUsage) throw new Error('billing read failed');
+    return realGetSandboxUsage(...a);
   },
 }));
 mock.module('../invmAgent', () => ({
@@ -63,6 +84,7 @@ const { browserUsage } = await import('./usage');
 const { getSandboxUsage } = await import('../billing');
 const { chargeMicros, meterPrice } = await import('../meterCharge');
 const { K, __setConfigValueForTest, cfgJson } = await import('../config');
+const { flushAudit } = await import('../audit');
 
 function app(orgId: string) {
   const a = new Hono<any>();
@@ -70,9 +92,9 @@ function app(orgId: string) {
   a.route('/v1/browsers', browsersRoute);
   return a;
 }
-const call = async (orgId: string, method: string, path: string, body?: unknown) => {
+const call = async (orgId: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
   const res = await app(orgId).request(path, {
-    method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    method, headers: { 'content-type': 'application/json', ...headers }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, headers: res.headers, body: await res.json() as any };
 };
@@ -82,7 +104,7 @@ const sandboxOf = async (browserId: string) =>
 const orgs: string[] = [];
 beforeAll(async () => {
   if (!DB_READY) return;
-  for (let i = 0; i < 6; i++) orgs.push(await makeOrg(pg));
+  for (let i = 0; i < 7; i++) orgs.push(await makeOrg(pg));
   templateId = await makeTemplate(pg);
   await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE}, org_id = NULL, state = 'ready' WHERE id = ${templateId}`;
   hostId = await makeHost(pg);
@@ -154,6 +176,21 @@ dbTest('usage on a get: billed running time and compute, egress and residential 
   // A list row carries no usage: it would be two reads per row.
   const list = await call(org, 'GET', '/v1/browsers');
   expect(list.body.rows.find((r: any) => r.id === id).usage).toBeUndefined();
+  // A failed billing read is `usage: null`, never a failed get.
+  failUsage = true;
+  try {
+    const failed = await call(org, 'GET', `/v1/browsers/${id}`);
+    expect(failed.status).toBe(200);
+    expect(failed.body).toMatchObject({ id, status: 'running', usage: null });
+  } finally { failUsage = false; }
+  // A request another region forwarded (x-pt-proxied) reads no usage at all.
+  failUsage = true;
+  try {
+    const hop = await call(org, 'GET', `/v1/browsers/${id}`, undefined, { 'x-pt-proxied': '1' });
+    expect(hop.status).toBe(200);
+    expect(hop.body.usage).toBeNull();
+  } finally { failUsage = false; }
+  expect((await call(org, 'GET', `/v1/browsers/${id}`, undefined, { 'x-pt-proxied': '1' })).body.usage).toBeNull();
 }, 30_000);
 
 dbTest('the usage read stays fast on a week of samples: 20,160 uptime rows and 168 egress hours', async () => {
@@ -187,18 +224,33 @@ dbTest('max_duration_minutes rides on the sandbox, and expires_at is its start p
   calls.length = 0;
   const created = await call(org, 'POST', '/v1/browsers', { name: 'capped', max_duration_minutes: 90 });
   expect(created.status).toBe(201);
-  expect(calls[0].body.metadata).toEqual({ browser_lifetime: { max_duration_minutes: 90, on_expire: 'pause' } });
+  expect(calls[0].body.metadata.browser_lifetime).toMatchObject({ max_duration_minutes: 90, on_expire: 'pause' });
   const sbx = await sandboxOf(created.body.id);
-  const want = new Date(new Date(sbx.started_at).getTime() + 90 * 60_000).toISOString();
+  const startedMs = calls[0].body.metadata.browser_lifetime.started_ms;
+  expect(sbx.metadata.browser_lifetime).toEqual({ max_duration_minutes: 90, on_expire: 'pause', started_ms: startedMs });
+  const want = new Date(startedMs + 90 * 60_000).toISOString();
   expect(created.body).toMatchObject({ max_duration_minutes: 90, on_expire: 'pause', expires_at: want });
   expect((await call(org, 'GET', `/v1/browsers/${created.body.id}`)).body.expires_at).toBe(want);
   const row = (await call(org, 'GET', '/v1/browsers')).body.rows.find((r: any) => r.id === created.body.id);
   expect(row.expires_at).toBe(want);
-  // A resume starts the clock again: expires_at follows the sandbox's latest start.
-  await pg`UPDATE sandboxes SET started_at = now() - interval '10 minutes' WHERE id = ${sbx.id}`;
-  const restarted = (await pg`SELECT started_at FROM sandboxes WHERE id = ${sbx.id}`)[0].started_at as Date;
+  // A re-stamp of started_at with no completed stop (a live migration's end, a failed stop, a
+  // re-start) does not move the clock.
+  await pg`UPDATE sandboxes SET started_at = now() + interval '5 minutes' WHERE id = ${sbx.id}`;
+  expect((await call(org, 'GET', `/v1/browsers/${created.body.id}`)).body.expires_at).toBe(want);
+  // A wake from paused (a completed stop, then a start the browsers API did not make) does.
+  await pg`UPDATE sandboxes SET stopped_at = now() + interval '1 minute', started_at = now() + interval '2 minutes' WHERE id = ${sbx.id}`;
+  const woke = (await pg`SELECT started_at FROM sandboxes WHERE id = ${sbx.id}`)[0].started_at as Date;
   expect((await call(org, 'GET', `/v1/browsers/${created.body.id}`)).body.expires_at)
-    .toBe(new Date(restarted.getTime() + 90 * 60_000).toISOString());
+    .toBe(new Date(woke.getTime() + 90 * 60_000).toISOString());
+  // An explicit resume writes the clock's start itself.
+  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() - interval '1 minute', started_at = now() - interval '2 hours',
+             metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${startedMs - 7_200_000}::bigint)) WHERE id = ${sbx.id}`;
+  const t0 = Date.now();
+  const resumed = await call(org, 'POST', `/v1/browsers/${created.body.id}/resume`);
+  expect(resumed.status).toBe(200);
+  const after = (await sandboxOf(created.body.id)).metadata.browser_lifetime.started_ms as number;
+  expect(after).toBeGreaterThanOrEqual(t0 - 1000);
+  expect(new Date(resumed.body.expires_at).getTime()).toBe(after + 90 * 60_000);
   // Paused: nothing runs, nothing expires.
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx.id}`;
   const paused = await call(org, 'GET', `/v1/browsers/${created.body.id}`);
@@ -224,7 +276,12 @@ dbTest('the expiry sweep pauses an expired browser, deletes one that asked, and 
     const r = await call(org, 'POST', '/v1/browsers', { name, ...body });
     expect(r.status).toBe(201);
     const sbx = await sandboxOf(r.body.id);
-    await pg`UPDATE sandboxes SET started_at = now() - make_interval(mins => ${startedMinutesAgo}) WHERE id = ${sbx.id}`;
+    await pg`UPDATE sandboxes SET started_at = now() - make_interval(mins => ${startedMinutesAgo}),
+               created_at = now() - make_interval(mins => ${startedMinutesAgo}),
+               metadata = CASE WHEN metadata ? 'browser_lifetime'
+                 THEN jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(floor(EXTRACT(EPOCH FROM now() - make_interval(mins => ${startedMinutesAgo})) * 1000)::bigint))
+                 ELSE metadata END
+             WHERE id = ${sbx.id}`;
     return { id: r.body.id as string, sid: sbx.id as string };
   };
   const expired = await make('expired', { max_duration_minutes: 1 }, 5);
@@ -241,9 +298,22 @@ dbTest('the expiry sweep pauses an expired browser, deletes one that asked, and 
   await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,max_duration_minutes}', '1e30') WHERE id = ${forgedHuge.sid}`;
 
   calls.length = 0;
+  // A delete the sandbox API refuses (a live child) is paused instead, and the browser stays.
+  const parent = await make('parent', { max_duration_minutes: 1, on_expire: 'delete' }, 5);
+  const child = await makeSandbox(pg, { orgId: org, templateId, hostId }, { state: 'running' });
+  mySandboxes.push(child);
+  await pg`UPDATE sandboxes SET parent_id = ${parent.sid} WHERE id = ${child}`;
+
+  calls.length = 0;
   const swept = await reapExpiredBrowsers();
   expect(swept.paused).toContain(expired.id);
   expect(swept.deleted).toContain(doomed.id);
+  expect(swept.paused).toContain(parent.id);
+  expect(swept.deleted).not.toContain(parent.id);
+  const kept = await call(org, 'GET', `/v1/browsers/${parent.id}`);
+  expect(kept.body).toMatchObject({ status: 'pausing', last_error: null });
+  expect((await pg`SELECT deleted_at FROM browsers WHERE id = ${parent.id}`)[0].deleted_at).toBeNull();
+  expect((await sandboxOf(parent.id)).state).toBe('stopping');
   for (const b of [young, uncapped, asleep, forgedText, forgedHuge]) {
     expect(swept.paused).not.toContain(b.id);
     expect(swept.deleted).not.toContain(b.id);
@@ -258,18 +328,60 @@ dbTest('the expiry sweep pauses an expired browser, deletes one that asked, and 
   const pausing = await call(org, 'GET', `/v1/browsers/${expired.id}`);
   expect(pausing.body).toMatchObject({ status: 'pausing', expires_at: null });
   // Deleted: its sandbox went through DELETE /v1/sandboxes/:id, and the row says why.
-  expect(calls.filter((c) => c.method === 'DELETE' && c.orgId === org).map((c) => c.path)).toEqual([`/${doomed.sid}`]);
+  expect(calls.filter((c) => c.method === 'DELETE' && c.orgId === org).map((c) => c.path).sort()).toEqual([`/${doomed.sid}`, `/${parent.sid}`].sort());
   const gone = await call(org, 'GET', `/v1/browsers/${doomed.id}`);
   expect(gone.body).toMatchObject({ status: 'deleted', last_error: EXPIRED_DELETE });
   for (const b of [young, uncapped, forgedText, forgedHuge]) expect((await sandboxOf(b.id)).state).toBe('running');
   expect((await sandboxOf(asleep.id)).state).toBe('stopped');
   // A second pass finds nothing new of these: the claim already moved the paused one.
   const again = await reapExpiredBrowsers();
-  for (const b of [expired, doomed, young, uncapped, asleep]) {
+  for (const b of [expired, doomed, young, uncapped, asleep, parent]) {
     expect(again.paused).not.toContain(b.id);
     expect(again.deleted).not.toContain(b.id);
   }
+  // One audit row per act, however many passes ran.
+  await flushAudit();
+  const audits = await pg`SELECT resource_id, action FROM audit_events
+                           WHERE resource_id IN ${pg([expired.id, doomed.id, parent.id])} AND action LIKE 'browser.expired_%'`;
+  expect(audits.map((a: any) => `${a.action} ${a.resource_id}`).sort()).toEqual(
+    [`browser.expired_delete ${doomed.id}`, `browser.expired_pause ${expired.id}`, `browser.expired_pause ${parent.id}`].sort());
+
+  // A stop that fails puts the sandbox back to running and re-stamps started_at, but never stamps
+  // stopped_at: the clock stays where it was, and the next pass stops it again.
+  await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${expired.sid}`;
+  await pg`UPDATE host_commands SET status = 'failed' WHERE sandbox_id = ${expired.sid}`;
+  const retry = await reapExpiredBrowsers();
+  expect(retry.paused).toContain(expired.id);
+  expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${expired.sid} AND op = 'sandbox.stop'`)[0].n).toBe(2);
 }, 60_000);
+
+dbTest('a browser someone else deleted during the pass is neither counted nor audited as expired', async () => {
+  const org = orgs[6];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'raced', max_duration_minutes: 1, on_expire: 'delete' });
+  expect(r.status).toBe(201);
+  const sbx = await sandboxOf(r.body.id);
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 600_000}::bigint)) WHERE id = ${sbx.id}`;
+  // The owner's DELETE /v1/browsers/:id lands first, while the sweep's sandbox delete is in flight.
+  duringDelete = async () => { await pg`UPDATE browsers SET deleted_at = now() - interval '1 second' WHERE id = ${r.body.id}`; };
+  const pass = await reapExpiredBrowsers();
+  expect(pass.deleted).not.toContain(r.body.id);
+  expect((await pg`SELECT last_error FROM browsers WHERE id = ${r.body.id}`)[0].last_error).toBeNull();
+  await flushAudit();
+  expect(await pg`SELECT 1 FROM audit_events WHERE resource_id = ${r.body.id} AND action = 'browser.expired_delete'`).toHaveLength(0);
+}, 30_000);
+
+dbTest('one expiry pass at a time: a pass that starts while one is deleting does nothing', async () => {
+  const org = orgs[6];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'slow-delete', max_duration_minutes: 1, on_expire: 'delete' });
+  expect(r.status).toBe(201);
+  const sbx = await sandboxOf(r.body.id);
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{browser_lifetime,started_ms}', to_jsonb(${Date.now() - 600_000}::bigint)) WHERE id = ${sbx.id}`;
+  let second: unknown = null;
+  duringDelete = async () => { second = await reapExpiredBrowsers(); };
+  const first = await reapExpiredBrowsers();
+  expect(first.deleted).toContain(r.body.id);
+  expect(second).toEqual({ paused: [], deleted: [], skipped: true });
+}, 30_000);
 
 dbTest('the org default idle timeout applies when a create names none, and never over one it names', async () => {
   const [withDefault, plain] = [orgs[3], orgs[4]];

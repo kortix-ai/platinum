@@ -3,20 +3,30 @@
 //
 // A browser left running bills until someone stops it. Three guards bound that:
 //
-// - max_duration_minutes (create): the longest a browser runs in one go. Its clock starts when
-//   its sandbox starts (the create, a resume, or a CDP client waking it), so expires_at is that
-//   start plus the duration while it runs, and null while it is paused. Past it the expiry sweep
-//   (browsers/expiry.ts) pauses it (on_expire "pause", the default: memory, disk and cookies
-//   kept) or deletes it (on_expire "delete").
+// - max_duration_minutes (create): the longest a browser runs in one go. Past expires_at the
+//   expiry sweep (browsers/expiry.ts) pauses it (on_expire "pause", the default: memory, disk and
+//   cookies kept) or deletes it (on_expire "delete"). expires_at is the clock's start plus the
+//   duration while the browser runs, and null while it is paused. See CLOCK below.
 // - the org's default idle timeout (config.ts browserIdleTimeoutDefault): what a create that
 //   names no idle_timeout_minutes gets. 0 (never) unless config says otherwise.
 // - GET /v1/browsers/limits and the X-Total-Running header on the list: the org's running
 //   browsers, and how many its pool fits (orgPool.ts, the cap every sandbox create checks).
 //
 // The policy rides on the browser's sandbox, as metadata.browser_lifetime, written by the
-// browser's own create. A table column would need a migration that every open browser PR
-// conflicts with; the sandbox row is read with the browser anyway (service.ts SBX_COLS).
-// Only browsers rows join to it, so a copy of the sandbox carrying the key expires nothing.
+// browser's own create and reserved to it (browsers/lifetimeKey.ts). A table column would need a
+// migration that every open browser PR conflicts with; the sandbox row is read with the browser
+// anyway (service.ts SBX_COLS). Only browsers rows join to it.
+//
+// CLOCK. The policy keeps its own start, started_ms: set by the create and by an explicit
+// resume (resumeBrowser). sandboxes.started_at is no clock: it is re-stamped on every move to
+// running, the end of a live migration, a stop that failed (stopping -> running), a re-start
+// after a control-plane restart, so reading it would let any of those extend the cap without
+// bound (reconciler.ts enforceIdleStop has the same story for auto-stop). The one start the
+// policy cannot see is a wake from paused (a CDP client connecting, auto_resume): that is a start
+// after a completed stop, so a sandbox whose stopped_at is past started_ms and which runs again
+// counts from its started_at, and the sweep writes that into started_ms (advanceClocks), after
+// which a re-stamp moves nothing. A stop that fails never stamps stopped_at, so a failed expiry
+// stop leaves the clock where it was and the next pass stops it again.
 
 import { and, count, eq, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -26,30 +36,29 @@ import { BROWSER_SANDBOX } from './image';
 import { browserIdleTimeoutDefault } from '../config';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
 import type { AuthCtx } from '../auth';
+import { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN } from './lifetimeKey';
 
-export const MAX_DURATION_MIN = 1;
-/** Seven days: the longest max_duration_minutes a create takes. */
-export const MAX_DURATION_MAX = 10_080;
+export { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN };
 export type OnExpire = 'pause' | 'delete';
 export const ON_EXPIRE: readonly OnExpire[] = ['pause', 'delete'];
 
-/** The sandbox metadata key the policy rides in. */
-export const LIFETIME_KEY = 'browser_lifetime';
-export type Lifetime = { maxDurationMinutes: number; onExpire: OnExpire };
+export type Lifetime = { maxDurationMinutes: number; onExpire: OnExpire; startedMs: number | null };
 
-/** The policy as stored, or null when there is none or it is not one (a caller can PATCH sandbox metadata). */
+/** The policy as stored, or null when there is none or it is not one. */
 export function readLifetime(raw: unknown): Lifetime | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const m = (raw as Record<string, unknown>).max_duration_minutes;
   if (typeof m !== 'number' || !Number.isInteger(m) || m < MAX_DURATION_MIN || m > MAX_DURATION_MAX) return null;
   const e = (raw as Record<string, unknown>).on_expire;
-  return { maxDurationMinutes: m, onExpire: e === 'delete' ? 'delete' : 'pause' };
+  const s = (raw as Record<string, unknown>).started_ms;
+  return { maxDurationMinutes: m, onExpire: e === 'delete' ? 'delete' : 'pause',
+    startedMs: typeof s === 'number' && Number.isSafeInteger(s) && s >= 0 ? s : null };
 }
 
 /** What a browser's sandbox create carries for its policy: nothing without a max_duration_minutes. */
-export function lifetimeCreateBody(input: { max_duration_minutes?: number; on_expire?: OnExpire }): { metadata?: Record<string, unknown> } {
+export function lifetimeCreateBody(input: { max_duration_minutes?: number; on_expire?: OnExpire }, nowMs = Date.now()): { metadata?: Record<string, unknown> } {
   if (input.max_duration_minutes === undefined) return {};
-  return { metadata: { [LIFETIME_KEY]: { max_duration_minutes: input.max_duration_minutes, on_expire: input.on_expire ?? 'pause' } } };
+  return { metadata: { [LIFETIME_KEY]: { max_duration_minutes: input.max_duration_minutes, on_expire: input.on_expire ?? 'pause', started_ms: nowMs } } };
 }
 
 /** Why a create's policy is refused, or null. on_expire alone has nothing to act on. */
@@ -62,41 +71,72 @@ export function lifetimeInputError(input: { max_duration_minutes?: number; on_ex
 /** The statuses whose sandbox is running, so their clock runs. */
 const RUNNING = new Set(['running', 'unresponsive']);
 
+type ClockCols = { startedAt?: Date | null; stoppedAt?: Date | null; sandboxCreatedAt?: Date | null };
+
+/** The clock's start (CLOCK above): started_ms, unless the sandbox completed a stop since and runs again. */
+export function clockStart(lifetime: Lifetime, sbx: ClockCols): Date | null {
+  const own = lifetime.startedMs !== null ? new Date(lifetime.startedMs) : sbx.sandboxCreatedAt ?? null;
+  const { startedAt, stoppedAt } = sbx;
+  if (own && startedAt && stoppedAt && stoppedAt > own && startedAt > stoppedAt) return startedAt;
+  return own;
+}
+
 /** When a browser in `status` is paused (or deleted) by its policy; null while its clock is not running. */
-export function expiresAt(lifetime: Lifetime | null, status: string, startedAt: Date | null, sandboxCreatedAt: Date | null): Date | null {
+export function expiresAt(lifetime: Lifetime | null, status: string, sbx: ClockCols): Date | null {
   if (!lifetime || !RUNNING.has(status)) return null;
-  const from = startedAt ?? sandboxCreatedAt;
+  const from = clockStart(lifetime, sbx);
   return from ? new Date(from.getTime() + lifetime.maxDurationMinutes * 60_000) : null;
 }
 
 /** The sandbox columns the view reads for the policy (service.ts SBX_COLS spreads these). */
 export const LIFETIME_COLS = {
   startedAt: sandboxes.startedAt,
+  stoppedAt: sandboxes.stoppedAt,
   sandboxCreatedAt: sandboxes.createdAt,
   lifetime: sql<unknown>`${sandboxes.metadata} -> ${LIFETIME_KEY}`,
 };
 
 /** The fields every browser read carries for its policy. */
 export function lifetimeView(
-  sbx: { startedAt?: Date | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null, status: string,
+  sbx: (ClockCols & { lifetime?: unknown }) | null, status: string,
 ): { max_duration_minutes: number | null; on_expire: OnExpire | null; expires_at: string | null } {
   const lifetime = readLifetime(sbx?.lifetime);
-  const at = expiresAt(lifetime, status, sbx?.startedAt ?? null, sbx?.sandboxCreatedAt ?? null);
+  const at = expiresAt(lifetime, status, sbx ?? {});
   return { max_duration_minutes: lifetime?.maxDurationMinutes ?? null, on_expire: lifetime?.onExpire ?? null, expires_at: at?.toISOString() ?? null };
 }
 
-/**
- * SQL true when a running sandbox has run past its policy. `p` qualifies the sandboxes columns
- * ('s.' in a join, '' inside the stop claim's UPDATE). The minutes are read only when they are a
- * JSON number, and clamped, so a value a caller PATCHed in can never fail the sweep's query.
- */
+// The policy's fields as SQL over the sandboxes columns, `p` qualifying them ('s.' in a join, ''
+// inside the stop claim's UPDATE). Each is read only when it is a JSON number, and clamped, so no
+// stored value can fail a sweep's query.
+const col = (p: '' | 's.', c: string) => sql.raw(`${p}${c}`);
+const field = (p: '' | 's.', f: string) => sql`(${col(p, 'metadata')} -> ${LIFETIME_KEY} -> ${f})`;
+/** started_ms as a timestamp, else the sandbox's creation (CLOCK). */
+const ownStartSql = (p: '' | 's.') => sql`(CASE WHEN jsonb_typeof(${field(p, 'started_ms')}) = 'number'
+      THEN to_timestamp(LEAST(GREATEST((${field(p, 'started_ms')})::text::numeric, 0), 32503680000000) / 1000.0)
+      ELSE ${col(p, 'created_at')} END)`;
+/** SQL true when the sandbox completed a stop after started_ms and runs again: a wake from paused. */
+export function wokeSql(p: '' | 's.'): SQL {
+  return sql`(${col(p, 'stopped_at')} IS NOT NULL AND ${col(p, 'started_at')} IS NOT NULL
+      AND ${col(p, 'stopped_at')} > ${ownStartSql(p)} AND ${col(p, 'started_at')} > ${col(p, 'stopped_at')})`;
+}
+/** The clock's start as SQL: clockStart. */
+const clockStartSql = (p: '' | 's.') => sql`(CASE WHEN ${wokeSql(p)} THEN ${col(p, 'started_at')} ELSE ${ownStartSql(p)} END)`;
+
+/** SQL true when a running sandbox has run past its policy. */
 export function expiredSql(p: '' | 's.'): SQL {
-  const col = (c: string) => sql.raw(`${p}${c}`);
-  const minutes = sql`(${col('metadata')} -> ${LIFETIME_KEY} -> 'max_duration_minutes')`;
+  const minutes = field(p, 'max_duration_minutes');
   return sql`(CASE WHEN jsonb_typeof(${minutes}) = 'number'
-      THEN EXTRACT(EPOCH FROM (now() - COALESCE(${col('started_at')}, ${col('created_at')})))
+      THEN EXTRACT(EPOCH FROM (now() - ${clockStartSql(p)}))
            >= 60 * LEAST(GREATEST((${minutes})::text::numeric, ${MAX_DURATION_MIN}), ${MAX_DURATION_MAX})
       ELSE false END)`;
+}
+
+/** An explicit resume starts the clock again: started_ms := now, on a sandbox that carries a policy. */
+export async function restartClock(sandboxId: string): Promise<void> {
+  await db.execute(sql`
+    UPDATE sandboxes SET metadata = jsonb_set(metadata, ${`{${LIFETIME_KEY},started_ms}`}::text[],
+                                              to_jsonb(floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint))
+     WHERE id = ${sandboxId} AND jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object'`);
 }
 
 // ── org default idle timeout ────────────────────────────────────────────────

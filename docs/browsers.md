@@ -226,7 +226,7 @@ Write your code to reconnect, and to sign in again when a login is gone. To keep
 
 ## Cost and limits
 
-A running browser is billed until it is paused or deleted. These four tools keep a forgotten one from running up a bill.
+A running browser bills compute until it is paused or deleted. A paused browser still bills its 10 GB disk, about $0.53 a month. These four tools keep a forgotten one from running up a bill.
 
 ### See what a browser has cost
 
@@ -257,6 +257,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 The numbers are an estimate, not your bill. Running time and compute are the billed usage, as on the sandbox's `/usage`. Bytes are priced at the current per-GiB prices. Usage is metered about once a minute, so the last minute or two is missing. A `list` row has no `usage`.
 
+`usage` is `null` when the usage read fails, or when another region forwarded the request. The rest of the browser is still returned.
+
 ### Cap how long a browser runs
 
 Set `max_duration_minutes` on create, from 1 to 10080 (seven days). The browser is paused once it has run that long in one go. Reads show `expires_at`, when that happens.
@@ -277,9 +279,9 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"max_duration_minutes": 60}'
 ```
 
-The clock starts at each start: the create, a resume, or a client connecting to the paused browser. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
+The clock starts at the create. It starts again when you resume the browser, or when a client connects to it while paused. Nothing else restarts it: not a host move, not a failed pause. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
 
-Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why.
+Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why. A browser whose sandbox has a live child sandbox cannot be deleted, so it is paused instead.
 
 ### Your organization's idle timeout
 

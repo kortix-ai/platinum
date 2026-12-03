@@ -143,12 +143,14 @@ export const COMPONENTS: Record<string, JSON> = {
       on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
       expires_at: {
         type: ['string', 'null'],
-        description: 'When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. '
-          + 'null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again.',
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
+          + 'The clock starts at the create, and again at a resume or a CDP client waking a paused browser; a host move or a failed '
+          + 'pause does not restart it. null while it is not running or has no max_duration_minutes.',
       },
       usage: {
         type: 'object',
-        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage.',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. '
+          + 'null when the usage read failed or another region forwarded the request.',
       },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
@@ -1496,8 +1498,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
       max_duration_minutes: {
         type: 'integer', minimum: 1, maximum: 10080,
-        description: 'The longest the browser runs in one go. Its clock starts at each start: the create, a resume, or a CDP client waking it. '
-          + 'At expires_at it is paused, or deleted with on_expire "delete". Omitted: no limit.',
+        description: 'The longest the browser runs in one go. Its clock starts at the create, and again at a resume or a CDP client waking it. '
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (paused instead while its sandbox has a live child). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },

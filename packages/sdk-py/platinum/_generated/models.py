@@ -1486,8 +1486,8 @@ class Browser(BaseModel):
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
     on_expire: str | None = Field(None, description='"pause" or "delete": what happens at expires_at. null without max_duration_minutes.')
-    expires_at: str | None = Field(None, description='When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again.')
-    usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage.')
+    expires_at: str | None = Field(None, description='When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. The clock starts at the create, and again at a resume or a CDP client waking a paused browser; a host move or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.')
+    usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request.')
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
