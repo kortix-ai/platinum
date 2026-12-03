@@ -246,12 +246,14 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
-        // A streamed request body, on a connection of its own. Reusing a pooled one is how an
-        // upload lost its failover: a socket left from an earlier call to an address that has since
-        // gone away takes the body, then resets, which reads as a write that address may have
-        // received (not resent). A fresh connect to that address is refused before any byte, and
-        // the upload goes to the next one.
-        ...(stream ? { duplex: 'half', keepalive: false } : {}),
+        // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
+        // lost its failover: a socket left from an earlier call to an address that has since gone
+        // away takes the body, then resets, which reads as a write that address may have received
+        // (not resent). A fresh connect to that address is refused before any byte, and the upload
+        // goes to the next one.
+        ...(stream ? { keepalive: false } : {}),
+        // a streamed request body
+        ...(stream ? { duplex: 'half' } : {}),
       } as RequestInit).catch((e) => { attempt.stop(); throw e; });
     });
   } catch {
