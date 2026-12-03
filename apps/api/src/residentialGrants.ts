@@ -88,6 +88,28 @@ export async function residentialProxyPaidFor(orgId: string, ex: Executor = db):
 }
 
 /**
+ * The saved browser profile a browser's sandbox was started from, or null.
+ * Read from the reserved metadata the browsers service puts on the create
+ * (browsers/service.ts initialize), beside browser_id. Callers cannot set
+ * either: the create strips both from caller metadata and adds back only the
+ * in-process service's (sandboxes.ts stripReservedMetadata, serviceMetadataOf),
+ * and a fork or clone does not carry them (carriedMetadata).
+ */
+export function browserProfileOf(r: { orgId: string; metadata: unknown }): { orgId: string; profileId: string } | null {
+  const m = r.metadata as { browser_id?: unknown; browser_profile_id?: unknown } | null | undefined;
+  if (!m || typeof m !== 'object' || typeof m.browser_id !== 'string') return null;
+  const profileId = m.browser_profile_id;
+  return typeof profileId === 'string' && profileId ? { orgId: r.orgId, profileId } : null;
+}
+
+/** The proxy URL one granted sandbox gets: a browser started from a saved
+ *  profile shares that profile's session (residentialProxy.ts residentialSessionId),
+ *  anything else has its own. */
+export function residentialGrantUrl(r: { id: string; orgId: string; metadata: unknown }, country: string | null): string {
+  return residentialProxyUrl(r.id, { country, profile: browserProfileOf(r) });
+}
+
+/**
  * The proxy URL for each of `sandboxIds` that is placed on `hostId`, has the
  * residential proxy in its policy, and belongs to an org the credit gate lets
  * spend and that has paid (residentialProxyPaidFor). Every other id is left
@@ -104,7 +126,7 @@ export async function residentialGrants(hostId: string, sandboxIds: string[]): P
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
-    out.push({ sandboxId: r.id, url: residentialProxyUrl(r.id, { country: res.country }) });
+    out.push({ sandboxId: r.id, url: residentialGrantUrl(r, res.country) });
   }
   return out;
 }

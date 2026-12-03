@@ -3,7 +3,8 @@
 // residentialProxy.int.test.ts.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { normalizeNetwork, storedPolicy, toHostPayload, toPublicView } from './api/network';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyUrl } from './residentialProxy';
+import { createHash } from 'node:crypto';
+import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyUrl, residentialSessionId } from './residentialProxy';
 
 const ENV = ['IPROYAL_PROXY_USERNAME', 'IPROYAL_PROXY_PASSWORD', 'RESIDENTIAL_PROXY_PROVIDER'] as const;
 let saved: Record<string, string | undefined> = {};
@@ -42,6 +43,53 @@ describe('provider URL', () => {
     catch (e: any) { expect(e.code).toBe('residential_proxy_unavailable'); }
     // Off is always accepted, with or without a provider.
     expect(normalizeNetwork({ network: { residential_proxy: false } })?.residential).toBeUndefined();
+  });
+});
+
+// Every browser started from one saved profile leaves from one residential IP:
+// the profile already makes them one machine with one set of cookies, and a new
+// IP on every run read as a new location (challenges, logouts).
+describe('session id', () => {
+  const ORG = 'org_resi_a', PROFILE = 'bpf_01KZ00000000000000000000AA';
+  const profiled = (sandboxId: string, country: string | null, profile = PROFILE, orgId = ORG) =>
+    residentialSessionId(sandboxId, { country, profile: { orgId, profileId: profile } });
+
+  test('a profile keys the session by (org, profile, country), whatever the sandbox', () => {
+    const s = profiled('sbx_a', 'us');
+    expect(profiled('sbx_a', 'us')).toBe(s);
+    expect(profiled('sbx_b', 'us')).toBe(s); // a second browser from the profile
+  });
+
+  test('another profile, org or country is another session', () => {
+    const s = profiled('sbx_a', 'us');
+    expect(profiled('sbx_a', 'us', 'bpf_01KZ00000000000000000000AB')).not.toBe(s);
+    expect(profiled('sbx_a', 'us', PROFILE, 'org_resi_b')).not.toBe(s);
+    expect(profiled('sbx_a', 'de')).not.toBe(s);
+    expect(profiled('sbx_a', null)).not.toBe(s);
+    expect(profiled('sbx_a', null)).not.toBe(profiled('sbx_a', 'de'));
+    // Not the sandbox's own session either.
+    expect(s).not.toBe(residentialSessionId('sbx_a', { country: 'us' }));
+  });
+
+  test('exactly 8 alphanumerics, the provider\'s session rule', () => {
+    for (const id of [profiled('sbx_a', 'us'), profiled('sbx_a', null), residentialSessionId('sbx_a', { country: null })]) {
+      expect(id).toMatch(/^[0-9a-z]{8}$/);
+    }
+  });
+
+  test('without a profile the sandbox keeps the session it had before profiles keyed one', () => {
+    const before = (sandboxId: string) => createHash('sha256').update(`pt-resi:${sandboxId}`).digest('hex').slice(0, 8);
+    for (const opts of [{ country: 'us' }, { country: null }, { country: 'de', profile: null }]) {
+      expect(residentialSessionId('sbx_a', opts)).toBe(before('sbx_a'));
+    }
+    expect(residentialSessionId('sbx_b', { country: 'us' })).toBe(before('sbx_b'));
+  });
+
+  test('the URL carries the profile\'s session, with the same lifetime', () => {
+    const profile = { orgId: ORG, profileId: PROFILE };
+    const pw = (sandboxId: string) => decodeURIComponent(new URL(residentialProxyUrl(sandboxId, { country: 'us', profile })).password);
+    expect(pw('sbx_a')).toBe(`resipass_country-us_session-${profiled('sbx_a', 'us')}_lifetime-7d`);
+    expect(pw('sbx_b')).toBe(pw('sbx_a'));
   });
 });
 

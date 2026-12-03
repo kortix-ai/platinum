@@ -4,8 +4,8 @@
 
 import { expect, test } from 'bun:test';
 import {
-  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, HEADFUL_SUPERVISOR,
-  HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, guestFiles, restrictedCdpProbeCmd,
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
+  HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
@@ -41,4 +41,28 @@ test('the proof runs node on the script as one argument, never through a shell\'
   expect(cmd.slice(0, 4)).toEqual(['sh', '-c', 'exec node -e "$1"', 'restricted-cdp-probe']);
   expect(cmd[4]).toContain("method:'Storage.getCookies'");
   expect(cmd[4]).toContain('const end=Date.now()+20000;');
+});
+
+test('a restricted browser\'s Chromium starts under a managed policy that blocks file://, its own pages and its DevTools port', () => {
+  const port = Number(CHROMIUM_FLAGS.find((f) => f.startsWith('--remote-debugging-port='))!.split('=')[1]);
+  expect(restrictedPolicy(port).URLBlocklist).toEqual(['file://*', 'chrome://*', 'chrome-untrusted://*', 'devtools://*', `*:${port}`]);
+  // Only Chromium's own top-chrome UI is let back in: never file://, a settings page or the DevTools port.
+  expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
+  // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
+  expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const lines = sup.split('\n');
+    const write = lines.findIndex((l) => l.includes(RESTRICTED_POLICY_FILE));
+    expect(write).toBeGreaterThan(-1);
+    const line = lines[write];
+    // Only for a restricted browser; a write that fails ends the supervisor before Chromium starts.
+    expect(line.startsWith(`[ -z "$${CDP_ACCESS_ENV}" ] || {`)).toBe(true);
+    expect(line.endsWith('|| exit 1')).toBe(true);
+    expect(JSON.parse(/echo '([^']+)'/.exec(line)![1])).toEqual(restrictedPolicy(port));
+    // Before the proxy and Chromium start, after a restored guest has exported the create's env.
+    expect(write).toBeLessThan(lines.findIndex((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile')));
+    expect(write).toBeLessThan(lines.findIndex((l) => l.includes('cdp-proxy.js')));
+    const restored = lines.findIndex((l) => l.includes('restored from the template image'));
+    if (restored >= 0) expect(write).toBeGreaterThan(restored);
+  }
 });

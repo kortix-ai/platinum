@@ -92,12 +92,15 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `name` | Optional label, 1 to 64 characters. |
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
+| `max_duration_minutes` | Pause the browser once it has run this long in one go, 1 to 10080. See [Cost and limits](#cost-and-limits). CLI: `--max-duration`. |
+| `on_expire` | `pause` (the default) or `delete`, at `expires_at`. Needs `max_duration_minutes`. CLI: `--on-expire`. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
 | `cdp_access` | `restricted` lets CDP clients drive pages but not read cookies. See [Restricted CDP](#restricted-cdp). Default `full`. CLI: `--cdp-access`. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
+| `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ### Headful browsers
@@ -165,8 +168,14 @@ What a restricted browser refuses:
 - Request bodies: `postData` is removed from network events, and `Network.getRequestPostData` is refused. A login form's password stays out of network logs.
 - Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
 - The browser's files: file uploads by path (`DOM.setFileInputFiles`) and navigation to `file://`.
-- Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
+- The browser's own machine. Navigation, new tabs and rewritten requests cannot go to `localhost`, loopback, private or link-local addresses.
+- Chromium's DevTools port, on any host, and Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
+- Response bodies of anything but the public web, and sessions on a page that moved off it.
+- Downloads outside one fixed folder. A client's `downloadPath` is replaced.
+- History steps to entries the client has not listed. Playwright's and Puppeteer's `goBack` list them first and work.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
+
+Two layers enforce this. A Chromium policy keeps every page off `file://`, Chromium's own pages and its DevTools port, however the page got there. The CDP filter allows listed methods only and strips cookie data from events. The filter answers no client until it has proven the policy in force; otherwise every connection gets a 503. On its own, the filter cannot stop a page's own script or a redirect from moving it. It checks addresses by name, so a public name that points at the browser's machine passes.
 
 The filter lists the methods it allows, not the ones it blocks. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
 
@@ -176,6 +185,8 @@ What it cannot stop:
 - While it holds the URL, the agent acts as the signed-in user. It can browse, buy and send as them.
 - A site that shows its own session cookie in a page gives it away.
 - An API key with access to the browser's sandbox controls it fully. Keep API keys away from the agent; give it the CDP URL only.
+
+A restricted browser cannot open `localhost` or a private address, so test it against a public URL.
 
 So the guarantee is narrow: httpOnly cookies and stored credentials cannot be exported through CDP. Restricted CDP does not stop an agent from misusing a session it is driving.
 
@@ -270,6 +281,100 @@ Memory may not survive. Plan for these to be lost:
 - logins that depend on any of the above
 
 Write your code to reconnect, and to sign in again when a login is gone. To keep a login reliably, [save it to a profile](#saved-profiles).
+
+## Cost and limits
+
+A running browser bills compute until it is paused or deleted. A paused browser still bills its 10 GB disk, about $0.53 a month. These four tools keep a forgotten one from running up a bill.
+
+### See what a browser has cost
+
+`get` returns `usage`: what the browser has used since it was created, and an estimated cost.
+
+```ts
+const one = await client.browsers.get(browser.id);
+console.log(one.usage?.running_seconds, one.usage?.estimated_cost_usd);
+```
+```python
+one = client.browsers.get(browser["id"])
+print(one["usage"]["running_seconds"], one["usage"]["estimated_cost_usd"])
+```
+```bash
+# Prints the browser, then its usage and expiry on stderr.
+pt browser get brw_01...
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Field | Meaning |
+|---|---|
+| `running_seconds` | Billed running time. |
+| `egress_bytes` | Bytes the browser sent to the internet. |
+| `residential_bytes` | Bytes through the managed proxy, both directions. |
+| `estimated_cost_usd` | The sum of `breakdown_usd`: `compute`, `storage`, `requests`, `egress` and `residential`. |
+
+The numbers are an estimate, not your bill. Running time and compute are the billed usage, as on the sandbox's `/usage`. Bytes are priced at the current per-GiB prices. Usage is metered about once a minute, so the last minute or two is missing. A `list` row has no `usage`.
+
+`usage` is `null` when the usage read fails, or when another region forwarded the request. The rest of the browser is still returned.
+
+### Cap how long a browser runs
+
+Set `max_duration_minutes` on create, from 1 to 10080 (seven days). The browser is paused once it has run that long in one go. Reads show `expires_at`, when that happens.
+
+```ts
+const capped = await client.browsers.create({ max_duration_minutes: 60 });
+console.log(capped.expires_at);
+```
+```python
+capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+print(capped["expires_at"])
+```
+```bash
+pt browser create --max-duration 60
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"max_duration_minutes": 60}'
+```
+
+The clock starts when the browser is ready. It starts again when you resume it, or when a client connects to it while paused. Nothing else restarts it: not a host move, a restart, a crash recovery or a failed pause. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
+
+Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why. A browser whose sandbox has a live child sandbox is paused instead, and deleted once the child is gone. Resuming it cancels the pending delete. While the delete runs, a resume answers `409 sandbox_deleting`.
+
+### Your organization's idle timeout
+
+A create without `idle_timeout_minutes` gets your organization's default. It is `0` (never) unless your operator sets one. An operator sets it per organization, per plan, or for everyone. A create that names its own timeout keeps it.
+
+The idle timer counts messages your client sends over CDP, so a script that is working is not paused.
+
+### Running browsers and your limit
+
+`list` sends an `X-Total-Running` header: how many of your browsers are running now. `limits` returns that count against how many browsers your resource pool fits.
+
+```ts
+const limits = await client.browsers.limits();
+console.log(`${limits.running} running, ${limits.available} more fit`);
+```
+```python
+limits = client.browsers.limits()
+print(limits["running"], limits["available"])
+```
+```bash
+pt api /v1/browsers/limits
+```
+```curl
+curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Field | Meaning |
+|---|---|
+| `running` | Browsers running now. |
+| `max_running` | Browsers your pool fits with nothing else running. |
+| `available` | Browsers that fit now, beside your other sandboxes. |
+| `pool` | `used` and `cap` of vCPU, memory and disk. |
+| `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+
+A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
 
 ## Get a fresh CDP URL
 
@@ -409,16 +514,126 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`.
+Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`. No key can download a [sealed profile](#sealed-profiles).
 
 ### Manage profiles
 
-List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, and `saved_at`, never the values. Deleting a profile does not change browsers already started from it.
+List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, `saved_at`, `exportable`, and `metadata`, never the values. Deleting a profile does not change browsers already started from it.
 
 | A profile holds | A profile does not hold |
 |---|---|
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
 | `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
+
+### Sealed profiles
+
+A sealed profile keeps its state inside Platinum. Browsers still start from it, and saves and uploads still replace it. No API key can download its state, an admin key included.
+
+Seal a profile when you create it, or seal it later. Sealing is permanent.
+
+```ts
+const sealed = await client.browsers.profiles.create("user-123", { exportable: false });
+await client.browsers.profiles.update(profile.id, { exportable: false });
+```
+```python
+sealed = client.browsers.profiles.create("user-123", exportable=False)
+client.browsers.profiles.update(profile["id"], exportable=False)
+```
+```bash
+pt browser profile create user-123 --sealed
+pt browser profile seal bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123", "exportable": false}'
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"exportable": false}'
+```
+
+Reads show a sealed profile with `exportable: false`.
+
+| Call | On a sealed profile |
+|---|---|
+| `create` with `profile_id` | Loads the state, as for any profile. |
+| `save-profile`, `upload` | Replace the state, as for any profile. |
+| `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
+| `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
+| `delete` | Deletes the profile and its state. |
+
+Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+
+## Tag browsers and profiles
+
+Tag a browser or a profile with `metadata` to tie it to your own records. A platform that runs all its users under one organization can tag each row with the user's id. Then it lists one user's browsers and profiles with a filter.
+
+`metadata` maps string keys to string values. Pass it to `create`, for a browser or a profile. Every read returns it, as `{}` when there is none.
+
+```ts
+const browser = await client.browsers.create({ metadata: { user_id: "user-123" } });
+const profile = await client.browsers.profiles.create("user-123-work", { metadata: { user_id: "user-123" } });
+```
+```python
+browser = client.browsers.create(metadata={"user_id": "user-123"})
+profile = client.browsers.profiles.create("user-123-work", metadata={"user_id": "user-123"})
+```
+```bash
+pt browser create --metadata user_id=user-123
+pt browser profile create user-123-work --metadata user_id=user-123
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"metadata": {"user_id": "user-123"}}'
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123-work", "metadata": {"user_id": "user-123"}}'
+```
+
+A browser keeps the metadata it was created with. To change a profile's metadata, pass a new map to `profiles.update`. It replaces the old map whole.
+
+```ts
+await client.browsers.profiles.update(profile.id, { metadata: { user_id: "user-456" } });
+```
+```python
+client.browsers.profiles.update(profile["id"], metadata={"user_id": "user-456"})
+```
+```bash
+pt api PATCH /v1/browsers/profiles/bpf_01... -d '{"metadata": {"user_id": "user-456"}}'
+```
+```curl
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"metadata": {"user_id": "user-456"}}'
+```
+
+### List one user's browsers and profiles
+
+Filter either list with `metadata[key]=value`. A row matches when its metadata holds every pair you pass, each value exactly. `total` and `has_more` count matching rows only.
+
+```ts
+const { rows } = await client.browsers.list({ metadata: { user_id: "user-123" } });
+const profiles = await client.browsers.profiles.list({ metadata: { user_id: "user-123" } });
+```
+```python
+rows = client.browsers.list(metadata={"user_id": "user-123"})["rows"]
+profiles = client.browsers.profiles.list(metadata={"user_id": "user-123"})
+```
+```bash
+pt browser list --metadata user_id=user-123
+pt browser profile list --metadata user_id=user-123
+```
+```curl
+curl -g "$PT_API_URL/v1/browsers?metadata[user_id]=user-123" -H "Authorization: Bearer $PT_TOKEN"
+curl -g "$PT_API_URL/v1/browsers/profiles?metadata[user_id]=user-123" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`curl -g` stops curl from reading the brackets as a pattern.
+
+| Rule | Limit |
+|---|---|
+| Key | 1 to 64 characters: letters, digits, `_`, `.`, `:` and `-` |
+| Value | 1 to 512 characters |
+| Keys per browser or profile | 50, and 16 KiB of JSON in all |
+| Keys per filter | 5 |
+
+Metadata or a filter that breaks these rules fails with `400 bad_request`. The API never ignores a filter. Metadata is not secret: every key that can read the row sees it.
 
 ## Fingerprint
 
@@ -433,10 +648,16 @@ otherwise. So every browser you start from one profile is the same machine.
 
 | Field | Meaning |
 |---|---|
-| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's `country`, else `US`. |
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. One of `US`, `CA`, `GB`, `IE`, `AU`, `NZ`, `IN`, `SG`, `DE`, `AT`, `CH`, `FR`, `BE`, `NL`, `ES`, `PT`, `IT`, `PL`, `SE`, `NO`, `DK`, `FI`, `BR`, `MX`, `AR`, `JP`, `KR`, `TW`, `HK`, `ZA`, `AE`, `IL`, `TR`. Default: the proxy's `country` when you give one, else the country a lookup through the proxy finds. Either must be in this list; otherwise `US`. |
 | `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
 | `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
 | `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+
+The fingerprint covers 200 countries. That is every ISO country of 100,000 people or more, and all
+of the EU and EEA. Each country leads with its main language, then English. Its timezones are
+weighted by population. The data comes from Unicode CLDR, the IANA tz database and GeoNames. A
+`country` outside the list is a 400 whose message lists every supported code. Behind a proxy that
+exits outside it, the fingerprint stays as drawn: a US desktop unless you named a place.
 
 ```bash
 curl -X POST https://api.platinum.dev/v1/browsers \
@@ -453,9 +674,53 @@ While the fingerprint is on, `console.table` reaches your client as a `console.l
 while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
 `Name: message` text. The page sees no difference.
 
+## CAPTCHAs
+
+A site can still show a CAPTCHA. Detect it first. Then hand it to a person, or solve it where the site allows.
+
+### Detect a challenge
+
+The [MCP server](agents.md#drive-a-browser) tool `browser_captcha_detect` names each challenge on a tab. It finds Cloudflare Turnstile, the Cloudflare challenge page, reCAPTCHA, hCaptcha and GeeTest. Each one has a `kind`, a `state`, the origin of its frame, and its box on screen. The state is `unsolved`, `solved` or `unknown`. The tool clicks nothing and runs no script in the page. While a challenge is unsolved, the agent should stop clicking and typing on the page.
+
+```json
+{
+  "found": true,
+  "challenges": [
+    { "kind": "turnstile", "state": "unsolved", "frame": "https://challenges.cloudflare.com",
+      "box": { "x": 40, "y": 132, "width": 300, "height": 65 }, "text": "Verify you are human", "solvable": true }
+  ]
+}
+```
+
+### Hand it to a person
+
+A person can solve the challenge in the browser's live view. Open the dashboard, select **Browsers**, then the browser. The person uses their own mouse and keyboard there. Afterwards the agent calls `browser_captcha_detect` again to confirm the challenge is gone.
+
+### Solve it
+
+`browser_captcha_solve` tries to pass a Turnstile widget or the Cloudflare challenge page. It first waits a few seconds for a pass without a click. Then it clicks the checkbox with human-like mouse movement, up to three times. It returns `ok`, `kind`, `ms` and `clicks`. It never returns the token.
+
+```json
+{ "ok": true, "kind": "cloudflare_challenge", "ms": 6272, "clicks": 1 }
+```
+
+- Solving is off by default. Grant the `solve` group to turn it on: `pt mcp start --permissions read,exec,write,solve`.
+- On the hosted MCP endpoint, add `?permissions=read,exec,write,solve` to the `/mcp` URL.
+- Use a [headful browser](#headful-browsers). The Cloudflare challenge page refuses headless Chromium, however it clicks.
+- It does not solve reCAPTCHA, hCaptcha or GeeTest. Hand those to a person.
+- `timeout_s` sets how long it tries, from 5 to 55 seconds. The default is 45.
+
+### Web Bot Auth browsers never solve
+
+A browser created with `web_bot_auth: true` tells every site it is an automated agent. Solving a CAPTCHA there would evade the site's choice to challenge agents. So `browser_captcha_solve` refuses such a browser. Hand its challenges to a person instead. Keep identified agents and solving in separate browsers.
+
+### Site terms
+
+Some sites' terms forbid automated CAPTCHA solving. For example, Amazon's Conditions of Use forbid circumventing CAPTCHAs. You are responsible for solving only where a site allows it.
+
 ## Use a proxy
 
-Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's exit country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
 
 Bring your own HTTP, HTTPS, or SOCKS5 proxy:
 
@@ -483,7 +748,7 @@ curl -X POST https://api.platinum.dev/v1/browsers \
 | `type` | `custom` (the default when `server` is given) or `managed`. |
 | `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
 | `username`, `password` | At most 255 bytes each. |
-| `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. The United Kingdom is `GB`; `UK` is refused. For your own proxy, it sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
 
 Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
 
@@ -491,11 +756,22 @@ With the managed proxy, a failed lookup alone does not fail the create. The brow
 
 Notes:
 
-- Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
+- Reads show `proxy` without the username or password. Platinum stores them encrypted and never logs or returns them. Inside the browser's VM, they sit unencrypted in a file only the proxy's forwarding process can read.
 - Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
 - Chromium's own background requests also go through the proxy.
 - The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 - The proxy is set at create and cannot be changed. Create a new browser to use a different one.
+
+### One exit IP per profile
+
+With the managed proxy, browsers started from one [saved profile](#saved-profiles) share one residential exit IP. Sites then see the same machine arrive from the same address on every run.
+
+- The browsers keep that exit while the provider keeps it.
+- The provider can replace it, on average after days.
+- Two browsers from one profile running at once share the IP.
+- Each `country` gets its own exit, so one profile used with `US` and `DE` has two.
+- A browser without a profile gets its own exit IP.
+- Your own proxy chooses its exit IP itself; this changes nothing for it.
 
 ## Security
 
@@ -511,6 +787,7 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - Profiles are stored encrypted.
 - Every save, upload, and download is recorded in the [audit log](audit.md).
 - A `browsers:read` key sees profile metadata only. Downloading the state needs `browsers:write`.
+- No key can download a [sealed profile](#sealed-profiles), an admin key included.
 - Keep downloaded state files out of source control.
 
 ## Errors
@@ -522,11 +799,13 @@ Errors use the standard `{ error, code }` shape.
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
@@ -551,8 +830,11 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Size of a browser | 2 vCPU, 2048 MB memory, 10 GB disk |
 | Chromium per browser | One, with one profile. Create more browsers to work in parallel. |
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
+| Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
+| Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
+| Metadata filter keys per `list` | 5 |
 
 A browser is billed as a sandbox of its size. See [billing](billing.md).

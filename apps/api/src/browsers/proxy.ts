@@ -37,11 +37,16 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
-const Country = z.string().regex(/^[A-Za-z]{2}$/, 'an ISO 3166-1 alpha-2 country code, e.g. US').transform((s) => s.toUpperCase());
+// Assigned codes only (isoCountry.ts): `uk` is refused with the code meant, never sent on.
+const Country = z.string().superRefine((s, ctx) => {
+  const why = /^[A-Za-z]{2}$/.test(s) ? isoCountryProblem(s) : 'an ISO 3166-1 alpha-2 country code, e.g. US';
+  if (why) ctx.addIssue({ code: 'custom', message: why });
+}).transform((s) => s.toUpperCase());
 // RFC 1929 caps each at 255 bytes; the same cap holds for every scheme.
 const Cred = z.string().max(255).refine((s) => Buffer.byteLength(s) <= 255 && !/[\u0000-\u001f\u007f]/.test(s), 'at most 255 bytes, no control characters');
 

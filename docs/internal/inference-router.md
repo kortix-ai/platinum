@@ -43,12 +43,12 @@ never take a model down.
 
 | Model | Chain |
 |---|---|
-| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Zen → Morph (`morph-kimik31`). Sold at $3 / $0.35 / $16, above both vendors (owner's call, 2026-11-26), not Moonshot's $2 / $0.20 / $10 list: Zen-served earns 33% / 43% / 38%, a Morph failover 17% / 17% / 13%. |
+| `ergo-1.0` | Amazon Ergo. It replaced `kimi-k3.1-pro` on 2026-12-02 (owner's call). Listed after DeepSeek (Kortix up to v0.16.10 takes the first-listed model as its default). Morph only (`morph-ergo`, $1 / $0.03 / $3), `singleVendor` (owner's call, 2026-12-03): down whenever Morph is. Sold at $1.50 / $0.04 / $3.75: 33% / 25% / 20% margin. Text only. Efforts `low`–`max`. Amazon Bedrock is wired (`bedrock` upstream, `PT_INFERENCE_BEDROCK_API_KEY` in every lane: a Bedrock API key of IAM user `platinum-inference-<lane>`, account 935064898258, policy `platinum-inference-bedrock` = Ergo only, US and Global profiles) but in no chain: Bedrock counts each request's `max_tokens` against the account's per-minute token limit, AWS publishes no Ergo quota, and 120 concurrent ~48k-token requests at 131,072 got 36 429s (2026-12-02). Re-adding it is one chain step; the router already strips what Bedrock answers 400 to and costs its cache writes. |
 | `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
 | `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
 | `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
-| `kimi-k3.1-pro-abliterated`, `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-kimik3-abliterated`, `morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
+| `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. (`kimi-k3.1-pro-abliterated` left with Kimi K3.1 Pro, 2026-12-03.) Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
 | transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
 | speech ids | Inworld TTS → Google `gemini-3.8-flash-lite-tts` (pcm 24000 Hz only) |
 
@@ -179,7 +179,7 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   (`false` turns one org off while the flag is on).
 - Keys: `PT_INFERENCE_MORPH_API_KEY`, `PT_INFERENCE_ZEN_API_KEY`,
   `PT_INFERENCE_GOOGLE_API_KEY`, `PT_INFERENCE_INWORLD_API_KEY` in the lane's
-  dotenvx profile (`PT_INFERENCE_OPENROUTER_API_KEY` and
+  dotenvx profile (`PT_INFERENCE_BEDROCK_API_KEY` is set but no chain uses Bedrock yet) (`PT_INFERENCE_OPENROUTER_API_KEY` and
   `PT_INFERENCE_GROQ_API_KEY` are blank on prod: a blank key skips its steps).
   Remove a key by blanking it (`bun run env:set prod KEY ""`): deleting the
   line makes `infra/env.sh render` refuse every deploy ("keys exist on the box
@@ -191,9 +191,8 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   models), `PT_INFERENCE_INWORLD_API_KEY` (Inworld's Basic credential, as the
   Inworld portal shows it), `PT_INFERENCE_GOOGLE_API_KEY` (the screen reader and
   the audio fallback).
-- The abliterated models, for one org only and never by default: add
-  `kimi-k3.1-pro-abliterated` and `deepseek-v4.1-flash-abliterated` to that
-  org's `inferenceModels`. `set` replaces the whole list, so send the org's
+- The abliterated model, for one org only and never by default: add
+  `deepseek-v4.1-flash-abliterated` to that org's `inferenceModels`. `set` replaces the whole list, so send the org's
   current grants with them.
 
 ## Add or change a model

@@ -99,6 +99,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
+import { startBrowserExpirySweep } from './browsers/expiry';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startVolumeSourceRunLoop } from './vol/source/service';
@@ -3547,6 +3548,9 @@ startCapacityPlanner(() => regionLeader.isLeader());
 // The admin panel's analytics read hourly rollups this region's leader keeps
 // current every 5 minutes, instead of raw rows per page load (adminRollups.ts).
 startAdminRollups(() => regionLeader.isLeader());
+// Browsers past their max_duration_minutes are paused, or deleted when they asked
+// (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
+startBrowserExpirySweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the

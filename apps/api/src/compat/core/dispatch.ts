@@ -28,12 +28,13 @@ import { apiOnError } from '../../apiOnError';
 type Vars = { auth: AuthCtx };
 /**
  * Reserved sandbox metadata an in-process service sets on a create it sends
- * here (the browsers service's `browser_id`). The create strips the same keys
+ * here (the browsers service's `browser_id`, and `browser_profile_id` for a
+ * browser started from a saved profile). The create strips the same keys
  * from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string };
 type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
 
 const dispatcher = new Hono<Env>();

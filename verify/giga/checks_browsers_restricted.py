@@ -4,8 +4,11 @@ A browser created with `cdp_access: "restricted"` passes every CDP connection th
 its guest (apps/api/src/browsers/guest/cdp-filter.cjs). The heavy check creates one, has a page
 server inside the guest set an httpOnly session cookie, loads it through the CDP URL as an agent
 would, and asserts that every cookie read is refused, that the cookie never appears in any CDP
-message, and that page work (script, screenshot, input) still answers; then that the mode
-survives a pause and resume. The light check asserts the create's contract without making a
+message, and that page work (script, screenshot, input) still answers; then that the guest's
+Chromium runs under the restricted policy (a page that sends itself to Chromium's DevTools port
+gets the blocked page, seen from inside the guest), and that the mode survives a pause and
+resume. A restricted client may not send the browser to the guest's loopback, so the page server
+is reached by a name the guest's /etc/hosts maps to it. The light check asserts the create's contract without making a
 browser: the field takes "restricted" and refuses any other value by name.
 """
 import base64
@@ -19,6 +22,8 @@ from core import Fail, Skip, check
 
 REFUSED = 'cdp_access "restricted"'
 PORT = 18125
+HOST = "giga-rcdp.test"
+SITE = f"http://{HOST}:{PORT}/"
 
 # Runs in the guest as root, detached: one page on 127.0.0.1 that sets an httpOnly session cookie.
 _SERVER = r"""
@@ -27,9 +32,34 @@ const secret = process.argv[2];
 http.createServer((q, r) => {
   r.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sid=' + secret + '; HttpOnly; Path=/' });
   r.end('<title>giga</title><button id=b onclick="this.textContent=\'clicked\'">go</button><form method=post action=/login><input name=password value=' + secret + '></form>');
-}).listen(%d, '127.0.0.1');
+}).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-rcdp.ready', ''));
 setTimeout(() => process.exit(0), 300000);
 """ % PORT
+
+# Runs in the guest as root, straight on Chromium's DevTools port (as the guest's own tools do, not
+# through the filter): a tab on the page server sends itself to that port, as any page script can.
+# The managed policy must show the blocked page there, never the port's JSON.
+_POLICY_PROBE = r"""
+(async () => {
+  const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
+  const w = new WebSocket(v.webSocketDebuggerUrl);
+  await new Promise((r) => { w.onopen = r; });
+  let id = 0; const pend = new Map();
+  w.onmessage = (m) => { const x = JSON.parse(m.data); if (x.id) pend.get(x.id)?.(x); };
+  const call = (method, params = {}, sessionId) => new Promise((r) => { const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) })); });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const { result: { targetId } } = await call('Target.createTarget', { url: process.argv[1] });
+  const { result: { sessionId: s } } = await call('Target.attachToTarget', { targetId, flatten: true });
+  await sleep(1500);
+  await call('Runtime.evaluate', { expression: "location.href = 'http://127.0.0.1:9222/json/version'" }, s);
+  await sleep(1500);
+  const doc = await call('Runtime.evaluate', { expression: 'location.href + " " + document.body.innerText', returnByValue: true }, s);
+  await call('Target.closeTarget', { targetId });
+  const t = String((doc.result && doc.result.result && doc.result.result.value) || '');
+  console.log(JSON.stringify({ blocked: t.startsWith('chrome-error://'), devtools_json: t.includes('webSocketDebuggerUrl') }));
+  process.exit(0);
+})();
+"""
 
 
 @contextlib.contextmanager
@@ -106,7 +136,17 @@ def browsers_restricted_cdp(ctx):
                 raise Fail(f"the create's answer says cdp_access={made.get('cdp_access')!r}")
             secret = os.urandom(12).hex()
             script = base64.b64encode(_SERVER.encode()).decode()
-            ctx.exec(sid, f"echo {script} | base64 -d > /tmp/giga-rcdp.js && (nohup node /tmp/giga-rcdp.js {secret} >/dev/null 2>&1 &)", timeout_ms=30000)
+            # setsid: the server outlives the exec session that starts it (a plain background job is
+            # ended with the session, and every load below then lands on chrome-error://). Then wait
+            # until it listens: it writes the ready file from its listen callback.
+            out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-rcdp.ready && echo {script} | base64 -d > /tmp/giga-rcdp.js"
+                                 f" && (grep -q ' {HOST}$' /etc/hosts || echo '127.0.0.1 {HOST}' >> /etc/hosts)"
+                                 f" && (setsid node /tmp/giga-rcdp.js {secret} </dev/null >/tmp/giga-rcdp.out 2>&1 &)"
+                                 " && i=0; until [ -f /tmp/giga-rcdp.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
+                                 " [ -f /tmp/giga-rcdp.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-rcdp.out)",
+                                 timeout_ms=30000, check_rc=False)
+            if "up" not in str(out).split():
+                raise Fail(f"the guest's page server is not listening on {PORT}: {str(out)[:300]}")
             c = _Cdp(made["cdp_url"])
             target = c.call("Target.createTarget", {"url": "about:blank"})
             if not target:
@@ -117,13 +157,16 @@ def browsers_restricted_cdp(ctx):
             for m in ("Page.enable", "Network.enable", "Runtime.enable"):
                 c.call(m, session=s)
             for _ in range(2):  # the second load sends the cookie the first one set
-                c.call("Page.navigate", {"url": f"http://127.0.0.1:{PORT}/"}, session=s)
+                c.call("Page.navigate", {"url": SITE}, session=s)
                 time.sleep(1.5)
             reads = {
                 "Network.getAllCookies": c.call("Network.getAllCookies", session=s, error=True),
-                "Network.getCookies": c.call("Network.getCookies", {"urls": [f"http://127.0.0.1:{PORT}/"]}, session=s, error=True),
+                "Network.getCookies": c.call("Network.getCookies", {"urls": [SITE]}, session=s, error=True),
                 "Storage.getCookies": c.call("Storage.getCookies", error=True),
                 "Page.navigate file://": c.call("Page.navigate", {"url": "file:///etc/hostname"}, session=s, error=True),
+                # #3914 review: a page on Chromium's DevTools port could open file:// tabs through /json/new.
+                "Page.navigate DevTools port": c.call("Page.navigate", {"url": "http://127.0.0.1:9222/json/version"}, session=s, error=True),
+                "Target.createTarget loopback": c.call("Target.createTarget", {"url": f"http://127.0.0.1:{PORT}/"}, error=True),
             }
             refused = sorted(k for k, v in reads.items() if _refused(v))
             ctx.metric("credential_reads_refused", f"{len(refused)}/{len(reads)}")
@@ -135,13 +178,26 @@ def browsers_restricted_cdp(ctx):
             got = json.loads(((page or {}).get("result") or {}).get("value") or "null")
             ctx.metric("page_work", {"evaluate": got, "screenshot_bytes": len(shot.get("data", "")), "input_ok": click == {}})
             if not got or got[0] != 2 or secret in str(got[1]) or len(shot.get("data", "")) < 100 or click != {}:
-                raise Fail(f"page work through the restricted proxy: evaluate={got!r} screenshot={len(shot.get('data', ''))} input={click!r}")
+                # Where the page went and why a load failed: the events say it, the refusal does not.
+                went = [((e.get("params") or {}).get("frame") or {}).get("url") for e in c.events if e.get("method") == "Page.frameNavigated"]
+                lost = [(e.get("params") or {}).get("errorText") for e in c.events if e.get("method") == "Network.loadingFailed"]
+                raise Fail(f"page work through the restricted proxy: evaluate={got!r} screenshot={len(shot.get('data', ''))} input={click!r}"
+                           f" · navigated {went[-4:]} · load errors {lost[-4:]}")
             leaked = [e.get("method") for e in c.events if secret in json.dumps(e)]
             ctx.metric("events_with_cookie", len(leaked))
             ctx.metric("events_seen", len(c.events))
             if leaked:
                 raise Fail(f"the httpOnly cookie reached the client in {leaked}")
             c.sock.close()
+            probe = base64.b64encode(_POLICY_PROBE.encode()).decode()
+            out, _, _ = ctx.exec(sid, f"echo {probe} | base64 -d > /tmp/giga-rcdp-policy.js && node /tmp/giga-rcdp-policy.js {SITE}", timeout_ms=45000)
+            try:
+                policy = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise Fail(f"the in-guest policy probe printed {out[:160]!r}")
+            ctx.metric("devtools_port_page_blocked", policy)
+            if not policy.get("blocked") or policy.get("devtools_json"):
+                raise Fail(f"a page that sent itself to Chromium's DevTools port was not blocked by the restricted policy: {policy}")
             # The mode lives in the guest's root disk: a pause and a resume keep it.
             code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=120)
             if code != 200:

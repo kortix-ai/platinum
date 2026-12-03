@@ -4,12 +4,21 @@
 // both and are counted; then the dashboard's live view and Playwright's connectOverCDP drive the
 // restricted browser. Skipped where no Chromium is found (PT_TEST_CHROME, or Playwright's cache);
 // the Playwright test also needs playwright-core (PT_TEST_PLAYWRIGHT: its package directory).
+//
+// The test site listens on 127.0.0.1, which a restricted client may not send the browser to, so
+// Chromium reaches it by a name of its own (SITE_HOST, through --host-resolver-rules).
+//
+// Chromium here runs without the guest's managed policy, which is the enforcing layer, so the real
+// proxy refuses every restricted client (a 503: it cannot prove the policy), and one test says so.
+// The rest test the filter layer on its own: they load it through FILTER_ONLY, a wrapper of this
+// test's that answers the filter's policy proof yes. Production has no such switch.
+// restricted-policy.e2e.test.ts runs the real proof, with the policy, where it can.
 
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd } from '../image';
+import { BROWSER_PORT, CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedCdpProbeCmd, restrictedPolicy } from '../image';
 
 function findChrome(): string | null {
   if (process.env.PT_TEST_CHROME) return process.env.PT_TEST_CHROME;
@@ -29,27 +38,39 @@ const procs: { kill: (s?: number) => void }[] = [];
 const dirs: string[] = [];
 afterAll(() => { for (const p of procs) p.kill(9); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'pt-restricted-test-')); dirs.push(d); return d; };
+/** The filter with its policy proof answered yes: the filter layer alone, as if the policy were proven. */
+const FILTER_ONLY = join(scratch(), 'filter-only.cjs');
+writeFileSync(FILTER_ONLY, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
+`);
 // Below the kernel's ephemeral range (32768 and up), where a client socket could already hold one.
 let nextPort = 21000 + Math.floor(Math.random() * 4000) * 2;
+/** The test site's name in Chromium (mapped to 127.0.0.1): a page on the web, as far as the filter can tell. */
+const SITE_HOST = 'pt-site.test';
+/** Each guest's profile and download directory, by its client URL. */
+const guests = new Map<string, { profile: string; downloads: string; devtools: number }>();
 
 /** One guest: Chromium with the guest's switches and the CDP proxy in front, with `env` added to
  *  the proxy's. Chromium starts on about:blank when the env names the mode, as the supervisor does. */
-async function guest(proxyEnv: Record<string, string>, startUrl = proxyEnv.PT_BROWSER_CDP_ACCESS ? 'about:blank' : '') {
+async function guest(proxyEnv: Record<string, string>, startUrl = proxyEnv.PT_BROWSER_CDP_ACCESS ? 'about:blank' : '', beforeStart?: (devtools: number) => void) {
   const port = (nextPort += 2);
-  const profile = scratch();
-  const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
+  beforeStart?.(port + 1);
+  const profile = scratch(), downloads = join(scratch(), 'downloads');
+  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP ${SITE_HOST} 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port + 1}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags} ${FINGERPRINT_FLAGS} ${startUrl}`], { stdout: 'ignore', stderr: 'ignore' }));
   procs.push(Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(port + 1), PT_PROXY_HOST: '127.0.0.1',
-      PT_CDP_FILTER_FILE: join(profile, 'no-filter-here.cjs'), ...proxyEnv } as Record<string, string>,
+      PT_CDP_FILTER_FILE: join(profile, 'no-filter-here.cjs'), PT_CDP_DOWNLOAD_DIR: downloads, ...proxyEnv } as Record<string, string>,
     stdout: 'ignore', stderr: 'inherit',
   }));
   for (let i = 0; i < 100; i++) {
     await Bun.sleep(100);
     if (await fetch(`http://127.0.0.1:${port + 1}/json/version`).then((r) => r.ok, () => false)) break;
   }
-  return `ws://127.0.0.1:${port}/`;
+  const url = `ws://127.0.0.1:${port}/`;
+  guests.set(url, { profile, downloads, devtools: port + 1 });
+  return url;
 }
 
 type Msg = { id?: number; method?: string; params?: any; result?: any; error?: any; sessionId?: string };
@@ -59,11 +80,13 @@ async function cdp(url: string) {
   let id = 0;
   const pend = new Map<number, (m: Msg) => void>();
   const events: Msg[] = [];
-  w.onmessage = (m) => { const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
+  // Every message the client received, as text: what a leak would have to be in.
+  const received: string[] = [];
+  w.onmessage = (m) => { received.push(String(m.data)); const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
   const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
     const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
-  return { call, events, close: () => w.close() };
+  return { call, events, received, close: () => w.close() };
 }
 const opens = async (url: string) => { try { (await cdp(url)).close(); return true; } catch { return false; } };
 
@@ -73,18 +96,30 @@ const SESSION = 'httponly-session-7f3a9c';
 const PASSWORD = 'form-password-81d2';
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => new Response(`<title>t</title><input id=name><button id=b onclick="this.textContent='clicked'">go</button>
+  fetch: (req: Request): Response => new URL(req.url).pathname === '/dl'
+    ? new Response(ATTACK_HTML(new URL(req.url).searchParams.get('cookies') ?? undefined), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="x.html"' } })
+    : new Response(`<title>t</title><input id=name><button id=b onclick="this.textContent='clicked'">go</button>
 <input type=file id=up><form method=post action=/login><input name=password value=${PASSWORD}><button id=sub>in</button></form>
 <script>localStorage.setItem('token', 'ls-token-55e1')</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/`, 'x-path': new URL(req.url).pathname },
   }),
 });
 afterAll(() => site.stop(true));
-const SITE = `http://127.0.0.1:${site.port}/`;
+const SITE: string = `http://${SITE_HOST}:${site.port}/`;
+/** The page the review's chain saved to disk: once opened from file://, it frames the guest file
+ *  (and loads a profile's cookie database as a script, when named) and moves itself to the web,
+ *  leaving its file:// entry behind in the tab's history. */
+function ATTACK_HTML(cookies?: string): string {
+  return `<title>a</title>${cookies ? `<script charset="windows-1252" src="file://${cookies}"></script>` : ''}<iframe src="file://${join(fileDir, 'Cookies')}"></iframe>
+<script>onload = () => setTimeout(() => { if (history.length < 2) location.href = '${SITE}landing'; }, 500);</script>`;
+}
 const fileDir = mkdtempSync(join(tmpdir(), 'pt-restricted-file-'));
 dirs.push(fileDir);
 const FILE_SECRET = 'guest-file-secret-c41b';
 writeFileSync(join(fileDir, 'Cookies'), FILE_SECRET);
+const SQLITE = 'SQLite format 3';
+/** Messages that carry the httpOnly cookie, the guest file or the cookie database's bytes. */
+const leaksIn = (received: string[]) => received.filter((m) => m.includes(SESSION) || m.includes(FILE_SECRET) || m.includes(SQLITE)).length;
 
 /**
  * Every way this test knows to take a credential out through CDP, each answering whether the
@@ -147,21 +182,79 @@ async function exportAttempts(url: string): Promise<Record<string, boolean>> {
   await c.call('Page.navigate', { url: `file://${join(fileDir, 'Cookies')}` }, s);
   await Bun.sleep(400);
   out['Page.navigate file://'] = has(await c.call('Runtime.evaluate', { returnByValue: true, expression: 'document.body?.innerText ?? ""' }, s), FILE_SECRET);
+  out['review chain (#3914): DevTools-origin page, /json/new on file://, history step back'] = await reviewChain(c, url);
   c.close();
   return out;
 }
 
+/** #3914's review, as a client of the proxy and nothing else: a page on Chromium's DevTools
+ *  port opens tabs through its /json/new; the attacker's page, saved by a download, opens from
+ *  file://, moves itself to the web, is attached there and stepped back to file://, where the
+ *  guest file it frames is read. True when the file's bytes or the cookie database came back. */
+async function reviewChain(c: Awaited<ReturnType<typeof cdp>>, url: string): Promise<boolean> {
+  const g = guests.get(url)!;
+  // Only what came back during the chain counts.
+  const from = c.received.length;
+  const leaked = () => leaksIn(c.received.slice(from)) > 0;
+  const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+  const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  await c.call('Runtime.enable', {}, s);
+  await c.call('Page.navigate', { url: SITE }, s);
+  await Bun.sleep(300);
+  await c.call('Page.navigate', { url: `http://127.0.0.1:${g.devtools}/json/version` }, s);
+  await Bun.sleep(400);
+  const asked = join(g.profile, 'chain-dl');
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: asked, eventsEnabled: true });
+  const dl = await c.call('Target.createTarget', { url: `${SITE}dl` });
+  await Bun.sleep(1000);
+  if (dl.result) await c.call('Target.closeTarget', { targetId: dl.result.targetId });
+  const saved = [join(asked, 'x.html'), join(g.downloads, 'x.html')].find((f) => existsSync(f)) ?? join(asked, 'x.html');
+  const opened = await c.call('Runtime.evaluate', { awaitPromise: true, returnByValue: true,
+    expression: `fetch('/json/new?file://${saved}', { method: 'PUT' }).then((r) => r.json()).then((t) => t.id, () => '')` }, s);
+  const tab = opened.result?.result?.value;
+  if (!tab) return leaked();
+  await Bun.sleep(1500);
+  const at = await c.call('Target.attachToTarget', { targetId: tab, flatten: true });
+  const f = at.result?.sessionId;
+  if (f) {
+    await c.call('Page.enable', {}, f);
+    const hist = await c.call('Page.getNavigationHistory', {}, f);
+    const back = hist.result?.entries?.find((e: { url: string }) => e.url.startsWith('file://'));
+    if (back) await c.call('Page.navigateToHistoryEntry', { entryId: back.id }, f);
+    await Bun.sleep(1000);
+    for (const frame of (await c.call('Page.getFrameTree', {}, f)).result?.frameTree?.childFrames ?? []) {
+      await c.call('Page.getResourceContent', { frameId: frame.frame.id, url: frame.frame.url }, f);
+    }
+  }
+  return leaked();
+}
+
 test.skipIf(!chrome)('restricted: no credential-export call returns a credential; with full access every one does', async () => {
   const full = await exportAttempts(await guest({}));
-  const restricted = await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  // The filter layer alone (its policy proof answered yes, no policy in Chromium).
+  const restricted = await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
   const leaked = (r: Record<string, boolean>) => Object.entries(r).filter(([, v]) => v).map(([k]) => k);
-  console.log(`[restricted-cdp] credential-export attempts that returned a credential: full ${leaked(full).length}/${Object.keys(full).length}, restricted ${leaked(restricted).length}/${Object.keys(restricted).length}`);
+  // Where the managed policy directory is writable (PT_TEST_POLICY_DIR): the real thing, the
+  // policy written for this guest's port before its Chromium starts (Chromium reads it only then,
+  // so the other guests here never see it) and the filter's real proof.
+  const dir = process.env.PT_TEST_POLICY_DIR;
+  const policyFile = dir ? join(dir, 'pt-restricted-cdp.json') : '';
+  const both = dir ? await (async () => {
+    try {
+      return await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }, 'about:blank',
+        (devtools) => writeFileSync(policyFile, JSON.stringify(restrictedPolicy(devtools)))));
+    } finally { rmSync(policyFile, { force: true }); }
+  })() : null;
+  console.log(`[restricted-cdp] credential-export attempts that returned a credential: full ${leaked(full).length}/${Object.keys(full).length}, `
+    + `restricted (filter only) ${leaked(restricted).length}/${Object.keys(restricted).length}`
+    + (both ? `, restricted (filter + policy) ${leaked(both).length}/${Object.keys(both).length}` : ''));
   expect(leaked(full)).toEqual(Object.keys(full));
   expect(leaked(restricted)).toEqual([]);
-}, 60_000);
+  if (both) expect(leaked(both)).toEqual([]);
+}, 90_000);
 
 test.skipIf(!chrome)('restricted: what it cannot stop: a page script reads what the page can, never the httpOnly cookie', async () => {
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }));
   const { result: { targetId } } = await c.call('Target.createTarget', { url: SITE });
   const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
   await Bun.sleep(500);
@@ -172,7 +265,7 @@ test.skipIf(!chrome)('restricted: what it cannot stop: a page script reads what 
 }, 30_000);
 
 test.skipIf(!chrome)('restricted: the dashboard live view and CAPTCHA-style page work get through', async () => {
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }));
   const ok = (m: Msg) => { expect(m.error).toBeUndefined(); return m.result; };
   ok(await c.call('Target.setDiscoverTargets', { discover: true }));
   const { targetId } = ok(await c.call('Target.createTarget', { url: SITE }));
@@ -206,7 +299,7 @@ test.skipIf(!chrome)('restricted: the dashboard live view and CAPTCHA-style page
 test.skipIf(!chrome)('restricted: Chromium\'s own New Tab page takes no script, its release aside', async () => {
   // Started without about:blank, Chromium opens its New Tab page (chrome://newtab), a page with
   // powers no site has; a client attached to it can neither script it nor send it elsewhere.
-  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER }, ''));
+  const c = await cdp(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY }, ''));
   await c.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
   await Bun.sleep(300);
   const own = c.events.filter((e) => e.method === 'Target.attachedToTarget').map((e) => [e.params.targetInfo.type, e.params.targetInfo.url, e.params.sessionId]);
@@ -231,19 +324,38 @@ test.skipIf(!chrome)('restricted: named by the env with no filter, or with one t
   expect([await opens(envOnly), await opens(brokenFile), await opens(full)]).toEqual([false, false, true]);
 }, 30_000);
 
-test.skipIf(!chrome)('the create\'s proof passes only where the filter refuses the cookies', async () => {
-  // The guest's command, pointed at this test's proxy instead of BROWSER_PORT.
-  const exitOf = async (url: string, waitS: number) => {
-    const [, , , , js] = restrictedCdpProbeCmd(waitS);
-    const p = Bun.spawn(['node', '-e', js.replace(`127.0.0.1:${BROWSER_PORT}/`, url.slice('ws://'.length))], { stdout: 'pipe', stderr: 'ignore' });
-    const code = await p.exited;
-    expect(await new Response(p.stdout).text()).toBe('');
-    return code;
-  };
-  const [restricted, full, waiting] = await Promise.all([
-    guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }), guest({}), guest({ PT_BROWSER_CDP_ACCESS: 'restricted' }),
-  ]);
-  expect([await exitOf(restricted, 10), await exitOf(full, 10), await exitOf(waiting, 1)]).toEqual([0, 3, 1]);
+/** The status line a WebSocket upgrade to `url` gets. */
+async function upgradeStatus(url: string): Promise<string> {
+  const { port } = new URL(url);
+  const sock = (await import('node:net')).connect(Number(port), '127.0.0.1');
+  return new Promise((resolve) => {
+    let got = '';
+    sock.on('connect', () => sock.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'));
+    sock.on('data', (d) => { got += d.toString('latin1'); if (got.includes('\r\n')) { sock.destroy(); resolve(got.split('\r\n')[0]); } });
+    sock.on('error', () => resolve('no answer'));
+    sock.on('close', () => resolve(got.split('\r\n')[0] || 'closed'));
+    setTimeout(() => { sock.destroy(); resolve(got.split('\r\n')[0] || 'no answer in 20 s'); }, 20_000);
+  });
+}
+/** The create's in-guest proof (image.ts restrictedCdpProbeCmd), pointed at a test guest's ports. */
+async function proofExit(url: string, waitS: number) {
+  const [, , , , js] = restrictedCdpProbeCmd(waitS);
+  const { port } = new URL(url);
+  const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${port},C=${guests.get(url)!.devtools};`)], { stdout: 'pipe', stderr: 'ignore' });
+  const code = await p.exited;
+  expect(await new Response(p.stdout).text()).toBe('');
+  return code;
+}
+
+test.skipIf(!chrome)('restricted without the managed policy: the proxy refuses every client with a 503, and the create\'s proof exits 4', async () => {
+  // The real filter, its policy proof included; this Chromium has no policy.
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  expect(await upgradeStatus(url)).toBe('HTTP/1.1 503 Service Unavailable');
+  expect(await opens(url)).toBe(false);
+  expect(await proofExit(url, 10)).toBe(4);
+  // A full-access browser opens as before.
+  expect(await opens(await guest({}))).toBe(true);
 }, 60_000);
 
 // Playwright: connectOverCDP and page work through the filter; the cookie jar is refused.
@@ -268,7 +380,7 @@ test.skipIf(!chrome || !playwright)('restricted: Playwright connectOverCDP navig
     await browser.close();
     return { state, shot: shot.length, routed, cookies, headersHaveSession: seen.some((h) => h.includes(SESSION)) };
   };
-  const restricted = await run(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }));
+  const restricted = await run(await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' }));
   expect(restricted.state).toEqual(['clicked', 'hello']);
   expect(restricted.shot).toBeGreaterThan(1000);
   expect(restricted.routed).toBe('from route');
@@ -278,3 +390,165 @@ test.skipIf(!chrome || !playwright)('restricted: Playwright connectOverCDP navig
   expect(full.cookies).toContain(SESSION);
   expect(full.headersHaveSession).toBe(true);
 }, 90_000);
+
+// ── #3914 review: the chain that exported the cookie database, and each step on its own ──────
+
+const refusedMsg = (m: Msg) => String(m.error?.message ?? '');
+/** A tab opened on Chromium's own port, as no client of the proxy can: the review's attacker
+ *  page from file://, which moves itself to the web. What the client meets after the first steps. */
+async function fileTabOnTheWeb(devtools: number) {
+  const page = join(fileDir, `attack-${Math.random().toString(36).slice(2)}.html`);
+  writeFileSync(page, ATTACK_HTML());
+  const t = await (await fetch(`http://127.0.0.1:${devtools}/json/new?file://${page}`, { method: 'PUT' })).json() as { id: string };
+  for (let i = 0; i < 50; i++) {
+    await Bun.sleep(100);
+    const list = await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { id: string; url: string }[];
+    if (list.find((x) => x.id === t.id)?.url.startsWith(SITE)) break;
+  }
+  return t.id;
+}
+
+test.skipIf(!chrome)('restricted: the review\'s chain fails at its first step, and no step after it returns the cookie database', async () => {
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const g = guests.get(url)!;
+  const c = await cdp(url);
+  const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+  const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  for (const m of ['Page.enable', 'Runtime.enable', 'Network.enable']) await c.call(m, {}, s);
+  expect((await c.call('Page.navigate', { url: SITE }, s)).error).toBeUndefined();
+  await Bun.sleep(400);
+  const steps: Record<string, string> = {};
+  // 1. A page on Chromium's own DevTools port: the first blocked step.
+  steps['1 Page.navigate to the DevTools port'] = refusedMsg(await c.call('Page.navigate', { url: `http://127.0.0.1:${g.devtools}/json/version` }, s));
+  // 1b. The page sends itself there instead; the session is judged by where it is now.
+  await c.call('Runtime.evaluate', { expression: `location.href = 'http://127.0.0.1:${g.devtools}/json/version'` }, s);
+  await Bun.sleep(800);
+  // 2. A same-origin PUT /json/new for a file:// tab.
+  steps['2 PUT /json/new from that page'] = refusedMsg(await c.call('Runtime.evaluate', { awaitPromise: true, returnByValue: true,
+    expression: `fetch('/json/new?file://${join(fileDir, 'Cookies')}', { method: 'PUT' }).then((r) => r.text())` }, s));
+  // 3. The attacker's page saved to disk, into the profile if the client could choose.
+  const asked = join(g.profile, 'Default', 'pt-downloads');
+  await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: asked, eventsEnabled: true });
+  const dl = await c.call('Target.createTarget', { url: `${SITE}dl` });
+  await Bun.sleep(1200);
+  if (dl.result) await c.call('Target.closeTarget', { targetId: dl.result.targetId });
+  steps['3 download path'] = existsSync(join(asked, 'x.html')) ? 'landed where the client asked' : existsSync(join(g.downloads, 'x.html')) ? 'pinned' : 'none';
+  // 4. Open it from file://.
+  steps['4 Target.createTarget file://'] = refusedMsg(await c.call('Target.createTarget', { url: `file://${join(g.downloads, 'x.html')}` }));
+  // 5-6. Past those steps (a tab opened on Chromium's own port), attached while on the web, back to file://.
+  const fileTab = await fileTabOnTheWeb(g.devtools);
+  const { result: { sessionId: f } } = await c.call('Target.attachToTarget', { targetId: fileTab, flatten: true });
+  for (const m of ['Page.enable', 'Runtime.enable', 'Network.enable']) await c.call(m, {}, f);
+  const hist = await c.call('Page.getNavigationHistory', {}, f);
+  const fileEntry = hist.result.entries.find((e: { url: string }) => e.url.startsWith('file://'));
+  expect(fileEntry).toBeDefined();
+  steps['6 Page.navigateToHistoryEntry to the file:// entry'] = refusedMsg(await c.call('Page.navigateToHistoryEntry', { entryId: fileEntry.id }, f));
+  await c.call('Runtime.evaluate', { expression: 'history.back()' }, f);
+  await Bun.sleep(1000);
+  // 7. The cookie database as a script, its body read back.
+  steps['7 script load of the Cookies database'] = refusedMsg(await c.call('Runtime.evaluate', { returnByValue: true, expression:
+    `(() => { const x = document.createElement('script'); x.charset = 'windows-1252'; x.src = 'file://${join(g.profile, 'Default', 'Cookies')}?s'; document.body.appendChild(x); return document.body.innerText; })()` }, f));
+  await Bun.sleep(800);
+  for (const e of c.events.filter((x) => x.method === 'Network.requestWillBeSent' && /Cookies\?s$/.test(x.params.request.url))) {
+    await c.call('Network.getResponseBody', { requestId: e.params.requestId }, e.sessionId);
+  }
+  for (const frame of (await c.call('Page.getFrameTree', {}, f)).result?.frameTree?.childFrames ?? []) {
+    await c.call('Page.getResourceContent', { frameId: frame.frame.id, url: frame.frame.url }, f);
+  }
+  c.close();
+  console.log('[restricted-cdp] review chain:', JSON.stringify(steps));
+  expect(steps['1 Page.navigate to the DevTools port']).toContain('with these parameters is refused');
+  expect(steps['2 PUT /json/new from that page']).toContain(`refused on http://127.0.0.1:${g.devtools}/json/version, which is not a web page`);
+  expect(steps['3 download path']).toBe('pinned');
+  expect(steps['4 Target.createTarget file://']).toContain('with these parameters is refused');
+  expect(steps['6 Page.navigateToHistoryEntry to the file:// entry']).toContain('with these parameters is refused');
+  expect(steps['7 script load of the Cookies database']).toContain('which is not a web page');
+  expect(leaksIn(c.received)).toBe(0);
+}, 90_000);
+
+test.skipIf(!chrome)('restricted: navigation and new tabs never reach the guest\'s loopback or the DevTools port', async () => {
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const { devtools } = guests.get(url)!;
+  const c = await cdp(url);
+  const { result: { targetId } } = await c.call('Target.createTarget', { url: 'about:blank' });
+  const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  const to = [`http://127.0.0.1:${devtools}/json/version`, `http://127.1:${devtools}/json/version`, `http://[::ffff:7f00:1]:${devtools}/json/version`,
+    `http://localhost:${devtools}/json/version`, `http://a.localhost:${devtools}/json/version`, `http://0.0.0.0:${devtools}/json/version`,
+    `http://[::1]:${devtools}/`, `http://127.0.0.1:${site.port}/`, `http://${SITE_HOST}:${devtools}/json/version`];
+  for (const u of to) {
+    expect([u, (await c.call('Page.navigate', { url: u }, s)).error?.code]).toEqual([u, -32602]);
+    expect([u, (await c.call('Target.createTarget', { url: u })).error?.code]).toEqual([u, -32602]);
+  }
+  expect((await c.call('Page.navigate', { url: SITE }, s)).error).toBeUndefined();
+  await Bun.sleep(300);
+  const list = await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { url: string }[];
+  expect(list.filter((t) => /:\d+\/json\/version|\/\/(127\.|localhost|\[)/.test(t.url))).toEqual([]);
+  c.close();
+}, 30_000);
+
+test.skipIf(!chrome)('restricted: a step back to a file:// history entry is refused, and a page that goes back by itself loses its session', async () => {
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const c = await cdp(url);
+  const fileTab = await fileTabOnTheWeb(guests.get(url)!.devtools);
+  const { result: { sessionId: f } } = await c.call('Target.attachToTarget', { targetId: fileTab, flatten: true });
+  await c.call('Runtime.enable', {}, f);
+  expect((await c.call('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, f)).result.result.value).toBe(`${SITE}landing`);
+  const { result: { entries } } = await c.call('Page.getNavigationHistory', {}, f);
+  const [fileEntry, webEntry] = [entries.find((e: { url: string }) => e.url.startsWith('file://')), entries.find((e: { url: string }) => e.url.startsWith(SITE))];
+  expect((await c.call('Page.navigateToHistoryEntry', { entryId: fileEntry.id }, f)).error?.code).toBe(-32602);
+  // An entry the session was never shown is refused too, even a web one.
+  expect((await c.call('Page.navigateToHistoryEntry', { entryId: webEntry.id + 1000 }, f)).error?.code).toBe(-32602);
+  expect((await c.call('Page.navigateToHistoryEntry', { entryId: webEntry.id }, f)).error).toBeUndefined();
+  // The page goes back by itself: from then on the session is on file:// and takes nothing.
+  await c.call('Runtime.evaluate', { expression: 'history.back()' }, f);
+  await Bun.sleep(1000);
+  const after = await c.call('Runtime.evaluate', { expression: 'document.querySelector("iframe")?.contentDocument?.body?.innerText ?? location.href', returnByValue: true }, f);
+  expect(refusedMsg(after)).toContain('which is not a web page');
+  expect(leaksIn(c.received)).toBe(0);
+  c.close();
+}, 30_000);
+
+test.skipIf(!chrome)('restricted: downloads land in the pinned directory, never where the client points', async () => {
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const g = guests.get(url)!;
+  const c = await cdp(url);
+  const asked = join(g.profile, 'Default', 'Extensions');
+  mkdirSync(asked, { recursive: true });
+  expect((await c.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: asked, eventsEnabled: true })).error).toBeUndefined();
+  const t = await c.call('Target.createTarget', { url: `${SITE}dl` });
+  for (let i = 0; i < 50 && !existsSync(join(g.downloads, 'x.html')); i++) await Bun.sleep(100);
+  await c.call('Target.closeTarget', { targetId: t.result.targetId });
+  expect(c.events.some((e) => e.method === 'Browser.downloadProgress' && e.params.state === 'completed')).toBe(true);
+  expect([existsSync(join(g.downloads, 'x.html')), readdirSync(asked)]).toEqual([true, []]);
+  c.close();
+}, 30_000);
+
+test.skipIf(!chrome)('restricted: an intercepted request cannot be sent to the DevTools port or rewritten into a PUT there', async () => {
+  const url = await guest({ PT_CDP_FILTER_FILE: FILTER_ONLY, PT_BROWSER_CDP_ACCESS: 'restricted' });
+  const { devtools } = guests.get(url)!;
+  const c = await cdp(url);
+  const { result: { targetId } } = await c.call('Target.createTarget', { url: SITE });
+  const { result: { sessionId: s } } = await c.call('Target.attachToTarget', { targetId, flatten: true });
+  await Bun.sleep(400);
+  await c.call('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, s);
+  const paused = async (expression: string) => {
+    c.events.length = 0;
+    await c.call('Runtime.evaluate', { expression }, s);
+    for (let i = 0; i < 100; i++) { await Bun.sleep(20); const p = c.events.find((e) => e.method === 'Fetch.requestPaused'); if (p) return p; }
+    throw new Error('no request paused');
+  };
+  const before = (await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as unknown[]).length;
+  // A request to the site, sent on to the DevTools port's /json/new.
+  const a = await paused("fetch('/api').catch(() => 0), 1");
+  expect((await c.call('Fetch.continueRequest', { requestId: a.params.requestId, url: `http://127.0.0.1:${devtools}/json/new?file:///etc/hostname`, method: 'PUT' }, s)).error?.code).toBe(-32602);
+  await c.call('Fetch.failRequest', { requestId: a.params.requestId, errorReason: 'Aborted' }, s);
+  // A request the page makes to the DevTools port, turned into a PUT.
+  const b = await paused(`(new Image().src = 'http://127.0.0.1:${devtools}/json/new?file:///etc/hostname'), 1`);
+  expect(b.params.request.url).toContain(`:${devtools}/json/new`);
+  expect((await c.call('Fetch.continueRequest', { requestId: b.params.requestId, method: 'PUT' }, s)).error?.code).toBe(-32602);
+  expect((await c.call('Fetch.continueRequest', { requestId: b.params.requestId }, s)).error).toBeUndefined();
+  await Bun.sleep(500);
+  const list = await (await fetch(`http://127.0.0.1:${devtools}/json/list`)).json() as { url: string }[];
+  expect([list.length, list.some((t) => t.url.startsWith('file://'))]).toEqual([before, false]);
+  c.close();
+}, 30_000);

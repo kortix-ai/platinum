@@ -3,7 +3,7 @@
 // state poll until it is running, and the request carries on. Everything the
 // edge needs from the outside world is injected, so the two failure modes that
 // bit dev on 2026-09-05 are CLAIMS (autoResume.test.ts), not comments:
-//   • a resume the control plane REFUSED (402/403/404/429) must not spend the
+//   • a resume the control plane REFUSED (402/403/404/429, 409 sandbox_deleting) must not spend the
 //     whole poll budget — ~60 GETs — on a box that will not come up;
 //   • a poll the control plane refuses must be SAID once per status change, not
 //     swallowed: a 403 (host key outside its allowlist) polled for 30 s and
@@ -48,6 +48,9 @@ export function parseResumeMs(raw: string | undefined): number {
 // 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
 // box will not come up until the org frees compute, so polling only waits.
 export const REFUSED = [402, 403, 404, 429] as const;
+/** 409 codes that end a wake at once too. Any other 409 (in_progress) is a start in flight: polled.
+ *  sandbox_deleting: the browsers expiry sweep is deleting the box (apps/api/src/browsers/lifetimeKey.ts). */
+export const REFUSED_409_CODES = ['sandbox_deleting'] as const;
 /** After a REFUSED /resume, requests for that sandbox fail fast this long without asking again. */
 export const REFUSED_COOLDOWN_MS = 10_000;
 const REFUSED_MEMO_MAX = 10_000;
@@ -150,12 +153,13 @@ export function makeAutoResume(deps: AutoResumeDeps) {
             method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
           });
           log(`[auto-resume] ${route.fullId} state=${state} resume → ${r.status}`);
+          const code = r.status === 409 ? String(((await r.json().catch(() => null)) as { code?: unknown } | null)?.code ?? '') : '';
           // Definitive refusal — 402 = out of credits (the box will NOT come up
           // until they top up), 403/404 = not this edge's to wake, 429 = the
           // org's pool is full. Fail fast; a
           // repeat hit fails fast again until /resume starts succeeding.
-          if ((REFUSED as readonly number[]).includes(r.status)) {
-            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
+          if ((REFUSED as readonly number[]).includes(r.status) || (REFUSED_409_CODES as readonly string[]).includes(code)) {
+            log(`[auto-resume] ${route.fullId} refused (${r.status}${code ? ` ${code}` : ''}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
             if (refusedUntil.size >= REFUSED_MEMO_MAX) refusedUntil.clear();
             refusedUntil.set(shortId, now() + REFUSED_COOLDOWN_MS);
             return false;

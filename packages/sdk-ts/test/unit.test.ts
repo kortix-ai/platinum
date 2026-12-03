@@ -1290,6 +1290,31 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('browser metadata and sealed profiles: tags on create, metadata[k]=v filters on list, seal by update', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'bpf_1', rows: [], total: 0, has_more: false }));
+  await dn.browsers.create({ name: 'x', metadata: { owner: 'u1' } });
+  await dn.browsers.list({ limit: 5, metadata: { owner: 'u 1&x', team: 't' } });
+  await dn.browsers.profiles.create('work', { exportable: false, metadata: { owner: 'u1' } });
+  await dn.browsers.profiles.list({ metadata: { owner: 'u1' } });
+  await dn.browsers.profiles.update('bpf_1', { exportable: false });
+  await dn.browsers.profiles.update('bpf_1', { metadata: { owner: 'u2' } });
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'GET /v1/browsers', 'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles',
+    'PATCH /v1/browsers/profiles/bpf_1', 'PATCH /v1/browsers/profiles/bpf_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', metadata: { owner: 'u1' } });
+  expect(calls[1].url.searchParams.get('limit')).toBe('5');
+  expect(calls[1].url.searchParams.get('metadata[owner]')).toBe('u 1&x');
+  expect(calls[1].url.searchParams.get('metadata[team]')).toBe('t');
+  expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'work', exportable: false, metadata: { owner: 'u1' } });
+  expect(calls[3].url.search).toBe('?metadata%5Bowner%5D=u1');
+  expect(JSON.parse(calls[4].body as string)).toEqual({ exportable: false });
+  expect(JSON.parse(calls[5].body as string)).toEqual({ metadata: { owner: 'u2' } });
+  // An empty value would be dropped from the query and the list would answer with every row.
+  await expect(dn.browsers.list({ metadata: { owner: '' } })).rejects.toThrow('non-empty');
+  expect(calls).toHaveLength(6);
+});
+
 test('browsers.create sends a custom or managed proxy as given', async () => {
   const { dn, calls } = client(() => json(201, { id: 'brw_1', cdp_url: 'wss://x', cdp_url_expires_at: 'z' }));
   await dn.browsers.create({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
@@ -1314,4 +1339,16 @@ test('exec, sh and runCode send ?resume=true only when asked, and allow the star
     '/v1/sandboxes/sbx_1/run-code?resume=true',
   ]);
   expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
+});
+
+test('browsers: create sends max_duration_minutes and on_expire, and limits() reads the running count', async () => {
+  const { dn, calls } = client((c) => c.url.pathname === '/v1/browsers/limits'
+    ? json(200, { running: 2, max_running: 4, available: 2 })
+    : json(201, { id: 'brw_1', status: 'running', expires_at: '2026-12-03T12:00:00Z', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' }));
+  const b = await dn.browsers.create({ max_duration_minutes: 60, on_expire: 'delete' });
+  expect(b.expires_at).toBe('2026-12-03T12:00:00Z');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ max_duration_minutes: 60, on_expire: 'delete' });
+  const l = await dn.browsers.limits();
+  expect(`${calls[1].method} ${calls[1].url.pathname}`).toBe('GET /v1/browsers/limits');
+  expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
 });
