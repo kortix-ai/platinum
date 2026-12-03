@@ -176,6 +176,21 @@ async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
 }
 
 /**
+ * Remove what a stopped move copied into a volume's shared namespace: each
+ * entry of its root, with what it holds. The namespace stays, empty: a drop
+ * would refuse the volume's id for good (hosts/sharedfs/internal/metad/drop.go
+ * step 1), and a later move of the volume copies into it again. Returns how
+ * many root entries it removed.
+ */
+async function emptySharedCopy(volumeId: string): Promise<number> {
+  const root = await sfsFiles.list(volumeId, { path: '/', max: MAX_ENTRIES });
+  await pool(root.entries, 4, async (e) => {
+    await sfsFiles.remove(volumeId, e.path, true).catch((x) => { if (!notFound(x)) throw x; });
+  });
+  return root.entries.length;
+}
+
+/**
  * The content of one drive file for the shared volume: the one seam between
  * the tree (planTree, metadata only) and the data.
  *
@@ -565,8 +580,25 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   // The volume's org before the first byte, so the copy's chunks land in the
   // org's store (metad orgstore.go), as a new shared volume's do
   // (service.ts createSharedfsVolume); else they go to the base store until
-  // the meter names the org after the flip.
+  // the meter names the org after the flip. Never undone: the metadata
+  // service writes a volume's org once and keeps it (metad volorg.go), and
+  // this is the volume's own org, which a later move names again.
   await (await import('./sharedfsMeter')).registerSharedfsOrg(volumeId, vol.orgId);
+
+  // A stop from here on leaves the volume block and what was copied in its
+  // shared namespace, for the next run that moves it: a copy skips what
+  // matches. No run moves a volume that has its own retention (driveBlocker
+  // own_retention; a PATCH can set one at any moment of the move), so for
+  // that volume the copy is removed before the stop. A setting given after
+  // the stop leaves the copy in place.
+  const leave = async (result: D2sOutcome['result'], step: string, detail: string) => {
+    const [row] = await db.execute(sql`SELECT fs_type, retention FROM volumes WHERE id = ${volumeId}`) as any[];
+    if (row?.fs_type !== 'block' || row.retention == null) return stop(result, step, detail);
+    const copy = await emptySharedCopy(volumeId).then(
+      (n) => `own_retention: the shared copy is removed (${n} root entr${n === 1 ? 'y' : 'ies'})`,
+      (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
+    return stop(result, step, `${detail}; ${copy}`);
+  };
 
   // 1-2: copy and catch up while the sandboxes write.
   const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
@@ -589,22 +621,21 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
       at = head;
     }
   } catch (e: any) {
-    // Nothing flipped: the volume is block as it was; the shared namespace
-    // keeps what was copied and the next run reconciles it.
-    return stop('failed', 'copy', e?.message ?? String(e));
+    // Nothing flipped: the volume is block as it was (leave).
+    return leave('failed', 'copy', e?.message ?? String(e));
   }
 
   // 3: fence the running writers.
   const rows = await liveRows(volumeId);
   const other = rows.filter((r) => !deviceless(r) && !switchable(r));
-  if (other.length) return stop('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
+  if (other.length) return leave('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
   const live = rows.filter(switchable);
   const unsealed: string[] = [];
   for (const r of live) {
     const why = await seal(r.sandbox_id, r.mount_path);
     if (why) unsealed.push(`${r.sandbox_id}:${r.mount_path}: ${why}`);
   }
-  if (unsealed.length) return stop('busy', 'seal', `not switched live, converts once its sandbox stops: ${unsealed.join('; ')}`);
+  if (unsealed.length) return leave('busy', 'seal', `not switched live, converts once its sandbox stops: ${unsealed.join('; ')}`);
   const tFence = Date.now();
   const detached: Slot[] = [];
   const refusals: string[] = [];
@@ -615,7 +646,7 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   }
   const putBack = async (result: D2sOutcome['result'], step: string, detail: string) => {
     const failed = await reattachBlock(volumeId, detached);
-    return stop(result, step, `${detail}${failed.length ? `; NOT put back: ${failed.join('; ')}` : ''}`);
+    return leave(result, step, `${detail}${failed.length ? `; NOT put back: ${failed.join('; ')}` : ''}`);
   };
   if (refusals.length) return putBack('busy', 'fence', `a mount could not be detached (it converts once its sandbox stops): ${refusals.join('; ')}`);
 
@@ -780,24 +811,29 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
 
 // ── batches ────────────────────────────────────────────────────────────────
 
-export type D2sCandidate = { id: string; org_id: string; name: string; logical_bytes: number; file_count: number; live: number };
+/** blocked: why a run will not move it (driveBlocker), null when it will try. */
+export type D2sCandidate = { id: string; org_id: string; name: string; logical_bytes: number; file_count: number; live: number; blocked: 'own_retention' | null };
 
 /**
  * Block drives of `orgs` (all orgs when empty; listed in that org order),
- * smallest first, or just `only`. For a rollback: the converted ones.
+ * smallest first, or just `only`. For a rollback: the converted ones. A drive
+ * with its own retention is never moved (driveBlocker own_retention): a
+ * listing by org leaves it out, and one that names it in `only` lists it with
+ * blocked 'own_retention', so a dry run says why a run will not move it.
  */
 export async function listDriveCandidates(opts: { orgs?: string[]; only?: string[]; limit?: number; rollback?: boolean }): Promise<D2sCandidate[]> {
   const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
   const orgs = opts.orgs ?? [];
   return await db.execute(sql`
     SELECT v.id, v.org_id, v.name, v.logical_bytes::bigint AS logical_bytes, v.file_count::bigint AS file_count,
-           (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live
+           (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live,
+           CASE WHEN v.retention IS NOT NULL THEN 'own_retention' END AS blocked
       FROM volumes v
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND v.sync_mode = 'drive' AND v.mount_path IS DISTINCT FROM '/'
        -- a volume cache entry stays the block volume it was saved as (volcache/service.ts)
        AND v.kind IS DISTINCT FROM 'cache'
-       -- a volume with its own retention stays block (driveBlocker own_retention)
-       ${opts.rollback ? sql`` : sql`AND v.retention IS NULL`}
+       -- a volume with its own retention stays block (driveBlocker own_retention); named, it is listed as blocked
+       ${opts.rollback || opts.only?.length ? sql`` : sql`AND v.retention IS NULL`}
        AND v.fs_type = ${opts.rollback ? 'sharedfs' : 'block'}
        ${opts.rollback ? sql`AND v.head_commit_id IS NOT NULL` : sql``}
        ${orgs.length ? sql`AND v.org_id = ANY(${arr(orgs)})` : sql``}
