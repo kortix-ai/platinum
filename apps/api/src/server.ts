@@ -89,6 +89,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
+import { startBrowserOrphanReaper } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -98,6 +99,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
+import { startBrowserExpirySweep } from './browsers/expiry';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startVolumeSourceRunLoop } from './vol/source/service';
@@ -3529,6 +3531,7 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // so nothing else ever moves them) and settle the apps they left 'deploying'.
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
+startBrowserOrphanReaper(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
@@ -3547,6 +3550,9 @@ startCapacityPlanner(() => regionLeader.isLeader());
 // The admin panel's analytics read hourly rollups this region's leader keeps
 // current every 5 minutes, instead of raw rows per page load (adminRollups.ts).
 startAdminRollups(() => regionLeader.isLeader());
+// Browsers past their max_duration_minutes are paused, or deleted when they asked
+// (browsers/expiry.ts). Region leader: browsers and sandboxes are regional.
+startBrowserExpirySweep(() => regionLeader.isLeader());
 // Every process keeps its own top-orgs answer warm (admin.ts startAdminWarmers).
 startAdminWarmers();
 // Connected buckets' sync runs (vol/source/service.ts): each starts in the
@@ -4137,6 +4143,7 @@ const server = Bun.serve(scopeServe({
     },
     message(ws, message) {
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
+        // Also keeps the idle clock, unless the upgrade was plumbing (sandboxProxy.ts).
         forwardSandboxProxyMessage(ws as any, message);
         return;
       }

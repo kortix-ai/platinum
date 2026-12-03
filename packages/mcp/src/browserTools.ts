@@ -518,6 +518,32 @@ export function registerBrowserTools(
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
+  // browser_get's cost guardrails: the API's usage estimate and the maximum run time, as it reads them.
+  const usageShape = {
+    expires_at: z.string().nullable().optional(),
+    max_duration_minutes: z.number().int().nullable().optional(),
+    on_expire: z.string().nullable().optional(),
+    usage: z.object({
+      running_seconds: z.number(), egress_bytes: z.number(), residential_bytes: z.number(), estimated_cost_usd: z.number(),
+    }).nullable().optional(),
+  };
+  const usageOf = (b: Browser) => {
+    const u = (b as { usage?: Record<string, unknown> }).usage;
+    const num = (v: unknown) => (typeof v === 'number' ? v : 0);
+    return {
+      expires_at: b.expires_at ?? null,
+      max_duration_minutes: typeof b.max_duration_minutes === 'number' ? b.max_duration_minutes : null,
+      on_expire: b.on_expire ?? null,
+      usage: u ? { running_seconds: num(u.running_seconds), egress_bytes: num(u.egress_bytes), residential_bytes: num(u.residential_bytes),
+        estimated_cost_usd: num(u.estimated_cost_usd) } : null,
+    };
+  };
+  const usageLine = (r: ReturnType<typeof usageOf>) => [
+    ...(r.usage ? [`ran ${Math.round(r.usage.running_seconds / 60)} min, sent ${(r.usage.egress_bytes / 2 ** 20).toFixed(1)} MiB `
+      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)} so far (an estimate)`] : []),
+    ...(r.expires_at ? [`${r.on_expire === 'delete' ? 'deleted' : 'paused'} at ${r.expires_at}: it runs at most ${r.max_duration_minutes} min in one go`] : []),
+  ];
+
   const fail = (e: unknown, id?: string): ToolResult => ({
     content: [text(`Error: ${redact(browserErrorText(e, id))}`)], isError: true,
   });
@@ -577,7 +603,7 @@ export function registerBrowserTools(
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
       country: z.string().length(2).optional()
-        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else US."),
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's, else US."),
       proxy: z.union([
         z.object({
           type: z.literal('managed'),
@@ -588,7 +614,7 @@ export function registerBrowserTools(
           server: z.string().min(1).max(1024).describe("The user's own proxy: 'http://host:port', 'https://host:port' or 'socks5://host:port'."),
           username: z.string().max(255).optional(),
           password: z.string().max(255).optional(),
-          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Exit country; omitted, it is looked up through the proxy.'),
+          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe("Country the browser presents as (timezone and languages), e.g. 'DE'. It routes nothing: the exit is wherever this proxy goes. Omitted, it is looked up through the proxy."),
         }).strict(),
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
@@ -655,14 +681,17 @@ export function registerBrowserTools(
     title: 'Get browser',
     description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleted, or a newer one), '
       + 'idle timeout, and the last error of a failed or unresponsive browser. Unresponsive: the sandbox runs but Chromium '
-      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it.',
+      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it. '
+      + 'Also what it has used and about what it has cost so far, and when its maximum run time pauses it.',
     inputSchema: { browser_id: browserId },
-    outputSchema: { ...rowShape },
+    outputSchema: { ...rowShape, ...usageShape },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ browser_id }) => {
     try {
-      const r = row(await client.browsers.get(browser_id));
-      return out([], [rowLine(r)], r);
+      const b = await client.browsers.get(browser_id);
+      const r = row(b);
+      const u = usageOf(b);
+      return out([], [rowLine(r), ...usageLine(u)], { ...r, ...u });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
     }

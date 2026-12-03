@@ -20,6 +20,8 @@ import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
+import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
+import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
@@ -30,10 +32,12 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
-type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null } | null;
+type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
+  cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -81,15 +85,18 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
+    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it.
+    ...lifetimeView(sbx, status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
 type BrowserView = ReturnType<typeof view>;
 
-const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name };
+const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name, cpu: sandboxes.cpu, ...LIFETIME_COLS };
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
@@ -325,18 +332,27 @@ type CreateInput = {
   fingerprint?: FingerprintInput | false;
   /** The saved profile the browser starts from: its fingerprint's seed. */
   profileId?: string;
+  /** Paused (or deleted) once it has run this long in one go (limits.ts). */
+  max_duration_minutes?: number; on_expire?: OnExpire;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
   proxy?: ProxyRequest;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The caller's owner tags (metadata.ts), checked by the route. */
+  metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
+  // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
+  // timeout gets the org's default.
+  const lifetimeError = lifetimeInputError(input);
+  if (lifetimeError) throw new BrowserError(400, 'bad_request', lifetimeError);
+  input = { ...input, idle_timeout_minutes: idleTimeoutFor(auth, input.idle_timeout_minutes) };
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
   const prior = async () => idemKey
     ? (await db.select().from(browsers).where(and(eq(browsers.orgId, auth.orgId), eq(browsers.actorKey, actorKey), eq(browsers.idempotencyKey, idemKey))).limit(1))[0]
@@ -361,6 +377,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    metadata: input.metadata ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -399,6 +416,7 @@ async function initialize(
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
+    // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
@@ -430,13 +448,15 @@ async function initialize(
       expose: [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
+      // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
+      ...lifetimeCreateBody(input),
       wait: true,
       ...BROWSER_KINDS[kind].sandbox,
       ...(input.region ? { region: input.region } : {}),
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -483,6 +503,9 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
+
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -532,9 +555,14 @@ async function replay(auth: AuthCtx, b: Row) {
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
-export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
+export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView & { usage: Awaited<ReturnType<typeof browserUsage>> | null }> {
   const { row, sbx } = await load(auth, id);
-  return checkedView(row, sbx);
+  // Usage (usage.ts) is two indexed reads, run while the guest is asked whether Chromium answers.
+  // A failed read is `usage: null`, never a failed get; a request another region forwards (its
+  // ownership probe or a forwarded call, usage.ts withoutUsage) skips it.
+  const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
+  const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
+  return { ...v, usage: u };
 }
 
 /** The view right after an operation that already knows where Chromium stands. */
@@ -552,8 +580,10 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
 // (#3928), the expression changes nothing and the plain column order is the same order.
 const LIST_ORDER = [desc(sql`date_trunc('milliseconds', ${browsers.createdAt})`), desc(browsers.id)] as const;
 
-export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
-  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
+/** One page of this region's browsers, newest first. `match`: only browsers whose metadata
+ *  has every pair (metadata.ts). */
+export async function listBrowsers(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
+  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt), metadataWhere(browsers.metadata, match));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
@@ -627,4 +657,51 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
   return { id, status: 'deleted' };
+}
+
+// ── orphans ─────────────────────────────────────────────────────────────────
+
+/** How long a browser keeps its row after its sandbox was deleted, before the sweep marks it. */
+export const ORPHAN_GRACE_MS = 5 * 60_000;
+/** Rows marked per pass; the next pass takes the rest. */
+const ORPHAN_BATCH = 1000;
+export const ORPHAN_REASON = 'the browser sandbox was deleted outside the browsers API';
+
+/**
+ * A browser whose sandbox was deleted behind its back (through the sandbox API, an
+ * org's cleanup, a reaper) reads as `deleted` (deriveStatus) but kept its row, so it
+ * stayed in every list and in `total` for good. This marks those rows deleted, on
+ * proof only: the sandbox row exists and says it is deleted, for longer than
+ * ORPHAN_GRACE_MS. A missing sandbox row is never proof (production never removes one),
+ * and a browser that never became ready, or failed, is left as it is. The row stays
+ * readable by id with its reason; only lists stop showing it. Regional, like the table.
+ */
+export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> {
+  const cutoff = new Date(now.getTime() - ORPHAN_GRACE_MS);
+  // DESTROY(browser-orphan-row-deleted): a browsers row only; the sandbox state is read as proof.
+  const rows = await db.execute(sql`
+    UPDATE browsers SET deleted_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
+                        last_error = COALESCE(browsers.last_error, ${ORPHAN_REASON})
+     WHERE browsers.id IN (
+       SELECT b.id FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+        WHERE b.deleted_at IS NULL AND b.failed_at IS NULL AND b.ready_at IS NOT NULL
+          AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+          AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
+        LIMIT ${ORPHAN_BATCH})
+       AND browsers.deleted_at IS NULL
+    RETURNING browsers.id`) as unknown as { id: string }[];
+  const ids = Array.from(rows, (r) => r.id);
+  if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
+  return ids;
+}
+
+let orphanReaperStarted = false;
+/** Region leader only: browsers is regional. Every 5 minutes. */
+export function startBrowserOrphanReaper(isLeader: () => boolean): void {
+  if (orphanReaperStarted) return;
+  orphanReaperStarted = true;
+  setInterval(() => {
+    if (!isLeader()) return;
+    reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+  }, 5 * 60_000).unref?.();
 }

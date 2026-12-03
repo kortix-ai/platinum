@@ -1951,10 +1951,55 @@ export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
   return runInLane(volLoopDb(), fn);
 }
 
+/**
+ * How long one reaper step may run before the pass moves on without it. The
+ * minute loop skips a tick while a pass runs, so a step whose promise never
+ * settles stopped every later pass: prod 2026-12-02, a pass started during a
+ * database stall never ended, and for hours no intent expired and no
+ * commit.json was rewritten. Statements are cancelled at
+ * VOL_LOOP_STATEMENT_DEADLINE_MS, so a step past this is wedged off the wire.
+ */
+export const REAPER_STEP_DEADLINE_MS = 5 * 60_000;
+
+/** Steps that ran past the deadline and have not settled yet: not started again until they do. */
+const wedgedSteps = new Map<string, number>();
+
+/**
+ * Run one reaper step under REAPER_STEP_DEADLINE_MS. A failure is logged; a
+ * step past the deadline is left to finish on its own (it cannot be
+ * cancelled), alerted once, and skipped by later passes until it settles, so
+ * the other steps keep their minute and a wedged step never runs twice at once.
+ */
+export async function runReaperStep(name: string, fn: () => Promise<unknown>, deadlineMs = REAPER_STEP_DEADLINE_MS): Promise<void> {
+  const since = wedgedSteps.get(name);
+  if (since !== undefined) {
+    console.warn(`[vol] reaper ${name}: skipped, the run started ${Math.round((Date.now() - since) / 1000)} s ago has not ended`);
+    return;
+  }
+  const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const run = (async () => { await fn(); })();
+  const overdue = new Promise<'overdue'>((resolve) => { timer = setTimeout(() => resolve('overdue'), deadlineMs); });
+  try {
+    const r = await Promise.race([run.then(() => 'done' as const), overdue]);
+    if (r === 'overdue') {
+      wedgedSteps.set(name, startedAt);
+      console.error(`[vol] ALERT reaper ${name} still running after ${Math.round(deadlineMs / 1000)} s; later passes go on without it`);
+      captureMessage('volume reaper step wedged', 'error', { alertKey: 'vol_reaper_step_wedged', step: name, deadlineMs });
+      run.then(
+        () => console.warn(`[vol] reaper ${name}: ended after ${Math.round((Date.now() - startedAt) / 1000)} s`),
+        (e: any) => console.warn(`[vol] reaper ${name}: failed after ${Math.round((Date.now() - startedAt) / 1000)} s: ${e?.message ?? e}`),
+      ).finally(() => wedgedSteps.delete(name));
+    }
+  } catch (e: any) {
+    console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function reapAll(): Promise<void> {
-  const step = async (name: string, fn: () => Promise<unknown>) => {
-    try { await fn(); } catch (e: any) { console.warn(`[vol] reaper ${name}: ${e?.message ?? e}`); }
-  };
+  const step = runReaperStep;
   await step('intents', () => db.update(volumeCommitIntents).set({ state: 'expired', finishedAt: new Date() })
     .where(and(eq(volumeCommitIntents.state, 'active'), lt(volumeCommitIntents.leaseExpiresAt, new Date()))));
   // An intent on a deleted volume can never commit; a host still retrying

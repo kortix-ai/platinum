@@ -195,6 +195,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'runnerMaxJobMinutes',
   // Volume caches: the bytes one org's entries may hold together (volumeCacheMaxBytes).
   'cacheMaxGiB',
+  // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
+  'browserIdleTimeoutMinutes',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -256,6 +258,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'runnerMaxJobMinutes', 'runnerForkPrs',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
+  // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
+  'browserIdleTimeoutMinutes',
 ]);
 
 /**
@@ -1034,6 +1038,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
+  'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1542,6 +1547,7 @@ export const K = {
   RUNNERS_CACHES:                    'runners.caches',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
+  BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2376,6 +2382,28 @@ export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browsers !== false;
   } catch { return true; }
+}
+
+/** The longest idle_timeout_minutes a browser takes (POST /v1/browsers). */
+export const BROWSER_IDLE_TIMEOUT_MAX = 43200;
+
+/**
+ * Browsers: the idle_timeout_minutes a create gets when it names none. The org's own
+ * browserIdleTimeoutMinutes, else its tier's, else browsers.default_idle_timeout_minutes
+ * (0 = never). 0 is a real value at every layer: an org may keep "never" under a tier
+ * that pauses. Never above BROWSER_IDLE_TIMEOUT_MAX. Never throws.
+ */
+export function browserIdleTimeoutDefault(orgId: string): number {
+  const ok = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+  const global = cfgNumber(K.BROWSERS_DEFAULT_IDLE_TIMEOUT);
+  let minutes = ok(global) ? global : 0;
+  try {
+    const o = resolveOrgEntry(orgId) as { tier?: string; browserIdleTimeoutMinutes?: unknown } | undefined;
+    const fromTier = tierBundle(o?.tier).browserIdleTimeoutMinutes;
+    if (ok(o?.browserIdleTimeoutMinutes)) minutes = o.browserIdleTimeoutMinutes;
+    else if (ok(fromTier)) minutes = fromTier;
+  } catch { /* the global default */ }
+  return Math.min(minutes, BROWSER_IDLE_TIMEOUT_MAX);
 }
 
 /** Platinum Runners is switched on for this deployment (runners.enabled). Off: /v1/runners 404s and nothing new runs. */

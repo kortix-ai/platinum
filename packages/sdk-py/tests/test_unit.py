@@ -2611,6 +2611,53 @@ def test_async_browser_profiles_routes():
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
 
 
+def test_browser_metadata_and_sealed_profiles_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.params, req.content))
+        return httpx.Response(200, json={"id": "bpf_1", "rows": [], "total": 0, "has_more": False})
+
+    def calls(dn):
+        dn.browsers.create(name="x", metadata={"owner": "u1"})
+        dn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+        dn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+        dn.browsers.profiles.list(metadata={"owner": "u1"})
+        dn.browsers.profiles.update("bpf_1", exportable=False)
+        dn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    def check():
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("POST", "/v1/browsers/profiles"),
+            ("GET", "/v1/browsers/profiles"), ("PATCH", "/v1/browsers/profiles/bpf_1"), ("PATCH", "/v1/browsers/profiles/bpf_1"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "x", "metadata": {"owner": "u1"}}
+        assert dict(seen[1][2]) == {"limit": "5", "metadata[owner]": "u 1&x", "metadata[team]": "t"}
+        assert json.loads(seen[2][3]) == {"name": "work", "exportable": False, "metadata": {"owner": "u1"}}
+        assert dict(seen[3][2]) == {"metadata[owner]": "u1"}
+        assert json.loads(seen[4][3]) == {"exportable": False}
+        assert json.loads(seen[5][3]) == {"metadata": {"owner": "u2"}}
+
+    calls(make_client(handler))
+    check()
+    # An empty value would be dropped from the query and the list would answer with every row.
+    with pytest.raises(ValueError):
+        make_client(handler).browsers.list(metadata={"owner": ""})
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(name="x", metadata={"owner": "u1"})
+            await adn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+            await adn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+            await adn.browsers.profiles.list(metadata={"owner": "u1"})
+            await adn.browsers.profiles.update("bpf_1", exportable=False)
+            await adn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    run(go())
+    check()
+
+
 def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
     seen = []
     body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,

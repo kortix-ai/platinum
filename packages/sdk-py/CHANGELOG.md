@@ -5,6 +5,12 @@
 ### Added
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `browsers.create(metadata=...)` and `browsers.profiles.create(name, metadata=...)` tag a browser or a saved profile with
+  string pairs that reads return; `browsers.list(metadata=...)` and `browsers.profiles.list(metadata=...)` keep the rows that
+  carry every pair. A browser and a profile carry `metadata`.
+- `browsers.profiles.create(name, exportable=False)` and `browsers.profiles.update(profile_id, exportable=False)` make a
+  sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
+  `browsers.profiles.update(profile_id, metadata=...)` replaces a profile's metadata. The async client has the same methods.
 
 ## 0.8.0
 
