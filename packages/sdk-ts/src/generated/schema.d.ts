@@ -8093,7 +8093,7 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommitResult"] & {
                         files?: number;
-                        /** @description Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit another call of the same upload landed first (a repeated call, or one in flight at the same time): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent. */
+                        /** @description Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent. */
                         on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                         /** @description Paired with on_behalf_of: read from the same commit. */
                         message?: string | null;

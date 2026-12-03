@@ -13103,7 +13103,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. A commit call of an upload that another call committed, earlier or at the same time, records nothing new: it answers that commit, with the pair that commit was recorded with. The body is read up to 64 KiB (413 payload_too_large past it).",
+                "description": "Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. Send the commit call of one upload one at a time: two calls of one upload at the same time are not supported. A commit call of an upload that an earlier call committed records nothing new: it answers that commit, with the pair that commit was recorded with (outcome fast after fast, queued after queued or merged). After an answer noop the upload has ended: 404 not_found. The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "on_behalf_of": {
                     "oneOf": [
@@ -13160,7 +13160,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit another call of the same upload landed first (a repeated call, or one in flight at the same time): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent."
+                          "description": "Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent."
                         },
                         "message": {
                           "type": [

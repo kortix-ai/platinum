@@ -625,11 +625,17 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
  * The answer carries the pair of the commit it names in commit_id, read from
  * that commit's row on every outcome and never taken from this call:
  *  - the commit this call landed: the pair above;
- *  - a commit another call of the same upload landed first (a repeated call,
- *    or one in flight at the same time): that call's pair, so a caller that
- *    sent another pair sees that it was not used;
+ *  - a commit an earlier call of the same upload landed (a repeated call):
+ *    that call's pair, so a caller that sent another pair sees that it was
+ *    not used;
  *  - nothing changed: no commit is recorded, and the pair is that of the
  *    commit left alone (the upload's base).
+ *
+ * Not safe yet: two commit calls of one upload at the same time. Both can
+ * pass the `active` check below, and the gateway builds the commit twice: its
+ * upload commit checks that the upload ended only before it takes the volume
+ * lock, so the second build writes the commit's files again with other image
+ * hashes than the row the first call recorded. A later change closes it.
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
@@ -682,9 +688,9 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     : { ...author, onBehalfOf: it?.onBehalfOf ?? null, message: it?.message ?? null };
   const res = await mutate(vol, said, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
   // The pair comes from the row of the commit the answer names, never from
-  // `said`: submitCommit answers a commit that another call of this upload
-  // landed first with that commit's id, and it was recorded with the other
-  // call's pair. A commit that changed nothing is the commit it left alone.
+  // `said`: when that commit id is recorded already, submitCommit answers
+  // from the recorded row, and that row holds the pair it was recorded with.
+  // A commit that changed nothing is the commit it left alone.
   const rec = await commitById(res.commit_id);
   // The row was written, or read as the base, a moment ago: it is missing
   // only when it was deleted in between. The call then fails rather than

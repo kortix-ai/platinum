@@ -13,8 +13,9 @@
 //     volume moved from block to shared still returns the pair of its
 //     earlier block commits;
 //   - an upload commit's answer carries the pair of the commit it names, read
-//     from that commit's row: also when another call of the same upload landed
-//     the commit first, and when nothing changed;
+//     from that commit's row: also for a repeated call of the same upload, for
+//     two calls the stand-in gateway answers with one commit id, and when
+//     nothing changed;
 //   - no other write's answer carries them (history does), and the OpenAPI
 //     registry declares a new folder's answer as the route gives it.
 import { afterAll, beforeAll, expect } from 'bun:test';
@@ -57,8 +58,8 @@ let writes = 0;
 type Ref = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number };
 const plans = new Map<string, { base: Ref; commitId: string }>();
 // Two knobs for an upload's commit. `hold`: no commit call is answered until
-// `want` of them have reached the gateway, so that many are in flight
-// together. `noopNext`: the next commit builds nothing new.
+// `want` of them have reached the stand-in gateway, so the control plane
+// handles that many at once. `noopNext`: the next commit builds nothing new.
 let hold: null | { want: number; arrived: number; release: () => void; gate: Promise<void> } = null;
 let noopNext = false;
 const built = (commitId: string) => ({
@@ -292,10 +293,13 @@ dbTest('a repeated commit of an upload keeps the first pair and answers it, so a
   expect(row).toEqual({ on_behalf_of: AGENT, message: 'Plan message' });
 });
 
-dbTest('two commit calls of one upload in flight together, each with its own pair: one pair is recorded and both answers carry it', async () => {
+dbTest('control plane: two commit calls of one upload that the stand-in gateway answers with one commit id record one pair, and both answers carry the recorded pair', async () => {
   const a = await app();
   const p = await json(await post(a, `/v1/volumes/${volId}/files/upload`, planBody({})));
-  // The gateway answers neither call until both have reached it, so both read
+  // This pins the control plane only: the answer is read from the recorded
+  // row. It does not make such calls safe on a real gateway, which builds the
+  // commit twice (see commitUpload); the API does not support them.
+  // The stand-in answers neither call until both have reached it, so both read
   // the upload as not committed before either one lands the commit.
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });

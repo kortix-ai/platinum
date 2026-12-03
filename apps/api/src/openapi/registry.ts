@@ -1572,7 +1572,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
-    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} A commit call of an upload that another call committed, earlier or at the same time, records nothing new: it answers that commit, with the pair that commit was recorded with. ${SMALL_BODY}`,
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Send the commit call of one upload one at a time: two calls of one upload at the same time are not supported. A commit call of an upload that an earlier call committed records nothing new: it answers that commit, with the pair that commit was recorded with (outcome fast after fast, queued after queued or merged). After an answer noop the upload has ended: 404 not_found. ${SMALL_BODY}`,
     properties: { on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
@@ -2344,7 +2344,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     '200': { allOf: [ref('CommitResult'), { type: 'object', properties: {
       files: { type: 'integer' },
-      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit another call of the same upload landed first (a repeated call, or one in flight at the same time): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
       message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
   },
