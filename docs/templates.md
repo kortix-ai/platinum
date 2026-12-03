@@ -73,7 +73,7 @@ curl -X POST "$PT_API_URL/v1/templates/from-image" \
   -d '{"name": "py3-data", "image": "python:3.13-slim", "default_cpu": 2, "default_ram_mb": 1024}'
 ```
 
-A build starts as `building` and ends `ready` or `failed`. While it waits for a free build slot, `buildPhase` is `queued`. The SDK `build` waits up to 5 minutes; pass `wait_ms: 0` to return at once and poll `templates.get(id)`. A failed build returns `state: "failed"` with its `build_logs`. It does not throw.
+A build ends `ready` or `failed`. The SDK `build` waits up to 5 minutes. A failed build returns its `build_logs` instead of throwing.
 
 | Option | Default | Range |
 | --- | --- | --- |
@@ -86,15 +86,6 @@ A build starts as `building` and ends `ready` or `failed`. While it waits for a 
 | `region` | the build host's region | A region to pin the template to (CLI `--region`, API `region`) |
 
 A sandbox can ask for other CPU, RAM and disk at create. Its tier limits still apply: see [Sandboxes](sandboxes.md).
-
-### When the build is refused
-
-| `code` | Status | Fix |
-| --- | --- | --- |
-| `floating_tag_rejected` | 400 | Pin the image: `python:3.13-slim` or an `@sha256:` digest. An image with no tag, or tagged `latest`, `lts`, `stable`, `main`, `master`, `edge` or `rolling`, is refused. |
-| `template_size_cap_exceeded` | 400 | `size_mb` is over your organization's cap, given in `max_size_mb`. |
-| `org_template_quota_exceeded` | 429 | Your organization is at its template limit. Delete a template you no longer use. |
-| `rate_limited` | 429 | Too many builds started at once. Retry after `retry_after_s` seconds. |
 
 A build with a name your organization already has builds nothing. It returns that template with `existing: true`. To rebuild, delete the template first or use a new name.
 
@@ -133,7 +124,7 @@ When the condition never passes, Platinum stops after three tries. The template 
 
 ### Derive a warm copy
 
-Derive a stateful copy of a `ready` template with `POST /v1/templates/{id}/derive` and `{ "name": …, "capture_condition"?, "capture_env"? }`. It shares the parent's image, so nothing builds. A name that exists returns that template with `existing: true`. An organization keeps at most 200 derived templates; past that, derive answers `429 derived_template_quota_exceeded`.
+Derive a stateful copy of a `ready` template with `POST /v1/templates/{id}/derive`, passing a `name` and optionally `capture_condition` and `capture_env`. It shares the parent's image, so nothing builds.
 
 ## Prepare a template in another region
 
@@ -154,7 +145,7 @@ curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/prepare" \
   -d '{"region": "us-east"}'
 ```
 
-`200` means the image is in that region: `{ "state": "ready", "status": "ready" }`. `202` means the copy is queued or running. Send the same request again after `retry_after_ms`. `503 template_prepare_unavailable` means that region cannot take the image now. The template must be `ready`, or prepare answers `409 template_not_ready`.
+The template must be `ready`. The call returns `state: "ready"` once the image is in that region. Until then, send the same request again after `retry_after_ms`.
 
 ## Manage a template
 
@@ -179,7 +170,7 @@ curl "$PT_API_URL/v1/templates?name=py3-data" -H "Authorization: Bearer $PT_TOKE
 curl "$PT_API_URL/v1/templates/tpl_01K…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-To read one page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`. `get` includes the template's `buildLogs`.
+`get` includes the template's `buildLogs`.
 
 ### Update a template
 
@@ -199,8 +190,6 @@ curl -X PATCH "$PT_API_URL/v1/templates/tpl_01K…" -H "Authorization: Bearer $P
   -H "Content-Type: application/json" -d '{"version": "1.1.0", "default_ram_mb": 2048}'
 ```
 
-A template that is `building` answers `409`. A floating version such as `latest` answers `400`.
-
 ### Delete a template
 
 Delete a template by id. Deleting frees its name and its place in your template limit.
@@ -218,7 +207,7 @@ pt template rm tpl_01K…
 curl -X DELETE "$PT_API_URL/v1/templates/tpl_01K…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A template that sandboxes still use answers `409 template_in_use` with the count in `in_use`. Delete those sandboxes first. A running build answers `409 build_in_progress`. Stop it with `POST /v1/templates/{id}/cancel`, which ends it `failed`.
+Delete the sandboxes that use it first. To stop a running build, call `POST /v1/templates/{id}/cancel`.
 
 ## Limits
 
@@ -229,6 +218,21 @@ A template that sandboxes still use answers `409 template_in_use` with the count
 | Template size | Your organization's cap. A refusal names it in `max_size_mb`. |
 | Default CPU, RAM, disk | 1–16 vCPU, 128–32768 MB, 1–100 GB |
 | Name | 64 characters |
+
+## Errors
+
+| `code` | Status | Fix |
+| --- | --- | --- |
+| `floating_tag_rejected` | 400 | Pin the image: `python:3.13-slim` or an `@sha256:` digest. An image with no tag, or tagged `latest`, `lts`, `stable`, `main`, `master`, `edge` or `rolling`, is refused. |
+| `template_size_cap_exceeded` | 400 | `size_mb` is over your organization's cap, given in `max_size_mb`. |
+| `org_template_quota_exceeded` | 429 | Your organization is at its template limit. Delete a template you no longer use. |
+| `rate_limited` | 429 | Too many builds started at once. Retry after `retry_after_s` seconds. |
+| `derived_template_quota_exceeded` | 429 | Your organization has 200 derived templates. |
+| `template_not_ready` | 409 | Prepare needs a `ready` template. |
+| | 409 | Update needs a template that is not `building`. |
+| `template_in_use` | 409 | Sandboxes still use the template. `in_use` counts them. Delete them first. |
+| `build_in_progress` | 409 | Cancel the build before you delete the template. |
+| `template_prepare_unavailable` | 503 | That region cannot take the image now. |
 
 ## Billing
 

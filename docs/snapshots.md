@@ -80,8 +80,6 @@ curl -sS "$PT_API_URL/v1/sandboxes/$SBX/snapshots" -H "Authorization: Bearer $PT
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A sandbox that is not `running` answers `409 sandbox_not_running`.
-
 ### Remove secrets before the snapshot
 
 Pass scrub flags to remove secrets from the disk before the copy. They change the running sandbox too.
@@ -106,8 +104,6 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/snapshot" \
 | `scrub_env` | Those environment variables, from every file the sandbox wrote them to. |
 | `clear_ssh_keys` | Every user's `authorized_keys` and private keys. |
 | `clear_tmp` | The contents of `/tmp` and `/var/tmp`. |
-
-A sandbox whose template is too old to scrub answers `409 scrub_unsupported_agent`: rebuild the template. When the sandbox does not answer the check, the call answers `503 scrub_unverifiable`: try again.
 
 ## Restore a snapshot
 
@@ -158,15 +154,6 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" \
 
 A clone has the size of its source, counts against your organization's total, and keeps the source's [cleanup timers](sandboxes-auto-stop.md).
 
-### When a clone fails
-
-| Status | `code` | Cause |
-|---|---|---|
-| `503` | `capacity` | A clone boots on its source's host, and that host is full. Try again later, or use `fork`. |
-| `409` | `volume_busy` | The source has [volumes](volumes.md) mounted. Detach them, clone, then mount them on the copy. |
-| `429` | `pool_exceeded` | The copy would pass your organization's total. Stop or delete sandboxes. |
-| `404` | none | The sandbox has no snapshot with that id. |
-
 ## Fork a sandbox
 
 In the dashboard, open the menu of a running sandbox and click **Fork**.
@@ -187,7 +174,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer 
 # {"id":"sbx_…","forked_from":"sbx_…","snapshot_id":"snap_…","state":"resuming",…}
 ```
 
-The source keeps running. The copy has the source's size and [cleanup timers](sandboxes-auto-stop.md), and counts against your organization's total. A source with volumes mounted answers `409 volume_busy`, as a clone does.
+The source keeps running. The copy has the source's size and [cleanup timers](sandboxes-auto-stop.md), and counts against your organization's total.
 
 ## Back up a sandbox
 
@@ -212,7 +199,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Beare
 curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`restore-from-backup` boots the sandbox from its latest completed backup. A sandbox with no backup answers `409`.
+`restore-from-backup` boots the sandbox from its latest completed backup.
 
 | Property | Automatic backups |
 |---|---|
@@ -227,10 +214,25 @@ When a sandbox's host stops answering for 10 minutes, Platinum restores the sand
 
 | Limit | Value |
 |---|---|
-| Snapshots per sandbox | 32 (`409 snapshot_limit`) |
-| Snapshots per organization | 256 (`409 snapshot_limit`) |
-| Snapshot rate per sandbox | a burst of 5, then 1 per second (`429 rate_limited`) |
+| Snapshots per sandbox | 32 |
+| Snapshots per organization | 256 |
+| Snapshot rate per sandbox | a burst of 5, then 1 per second |
 | `backup_interval_min` | 0 to 43,200 |
+
+## Errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| `404` | none | The sandbox has no snapshot with that id. |
+| `409` | `volume_busy` | A clone or fork source has [volumes](volumes.md) mounted. Detach them, copy, then mount them on the copy. |
+| `409` | `sandbox_not_running` | Snapshot, restore and fork need a `running` sandbox. |
+| `409` | `snapshot_limit` | 32 snapshots on the sandbox, or 256 in the organization. Delete one. |
+| `409` | `scrub_unsupported_agent` | The template is too old to scrub. Rebuild it. |
+| `409` | none | `restore-from-backup` on a sandbox with no backup. |
+| `429` | `pool_exceeded` | The copy would pass your organization's total. Stop or delete sandboxes. |
+| `429` | `rate_limited` | Over the snapshot rate. |
+| `503` | `capacity` | A clone boots on its source's host, and that host is full. Try again later, or use `fork`. |
+| `503` | `scrub_unverifiable` | The sandbox did not answer the scrub check. Try again. |
 
 ## Billing
 
