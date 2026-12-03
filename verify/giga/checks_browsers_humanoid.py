@@ -20,12 +20,12 @@ import json
 import os
 import time
 
-from checks_browsers import _Cdp, _read_create_phases, _resolves, browsers_on, failure_metric
+from checks_browsers import _Cdp, _operator_key, _read_create_phases, _resolves, browsers_on, failure_metric
 from core import Fail, Skip, check
 
 TEMPLATE_WAIT_S = 600       # a template that builds itself is ready within one build (~4 min on Dev)
 CREATE_TIMEOUT_S = 240
-WARM_TRIES = 6              # the baker captures a new recipe's image within a minute or two of its build
+WARM_TRIES = 12             # the baker captures a new recipe's image within a minute or two of its build
 WARM_GAP_S = 10             # after a cold boot, before the next try
 RANDOM = "JSON.stringify([Array.from(crypto.getRandomValues(new Uint32Array(4))), Math.random()])"
 SCREEN = [1920, 1080]
@@ -87,8 +87,20 @@ def browsers_humanoid_day(ctx):
         _day(ctx)
 
 
+def _kick_headful(ctx):
+    """Start the headful template's build with the target's operator credential, if it gives one, as
+    browsers_on does for the headless one: a target whose API does not build templates by itself
+    would otherwise answer every headful create 503 for good. A no-op once it is built or building."""
+    key = _operator_key(ctx)
+    if key:
+        code, b, _ = ctx.req("POST", "/v1/browsers/template", {"headful": True}, retry_503=False,
+                             headers={"Authorization": f"Bearer {key}"})
+        ctx.note(f"headful template: POST /v1/browsers/template -> {code} {str(b.get('state') if isinstance(b, dict) else b)[:40]}")
+
+
 def _day(ctx):
     tag = f"giga-humanoid-{os.urandom(3).hex()}"
+    _kick_headful(ctx)
     bid = bid2 = pid = None
     cdp = None
     try:

@@ -102,7 +102,7 @@
   "not_measured": [
     {
       "what": "browsers.humanoid_day passing on this branch, with the after numbers for headful creates",
-      "why": "the restored headful path exists only once this recipe is built and captured on a host, which needs this branch deployed. Against gh/main on Dev the check fails as it should: 0 of 6 headful creates restored, all cold boots of 6.4-8.1 s (cd verify/giga && GIGA_TARGETS=$scratch/humanoid/targets.json python3 giga.py run --target dev --check browsers.humanoid_day --out $scratch/humanoid/before2.jsonl against https://api-dev.platinum.dev at gh/main 5f37acd6f (flags.browsers_enabled opened for the run and restored), run 20261203T125033-500db6). The lane's run on this head and Dev after merge measure the after side."
+      "why": "Restored headful creates need this recipe built and captured on a host, so this branch deployed. On gh/main the check fails as it should (Dev run 20261203T125033-500db6: 0 of 6 restored, 6.4-8.1 s cold boots); the lane run on this head measures it."
     },
     {
       "what": "pre-prod gate run",
