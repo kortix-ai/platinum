@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "82deb76cb1a9b9e66208e2698fb8c1f5f648b609",
+  "commit": "c5b77123a8c6dedd65a4e487864d11f9da433a95",
   "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
@@ -60,10 +60,10 @@
     {
       "id": "apps/api/src/vol/driveHistory.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 30 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 34 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on e76e9f12d6 (the previous head): 22 pass, 8 fail: a put that failed with a 503 was sent again after the lease was lost; the client took no signal, so an aborted put stayed in flight; the lease had no signal; the lease counted as lost only at the row's limit, not 120 s before. Kills the review's Y1 and Y3"
+      "without_change": "with this round's test file on 2eea567215 (the previous head): 33 pass, 1 fail: a put refused for good as the lease was lost reported the put's error, not the lease. The other new tests kill mutations Y1b, Y1c, Y6, Y7 and the dropped declared size; e76e9f12d6 failed 8"
     },
     {
       "id": "apps/api/src/vol/purgeRevive.int.test.ts",
