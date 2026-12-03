@@ -135,3 +135,97 @@ dbTest('a commit whose files the purge cannot delete stays unpurged and expired,
   expect(await state(c!)).toEqual({ expired: true, purged: true });
   for (const k of keys(c!)) expect(store.has(k)).toBe(false);
 }, 60_000);
+
+const noVisit = (async () => 0) as any;
+const files = (keys: string[]) => keys.filter((k) => store.has(k)).length;
+
+dbTest('a purged commit whose files outlived its purge (a crash after the claim) loses them to the reaper, before its row', async () => {
+  const { runRetention } = await import('./gc');
+  const { commits: [c], keys } = await expiredCommits(1);
+  // What a crash between the claim and the deletes leaves: purged, every file there, past the rows' end of life.
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '31 days' WHERE id = ${c!}`;
+  await runRetention(Date.now(), noVisit);
+  expect(await state(c!)).toBeUndefined();
+  expect(files(keys(c!))).toBe(0);
+}, 60_000);
+
+dbTest('a purge that stops after its claim, or whose take-back fails, leaves no file of the commit once the reaper ran', async () => {
+  const { runRetention, __purgeFaults } = await import('./gc');
+  const { commits: [crashed, unmarked], keys } = await expiredCommits(2);
+  const bad = keys(unmarked!)[1]!;
+  refuse.add(bad);
+  __purgeFaults({
+    afterClaim: (id) => { if (id === crashed) throw new Error('crash after the claim (test)'); },
+    takeBack: (id) => { if (id === unmarked) throw new Error('take-back lost (test)'); },
+  });
+  try { await runRetention(Date.now(), noVisit); } finally { __purgeFaults(null); refuse.delete(bad); }
+  // Both are purged rows that still hold files, and no purge reads a purged row again.
+  expect(await state(crashed!)).toEqual({ expired: true, purged: true });
+  expect(files(keys(crashed!))).toBe(4);
+  expect(await state(unmarked!)).toEqual({ expired: true, purged: true });
+  expect(store.has(bad)).toBe(true);
+  await runRetention(Date.now(), noVisit);
+  expect(files(keys(crashed!))).toBe(4);
+  // Past the rows' end of life the reaper deletes their files, then the rows.
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '31 days' WHERE id IN ${pg([crashed!, unmarked!])}`;
+  await runRetention(Date.now(), noVisit);
+  for (const c of [crashed!, unmarked!]) {
+    expect(await state(c)).toBeUndefined();
+    expect(files(keys(c))).toBe(0);
+  }
+}, 60_000);
+
+dbTest('a purged commit whose files the reaper cannot delete keeps its row for the next pass', async () => {
+  const { runRetention } = await import('./gc');
+  const { commits: [c], keys } = await expiredCommits(1);
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '31 days' WHERE id = ${c!}`;
+  const bad = keys(c!)[2]!;
+  refuse.add(bad);
+  try { await runRetention(Date.now(), noVisit); } finally { refuse.delete(bad); }
+  expect(await state(c!)).toEqual({ expired: true, purged: true });
+  expect(store.has(bad)).toBe(true);
+  await runRetention(Date.now(), noVisit);
+  expect(await state(c!)).toBeUndefined();
+  expect(files(keys(c!))).toBe(0);
+}, 60_000);
+
+dbTest('a purge whose delete fails takes back the expired_at its claim wrote: a deleted volume\'s unexpired commit stays unexpired', async () => {
+  const { runRetention } = await import('./gc');
+  const { newVolumeId, newCommitId } = await import('./paths');
+  const { commitDir, volS3 } = await import('./s3');
+  const volumeId = newVolumeId();
+  made.push(volumeId);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, deleted_at)
+           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'deleted', 1, ${GIB}, ${'d'.repeat(64)}, 2, ${new Date(Date.now() - 3 * DAY)})`;
+  const c = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${c}, ${volumeId}, ${orgId}, 1, false, 'merge', 'sandbox', ${sha('1')}, ${sha('2')}, 1, true)`;
+  const keys = FILES.map((f) => `${commitDir(volS3()!.cfg, orgId, volumeId, c)}${f}`);
+  for (const k of keys) store.set(k, new TextEncoder().encode(k));
+  refuse.add(keys[0]!);
+  try { await runRetention(Date.now(), noVisit); } finally { refuse.delete(keys[0]!); }
+  expect(await state(c)).toEqual({ expired: false, purged: false });
+  // The next pass purges it, as the deleted volume's commit it is.
+  await runRetention(Date.now(), noVisit);
+  expect(await state(c)).toEqual({ expired: true, purged: true });
+  expect(files(keys)).toBe(0);
+}, 60_000);
+
+dbTest('a tag put on a commit that a purge claimed since the tag read it does not revive it', async () => {
+  const { putTag } = await import('./service');
+  const { db } = await import('../db/client');
+  const { volumes, volumeCommits } = await import('../db/schema');
+  const { eq } = await import('drizzle-orm');
+  const { volumeId, commits: [c] } = await expiredCommits(1);
+  const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId));
+  const [commit] = await db.select().from(volumeCommits).where(eq(volumeCommits.id, c!));
+  expect(commit!.expiredAt).not.toBeNull();
+  // The purge's claim lands between the tag's read and its revive.
+  await pg`UPDATE volume_commits SET purged_at = now() WHERE id = ${c!}`;
+  try {
+    await putTag(vol as any, 'keep', commit as any);
+    expect(await state(c!)).toEqual({ expired: true, purged: true });
+  } finally {
+    await pg`DELETE FROM volume_tags WHERE volume_id = ${volumeId}`;
+  }
+}, 60_000);

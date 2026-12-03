@@ -1063,8 +1063,11 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
       .returning();
     return r;
   });
-  // A tag retains its commit; one that had expired but not yet been purged comes back.
-  if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, commit.id));
+  // A tag retains its commit; one that had expired but not yet been purged
+  // comes back. Only while it is still unpurged: a purge that claimed it
+  // since the read deletes its files (gc.ts purgeExpired), and a revived
+  // row without them must never exist.
+  if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(and(eq(volumeCommits.id, commit.id), isNull(volumeCommits.purgedAt)));
   await rewriteTagsJson(vol);
   return row;
 }

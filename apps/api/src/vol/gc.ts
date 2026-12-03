@@ -369,7 +369,8 @@ export function __onRetentionBatch(fn: typeof afterRetentionBatch): void { after
  * setting (markNeverExpire). Each later visit finds that mark and reads no
  * commit at all: it only moves the mark a day on (RETENTION_REVISIT_MS).
  * That is safe because only a retention visit expires a commit (the expire
- * below; the purge writes expired_at only with purged_at), and it does so
+ * below; the purge writes expired_at only with purged_at, and a purge whose
+ * delete failed takes both back together), and it does so
  * only under another setting: a PATCH that changes the setting deletes the
  * mark in its own transaction (service.ts updateVolume).
  */
@@ -899,17 +900,54 @@ async function reapEndedRows(): Promise<number> {
     // A mark says when to read a live volume again; a deleted one is never read.
     sql`DELETE FROM volume_retention_marks WHERE volume_id IN (SELECT m.volume_id FROM volume_retention_marks m
           LEFT JOIN volumes v ON v.id = m.volume_id WHERE v.id IS NULL OR v.deleted_at IS NOT NULL LIMIT 5000)`,
-    // A purged commit may still be named by a live merge job or tag only if
-    // something is badly wrong; those rows stay, the rest go.
-    sql`DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
-          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000)
-          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
-          AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`,
   ];
   let n = lapsed.length;
   for (const q of batches) {
     const rows = await sdb.execute(sql`WITH d AS (${q} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
     n += Number(rows[0]?.n ?? 0);
+  }
+  return n + await reapPurgedCommits(cutoff);
+}
+
+/**
+ * Purged commit rows past the cutoff: their files are deleted again, then the
+ * rows. A purge claims a commit (purged_at) before it deletes its files, so a
+ * crash between the two, or a take-back that failed, leaves a purged row
+ * whose files are still there, and no purge pass reads a purged row again:
+ * this delete, idempotent, is what frees them. A row goes only once every
+ * one of its files is gone (a failed delete keeps it for the next pass). A
+ * purged commit may still be named by a live merge job or tag only if
+ * something is badly wrong; those rows stay, the rest go.
+ */
+async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number> {
+  const sdb = sweepDb();
+  const kept = sql`NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
+          AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`;
+  const s3 = volS3();
+  if (!s3) {
+    const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
+          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
+    return Number(r?.n ?? 0);
+  }
+  const rows = await sdb.execute(sql`SELECT c.id, c.org_id, c.volume_id FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
+        WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept}`) as Array<{ id: string; org_id: string; volume_id: string }>;
+  const gone: string[] = [];
+  await eachLimit(rows, 16, async (r) => {
+    const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
+    try {
+      await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteObject(s3, `${dir}${f}`)));
+      gone.push(r.id);
+    } catch (e: any) {
+      console.warn(`[vol-gc] reap purged commit ${r.id}: its files: ${e?.message ?? e}`);
+    }
+  });
+  let n = 0;
+  for (let i = 0; i < gone.length; i += 1000) {
+    const ids = gone.slice(i, i + 1000);
+    const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c
+        WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND c.purged_at IS NOT NULL AND ${kept} RETURNING 1)
+      SELECT count(*)::int AS n FROM d`) as any[];
+    n += Number(r?.n ?? 0);
   }
   return n;
 }
@@ -955,6 +993,12 @@ const PURGE_BUDGET_MS = 20 * 60_000;
 /** Test seam: called after each purge read, before its claims, with the ids it read. */
 let afterPurgeRead: ((ids: string[]) => Promise<void> | void) | null = null;
 export function __onPurgeRead(fn: typeof afterPurgeRead): void { afterPurgeRead = fn; }
+/** Test seam: faults in a purge, after a commit's claim and before the take-back of a failed delete (each may throw). */
+type PurgeFaults = { afterClaim?: (id: string) => Promise<void> | void; takeBack?: (id: string) => Promise<void> | void };
+let purgeFaults: PurgeFaults | null = null;
+export function __purgeFaults(f: PurgeFaults | null): void { purgeFaults = f; }
+/** A commit's own files in its dir (commitDir): what a purge deletes, and the reaper again before the row. */
+const PURGED_COMMIT_FILES = ['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE];
 async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
@@ -997,9 +1041,11 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
         // Claim the commit before its files go: purged_at is written only
         // while the commit is still what the read found (expired before the
         // cut, or of a volume deleted before it). A revive since the read
-        // (a never_expire visit, a new pin: expired_at NULL where purged_at
-        // is NULL) makes the claim write nothing, and the files stay. Once
-        // claimed, no revive touches the row (each requires purged_at NULL).
+        // (a never_expire visit, a new pin, a new tag: expired_at NULL where
+        // purged_at is NULL) makes the claim write nothing, and the files
+        // stay. Once claimed, no revive touches the row: each one writes only
+        // where purged_at is NULL (gc.ts retainVolume and claimCommitObjects,
+        // service.ts putTag).
         const [claimed] = await sdb.execute(sql`
           UPDATE volume_commits c SET purged_at = now(), expired_at = COALESCE(c.expired_at, now())
            WHERE c.id = ${r.id} AND c.purged_at IS NULL AND c.meta_flushed
@@ -1007,12 +1053,21 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
                   OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = c.volume_id AND v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz))
           RETURNING c.purged_at::text AS at`) as unknown as Array<{ at: string }>;
         if (!claimed) return;
+        // A crash from here to the end of the deletes, or a take-back that
+        // fails, leaves a claimed commit with files: the reaper deletes a
+        // purged commit's files before its row (reapPurgedCommits).
+        if (purgeFaults?.afterClaim) await purgeFaults.afterClaim(r.id);
         try {
-          await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
+          await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteObject(s3, `${dir}${f}`)));
         } catch (e) {
           // As before the claim: a failed delete leaves the commit unpurged
-          // (still expired), for the next pass to try again.
-          await sdb.execute(sql`UPDATE volume_commits SET purged_at = NULL WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
+          // and as expired as the read found it (an expired_at the claim
+          // wrote, from the same now() as purged_at, is taken back too), for
+          // the next pass to try again.
+          if (purgeFaults?.takeBack) await purgeFaults.takeBack(r.id);
+          await sdb.execute(sql`UPDATE volume_commits
+            SET purged_at = NULL, expired_at = CASE WHEN expired_at = purged_at THEN NULL ELSE expired_at END
+            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
           throw e;
         }
         n++;
