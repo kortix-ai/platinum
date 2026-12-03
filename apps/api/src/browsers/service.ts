@@ -25,6 +25,7 @@ import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { cfgBool, K } from '../config';
+import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
@@ -154,58 +155,100 @@ async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: 
   return t ?? null;
 }
 
-/** Between automatic retries of a failed build of the current template. */
+// Who builds a browser template: the home region only. The template catalogue is global
+// (db/ownership.ts), and a build stamps its host's region on the global row (templates.ts), which
+// every create that names no region then inherits (sandboxes.ts effectiveRegion). Built from
+// another region, every such create would land there, and an org without that region's grant
+// would get 403 region_not_enabled. Other regions read the replicated row and only wait.
+
+/** The wait after the first failed build of a kind's current template; each further failure in a
+ *  row doubles it, up to FAILED_BUILD_MAX_RETRY_MS. Every attempt pulls a 2-3 GB image. */
 export const FAILED_BUILD_RETRY_MS = 10 * 60_000;
+export const FAILED_BUILD_MAX_RETRY_MS = 6 * 60 * 60_000;
+/** The wait before the next attempt after `failures` failed attempts in a row. */
+export function buildRetryMs(failures: number): number {
+  return Math.min(FAILED_BUILD_RETRY_MS * 2 ** Math.max(0, failures - 1), FAILED_BUILD_MAX_RETRY_MS);
+}
+/** Rows read for the failures in a row: past the count that reaches the cap. */
+const FAILED_ROWS_READ = 8;
+const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
+/** The last line of a build log: what the build said when it stopped. */
+const lastLogLine = (log: string | null) => (log ?? '').trim().split('\n').pop()?.trim().slice(0, 300) || 'no build log';
+
+// An attempt the templates route refused (no healthy build host, for one) leaves no row, so the
+// rows cannot count it: this process does, per kind, until a build is accepted or the template
+// is ready or building. A failed build leaves a failed row, which every control plane can count.
+type Refusals = { count: number; at: number; reason: string };
+const refusals = new Map<BrowserKind, Refusals>();
 
 // The one way a template gets built without an operator asking: the current template of a kind,
-// as the operator, when it is missing (never built, or a recipe this deploy changed), or when its
-// last build failed FAILED_BUILD_RETRY_MS or longer ago, each failure logged. A no-op while it is
-// ready or building. Never two at once per kind in this process (the map), nor across control
-// planes (the building row stops a second). The region leader's keeper calls it at boot and
-// every TEMPLATE_CHECK_MS, switching Browsers on calls it, and so does a create that finds the
-// current template missing. Resolves once the templates route took the build (it runs ~1-2 min).
+// on the home region, when it is missing (never built, or a recipe this deploy changed), or when
+// the attempts before failed and buildRetryMs of them has passed since the last. A no-op while it
+// is ready or building. Never two at once per kind in this process (the map), nor across control
+// planes (the templates route admits one build per global name). Exactly one log line per attempt,
+// none for a check that waits. The home region leader's keeper calls it at boot and every
+// TEMPLATE_CHECK_MS, switching Browsers on calls it (as the admin who did), and so does a create
+// that finds the current template missing. Resolves once the templates route answered.
 const upgrading = new Map<BrowserKind, Promise<void>>();
-function startUpgradeBuild(kind: BrowserKind): Promise<void> {
+function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx): Promise<void> {
+  if (!isHomeRegion()) return Promise.resolve();
   const running = upgrading.get(kind);
   if (running) return running;
   const name = BROWSER_KINDS[kind].template;
   const build = (async () => {
-    const [last] = await db.select({ state: templates.state, createdAt: templates.createdAt }).from(templates)
-      .where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(1);
-    if (last && (last.state !== 'failed' || Date.now() - last.createdAt.getTime() < FAILED_BUILD_RETRY_MS)) return;
-    if (last) console.warn(`[browsers] template ${name}: the last build failed; building it again`);
+    const rows = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
+      .from(templates).where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(FAILED_ROWS_READ);
+    if (rows[0] && rows[0].state !== 'failed') { refusals.delete(kind); return; }
+    const failedRows = rows.findIndex((r) => r.state !== 'failed');
+    const refused = refusals.get(kind);
+    const failures = (failedRows === -1 ? rows.length : failedRows) + (refused?.count ?? 0);
+    const lastAt = Math.max(rows[0]?.createdAt.getTime() ?? 0, refused?.at ?? 0);
+    if (failures > 0 && Date.now() - lastAt < buildRetryMs(failures)) return;
+    const last = refused && refused.at >= (rows[0]?.createdAt.getTime() ?? 0) ? refused.reason
+      : rows[0] ? `${rows[0].id}: ${lastLogLine(rows[0].buildLogs)}` : '';
+    let reason: string | null = null;
+    try {
+      const auth: AuthCtx = { ...(as ?? { apiKeyId: null }), orgId: as?.orgId || await getAdminOrgId(), role: 'admin' };
+      const r = await buildTemplate(auth, kind);
+      if (r.status >= 400) reason = `the templates route refused it (${r.status}: ${String(r.body?.error ?? JSON.stringify(r.body)).slice(0, 200)})`;
+    } catch (e) { reason = `the build request failed (${(e as Error).message})`; }
+    if (reason) {
+      refusals.set(kind, { count: (refused?.count ?? 0) + 1, at: Date.now(), reason });
+      console.warn(`[browsers] template ${name}: build attempt ${failures + 1} failed: ${reason}; next attempt in ${minutes(buildRetryMs(failures + 1))}`);
+      return;
+    }
+    refusals.delete(kind);
+    if (failures) console.warn(`[browsers] template ${name}: building it again, attempt ${failures + 1} after ${failures} failed in a row (last: ${last}); if it fails, the next waits ${minutes(buildRetryMs(failures + 1))}`);
     else console.log(`[browsers] template ${name} is not built; building it`);
-    const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' }, kind);
-    if (r.status >= 400) console.warn(`[browsers] template ${name} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
-  })().catch((e) => console.warn(`[browsers] template ${name} build: ${(e as Error).message}`))
+  })().catch((e) => console.warn(`[browsers] template ${name}: could not read its builds: ${(e as Error).message}`))
     .finally(() => { upgrading.delete(kind); });
   upgrading.set(kind, build);
   return build;
 }
 
-/** Start the build of every kind's current template that needs one (startUpgradeBuild). Turning
- *  Browsers on calls it, so the headful template is built with the headless one. */
-export async function buildBrowserTemplates(): Promise<void> {
-  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).map(startUpgradeBuild));
+/** Start the build of every kind's current template that needs one (startUpgradeBuild), as `as`
+ *  when given: switching Browsers on passes its admin, so the build's audit row names them. */
+export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
+  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).map((kind) => startUpgradeBuild(kind, as)));
 }
 
-/** One pass of the region leader's keeper: every kind's current template is built before any
- *  create asks for it. Templates are regional (each region's control plane and database), so each
- *  region's leader builds its own. Nothing while Browsers are off, or on a follower. Whether it ran. */
+/** One pass of the keeper: every kind's current template is built before any create asks for it.
+ *  The home region's leader only (see above): nothing elsewhere, on a follower, or while Browsers
+ *  are off. Whether it ran. */
 export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<boolean> {
-  if (!isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
+  if (!isHomeRegion() || !isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
   await buildBrowserTemplates();
   return true;
 }
 
-/** How often the region leader checks every kind's current template. */
+/** How often the keeper checks every kind's current template. */
 export const TEMPLATE_CHECK_MS = 10 * 60_000;
 /** How soon a pass follows boot, a won election, or Browsers switched on. A tick that is not due costs nothing. */
 const TEMPLATE_TICK_MS = 15_000;
 
 let templateKeeperStarted = false;
-/** Region leader only. A deploy that changed a recipe has both kinds' templates building within
- *  seconds of its leader coming up, so no create is the one that waits for a build. */
+/** The home region's leader only. A deploy that changed a recipe has both kinds' templates building
+ *  within seconds of that leader coming up, so no create is the one that waits for a build. */
 export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
   if (templateKeeperStarted) return;
   templateKeeperStarted = true;
@@ -220,36 +263,59 @@ export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
   setInterval(tick, TEMPLATE_TICK_MS).unref?.();
 }
 
-/** What every caller reads while a kind's current template is missing or building: the same
- *  for an admin, and nobody is told to build anything (it builds itself, startUpgradeBuild). */
-const settingUp = (kind: BrowserKind) => new BrowserError(503, 'browser_template_unavailable',
-  `${kind === 'headful' ? 'Headful browsers' : 'Browsers'} are being set up for this release (a few minutes). Try again in a minute.`, 60);
+/** Why the current template of a kind is not there when its build failed: the newest row of its
+ *  name is a failed one, or (this process's own) the templates route refused the last attempt. */
+async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reason: string } | null> {
+  const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
+    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template)))
+    .orderBy(desc(templates.createdAt)).limit(1);
+  const refused = refusals.get(kind);
+  if (refused && refused.at >= (last?.createdAt.getTime() ?? 0)) return { id: null, reason: refused.reason };
+  return last?.state === 'failed' ? { id: last.id, reason: lastLogLine(last.buildLogs) } : null;
+}
+
+/** What a create reads while its kind's current template is not ready and nothing older serves
+ *  it. Nobody is told to build anything: it builds itself (startUpgradeBuild). After a failed
+ *  build, everyone reads that it failed and is retried; an admin also reads why. */
+function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: string | null; reason: string } | null, needsCurrent: boolean) {
+  const what = needsCurrent ? 'Browsers with a proxy or request signing' : kind === 'headful' ? 'Headful browsers' : 'Browsers';
+  if (!failure) {
+    return new BrowserError(503, 'browser_template_unavailable', needsCurrent
+      ? `${what} are being set up. Try again in a minute.`
+      : `${what} are being set up for this release (a few minutes). Try again in a minute.`, 60);
+  }
+  const why = auth.role !== 'admin' ? ''
+    : ` Last failure: ${failure.reason}${failure.id ? ` (template ${failure.id}; its build log: GET /v1/templates/${failure.id})` : ''}.`;
+  return new BrowserError(503, 'browser_template_unavailable', `${what} are temporarily unavailable: the image build failed; retrying automatically.${why}`, 60);
+}
 
 // A ready current template is the whole hot path: one read, nothing started, nothing waited for.
 // A building one is the first minutes after a deploy that changed the recipe, or after Browsers
 // were switched on: the caller only waits. Meanwhile the previous recipe's template serves
-// creates; browsers made from it keep running on it. A missing one with no previous template
-// starts its build here too (the region leader normally started it at boot) and the caller waits.
+// creates; browsers made from it keep running on it. A missing one starts its build here too, on
+// the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
   if (t?.state === 'ready') return { id: t.id, name };
   if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
-  if (previous) {
-    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy or request signing are being set up. Try again in a minute.', 60);
-    return previous;
-  }
-  throw settingUp(kind);
+  if (previous && !needsCurrent) return previous;
+  throw templateUnavailable(auth, kind, t ? null : await lastFailure(kind), !!previous);
 }
 
-/** The operator path: build the pinned global template of a kind through the real templates route (admin only, checked there too). */
+/** The operator path: build the pinned global template of a kind through the real templates route
+ *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
+ *  only reads it: a build there would pin every create that names no region to that region. */
 export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
   const { template: name, build } = BROWSER_KINDS[kind];
   const t = await currentTemplate(kind);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
+  if (!isHomeRegion()) {
+    return { status: 409, body: { error: `browser templates are built by the home region (${PT_HOME_REGION}), which builds this one by itself`, code: 'not_home_region' } };
+  }
   const { templatesRoute } = await import('../api/templates');
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
@@ -415,7 +481,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
   // A proxy and request signing both need the current recipe's supervisor.
-  const template = await readyTemplate(kind, !!input.proxy || !!input.web_bot_auth);
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;

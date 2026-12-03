@@ -118,11 +118,11 @@ pt browser create --headful
 
 ### Browser images
 
-Every browser starts from a prebuilt image that all organizations share, one per kind: headless and headful. You never build or set one up. Each region builds both images itself when it starts, and checks them every 10 minutes.
+Every browser starts from a prebuilt image that all organizations share, one per kind: headless and headful. You never build or set one up. Platinum builds both images by itself in its home region when a release starts, and checks them every 10 minutes. Every region uses those images.
 
-While a region builds an image for the first time, a create of that kind answers `503 browser_template_unavailable` with `Retry-After: 60`. Retry after that delay. After a release that changes an image, creates keep starting on the previous image until the new one is ready. A create with `proxy` or `web_bot_auth` needs the new image, so it gets the same `503` until then.
+While an image is built for the first time, a create of that kind answers `503 browser_template_unavailable` with `Retry-After: 60`. Retry after that delay. After a release that changes an image, creates keep starting on the previous image until the new one is ready. A create with `proxy` or `web_bot_auth` needs the new image, so it gets the same `503` until then. If a build fails, the `503` says so, and the build is retried automatically, waiting longer after each failure.
 
-On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` (admin only; send `{"headful": true}` for the headful image). This is optional.
+On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` on the home region (admin only; send `{"headful": true}` for the headful image). This is optional.
 
 ## Connect
 
@@ -769,7 +769,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
-| `browser_template_unavailable` | 503 | This region is still building the [browser image](#browser-images), which takes a few minutes. Retry after `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

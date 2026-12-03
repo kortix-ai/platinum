@@ -3021,10 +3021,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { old, value } = change ?? await setConfig(key, body.value, by);
       // Turning Browsers on is the only step: every kind's pinned template
       // (headless and headful) starts building if it is missing (a no-op for
-      // one that is ready or already building). It runs in the background,
-      // ~1-2 min; the region leader's keeper builds whatever this one missed.
+      // one that is ready or already building), as this admin, so the build's
+      // audit row names them. In the background, ~1-2 min. Only the home
+      // region builds (browsers/service.ts); its leader's keeper builds
+      // whatever this one did not.
       if (key === K.BROWSERS_ENABLED && value === true) {
-        import('../browsers/service').then(({ buildBrowserTemplates }) => buildBrowserTemplates())
+        import('../browsers/service').then(({ buildBrowserTemplates }) => buildBrowserTemplates(auth ?? undefined))
           .catch((e) => console.warn(`[browsers] template builds on enable: ${(e as Error).message}`));
       }
       // A secret's old and new values are never echoed or audited: only whether each is set.
