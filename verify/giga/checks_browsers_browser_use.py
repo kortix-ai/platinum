@@ -5,7 +5,8 @@ a scripted model (no LLM) connects over the minted CDP URL and opens https://exa
 - Two deliver the page's title. One exits with on_exit="delete" and must then read as deleted; the other with
   on_exit="pause" and must read as paused (the flow deletes it after).
 - Two start from a saved profile the flow creates, so the adapter's default makes them restricted: the API's create
-  answer must say cdp_access "restricted", and the agent's cdp("Network.getAllCookies") must be refused. The first sets
+  answer must say cdp_access "restricted", and the agent's cdp("Network.getAllCookies") must get the restricted filter's
+  own refusal (CDP error -32601, "... is refused: ..."), not any error. The first sets
   a cookie with document.cookie and exits with save_profile=True; the profile must then hold it, and the second browser,
   from the same profile, must read it back.
 No CDP URL may appear in the flow's output.
@@ -37,6 +38,15 @@ TITLE = "Example Domain"
 FLOW_TIMEOUT_S = 900
 # A CDP URL carries its credential in the query (wss://...?t=<token>); none may reach the output.
 _CDP_TOKEN = re.compile(r"[?&]t=[A-Za-z0-9._~%-]{8,}")
+# The restricted guest filter's own answer to a method it does not allow (apps/api/src/browsers/guest/cdp-filter.cjs):
+# CDP error -32601, "<method> is refused: ...". A NameError in the cell or a dropped daemon connection says neither.
+_FILTER_REFUSAL = re.compile(r"-32601|\bis refused:")
+
+
+def filter_refused(all_cookies: object) -> bool:
+    """Whether the flow's record of cdp("Network.getAllCookies") is the restricted filter refusing it."""
+    s = str(all_cookies or "")
+    return s.startswith("raised ") and bool(_FILTER_REFUSAL.search(s))
 
 
 def browser_use_python() -> str:
@@ -87,8 +97,9 @@ def flow_errors(r: dict, output: str) -> list[str]:
             if x.get("cdp_access") != "restricted":
                 errs.append(f"{kind}: a browser from a saved profile was created with cdp_access {x.get('cdp_access')!r}, "
                             "not 'restricted'")
-            if not str(x.get("all_cookies") or "").startswith("refused"):
-                errs.append(f"{kind}: cdp('Network.getAllCookies') was not refused: {str(x.get('all_cookies'))[:120]!r}")
+            if not filter_refused(x.get("all_cookies")):
+                errs.append(f"{kind}: cdp('Network.getAllCookies') was not refused by the restricted filter "
+                            f"(-32601, 'is refused:'): {str(x.get('all_cookies'))[:160]!r}")
     p = r.get("profile") or {}
     if "profile-save" in runs:
         if not p.get("saved") or not p.get("cookie_count_after_save"):

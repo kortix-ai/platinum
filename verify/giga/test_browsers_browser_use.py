@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 import checks_browsers_browser_use as c
 from core import REGISTRY, Fail, Skip
 
-REFUSED = "refused: CDP error -32601: Network.getAllCookies is not allowed on a restricted browser"
+REFUSED = ("raised RuntimeError: {'code': -32601, 'message': 'Network.getAllCookies is refused: this browser was "
+           "created with restricted CDP'}")
 GOOD = {"runs": [
     {"kind": "delete", "on_exit": "delete", "browser_id": "brw_a", "is_browser_use_browser": True, "title": "Example Domain",
      "errors": [], "status_after_exit": "deleted", "create_ms": 900, "agent_ms": 2100, "cdp_access": "full"},
@@ -56,6 +57,8 @@ class BrowserUseAdapter(unittest.TestCase):
             "profile-load: no run": {**GOOD, "runs": GOOD["runs"][:3]},
             "profile-save: a browser from a saved profile was created with cdp_access 'full'": _with("profile-save", cdp_access="full"),
             "profile-load: cdp('Network.getAllCookies') was not refused": _with("profile-load", all_cookies="answered 3 cookies"),
+            "profile-save: cdp('Network.getAllCookies') was not refused": _with(
+                "profile-save", all_cookies="raised NameError: name 'cdp' is not defined"),
             "profile-save: after the exit the API shows 'running'": _with("profile-save", status_after_exit="running"),
             "without the run's cookies": _profile(cookie_count_after_save=0),
             "did not read back the cookie": _profile(cookie_read_back=False),
@@ -65,6 +68,17 @@ class BrowserUseAdapter(unittest.TestCase):
             errs = c.flow_errors(r, "")
             self.assertEqual(len(errs), 1, (word, errs))
             self.assertIn(word, errs[0])
+
+    def test_only_the_restricted_filters_own_refusal_counts(self):
+        self.assertTrue(c.filter_refused(REFUSED))
+        self.assertTrue(c.filter_refused("raised RuntimeError: Network.getAllCookies is refused: restricted CDP"))
+        self.assertTrue(c.filter_refused("raised RuntimeError: CDP error -32601"))
+        for other in ("raised NameError: name 'cdp' is not defined", "raised RuntimeError: cdp_disconnected",
+                      "raised RuntimeError: Network.getAllCookies timed out after 15s waiting for the daemon",
+                      "raised RuntimeError: Network.getAllCookies is refused while this page navigates",
+                      "refused: anything", "answered 3 cookies", "", None):
+            self.assertFalse(c.filter_refused(other), other)
+            self.assertEqual(len(c.flow_errors(_with("profile-load", all_cookies=other), "")), 1, other)
 
     def test_a_cdp_url_in_the_output_fails(self):
         out = "connecting wss://3000-sbx_a.dev.example/?t=abcdef0123456789\n"

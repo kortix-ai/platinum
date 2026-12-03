@@ -43,7 +43,8 @@ COOKIE = "giga_bu"
 
 
 def profile_cell(set_value: str | None) -> str:
-    """Open the page, set the cookie when asked, try to export the cookie jar, and leave `out` for the delivery."""
+    """Open the page, set the cookie when asked, try to export the cookie jar, and leave `out` for the delivery. What
+    the export raised is recorded as it is: the check decides whether it is the restricted filter's refusal."""
     set_cookie = f"document.cookie = '{COOKIE}={set_value}; max-age=86400; path=/; secure; samesite=lax'"
     return "\n".join([
         "import json",
@@ -54,7 +55,7 @@ def profile_cell(set_value: str | None) -> str:
         "    jar = cdp('Network.getAllCookies')",
         "    all_cookies = f\"answered {len(jar.get('cookies', []))} cookies\" if 'cookies' in jar else 'answered ' + str(jar)[:80]",
         "except Exception as e:",
-        "    all_cookies = 'refused: ' + str(e)[:200]",
+        "    all_cookies = 'raised ' + type(e).__name__ + ': ' + str(e)[:300]",
         "out = {'title': page_info()['title'], 'all_cookies': all_cookies, 'cookie': js('document.cookie') or ''}",
         "print('OUT', json.dumps(out))",
     ])
