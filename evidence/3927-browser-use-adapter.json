@@ -53,12 +53,12 @@
   ],
   "tests": [
     {
-      "id": "packages/sdk-py/tests/test_browser_use.py (55 tests: lifecycle, pause after a URL rotation, save only after a clean exit, a cancel or read timeout during the create, lifetime cap, errors after a second cancel, restricted default, URL never printed, CDP wait)",
+      "id": "packages/sdk-py/tests/test_browser_use.py (57 tests: lifecycle, pause after a URL rotation or on an already paused browser, save only after a clean exit, a cancel or read timeout during the create, lifetime cap, errors after a second cancel, restricted default, URL never printed, CDP wait)",
       "kind": "unit",
-      "command": "cd packages/sdk-py && pip install -e '.[test,browser-use]' && ANONYMIZED_TELEMETRY=false python -m pytest tests/test_browser_use.py: 55 passed at c4c1baf2b3e3 (Python 3.12, browser-use 1.0.9)",
+      "command": "cd packages/sdk-py && pip install -e '.[test,browser-use]' && ANONYMIZED_TELEMETRY=false python -m pytest tests/test_browser_use.py: 57 passed at d9c90e2445af (Python 3.12, browser-use 1.0.9)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With f16d86332's adapter (scratch copy, this branch's SDK and tests) 26 of 55 fail: create body, tag, key and URL rotation 6, lifetime cap 6, no save after raise or cancel 2, failed DELETE after a second cancel 1, cancel during the create 2, timed-out create 1, 5xx create lookup 1, failed enter with on_exit=pause 1, broken stderr 1, exit twice 1, option checks 4"
+      "without_change": "f16d86332's adapter fails 26: create body, tag, key, rotation 6, lifetime cap 6, no save after raise or cancel 2, failed DELETE after 2nd cancel 1, cancel in create 2, timed-out create 1, 5xx lookup 1, failed enter 1, stderr 1, exit twice 1, options 4. 975985a72's fails the 3 rotation-refused tests: a clean exit from an already paused browser raised ConflictError"
     },
     {
       "id": "packages/sdk-py/tests/test_browser_limits.py (browsers.create sends max_duration_minutes and on_expire, sync and async)",
@@ -77,16 +77,16 @@
       "without_change": "At ffc4795e8c36, before the CDP wait, run 20261203T003055-75addd FAILED: the first browser's browser-use handshake timed out after 10 s and the agent delivered None; the exit still deleted one browser and paused the other"
     },
     {
-      "id": "verify/giga/test_browsers_browser_use.py (8 oracle tests of the check, the restricted profile runs included)",
+      "id": "verify/giga/test_browsers_browser_use.py (9 oracle tests of the check, restricted profile runs and the filter's own refusal)",
       "kind": "unit",
-      "command": "python3 -m pytest verify/giga/test_browsers_browser_use.py: 8 passed; python3 -m unittest discover -s verify/giga -p 'test_*.py': 1073 tests OK, at c4c1baf2b3e3",
+      "command": "python3 -m pytest verify/giga/test_browsers_browser_use.py: 9 passed; python3 -m unittest discover -s verify/giga -p 'test_*.py': 1074 tests OK, at d9c90e2445af",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "packages/sdk-py full suite with the other extras, mypy --strict, verify/sdk-parity.sh, sdk-ts unit, apps/web bun test",
       "kind": "unit",
-      "command": "at c4c1baf2b3e3: pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' && pytest: 378 passed, 3 skipped; mypy --strict on the 6 modules and on browser_use.py clean; sdk-parity 134/134; sdk-ts bun test test/unit.test.ts 107 pass; apps/web bun test test: 610 pass",
+      "command": "at c4c1baf2b3e3 (unchanged since but browser_use.py, mypy clean at d9c90e2445af): pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' && pytest: 378 passed, 3 skipped; mypy --strict on the 6 modules and on browser_use.py clean; sdk-parity 134/134; sdk-ts bun test test/unit.test.ts 107 pass; apps/web bun test test: 610 pass",
       "result": "pass",
       "fails_without_change": false
     }
@@ -112,6 +112,13 @@
       "result": "pass",
       "detail": "Local run at this commit: test_browser_use.py 55 passed in the browser-use venv, sdk-py 378 passed and 3 skipped, mypy --strict clean, sdk-parity 134/134, sdk-ts unit 107 pass, giga oracle tests of the check 8 passed and all 1073 OK, apps/web 610 pass. The flow's three cells ran through a browser-use 1.0.9 Agent (scripted model) on a local Chromium 1255 with full CDP: title 'Example Domain', the cookie set and read back, the cookie jar answered (a restricted browser refuses it: metric 3).",
       "source": "python -m pytest (packages/sdk-py, two venvs); python -m mypy; bash verify/sdk-parity.sh; bun test test/unit.test.ts (packages/sdk-ts); python3 -m pytest verify/giga/test_browsers_browser_use.py; bun test test (apps/web); scratch local_cells.py importing verify/giga/browsers_browser_use_flow.py"
+    },
+    {
+      "kind": "ci",
+      "commit": "d9c90e2445af6459955061c77f5cae23a45afdea",
+      "result": "pass",
+      "detail": "Local run at this commit: test_browser_use.py 57 passed in the browser-use venv, with the fake API refusing a rotation unless the browser runs, as cdpUrl does; mypy --strict on browser_use.py clean; the check's oracle tests 9 passed and all 1074 giga tests OK.",
+      "source": "python -m pytest tests/test_browser_use.py (browser-use venv); python -m mypy platinum/browser_use.py; python3 -m pytest verify/giga/test_browsers_browser_use.py; python3 -m unittest discover -s verify/giga"
     }
   ],
   "not_measured": [
