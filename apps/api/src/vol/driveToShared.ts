@@ -209,19 +209,23 @@ export type EmptyResult = { removed: number; failed: number; remaining: number |
  * (hosts/sharedfs/internal/metad/drop.go step 1), and a later move of the
  * volume copies into it again. Only a move that holds the volume's move lease
  * calls it (convertDrive leave); `lost` is that lease's record, checked
- * before each remove: once it names a loss, no entry is removed any more.
+ * before each remove and each attempt of it, and `signal` aborts the removes
+ * in flight once the loss is recorded: from then on no entry is removed.
  * Throws only when the first listing fails.
  */
-export async function emptySharedCopy(volumeId: string, lost: () => string | null = () => null): Promise<EmptyResult> {
+export async function emptySharedCopy(volumeId: string, lost: () => string | null = () => null, signal?: AbortSignal): Promise<EmptyResult> {
   const paths = await rootEntries(volumeId);
   const out: EmptyResult = { removed: 0, failed: 0, remaining: null };
+  const stopped = (why: string) => { out.error ??= `stopped: this run no longer holds the move lease (${why})`; };
   await pool(paths, 4, async (p) => {
-    const gone = lost();
-    if (gone) { out.error ??= `stopped: this run no longer holds the move lease (${gone})`; return; }
     try {
-      await retrying(() => sfsFiles.remove(volumeId, p, true));
+      await retrying(() => sfsFiles.remove(volumeId, p, true, { signal }), () => { const why = lost(); if (why) throw new LeaseLostError(why); });
       out.removed++;
     } catch (e: any) {
+      if (e instanceof LeaseLostError) { stopped(e.why); return; }
+      // Aborted in flight by the loss: whether metad applied it is not known; the last listing counts what is left.
+      const why = lost();
+      if (why) { stopped(why); return; }
       if (notFound(e)) { out.removed++; return; }
       out.failed++;
       out.error ??= `${p}: ${e?.message ?? e}`;
@@ -264,6 +268,13 @@ export function emptyDetail(r: EmptyResult): string {
  */
 const MOVE_LEASE_S = 600;
 const MOVE_LEASE_RENEW_MS = 60_000;
+/**
+ * The run counts its lease lost this long before the row can lapse. Renews
+ * run every 60 s, so one missed renew stays harmless (no loss before 480 s
+ * without one), and the margin covers a write that was checked just before
+ * the limit and is still on its way to metad when the row lapses.
+ */
+const MOVE_LEASE_MARGIN_S = 120;
 const moveScope = (volumeId: string) => `drive-to-shared:${volumeId}`;
 
 export type MoveLease = {
@@ -272,6 +283,8 @@ export type MoveLease = {
   renew(): Promise<boolean>;
   /** Why this run no longer holds the lease, from what it recorded (no database read), or null while it does. */
   lost(): string | null;
+  /** Aborted when the loss is recorded: a guarded call in flight stops then. */
+  signal: AbortSignal;
   release(): Promise<void>;
 };
 
@@ -303,7 +316,13 @@ async function moveLeaseRequest(volumeId: string, holder: string): Promise<boole
  * The volume's move lease, or null when another move holds it. Throws when
  * the database does not answer. `clock` (ms, monotonic; a test seam) times
  * the lease's validity: a request sent at t gives a row that lives at least
- * until t + TTL.
+ * until t + TTL. The run counts it lost MOVE_LEASE_MARGIN_S before that.
+ *
+ * The limit that remains: a guarded call is checked before each attempt and
+ * aborted in flight when the loss is recorded, but a request that metad
+ * received in full before the abort can still be applied there, after
+ * another run claimed the volume. Only a fencing token that metad checks on
+ * each write would close that; the file API has none.
  */
 export async function claimMoveLease(volumeId: string, opts: { clock?: () => number } = {}): Promise<MoveLease | null> {
   const clock = opts.clock ?? (() => performance.now());
@@ -313,8 +332,12 @@ export async function claimMoveLease(volumeId: string, opts: { clock?: () => num
   let validUntil = sent + MOVE_LEASE_S * 1000;
   let why: string | null = null;
   let lastError = '';
+  const stop = new AbortController();
+  const record = (w: string) => { why ??= w; stop.abort(); };
   const lost = () => {
-    if (!why && clock() >= validUntil) why = `not renewed for ${MOVE_LEASE_S} s${lastError ? ` (${lastError})` : ''}`;
+    if (!why && clock() >= validUntil - MOVE_LEASE_MARGIN_S * 1000) {
+      record(`not renewed for ${MOVE_LEASE_S - MOVE_LEASE_MARGIN_S} s, ${MOVE_LEASE_MARGIN_S} s before the row lapses${lastError ? ` (${lastError})` : ''}`);
+    }
     return why;
   };
   const renew = async () => {
@@ -329,7 +352,7 @@ export async function claimMoveLease(volumeId: string, opts: { clock?: () => num
       throw e;
     }
     if (ok) validUntil = Math.max(validUntil, at + MOVE_LEASE_S * 1000);
-    else why ??= 'a renew found it expired, released or held by another run';
+    else record('a renew found it expired, released or held by another run');
     return ok;
   };
   const timer = setInterval(() => { void renew().catch(() => false); }, MOVE_LEASE_RENEW_MS);
@@ -338,6 +361,7 @@ export async function claimMoveLease(volumeId: string, opts: { clock?: () => num
     holder,
     renew,
     lost,
+    signal: stop.signal,
     async release() {
       clearInterval(timer);
       // Scoped to holder: a run that lost its lease never deletes its
@@ -400,17 +424,29 @@ const READ_RANGE = 32 * 1024 * 1024;
 const transient = (e: unknown) => (e instanceof VolConflict && (e.status === 503 || e.code === 'unavailable'))
   || (e instanceof GatewayError && e.status >= 500) || (e instanceof TypeError);
 
-/** fn, again after 1, 2 and 4 s when it fails for a transient reason (each try starts over: a file is read again). */
-async function retrying<T>(fn: () => Promise<T>): Promise<T> {
+/**
+ * fn, again after 1, 2 and 4 s when it fails for a transient reason (each try
+ * starts over: a file is read again). `check` runs before every attempt, the
+ * first and each retry, and once more right after a failure, before the
+ * wait: a check that throws (a move that lost its lease) ends the call, and
+ * nothing is sent again.
+ */
+async function retrying<T>(fn: () => Promise<T>, check: () => void = () => {}): Promise<T> {
   for (let i = 0; ; i++) {
+    check();
     try {
       return await fn();
     } catch (e) {
       if (i >= 3 || !transient(e)) throw e;
+      check();
       await Bun.sleep(1000 * 2 ** i);
     }
   }
 }
+
+/** A guarded write's checks: `check` throws once the run's move lease is lost; `signal` aborts the calls in flight then. */
+export type Guard = { check(): void; signal?: AbortSignal };
+const NO_GUARD: Guard = { check() {} };
 
 /** One pass: what it wrote, and where its time went (the two listings; the file copies). */
 export type PassStats = { files: number; bytes: number; links: number; dirs: number; removed: number; skipped: number; ms: number; listMs: number; filesMs: number };
@@ -479,10 +515,12 @@ async function deltaPlan(vol: VolumeRecord, from: CommitRecord, at: CommitRecord
  * One pass: make the shared namespace hold the drive's commit `at`. With
  * `from` (the commit the previous pass copied), from the commit diff;
  * without, by listing both trees (a run's first pass, so a rerun resumes
- * whatever an earlier run left). `guard` runs before each write and throws
- * to stop the pass (a move that lost its lease).
+ * whatever an earlier run left). `guard.check` runs before each write and
+ * each attempt of it, and throws to stop the pass (a move that lost its
+ * lease); `guard.signal` aborts the writes in flight.
  */
-export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number, guard: () => void = () => {}): Promise<PassStats> {
+export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number, guard: Guard = NO_GUARD): Promise<PassStats> {
+  const { check, signal } = guard;
   const t0 = Date.now();
   const vol = (await loadVol(volumeId))!;
   const commit = await commitById(at);
@@ -497,17 +535,16 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
   }
   const p = plan;
   const out: PassStats = { files: p.files.length, bytes: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
-  await pool(p.removes, parallel, async (x) => { guard(); await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true)).catch((e) => { if (!notFound(e)) throw e; }); });
-  await byDepth(p.dirs, parallel, false, async (e) => { guard(); await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`)); });
+  await pool(p.removes, parallel, async (x) => { await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true, { signal }), check).catch((e) => { if (!notFound(e)) throw e; }); });
+  await byDepth(p.dirs, parallel, false, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, {}, { signal }), check); });
   const tf = Date.now();
   await pool(p.files, parallel, async (e) => {
-    guard();
-    await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size }));
+    await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size, signal }), check);
     out.bytes += e.size;
   });
   out.filesMs = Date.now() - tf;
-  await pool(p.links, parallel, async (e) => { guard(); await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime)); });
-  await byDepth(p.dirAttrs, parallel, true, async (e) => { guard(); await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime })); });
+  await pool(p.links, parallel, async (e) => { await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime, { signal }), check); });
+  await byDepth(p.dirAttrs, parallel, true, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime }, { signal }), check); });
   out.ms = Date.now() - t0;
   return out;
 }
@@ -684,7 +721,10 @@ type Hooks = {
 };
 
 /** The error a step throws when its run no longer holds the move lease. */
-const leaseLost = (why: string) => new Error(`this run no longer holds the move lease (${why})`);
+class LeaseLostError extends Error {
+  constructor(readonly why: string) { super(`this run no longer holds the move lease (${why})`); }
+}
+const leaseLost = (why: string) => new LeaseLostError(why);
 
 async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
   const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -816,16 +856,16 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
     if (row?.fs_type !== 'block' || row.retention == null) return stop(result, step, detail);
     const gone = held ? lease.lost() : lease.lost() ?? 'the renew failed';
     if (gone) return stop(result, step, `${detail}; own_retention: the shared copy is NOT removed (this run no longer holds the move lease: ${gone})`);
-    const copy = await emptySharedCopy(volumeId, lease.lost).then(emptyDetail, (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
+    const copy = await emptySharedCopy(volumeId, lease.lost, lease.signal).then(emptyDetail, (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
     return stop(result, step, `${detail}; ${copy}`);
   };
-  /** Throws when this run no longer holds the move lease (its record: no database read). */
-  const guard = () => { const why = lease.lost(); if (why) throw leaseLost(why); };
+  /** Throws when this run no longer holds the move lease (its record: no database read); its signal aborts the writes in flight. */
+  const guard: Guard = { check: () => { const why = lease.lost(); if (why) throw leaseLost(why); }, signal: lease.signal };
 
   // 1-2: copy and catch up while the sandboxes write.
   const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
   const pass = async (at: string, from: string | null) => {
-    guard();
+    guard.check();
     const s = await copyPass(volumeId, drive, at, from, parallel, guard);
     out.passes!.push(s);
     log(`[drive-to-shared] ${volumeId}: pass ${out.passes!.length} at ${at}${from ? ` (diff from ${from})` : ''}: ${s.files} files (${s.bytes} B), ${s.links} links, ${s.dirs} dirs, ${s.removed} removed, ${s.skipped} skipped, ${s.ms} ms`);

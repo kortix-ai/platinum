@@ -543,10 +543,11 @@ dbTest('a move lease whose renews fail for a whole TTL is lost by the run\'s own
   try {
     now = 30_000;
     await expect(a.renew()).rejects.toThrow('connection lost (test)');
-    now = 599_999;
+    // Counted lost 120 s before the row can lapse (renew sent at 0, row until 600 s): not at 479.999 s, at 480 s.
+    now = 479_999;
     expect(a.lost()).toBeNull();
-    now = 600_000;
-    expect(a.lost()).toBe('not renewed for 600 s (connection lost (test))');
+    now = 480_000;
+    expect(a.lost()).toBe('not renewed for 480 s, 120 s before the row lapses (connection lost (test))');
   } finally { (db as any).execute = execute; }
   // Its row is still there and its own, but the run gave it up: no renew, no write.
   expect(await a.renew()).toBe(false);
@@ -614,7 +615,7 @@ t('a stopped move that stalls past its lease after reading the volume does not e
   });
   expect(second).toMatchObject({ result: 'converted' });
   expect(a).toMatchObject({ result: 'failed', step: 'copy' });
-  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease: not renewed for 600 s)');
+  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease: not renewed for 480 s, 120 s before the row lapses)');
   expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('sharedfs');
   expect(await sharedPaths(id)).toEqual(['/cfg.json']);
   const a2 = await app();
@@ -703,8 +704,152 @@ t('a move whose own clock says its lease went unrenewed for a TTL does not flip,
   const { convertDrive } = await import('./driveToShared');
   const id = await driveOf('lapsed-by-clock', [['cfg.json', '{"h":9}']]);
   let skew = 0;
-  const a = await convertDrive(id, { log: () => {}, clock: () => performance.now() + skew, beforeFlip: async () => { skew += 600_000; } });
+  const a = await convertDrive(id, { log: () => {}, clock: () => performance.now() + skew, beforeFlip: async () => { skew += 480_000; } });
   expect(a).toMatchObject({ result: 'failed', step: 'flip' });
-  expect(a.detail).toContain('this run no longer holds the move lease (not renewed for 600 s)');
+  expect(a.detail).toContain('this run no longer holds the move lease (not renewed for 480 s, 120 s before the row lapses)');
   expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
+}, 180_000);
+
+// ── a guarded write after the loss ─────────────────────────────────────────
+
+t('a guarded put whose first attempt fails is not sent again once the lease is lost (probe r8-1)', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const { VolConflict } = await import('./volConflict');
+  const id = await driveOf('retry-after-loss', [['a.txt', 'A'], ['b.txt', 'B']]);
+  let now = 0;
+  let lease: any = null;
+  const sent: string[] = [];
+  const put = sfsFiles.put;
+  sfsFiles.put = (async (vol: string, path: string, body: any, o: any) => {
+    if (vol !== id) return put(vol, path, body, o);
+    sent.push(`${path} lost=${lease?.lost() ? 'yes' : 'no'}`);
+    // The first attempt fails with a 503 while the run stalls past its lease's limit.
+    if (sent.length === 1) { now += 600_001; throw new VolConflict(503, 'unavailable', 'blip (test)'); }
+    return put(vol, path, body, o);
+  }) as any;
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, parallel: 1, clock: () => now, onLease: (l) => { lease = l; } }); } finally { sfsFiles.put = put; }
+  expect(sent).toEqual(['/a.txt lost=no']);
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.detail).toContain('this run no longer holds the move lease (not renewed for 480 s');
+  expect(await sharedPaths(id)).toEqual([]);
+}, 180_000);
+
+t('a guarded put in flight is aborted when the run records the loss of its lease', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const { VolConflict } = await import('./volConflict');
+  const id = await driveOf('abort-in-flight', [['a.txt', 'A'], ['b.txt', 'B']]);
+  let lease: any = null;
+  const seen: string[] = [];
+  const put = sfsFiles.put;
+  sfsFiles.put = (async (vol: string, path: string, body: any, o: any) => {
+    if (vol !== id) return put(vol, path, body, o);
+    const signal: AbortSignal | undefined = o?.signal;
+    if (!signal) { seen.push(`${path} no signal`); throw new VolConflict(400, 'bad_request', 'no signal (test)'); }
+    // In flight: another run takes the volume, and the timer's renew records the loss.
+    expect(signal.aborted).toBe(false);
+    await pg`UPDATE leader_lease SET holder = 'another-move', expires_at = now() + interval '10 minutes' WHERE scope = ${`drive-to-shared:${id}`}`;
+    expect(await lease.renew()).toBe(false);
+    // Recording the loss aborts the signal at once (the client then aborts its fetch: the next test).
+    seen.push(`${path} ${signal.aborted ? 'aborted' : 'not aborted'}`);
+    throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
+  }) as any;
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, parallel: 1, onLease: (l) => { lease = l; } }); } finally { sfsFiles.put = put; }
+  await pg`DELETE FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}`;
+  expect(seen).toEqual(['/a.txt aborted']);
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.detail).toContain('this run no longer holds the move lease (a renew found it expired, released or held by another run)');
+}, 180_000);
+
+t('a loss recorded between two removes of a stopped move\'s copy stops the removes after it, though the file API took no signal', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('loss-between-removes', Array.from({ length: 7 }, (_, i) => [`r${i}`, `${i}`] as [string, string]));
+  let lease: any = null;
+  let calls = 0;
+  let recorded: () => void = () => {};
+  const lossRecorded = new Promise<void>((r) => { recorded = r; });
+  onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+  const remove = sfsFiles.remove;
+  // A remove that ignores the caller's signal (a request metad already has in
+  // full). The first one records the loss; the 3 sent beside it complete after that.
+  sfsFiles.remove = (async (vol: string, path: string, recursive: boolean) => {
+    if (vol === id && ++calls === 1) {
+      await pg`UPDATE leader_lease SET holder = 'another-move', expires_at = now() + interval '10 minutes' WHERE scope = ${`drive-to-shared:${id}`}`;
+      expect(await lease.renew()).toBe(false);
+      recorded();
+    } else if (vol === id) await lossRecorded;
+    return remove(vol, path, recursive);
+  }) as any;
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, failAt: 'copy', onLease: (l) => { lease = l; } }); } finally { sfsFiles.remove = remove; }
+  await pg`DELETE FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}`;
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.detail).toContain('stopped: this run no longer holds the move lease');
+  // 4 removes run at once: the 3 that start after the loss send nothing.
+  expect(calls).toBe(4);
+  expect((await sharedPaths(id)).length).toBe(3);
+}, 180_000);
+
+const leaseText = (q: any) => (q?.queryChunks ?? []).map((c: any) => (Array.isArray(c?.value) ? c.value.join('') : '')).join('').includes('leader_lease');
+
+dbTest('a lease claimed by a slow request lives from the time it was sent, not the time the answer came', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const { db } = await import('../db/client');
+  const id = `vol_leaseslowclaim${Date.now().toString(36)}`;
+  let now = 0;
+  const execute = db.execute;
+  // The claim's request takes 200 s: the row lives until 600 s after it was sent.
+  (db as any).execute = (q: any) => { if (leaseText(q)) now += 200_000; return execute.call(db, q); };
+  let a: any;
+  try { a = (await claimMoveLease(id, { clock: () => now }))!; } finally { (db as any).execute = execute; }
+  now = 479_999;
+  expect(a.lost()).toBeNull();
+  now = 480_000;
+  expect(a.lost()).toContain('not renewed for 480 s');
+  await a.release();
+}, 60_000);
+
+dbTest('a renew answered slowly extends the lease from the time it was sent, not the time the answer came (mutation Y3)', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const { db } = await import('../db/client');
+  const id = `vol_leaseslowrenew${Date.now().toString(36)}`;
+  let now = 0;
+  const a = (await claimMoveLease(id, { clock: () => now }))!;
+  const execute = db.execute;
+  now = 100_000;
+  // Sent at 100 s, answered at 300 s: the row now lives until 700 s, so the run counts it lost at 580 s.
+  (db as any).execute = (q: any) => { if (leaseText(q)) now += 200_000; return execute.call(db, q); };
+  try { expect(await a.renew()).toBe(true); } finally { (db as any).execute = execute; }
+  now = 579_999;
+  expect(a.lost()).toBeNull();
+  now = 580_000;
+  expect(a.lost()).toContain('not renewed for 480 s');
+  await a.release();
+}, 60_000);
+
+// Last in the file: a client that ignores the signal hangs this test until its timeout.
+t('the file API client stops a put in flight when its caller aborts, and metad keeps no file', async () => {
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('client-abort', [['seed.txt', 's']]);
+  await sfsFiles.put(id, '/seed.txt', new TextEncoder().encode('s'));
+  const stop = new AbortController();
+  let pulls = 0;
+  let started: () => void = () => {};
+  const inFlight = new Promise<void>((r) => { started = r; });
+  // One chunk, then a body that never ends: the request is on the wire, not complete.
+  const body = new ReadableStream<Uint8Array>({
+    pull(ctl) { pulls++; if (pulls === 1) ctl.enqueue(new TextEncoder().encode('partial')); else { started(); return new Promise(() => {}); } },
+  });
+  const put = sfsFiles.put(id, '/half.txt', body, { signal: stop.signal }).then(() => 'answered', (e: any) => e?.message);
+  await inFlight;
+  stop.abort();
+  expect(await put).toBe('the call was stopped by its caller');
+  expect(await sfsFiles.stat(id, '/half.txt').then(() => 'there', (e: any) => e?.code)).toBe('path_not_found');
+  // An already aborted signal sends nothing.
+  expect(await sfsFiles.remove(id, '/seed.txt', false, { signal: stop.signal }).then(() => 'removed', (e: any) => e?.message)).toBe('the call was stopped by its caller');
+  expect(await sharedPaths(id)).toEqual(['/seed.txt']);
 }, 180_000);

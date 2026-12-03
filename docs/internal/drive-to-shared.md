@@ -205,9 +205,13 @@ later.
 A lost lease stays lost. A renew only extends the run's own row while it is live (`holder` is the
 run and `expires_at > now()`); it never re-creates a row that lapsed, was released, or that
 another run claimed. The run records the loss (a renew that found no live row, or no successful
-renew for a whole TTL by its own clock) and checks that record before each step that writes: each
-copy pass and each file of it, the seal, each detach, the final pass, the flip and the emptying of
-a stopped move's copy. A run that finds the lease lost stops (`failed`, the detail says "this run
+renew for 480 s by its own clock: 120 s before the row can lapse, so one missed renew is harmless
+and a write checked just before the limit still lands before the row lapses) and checks that
+record before each step that writes: each copy pass, each attempt of each file write (a retry
+after a 503 is checked again), the seal, each detach, the final pass, the flip and each attempt of
+each remove of a stopped move's copy. Recording the loss aborts the file API calls in flight. The
+limit that remains: a request metad received in full before the abort can still be applied after
+another run claimed the volume; only a fencing token that metad checks on each write closes that. A run that finds the lease lost stops (`failed`, the detail says "this run
 no longer holds the move lease") and the volume stays block. A stopped move renews the lease
 first, then reads `fs_type` and `retention`, and removes its copy only when the volume is still
 block, has a retention, and the run still holds the lease (checked again before each remove).
