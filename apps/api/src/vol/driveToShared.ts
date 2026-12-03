@@ -222,10 +222,10 @@ export async function emptySharedCopy(volumeId: string, lost: () => string | nul
       await retrying(() => sfsFiles.remove(volumeId, p, true, { signal }), () => { const why = lost(); if (why) throw new LeaseLostError(why); });
       out.removed++;
     } catch (e: any) {
+      // A remove that failed once the loss was recorded (aborted in flight
+      // or not) ends in retrying's check: stopped, not failed. Whether metad
+      // applied it is not known; the last listing counts what is left.
       if (e instanceof LeaseLostError) { stopped(e.why); return; }
-      // Aborted in flight by the loss: whether metad applied it is not known; the last listing counts what is left.
-      const why = lost();
-      if (why) { stopped(why); return; }
       if (notFound(e)) { out.removed++; return; }
       out.failed++;
       out.error ??= `${p}: ${e?.message ?? e}`;
@@ -319,10 +319,14 @@ async function moveLeaseRequest(volumeId: string, holder: string): Promise<boole
  * until t + TTL. The run counts it lost MOVE_LEASE_MARGIN_S before that.
  *
  * The limit that remains: a guarded call is checked before each attempt and
- * aborted in flight when the loss is recorded, but a request that metad
- * received in full before the abort can still be applied there, after
- * another run claimed the volume. Only a fencing token that metad checks on
- * each write would close that; the file API has none.
+ * aborted in flight when the loss is recorded, but metad can still apply a
+ * request it received in full after another run claimed the volume. An
+ * aborted streaming put publishes nothing here: the copy pass declares every
+ * file's size, and metad refuses a body that falls short. (A put without a
+ * declared size is published with the bytes metad received, possibly none:
+ * an empty or truncated file.) The next holder's first pass is a full
+ * compare and rewrites what differs. Only a fencing token that metad checks
+ * on each write would close this; the file API has none.
  */
 export async function claimMoveLease(volumeId: string, opts: { clock?: () => number } = {}): Promise<MoveLease | null> {
   const clock = opts.clock ?? (() => performance.now());
@@ -427,9 +431,9 @@ const transient = (e: unknown) => (e instanceof VolConflict && (e.status === 503
 /**
  * fn, again after 1, 2 and 4 s when it fails for a transient reason (each try
  * starts over: a file is read again). `check` runs before every attempt, the
- * first and each retry, and once more right after a failure, before the
- * wait: a check that throws (a move that lost its lease) ends the call, and
- * nothing is sent again.
+ * first and each retry, and once more right after each failure, before the
+ * failure is thrown or waited out: a check that throws (a move that lost its
+ * lease) ends the call with its own reason, and nothing is sent again.
  */
 async function retrying<T>(fn: () => Promise<T>, check: () => void = () => {}): Promise<T> {
   for (let i = 0; ; i++) {
@@ -437,8 +441,8 @@ async function retrying<T>(fn: () => Promise<T>, check: () => void = () => {}): 
     try {
       return await fn();
     } catch (e) {
-      if (i >= 3 || !transient(e)) throw e;
       check();
+      if (i >= 3 || !transient(e)) throw e;
       await Bun.sleep(1000 * 2 ** i);
     }
   }

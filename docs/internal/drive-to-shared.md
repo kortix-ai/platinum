@@ -210,8 +210,12 @@ and a write checked just before the limit still lands before the row lapses) and
 record before each step that writes: each copy pass, each attempt of each file write (a retry
 after a 503 is checked again), the seal, each detach, the final pass, the flip and each attempt of
 each remove of a stopped move's copy. Recording the loss aborts the file API calls in flight. The
-limit that remains: a request metad received in full before the abort can still be applied after
-another run claimed the volume; only a fencing token that metad checks on each write closes that. A run that finds the lease lost stops (`failed`, the detail says "this run
+limit that remains: metad can still apply an aborted call after another run claimed the volume. A
+request it received in full completes. An aborted streaming put without a declared size is
+published with the bytes metad received, possibly none (an empty or truncated file); the copy pass
+declares every file's size, metad refuses a short body, and its aborted puts leave nothing. The next
+holder's first pass is a full compare and rewrites what differs. Only a fencing token that metad
+checks on each write closes this. A run that finds the lease lost stops (`failed`, the detail says "this run
 no longer holds the move lease") and the volume stays block. A stopped move renews the lease
 first, then reads `fs_type` and `retention`, and removes its copy only when the volume is still
 block, has a retention, and the run still holds the lease (checked again before each remove).

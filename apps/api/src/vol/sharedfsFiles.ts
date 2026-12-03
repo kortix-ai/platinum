@@ -28,8 +28,11 @@ export type SfsEntry = {
 export type SfsList = { stamp: string | null; entries: SfsEntry[]; next_cursor: string | null };
 /**
  * signal: the caller's stop. Aborting it aborts the attempt in flight and
- * every later one, and moves on to no other file API address. A request that
- * metad already received in full can still complete there.
+ * every later one, moves on to no other file API address and marks none
+ * down. metad can still apply an aborted call: a request it received in
+ * full; and an aborted streaming put without a declared `size`, which metad
+ * publishes with the bytes it received, possibly none (an empty or truncated
+ * file). With `size`, metad refuses the short body and publishes nothing.
  */
 export type CallOpts = { signal?: AbortSignal };
 export type PutOpts = CallOpts & {
