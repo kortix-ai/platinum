@@ -198,11 +198,24 @@ says how many; a partial failure says how many failed and how many remain).
 
 One move of a volume at a time, across control planes: a move holds a lease row in `leader_lease`
 (scope `drive-to-shared:<volume id>`, 10 min TTL, renewed every minute) from its first step to its
-outcome. A second move meanwhile answers `busy` at `check` ("another run is moving it"). A stopped
-move removes its copy only while it still holds the lease, and the flip checks in its transaction
-that the lease is still its own and that the shared copy's head stamp is the one the final pass
-left; either check failing is `failed` at `flip`, and the volume stays block. A control plane that
-dies mid-move frees the volume one TTL later.
+outcome. A second move, or a rollback, meanwhile answers `busy` at `check` ("another run is moving
+it"); a rollback holds the same lease. A control plane that dies mid-move frees the volume one TTL
+later.
+
+A lost lease stays lost. A renew only extends the run's own row while it is live (`holder` is the
+run and `expires_at > now()`); it never re-creates a row that lapsed, was released, or that
+another run claimed. The run records the loss (a renew that found no live row, or no successful
+renew for a whole TTL by its own clock) and checks that record before each step that writes: each
+copy pass and each file of it, the seal, each detach, the final pass, the flip and the emptying of
+a stopped move's copy. A run that finds the lease lost stops (`failed`, the detail says "this run
+no longer holds the move lease") and the volume stays block. A stopped move renews the lease
+first, then reads `fs_type` and `retention`, and removes its copy only when the volume is still
+block, has a retention, and the run still holds the lease (checked again before each remove).
+Before the flip the run reads the shared copy's head stamp (outside the transaction, so no row is
+locked across the file API call) and compares it with the stamp after the final pass; the flip's
+transaction then checks that the lease row is still its own (`FOR UPDATE`). Since a lost lease is
+never held again, a row the run still holds there was held without a break, so no other move ran
+between the head read and the flip. Either check failing is `failed` at `flip`.
 
 ## 10. Open decisions
 

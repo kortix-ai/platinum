@@ -407,8 +407,9 @@ t('a move whose lease lapsed while another move of the volume emptied the copy d
   });
   expect(second).toMatchObject({ result: 'failed', step: 'copy' });
   expect(second.detail).toContain('own_retention: the shared copy is removed (1 root entry)');
+  // The head read just before the flip sees the emptied copy.
   expect(a).toMatchObject({ result: 'failed', step: 'flip' });
-  expect(a.detail).toContain('this run no longer holds the move lease');
+  expect(a.detail).toContain('the shared copy changed after the final pass');
   const [row] = await pg`SELECT fs_type, head_commit_id FROM volumes WHERE id = ${id}`;
   expect(row).toEqual({ fs_type: 'block', head_commit_id: before!.head_commit_id });
 }, 180_000);
@@ -427,7 +428,7 @@ t('a move that lost its lease to another move does not empty the copy when it st
   });
   await pg`DELETE FROM leader_lease WHERE scope = ${scope}`;
   expect(a).toMatchObject({ result: 'failed', step: 'flip' });
-  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease)');
+  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease: a renew found it expired, released or held by another run)');
   expect(await sharedPaths(id)).toEqual(['/cfg.json']);
 }, 180_000);
 
@@ -442,15 +443,19 @@ t('a move whose shared copy changed after the final pass does not flip: the volu
 }, 180_000);
 
 t('a stopped move empties the whole shared copy of a volume with its own retention, past one listing page', async () => {
-  const { convertDrive } = await import('./driveToShared');
-  // 1,005 root entries: the file API lists 1,000 per page.
-  const files = Array.from({ length: 1005 }, (_, i) => [`f${String(i).padStart(4, '0')}`, ''] as [string, string]);
+  const { convertDrive, __setEmptyPageForTests } = await import('./driveToShared');
+  // 7 root entries listed 3 per page: three pages. (With the real 1,000-entry
+  // page this needed 1,005 entries, ~2,000 file API requests, and the test
+  // metad then ran out of local ports on a busy Mac: connect EADDRNOTAVAIL.)
+  const files = Array.from({ length: 7 }, (_, i) => [`f${i}`, ''] as [string, string]);
   const id = await driveOf('many-roots', files);
   onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"window","days":30,"keep_last":200}'::jsonb WHERE id = ${id}`; };
-  const o = await convertDrive(id, { log: () => {}, failAt: 'copy', parallel: 16 });
+  __setEmptyPageForTests(3);
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, failAt: 'copy' }); } finally { __setEmptyPageForTests(1000); }
   expect(o).toMatchObject({ result: 'failed', step: 'copy' });
-  expect(o.passes![0]!.files).toBe(1005);
-  expect(o.detail).toContain('own_retention: the shared copy is removed (1005 root entries)');
+  expect(o.passes![0]!.files).toBe(7);
+  expect(o.detail).toContain('own_retention: the shared copy is removed (7 root entries)');
   expect(await sharedPaths(id)).toEqual([]);
 }, 180_000);
 
@@ -479,5 +484,227 @@ t('a stop whose retention read fails keeps its outcome: the real step, its detai
   try { o = await convertDrive(id, { log: () => {}, failAt: 'copy' }); } finally { (db as any).execute = execute; }
   expect(o).toMatchObject({ result: 'failed', step: 'copy' });
   expect(o.detail).toBe('forced failure after the first pass (failAt copy); retention not checked (connection lost (test))');
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
+}, 180_000);
+
+// ── a lost move lease stays lost ──────────────────────────────────────────
+
+const leaseRows = async (id: string) => await pg`SELECT holder FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}` as unknown as Array<{ holder: string }>;
+
+dbTest('a move lease that lapsed and was claimed and released by another move is never renewed: the row stays gone', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const id = `vol_leaselost${Date.now().toString(36)}`;
+  const a = (await claimMoveLease(id))!;
+  expect(await a.renew()).toBe(true);
+  expect(a.lost()).toBeNull();
+  // A stalled past its TTL; B claims the volume and releases it.
+  await pg`UPDATE leader_lease SET expires_at = now() - interval '1 second' WHERE scope = ${`drive-to-shared:${id}`}`;
+  const b = (await claimMoveLease(id))!;
+  expect(b).not.toBeNull();
+  await b.release();
+  // A's renew (the timer's call) finds no live row of its own and creates none.
+  expect(await a.renew()).toBe(false);
+  expect(await leaseRows(id)).toEqual([]);
+  expect(a.lost()).toBe('a renew found it expired, released or held by another run');
+  await a.release();
+}, 60_000);
+
+dbTest('a move lease whose row lapsed is not renewed, though nobody claimed the volume meanwhile', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const id = `vol_leaselapse${Date.now().toString(36)}`;
+  const a = (await claimMoveLease(id))!;
+  await pg`UPDATE leader_lease SET expires_at = now() - interval '1 second' WHERE scope = ${`drive-to-shared:${id}`}`;
+  expect(await a.renew()).toBe(false);
+  expect((await pg`SELECT expires_at < now() AS lapsed FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}`)[0]!.lapsed).toBe(true);
+  await a.release();
+}, 60_000);
+
+dbTest('a renew that lands after release() does not re-create the move lease: the next move claims the volume at once', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const id = `vol_leaserel${Date.now().toString(36)}`;
+  const a = (await claimMoveLease(id))!;
+  await a.release();
+  // The timer's renew, sent before the release, reaches the database after its DELETE.
+  expect(await a.renew()).toBe(false);
+  expect(await leaseRows(id)).toEqual([]);
+  const b = await claimMoveLease(id);
+  expect(b).not.toBeNull();
+  await b!.release();
+}, 60_000);
+
+dbTest('a move lease whose renews fail for a whole TTL is lost by the run\'s own clock, with the database error', async () => {
+  const { claimMoveLease } = await import('./driveToShared');
+  const { db } = await import('../db/client');
+  const id = `vol_leaseclock${Date.now().toString(36)}`;
+  let now = 0;
+  const a = (await claimMoveLease(id, { clock: () => now }))!;
+  const execute = db.execute;
+  (db as any).execute = (q: any) => Promise.reject(new Error('connection lost (test)'));
+  try {
+    now = 30_000;
+    await expect(a.renew()).rejects.toThrow('connection lost (test)');
+    now = 599_999;
+    expect(a.lost()).toBeNull();
+    now = 600_000;
+    expect(a.lost()).toBe('not renewed for 600 s (connection lost (test))');
+  } finally { (db as any).execute = execute; }
+  // Its row is still there and its own, but the run gave it up: no renew, no write.
+  expect(await a.renew()).toBe(false);
+  expect((await leaseRows(id)).map((r) => r.holder)).toEqual([a.holder]);
+  await a.release();
+}, 60_000);
+
+t('a move whose lease lapsed before its final pass, while another move emptied the copy, never flips: block, its drive head, every file', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  // renewed: A's renew timer fires after B released the volume (probe r6-2); not renewed: it has not fired yet.
+  for (const renewed of [true, false]) {
+    const id = await driveOf(`lapse-final-${renewed}`, [['cfg.json', '{"p":1}'], ['data.txt', 'precious']]);
+    const scope = `drive-to-shared:${id}`;
+    const [before] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${id}`;
+    let lease: any = null;
+    let second: any = null;
+    let renewal = null as boolean | null;
+    const a = await convertDrive(id, {
+      log: () => {},
+      onLease: (l) => { lease = l; },
+      beforeFinal: async () => {
+        await pg`UPDATE leader_lease SET expires_at = now() - interval '1 second' WHERE scope = ${scope}`;
+        // B claims it; a PATCH gives it a retention while B copies; B stops and empties the copy.
+        onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+        second = await convertDrive(id, { log: () => {}, failAt: 'copy' });
+        await pg`UPDATE volumes SET retention = NULL WHERE id = ${id}`;
+        if (renewed) renewal = await lease.renew();
+      },
+    });
+    expect(second).toMatchObject({ result: 'failed', step: 'copy' });
+    expect(second.detail).toContain('own_retention: the shared copy is removed (2 root entries)');
+    if (renewed) {
+      expect(renewal).toBe(false);
+      expect(a).toMatchObject({ result: 'failed', step: 'final' });
+    } else {
+      expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+    }
+    expect(a.detail).toContain('this run no longer holds the move lease');
+    const [row] = await pg`SELECT fs_type, head_commit_id FROM volumes WHERE id = ${id}`;
+    expect(row).toEqual({ fs_type: 'block', head_commit_id: before!.head_commit_id });
+    // No data lost: the drive's head still holds every file.
+    expect([...trees.get(before!.head_commit_id)!.entries()].map(([p, f]) => [p, f.body])).toEqual([['cfg.json', '{"p":1}'], ['data.txt', 'precious']]);
+    expect(await leaseRows(id)).toEqual([]);
+  }
+}, 180_000);
+
+t('a stopped move that stalls past its lease after reading the volume does not empty it: another move converted it meanwhile', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('leave-stall', [['cfg.json', '{"s":5}']]);
+  let skew = 0;
+  let second: any = null;
+  onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+  const a = await convertDrive(id, {
+    log: () => {},
+    failAt: 'copy',
+    clock: () => performance.now() + skew,
+    afterLeaveRead: async () => {
+      // A read block with a retention, then stalled past its TTL. Meanwhile
+      // the PATCH is undone and B moves the volume, all of it.
+      skew += 601_000;
+      await pg`UPDATE leader_lease SET expires_at = now() - interval '1 second' WHERE scope = ${`drive-to-shared:${id}`}`;
+      await pg`UPDATE volumes SET retention = NULL WHERE id = ${id}`;
+      second = await convertDrive(id, { log: () => {} });
+    },
+  });
+  expect(second).toMatchObject({ result: 'converted' });
+  expect(a).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease: not renewed for 600 s)');
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('sharedfs');
+  expect(await sharedPaths(id)).toEqual(['/cfg.json']);
+  const a2 = await app();
+  expect(await (await a2.request(`/v1/volumes/${id}/files/content?path=/cfg.json`)).text()).toBe('{"s":5}');
+}, 180_000);
+
+t('a move whose lease another move holds at the flip does not flip, though every earlier check passes', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lease-held-at-flip', [['cfg.json', '{"e":6}']]);
+  const scope = `drive-to-shared:${id}`;
+  // A's own record still says held (no renew ran): only the flip's lease check sees the other holder.
+  const a = await convertDrive(id, {
+    log: () => {},
+    beforeFlip: async () => { await pg`UPDATE leader_lease SET holder = 'another-move', expires_at = now() + interval '10 minutes' WHERE scope = ${scope}`; },
+  });
+  expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(a.detail).toContain('this run no longer holds the move lease');
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
+  // A's release left the other move's lease alone.
+  expect((await leaseRows(id)).map((r) => r.holder)).toEqual(['another-move']);
+  await pg`DELETE FROM leader_lease WHERE scope = ${scope}`;
+}, 180_000);
+
+t('the flip holds the move lease row locked to its commit: no other run can take the lease meanwhile', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lease-locked-in-flip', [['cfg.json', '{"f":7}']]);
+  let probe: unknown = 'not run';
+  const a = await convertDrive(id, {
+    log: () => {},
+    inFlip: async () => {
+      probe = await pg`SELECT holder FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`} FOR UPDATE NOWAIT`.then(() => 'free', (e: any) => e?.code);
+    },
+  });
+  expect(probe).toBe('55P03');
+  expect(a.result).toBe('converted');
+}, 180_000);
+
+t('the flip reads the shared copy\'s head with neither the volume row nor the lease row locked', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('head-unlocked', [['cfg.json', '{"g":8}']]);
+  const locks: string[] = [];
+  let armed = false;
+  const head = sfsFiles.head;
+  sfsFiles.head = async (vol: string) => {
+    if (vol === id && armed) {
+      locks.push(await pg`SELECT 1 FROM volumes WHERE id = ${id} FOR UPDATE NOWAIT`.then(() => 'volume free', (e: any) => `volume ${e?.code}`));
+      locks.push(await pg`SELECT 1 FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`} FOR UPDATE NOWAIT`.then(() => 'lease free', (e: any) => `lease ${e?.code}`));
+    }
+    return head(vol);
+  };
+  let a: any;
+  try { a = await convertDrive(id, { log: () => {}, beforeFlip: async () => { armed = true; } }); } finally { sfsFiles.head = head; }
+  expect(locks).toEqual(['volume free', 'lease free']);
+  expect(a.result).toBe('converted');
+}, 180_000);
+
+t('a rollback of a volume that a move holds stops at the check, busy, and changes nothing', async () => {
+  const { claimMoveLease, rollbackDrive } = await import('./driveToShared');
+  const id = await driveOf('rollback-busy', [['cfg.json', '{}']]);
+  await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${id}`;
+  const move = (await claimMoveLease(id))!;
+  let o: any;
+  try { o = await rollbackDrive(id, { log: () => {} }); } finally { await move.release(); }
+  expect(o).toMatchObject({ volumeId: id, result: 'busy', step: 'check', detail: 'another run is moving it' });
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('sharedfs');
+}, 180_000);
+
+t('a move that loses its lease part way through a copy pass writes no further file', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lost-mid-pass', [['a.txt', '1'], ['b.txt', '2'], ['c.txt', '3']]);
+  let lease: any = null;
+  // The pass's first gateway request (its listing): the lease lapses, B claims it, and A's timer records the loss.
+  onGatewayRequest = async () => {
+    await pg`UPDATE leader_lease SET holder = 'another-move', expires_at = now() + interval '10 minutes' WHERE scope = ${`drive-to-shared:${id}`}`;
+    expect(await lease.renew()).toBe(false);
+  };
+  const a = await convertDrive(id, { log: () => {}, parallel: 1, onLease: (l) => { lease = l; } });
+  await pg`DELETE FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}`;
+  expect(a).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(a.detail).toContain('this run no longer holds the move lease');
+  expect(await sharedPaths(id)).toEqual([]);
+}, 180_000);
+
+t('a move whose own clock says its lease went unrenewed for a TTL does not flip, though the row still names it', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lapsed-by-clock', [['cfg.json', '{"h":9}']]);
+  let skew = 0;
+  const a = await convertDrive(id, { log: () => {}, clock: () => performance.now() + skew, beforeFlip: async () => { skew += 600_000; } });
+  expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(a.detail).toContain('this run no longer holds the move lease (not renewed for 600 s)');
   expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
 }, 180_000);

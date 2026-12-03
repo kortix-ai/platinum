@@ -180,7 +180,9 @@ async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
 }
 
 /** Root entries per listing page of emptySharedCopy (the file API's default page; a list that is not recursive ignores max). */
-const EMPTY_PAGE = 1000;
+let EMPTY_PAGE = 1000;
+/** Tests only: a small page, so a test passes a page boundary with a handful of entries. */
+export function __setEmptyPageForTests(n: number): void { EMPTY_PAGE = n; }
 
 /** Every root entry of a volume's shared namespace, page by page (each page of the state the first one read). */
 async function rootEntries(volumeId: string): Promise<string[]> {
@@ -206,12 +208,16 @@ export type EmptyResult = { removed: number; failed: number; remaining: number |
  * The namespace stays, empty: a drop would refuse the volume's id for good
  * (hosts/sharedfs/internal/metad/drop.go step 1), and a later move of the
  * volume copies into it again. Only a move that holds the volume's move lease
- * calls it (convertDrive leave). Throws only when the first listing fails.
+ * calls it (convertDrive leave); `lost` is that lease's record, checked
+ * before each remove: once it names a loss, no entry is removed any more.
+ * Throws only when the first listing fails.
  */
-export async function emptySharedCopy(volumeId: string): Promise<EmptyResult> {
+export async function emptySharedCopy(volumeId: string, lost: () => string | null = () => null): Promise<EmptyResult> {
   const paths = await rootEntries(volumeId);
   const out: EmptyResult = { removed: 0, failed: 0, remaining: null };
   await pool(paths, 4, async (p) => {
+    const gone = lost();
+    if (gone) { out.error ??= `stopped: this run no longer holds the move lease (${gone})`; return; }
     try {
       await retrying(() => sfsFiles.remove(volumeId, p, true));
       out.removed++;
@@ -242,17 +248,43 @@ export function emptyDetail(r: EmptyResult): string {
  * a session advisory lock. A move claims it before its first step and holds
  * it to its outcome; a second move of the volume meanwhile stops at the check
  * (busy). Renewed on a timer, so a control plane that dies mid-move frees the
- * volume one TTL later. The two steps that act on what another move may hold
- * check it in the database: the flip (FOR UPDATE on the row, in the flip's
- * transaction) and the emptying of a stopped move's copy (a renew first).
+ * volume one TTL later.
+ *
+ * A lost lease stays lost. A renew updates only this run's own row while it
+ * is still live (holder and expires_at > now()); it never inserts one, so a
+ * run whose row lapsed, was taken by another move or was released never
+ * holds the volume again. The run records the loss (a renew that found no
+ * live row, or no successful renew for a whole TTL by the run's own clock,
+ * which ends no later than the row's expires_at) and checks that record
+ * before each step that writes: each copy pass and each file of it, the
+ * seal, each detach, the final pass, the flip, and the emptying of a stopped
+ * move's copy. The flip also checks the row in the database (FOR UPDATE, in
+ * the flip's transaction): a row this run still holds there was held without
+ * a break since the claim, so no other move ran meanwhile.
  */
 const MOVE_LEASE_S = 600;
 const MOVE_LEASE_RENEW_MS = 60_000;
 const moveScope = (volumeId: string) => `drive-to-shared:${volumeId}`;
 
-export type MoveLease = { holder: string; renew(): Promise<boolean>; release(): Promise<void> };
+export type MoveLease = {
+  holder: string;
+  /** Extend this run's live row; false (and the loss recorded) when there is none. Throws when the database does not answer. */
+  renew(): Promise<boolean>;
+  /** Why this run no longer holds the lease, from what it recorded (no database read), or null while it does. */
+  lost(): string | null;
+  release(): Promise<void>;
+};
 
-/** Claim or renew `holder`'s lease on the volume; true iff it holds it afterwards. */
+/** Extend `holder`'s live lease on the volume. Never creates one: true iff the row was this holder's and not expired. */
+async function moveLeaseRenew(volumeId: string, holder: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    UPDATE leader_lease SET renewed_at = now(), expires_at = now() + ${`${MOVE_LEASE_S} seconds`}::interval
+     WHERE scope = ${moveScope(volumeId)} AND holder = ${holder} AND expires_at > now()
+    RETURNING holder`) as Array<{ holder: string }>;
+  return rows.length > 0;
+}
+
+/** Claim the volume for `holder` (free, or expired); true iff it holds it afterwards. */
 async function moveLeaseRequest(volumeId: string, holder: string): Promise<boolean> {
   const ttl = `${MOVE_LEASE_S} seconds`;
   const rows = await db.execute(sql`
@@ -267,18 +299,50 @@ async function moveLeaseRequest(volumeId: string, holder: string): Promise<boole
   return rows.length > 0 && rows[0]!.holder === holder;
 }
 
-/** The volume's move lease, or null when another move holds it. Throws when the database does not answer. */
-export async function claimMoveLease(volumeId: string): Promise<MoveLease | null> {
+/**
+ * The volume's move lease, or null when another move holds it. Throws when
+ * the database does not answer. `clock` (ms, monotonic; a test seam) times
+ * the lease's validity: a request sent at t gives a row that lives at least
+ * until t + TTL.
+ */
+export async function claimMoveLease(volumeId: string, opts: { clock?: () => number } = {}): Promise<MoveLease | null> {
+  const clock = opts.clock ?? (() => performance.now());
   const holder = `d2s-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const sent = clock();
   if (!(await moveLeaseRequest(volumeId, holder))) return null;
-  const timer = setInterval(() => { void moveLeaseRequest(volumeId, holder).catch(() => false); }, MOVE_LEASE_RENEW_MS);
+  let validUntil = sent + MOVE_LEASE_S * 1000;
+  let why: string | null = null;
+  let lastError = '';
+  const lost = () => {
+    if (!why && clock() >= validUntil) why = `not renewed for ${MOVE_LEASE_S} s${lastError ? ` (${lastError})` : ''}`;
+    return why;
+  };
+  const renew = async () => {
+    if (lost()) return false;
+    const at = clock();
+    let ok: boolean;
+    try {
+      ok = await moveLeaseRenew(volumeId, holder);
+    } catch (e: any) {
+      // A database error is a loss only once it outlasts the TTL (lost()).
+      lastError = e?.message ?? String(e);
+      throw e;
+    }
+    if (ok) validUntil = Math.max(validUntil, at + MOVE_LEASE_S * 1000);
+    else why ??= 'a renew found it expired, released or held by another run';
+    return ok;
+  };
+  const timer = setInterval(() => { void renew().catch(() => false); }, MOVE_LEASE_RENEW_MS);
   timer.unref?.();
   return {
     holder,
-    renew: () => moveLeaseRequest(volumeId, holder),
+    renew,
+    lost,
     async release() {
       clearInterval(timer);
-      // Scoped to holder: a run that lost its lease never deletes its successor's.
+      // Scoped to holder: a run that lost its lease never deletes its
+      // successor's. A renew still in flight lands after this DELETE and
+      // updates nothing: a renew never re-creates the row.
       await db.execute(sql`DELETE FROM leader_lease WHERE scope = ${moveScope(volumeId)} AND holder = ${holder}`)
         .catch((e: any) => console.warn(`[drive-to-shared] ${volumeId}: move lease release failed (it expires in ${MOVE_LEASE_S} s): ${e?.message ?? e}`));
     },
@@ -415,9 +479,10 @@ async function deltaPlan(vol: VolumeRecord, from: CommitRecord, at: CommitRecord
  * One pass: make the shared namespace hold the drive's commit `at`. With
  * `from` (the commit the previous pass copied), from the commit diff;
  * without, by listing both trees (a run's first pass, so a rerun resumes
- * whatever an earlier run left).
+ * whatever an earlier run left). `guard` runs before each write and throws
+ * to stop the pass (a move that lost its lease).
  */
-export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number): Promise<PassStats> {
+export async function copyPass(volumeId: string, drive: VolumeSide, at: string, from: string | null, parallel: number, guard: () => void = () => {}): Promise<PassStats> {
   const t0 = Date.now();
   const vol = (await loadVol(volumeId))!;
   const commit = await commitById(at);
@@ -432,16 +497,17 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
   }
   const p = plan;
   const out: PassStats = { files: p.files.length, bytes: 0, links: p.links.length, dirs: p.dirs.length, removed: p.removes.length, skipped: p.skipped.length, ms: 0, listMs: Date.now() - t0, filesMs: 0 };
-  await pool(p.removes, parallel, async (x) => { await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true)).catch((e) => { if (!notFound(e)) throw e; }); });
-  await byDepth(p.dirs, parallel, false, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`)); });
+  await pool(p.removes, parallel, async (x) => { guard(); await retrying(() => sfsFiles.remove(volumeId, `/${x}`, true)).catch((e) => { if (!notFound(e)) throw e; }); });
+  await byDepth(p.dirs, parallel, false, async (e) => { guard(); await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`)); });
   const tf = Date.now();
   await pool(p.files, parallel, async (e) => {
+    guard();
     await retrying(() => sfsFiles.put(volumeId, `/${e.path}`, driveContent(vol, commit, e), { mtimeMs: e.mtime, mode: perm(e.mode) || undefined, mkdirs: true, size: e.size }));
     out.bytes += e.size;
   });
   out.filesMs = Date.now() - tf;
-  await pool(p.links, parallel, async (e) => { await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime)); });
-  await byDepth(p.dirAttrs, parallel, true, async (e) => { await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime })); });
+  await pool(p.links, parallel, async (e) => { guard(); await retrying(() => sfsFiles.symlink(volumeId, `/${e.path}`, e.target ?? '', e.mtime)); });
+  await byDepth(p.dirAttrs, parallel, true, async (e) => { guard(); await retrying(() => sfsFiles.mkdir(volumeId, `/${e.path}`, { mode: perm(e.mode), mtimeMs: e.mtime })); });
   out.ms = Date.now() - t0;
   return out;
 }
@@ -604,11 +670,21 @@ export type D2sOutcome = {
 
 /**
  * failAt: a fault point for the e2e (the copy throws after its first pass;
- * every shared attach reads as failed). beforeFlip: a test seam, run after the
- * final pass and before the flip's transaction (what another process does
- * while a move is past its copy).
+ * every shared attach reads as failed). The rest are test seams, for what
+ * another process does meanwhile: beforeFinal runs after the fence and
+ * before the final pass; beforeFlip after the final pass and before the
+ * flip's transaction; inFlip inside that transaction, after its lease check;
+ * afterLeaveRead in a stop, after it read the volume. onLease hands over the
+ * run's move lease (its renew is the timer's); clock times that lease.
  */
-type Hooks = { parallel?: number; log?: (s: string) => void; failAt?: 'copy' | 'attach'; beforeFlip?: () => Promise<void> };
+type Hooks = {
+  parallel?: number; log?: (s: string) => void; failAt?: 'copy' | 'attach';
+  beforeFinal?: () => Promise<void>; beforeFlip?: () => Promise<void>; inFlip?: () => Promise<void>; afterLeaveRead?: () => Promise<void>;
+  onLease?: (lease: MoveLease) => void; clock?: () => number;
+};
+
+/** The error a step throws when its run no longer holds the move lease. */
+const leaseLost = (why: string) => new Error(`this run no longer holds the move lease (${why})`);
 
 async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
   const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -658,22 +734,30 @@ export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'd
 export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise<D2sOutcome> {
   const t0 = Date.now();
   const log = hooks.log ?? ((s: string) => console.log(s));
+  const claimed = await claimOrBusy(volumeId, hooks, t0, log, '');
+  if ('result' in claimed) return claimed;
+  try {
+    return await convertLeased(volumeId, hooks, claimed.lease, t0, log);
+  } finally {
+    await claimed.lease.release();
+  }
+}
+
+/** The volume's move lease, or the outcome when the run cannot have it (busy: another move or rollback holds it). */
+async function claimOrBusy(volumeId: string, hooks: Hooks, t0: number, log: (s: string) => void, what: string): Promise<{ lease: MoveLease } | D2sOutcome> {
   let lease: MoveLease | null;
   try {
-    lease = await claimMoveLease(volumeId);
+    lease = await claimMoveLease(volumeId, { clock: hooks.clock });
   } catch (e: any) {
-    log(`[drive-to-shared] ${volumeId}: failed at check: the move lease could not be read: ${e?.message ?? e}`);
+    log(`[drive-to-shared] ${what}${volumeId}: failed at check: the move lease could not be read: ${e?.message ?? e}`);
     return { volumeId, result: 'failed', step: 'check', detail: `the move lease could not be read: ${e?.message ?? e}`, totalMs: Date.now() - t0 };
   }
   if (!lease) {
-    log(`[drive-to-shared] ${volumeId}: busy at check: another run is moving it`);
+    log(`[drive-to-shared] ${what}${volumeId}: busy at check: another run is moving it`);
     return { volumeId, result: 'busy', step: 'check', detail: 'another run is moving it', totalMs: Date.now() - t0 };
   }
-  try {
-    return await convertLeased(volumeId, hooks, lease, t0, log);
-  } finally {
-    await lease.release();
-  }
+  hooks.onLease?.(lease);
+  return { lease };
 }
 
 async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t0: number, log: (s: string) => void): Promise<D2sOutcome> {
@@ -714,27 +798,35 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   // own_retention; a PATCH can set one at any moment of the move), so for
   // that volume the copy is removed before the stop, all of it, and only
   // while this run still holds the move lease: no other move of the volume
-  // is then past its check, so none can flip onto the emptied namespace. A
+  // is then past its check, so none can flip onto the emptied namespace.
+  // The lease is renewed first and the volume read after it, so the read
+  // sees what any move before the renew did (a move that flipped it: not
+  // block, nothing removed); each remove checks the lease's record again. A
   // setting given after the stop leaves the copy in place. leave never
   // throws: the outcome (and a "NOT put back" list) is what the run reports.
   const leave = async (result: D2sOutcome['result'], step: string, detail: string) => {
+    const held = await lease.renew().catch(() => false);
     let row: any;
     try {
       [row] = await db.execute(sql`SELECT fs_type, retention FROM volumes WHERE id = ${volumeId}`) as any[];
     } catch (e: any) {
       return stop(result, step, `${detail}; retention not checked (${e?.message ?? e})`);
     }
+    if (hooks.afterLeaveRead) await hooks.afterLeaveRead();
     if (row?.fs_type !== 'block' || row.retention == null) return stop(result, step, detail);
-    const held = await lease.renew().catch(() => false);
-    if (!held) return stop(result, step, `${detail}; own_retention: the shared copy is NOT removed (this run no longer holds the move lease)`);
-    const copy = await emptySharedCopy(volumeId).then(emptyDetail, (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
+    const gone = held ? lease.lost() : lease.lost() ?? 'the renew failed';
+    if (gone) return stop(result, step, `${detail}; own_retention: the shared copy is NOT removed (this run no longer holds the move lease: ${gone})`);
+    const copy = await emptySharedCopy(volumeId, lease.lost).then(emptyDetail, (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
     return stop(result, step, `${detail}; ${copy}`);
   };
+  /** Throws when this run no longer holds the move lease (its record: no database read). */
+  const guard = () => { const why = lease.lost(); if (why) throw leaseLost(why); };
 
   // 1-2: copy and catch up while the sandboxes write.
   const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
   const pass = async (at: string, from: string | null) => {
-    const s = await copyPass(volumeId, drive, at, from, parallel);
+    guard();
+    const s = await copyPass(volumeId, drive, at, from, parallel, guard);
     out.passes!.push(s);
     log(`[drive-to-shared] ${volumeId}: pass ${out.passes!.length} at ${at}${from ? ` (diff from ${from})` : ''}: ${s.files} files (${s.bytes} B), ${s.links} links, ${s.dirs} dirs, ${s.removed} removed, ${s.skipped} skipped, ${s.ms} ms`);
     if (hooks.failAt === 'copy') throw new Error('forced failure after the first pass (failAt copy)');
@@ -763,6 +855,8 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   const live = rows.filter(switchable);
   const unsealed: string[] = [];
   for (const r of live) {
+    const gone = lease.lost();
+    if (gone) return leave('failed', 'seal', leaseLost(gone).message);
     const why = await seal(r.sandbox_id, r.mount_path);
     if (why) unsealed.push(`${r.sandbox_id}:${r.mount_path}: ${why}`);
   }
@@ -770,7 +864,10 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   const tFence = Date.now();
   const detached: Slot[] = [];
   const refusals: string[] = [];
+  let lostAt: string | null = null;
   for (const r of live) {
+    lostAt = lease.lost();
+    if (lostAt) break;
     const d = await detach(r);
     if (d.ok) detached.push(slotOf(r));
     else refusals.push(`${r.sandbox_id}:${r.mount_path}: ${d.code} ${d.detail}`);
@@ -779,6 +876,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
     const failed = await reattachBlock(volumeId, detached);
     return leave(result, step, `${detail}${failed.length ? `; NOT put back: ${failed.join('; ')}` : ''}`);
   };
+  if (lostAt) return putBack('failed', 'fence', leaseLost(lostAt).message);
   if (refusals.length) return putBack('busy', 'fence', `a mount could not be detached (it converts once its sandbox stops): ${refusals.join('; ')}`);
 
   // 4: the final pass, from the head after the final commits, and the shared
@@ -786,6 +884,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   let final: string;
   let copied: string | null;
   try {
+    if (hooks.beforeFinal) await hooks.beforeFinal();
     if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
     final = await drive.head();
     await pass(final, at);
@@ -795,9 +894,20 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   }
   if (hooks.beforeFlip) await hooks.beforeFlip();
 
-  // 5: flip, and attach the shared volume where the drive was.
+  // 5: flip, and attach the shared volume where the drive was. The shared
+  // copy is still the one the final pass wrote: nothing removed or wrote there
+  // since (a stopped move that emptied it, any other writer). Read before the
+  // transaction, so no row stays locked across the file API's answer; the
+  // flip's lease check below makes that read as good as one inside it: a row
+  // this run still holds there was held without a break since the claim
+  // (a lost lease stays lost), so no other move or emptying ran between the
+  // read and the flip, and no shared mount writes to a volume that is block.
   let attaches: Array<{ cmd: string; slot: Slot }> = [];
   try {
+    const gone = lease.lost();
+    if (gone) throw leaseLost(gone);
+    const head = await retrying(() => sfsFiles.head(volumeId));
+    if (head !== copied) throw new Error(`the shared copy changed after the final pass (head ${copied ?? 'none'}, now ${head ?? 'none'})`);
     attaches = await db.transaction(async (tx: any) => {
       const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
@@ -810,10 +920,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       const [l] = await tx.execute(sql`SELECT 1 AS held FROM leader_lease
         WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
       if (!l) throw new Error('this run no longer holds the move lease');
-      // The shared copy is the one the final pass wrote: nothing removed or
-      // wrote there since (a stopped move that emptied it, any other writer).
-      const head = await sfsFiles.head(volumeId);
-      if (head !== copied) throw new Error(`the shared copy changed after the final pass (head ${copied ?? 'none'}, now ${head ?? 'none'})`);
+      if (hooks.inFlip) await hooks.inFlip();
       const now = await liveRows(volumeId, tx);
       const held = now.filter((r) => !deviceless(r));
       if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
@@ -846,7 +953,7 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   out.pauseMs = live.length ? Date.now() - tFence : 0;
   if (bad.length) {
     // A sandbox without its drive is worse than a drive not moved: back.
-    const rb = await rollbackDrive(volumeId, hooks);
+    const rb = await rollbackDrive(volumeId, hooks, lease);
     return stop(rb.result === 'rolled_back' ? 'rolled_back' : 'failed', 'attach', `shared attach failed (${bad.join('; ')}); rollback: ${rb.result}${rb.detail ? ` ${rb.detail}` : ''}`);
   }
   // The first shared version: the drive's head as copied, changing nothing.
@@ -868,10 +975,26 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
  * folders the drive lacks, and paths the shared side removed. Links made on
  * the shared side are not carried (the block file API makes none) and are
  * reported in detail.
+ *
+ * Under the volume's move lease, as a move: a rollback and a move (or two
+ * rollbacks) of one volume never run at once; the second stops at the check
+ * (busy). A rollback that a move's failed attach starts runs under that
+ * move's lease (`held`).
  */
-export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promise<D2sOutcome> {
+export async function rollbackDrive(volumeId: string, hooks: Hooks = {}, held?: MoveLease): Promise<D2sOutcome> {
   const t0 = Date.now();
   const log = hooks.log ?? ((s: string) => console.log(s));
+  if (held) return rollbackLeased(volumeId, hooks, held, t0, log);
+  const claimed = await claimOrBusy(volumeId, hooks, t0, log, 'rollback ');
+  if ('result' in claimed) return claimed;
+  try {
+    return await rollbackLeased(volumeId, hooks, claimed.lease, t0, log);
+  } finally {
+    await claimed.lease.release();
+  }
+}
+
+async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t0: number, log: (s: string) => void): Promise<D2sOutcome> {
   const vol = await loadVol(volumeId);
   const out: D2sOutcome = { volumeId, orgId: vol?.orgId, result: 'rolled_back' };
   const stop = (result: D2sOutcome['result'], step: string, detail: string) => {
@@ -886,6 +1009,8 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
   if (!head) return stop('blocked', 'check', 'the block head is gone');
 
   // Fence the shared writers first, so what is written back is final.
+  const lostAtFence = lease.lost();
+  if (lostAtFence) return stop('failed', 'fence', leaseLost(lostAtFence).message);
   const rows = await liveRows(volumeId);
   const other = rows.filter((r) => !deviceless(r) && !switchable(r));
   if (other.length) return stop('busy', 'fence', `mounts not settled: ${other.map((r) => `${r.id}=${r.state}`).join(', ')}`);
@@ -910,10 +1035,20 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
     return stop('busy', 'fence', refusals.join('; '));
   }
 
-  // Write back what changed on the shared side.
+  // Write back what changed on the shared side, and flip back: each only
+  // while this run holds the move lease (its record before each write; the
+  // row itself, FOR UPDATE, in the flip's transaction).
+  const putShared = async () => {
+    for (const s of detached) {
+      const cmd = await db.transaction((tx: any) => attachTx(tx, vol, s, 'sharedfs'));
+      if (cmd) { wakeHost(s.hostId); await waitForCommand(cmd, COMMAND_WAIT_MS); }
+    }
+  };
+  const guard = () => { const why = lease.lost(); if (why) throw leaseLost(why); };
   const sinceMs = new Date(head.createdAt).getTime();
   let links = 0;
   try {
+    guard();
     const drive = gatewayVolumeSide(volumeId, vol.orgId, AUTHOR);
     const [blk, shr] = await Promise.all([drive.list(vol.headCommitId, MAX_ENTRIES), sharedTree(volumeId)]);
     const changedOnShared = new Set(shr.filter((e) => e.type === 'file' && e.mtime > sinceMs).map((e) => e.path));
@@ -924,25 +1059,33 @@ export async function rollbackDrive(volumeId: string, hooks: Hooks = {}): Promis
       ...plan.dirs.map((d) => ({ op: 'mkdirs', path: d.path })),
     ];
     const asBlock = { ...vol, fsType: 'block' } as VolumeRecord;
+    guard();
     if (ops.length) await mutateFiles(asBlock, AUTHOR, ops);
     for (const f of plan.files) {
+      guard();
       const res = await sfsFiles.read(volumeId, `/${f.path}`);
       await writeFile(asBlock, AUTHOR, f.path, res.body!, { overwrite: true, mode: perm(f.mode) || 0o644, contentLength: f.size });
     }
   } catch (e: any) {
-    for (const s of detached) {
-      const cmd = await db.transaction((tx: any) => attachTx(tx, vol, s, 'sharedfs'));
-      if (cmd) { wakeHost(s.hostId); await waitForCommand(cmd, COMMAND_WAIT_MS); }
-    }
+    await putShared();
     return stop('failed', 'write_back', e?.message ?? String(e));
   }
 
-  await db.transaction(async (tx: any) => {
-    await tx.execute(sql`UPDATE volumes SET fs_type = 'block', updated_at = now() WHERE id = ${volumeId} AND fs_type = 'sharedfs'`);
-    // A boot turns a node row of a block volume private on its own (mounts.ts); written here too so the rows read right.
-    await tx.update(volumeMounts).set({ shareRequested: null, shareEffective: null, replicaId: null, shareFallbackReason: null, updatedAt: new Date() })
-      .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
-  });
+  try {
+    guard();
+    await db.transaction(async (tx: any) => {
+      const [l] = await tx.execute(sql`SELECT 1 AS held FROM leader_lease
+        WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
+      if (!l) throw new Error('this run no longer holds the move lease');
+      await tx.execute(sql`UPDATE volumes SET fs_type = 'block', updated_at = now() WHERE id = ${volumeId} AND fs_type = 'sharedfs'`);
+      // A boot turns a node row of a block volume private on its own (mounts.ts); written here too so the rows read right.
+      await tx.update(volumeMounts).set({ shareRequested: null, shareEffective: null, replicaId: null, shareFallbackReason: null, updatedAt: new Date() })
+        .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt)));
+    });
+  } catch (e: any) {
+    await putShared();
+    return stop('failed', 'flip', e?.message ?? String(e));
+  }
   const failed = await reattachBlock(volumeId, detached);
   out.liveMounts = detached.length - failed.length;
   out.pauseMs = detached.length ? Date.now() - tFence : 0;
