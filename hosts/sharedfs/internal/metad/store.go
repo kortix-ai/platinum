@@ -97,7 +97,12 @@ type ChunkStore struct {
 	// first error (the rename it covered may be gone). Never cleared while
 	// the process runs.
 	dirErr  map[string]error
-	syncDir func(*os.File) error // tests only: replaces (*os.File).Sync for dirs
+	syncDir func(*os.File) error           // tests only: replaces (*os.File).Sync for dirs
+	openDir func(string) (*os.File, error) // tests only: replaces os.Open for dirs
+	// publishing: the chunks a put is storing now (mu), closed when it is
+	// done. A second put of the same chunk waits, so it cannot see the
+	// renamed file and ack before the dir entry is durable.
+	publishing map[string]chan struct{}
 }
 
 // upState: the failed upload attempts of one queued chunk.
@@ -505,6 +510,7 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 	}
 	p := s.path(sha)
 	dir := filepath.Dir(p)
+	defer s.publish(sha)()
 	if err := s.failedDir(dir); err != nil {
 		return err
 	}
@@ -555,25 +561,11 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 		return err
 	}
 	if s.fsync && !confirmed {
-		if d, err := os.Open(dir); err == nil {
-			if s.syncDir != nil {
-				err = s.syncDir(d)
-			} else {
-				err = d.Sync()
+		if err := s.syncChunkDir(dir); err != nil {
+			if s.failedDir(dir) == nil {
+				os.Remove(p) // the dir was not opened: undo the rename
 			}
-			d.Close()
-			if err != nil {
-				s.mu.Lock()
-				if s.dirErr == nil {
-					s.dirErr = map[string]error{}
-				}
-				if s.dirErr[dir] == nil {
-					s.dirErr[dir] = fmt.Errorf("chunk dir %s: fsync failed: %w", dir, err)
-				}
-				err = s.dirErr[dir]
-				s.mu.Unlock()
-				return err
-			}
+			return err
 		}
 	}
 	s.mu.Lock()
@@ -591,6 +583,64 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 		s.enqueue(sha)
 	}
 	return nil
+}
+
+// publish waits until no other put is storing sha, then marks this one as
+// storing it; the func it returns ends that.
+func (s *ChunkStore) publish(sha string) func() {
+	for {
+		s.mu.Lock()
+		ch := s.publishing[sha]
+		if ch == nil {
+			if s.publishing == nil {
+				s.publishing = map[string]chan struct{}{}
+			}
+			done := make(chan struct{})
+			s.publishing[sha] = done
+			s.mu.Unlock()
+			return func() {
+				s.mu.Lock()
+				delete(s.publishing, sha)
+				s.mu.Unlock()
+				close(done)
+			}
+		}
+		s.mu.Unlock()
+		<-ch
+	}
+}
+
+// syncChunkDir makes a rename into dir durable. A dir that cannot be
+// opened fails the put (and the rename is undone, so a retry stores the
+// chunk again rather than finding the file and acking it). A failed fsync
+// is sticky for the dir (dirErr).
+func (s *ChunkStore) syncChunkDir(dir string) error {
+	open := os.Open
+	if s.openDir != nil {
+		open = s.openDir
+	}
+	d, err := open(dir)
+	if err != nil {
+		return fmt.Errorf("chunk dir %s: open for fsync: %w", dir, err)
+	}
+	if s.syncDir != nil {
+		err = s.syncDir(d)
+	} else {
+		err = d.Sync()
+	}
+	d.Close()
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirErr == nil {
+		s.dirErr = map[string]error{}
+	}
+	if s.dirErr[dir] == nil {
+		s.dirErr[dir] = fmt.Errorf("chunk dir %s: fsync failed: %w", dir, err)
+	}
+	return s.dirErr[dir]
 }
 
 // putReplicated stores locally, on the peer, and (durability s3) in S3,
