@@ -43,6 +43,8 @@ const create = defineCommand({
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
+    'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
+    'on-expire': { type: 'string', description: 'At --max-duration: pause (default) or delete' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
@@ -54,13 +56,38 @@ const create = defineCommand({
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args.region) body.region = args.region;
+    if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
+    if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });
+/** A byte count for people: 1536 MiB reads as 1.5 GiB. */
+const bytes = (n: number) => {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${i ? v.toFixed(1) : v} ${units[i]}`;
+};
+/** The usage estimate and expiry `pt browser get` prints under its table (JSON carries them as they are). */
+export function usageLines(r: any): string[] {
+  const u = r?.usage;
+  const out: string[] = [];
+  if (u) {
+    const s = Number(u.running_seconds) || 0;
+    out.push(`usage (estimate since ${termSafe(u.since)}): ran ${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m, `
+      + `egress ${bytes(Number(u.egress_bytes) || 0)}, residential ${bytes(Number(u.residential_bytes) || 0)}, about $${Number(u.estimated_cost_usd).toFixed(4)}`);
+  }
+  if (r?.expires_at) out.push(`expires ${termSafe(r.expires_at)}: ${r.on_expire === 'delete' ? 'deleted' : 'paused'} then (max ${Number(r.max_duration_minutes)} min in one go)`);
+  return out;
+}
 const get = defineCommand({
-  meta: { name: 'get', description: 'Show one browser.' },
+  meta: { name: 'get', description: 'Show one browser, with its usage and cost so far (an estimate).' },
   args: { ...GLOBAL_ARGS, id: ID },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/browsers/${args.id}`), ctx.output)),
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/browsers/${args.id}`);
+    render(r, ctx.output);
+    if (ctx.output === 'table') for (const line of usageLines(r)) note(ctx, line);
+  }),
 });
 const pause = defineCommand({
   meta: { name: 'pause', description: 'Pause a browser. Closes every CDP connection.' },

@@ -601,7 +601,14 @@ class _AsyncBrowsers:
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
 
     async def get(self, browser_id: str) -> dict[str, Any]:
+        """One browser. Carries ``usage``: an estimate of what it has used and cost since it was
+        created, and ``expires_at`` when it has a ``max_duration_minutes``."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    async def limits(self) -> dict[str, Any]:
+        """The organization's running browsers against how many its pool fits, in this region,
+        and the idle timeout a create that names none gets."""
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers/limits"))
 
     async def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""

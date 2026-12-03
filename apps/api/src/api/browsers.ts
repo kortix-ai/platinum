@@ -37,6 +37,9 @@ const CreateBody = z.object({
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
   fingerprint: FingerprintBody.optional(),
+  // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
+  max_duration_minutes: z.number().int().min(1).max(10080).optional(),
+  on_expire: z.enum(['pause', 'delete']).optional(),
   // Its credentials are never echoed: not in a read, a log, an audit row or an error.
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
@@ -122,6 +125,17 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // X-Total-Running on the list: the org's browsers running here (browsers/limits.ts), one COUNT
+  // beside the list's own read. A middleware, so the list handler is left as it is.
+  .use('/', async (c, next) => {
+    if (c.req.method !== 'GET') return next();
+    const running = import('../browsers/limits')
+      .then(({ runningBrowsers }) => runningBrowsers(c.get('auth').orgId)).catch(() => null);
+    await next();
+    const n = await running;
+    if (c.res.status === 200 && n !== null) c.header('X-Total-Running', String(n));
+  })
+
   .get('/', async (c) => {
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
@@ -142,6 +156,13 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
+  })
+
+  // The org's running browsers against how many its pool fits (browsers/limits.ts). Loaded on
+  // use: importing this route must keep needing only browsersEnabled from ../config.
+  .get('/limits', async (c) => {
+    const { browserLimits } = await import('../browsers/limits');
+    return c.json(await browserLimits(c.get('auth')));
   })
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))

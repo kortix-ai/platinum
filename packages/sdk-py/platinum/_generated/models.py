@@ -132,6 +132,14 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class OnExpire(Enum):
+    """
+    What happens at expires_at; null without max_duration_minutes.
+    """
+    pause = 'pause'
+    delete = 'delete'
+
+
 class Type(Enum):
     custom = 'custom'
     managed = 'managed'
@@ -190,6 +198,31 @@ class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
 class BrowserCdpUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
     expires_at: str
+
+
+class BrowserCostBreakdown(BaseModel):
+    """
+    Estimated dollars by what was used.
+    """
+    compute: float = Field(..., description='vCPU and RAM while running.')
+    storage: float = Field(..., description='Disk, when the installation bills storage.')
+    requests: float
+    egress: float
+    residential: float
+
+
+class BrowserSize(BaseModel):
+    """
+    The sandbox every browser runs in.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+
+
+class BrowserPoolResource(BaseModel):
+    used: int
+    cap: int
 
 
 class BrowserProfile(BaseModel):
@@ -1464,6 +1497,9 @@ class Browser(BaseModel):
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
+    max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
+    on_expire: OnExpire | None = Field(None, description='What happens at expires_at; null without max_duration_minutes.')
+    expires_at: str | None = Field(None, description='When the running browser is paused (or deleted, with on_expire "delete"): its latest start plus max_duration_minutes. null while it is not running or has no max_duration_minutes. A resume, or a CDP client waking it, starts the clock again.')
     created_at: str
     updated_at: str
 
@@ -1471,6 +1507,32 @@ class Browser(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+
+
+class BrowserUsage(BaseModel):
+    """
+    An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.
+    """
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    since: str = Field(..., description="The browser's creation.")
+    running_seconds: int = Field(..., description="Billed running time: vCPU-seconds over the sandbox's vCPUs.")
+    egress_bytes: int = Field(..., description='Bytes the browser sent to the internet.')
+    residential_bytes: int = Field(..., description='Bytes through the residential (managed) proxy, both directions. Billed on top of egress.')
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserCostBreakdown
+
+
+class BrowserWithUsage(Browser):
+    usage: BrowserUsage
+
+
+class BrowserPoolUse(BaseModel):
+    """
+    Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.
+    """
+    cpu: BrowserPoolResource
+    ram_mb: BrowserPoolResource
+    disk_gb: BrowserPoolResource
 
 
 class RootDisk(BaseModel):
@@ -1552,6 +1614,19 @@ class VolumeDetail(Volume):
     usage: Usage
     folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
     transfer: VolumeTransfer
+
+
+class BrowserLimits(BaseModel):
+    """
+    The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
+    """
+    running: int = Field(..., description="Browsers whose sandbox runs now; the same count as the list's X-Total-Running header.")
+    max_running: int = Field(..., description='Browsers the pool fits with nothing else running.')
+    available: int = Field(..., description='Browsers that fit now, beside everything the organization runs (its sandboxes included).')
+    browser_size: BrowserSize
+    pool: BrowserPoolUse
+    default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
+    max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
 
 
 class SandboxState(BaseModel):

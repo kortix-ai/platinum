@@ -1000,6 +1000,15 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** The longest it runs in one go, as created; null = no limit. */
+  max_duration_minutes?: number | null;
+  /** What happens at `expires_at`; null without `max_duration_minutes`. */
+  on_expire?: 'pause' | 'delete' | null;
+  /** When the running browser is paused (or deleted): its latest start plus `max_duration_minutes`.
+   *  null while it is not running. A resume, or a CDP client waking it, starts the clock again. */
+  expires_at?: string | null;
+  /** On `get` only: what it has used and about what it has cost so far. */
+  usage?: BrowserUsage;
   /** Whether the browser signs its requests (Web Bot Auth). */
   web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1047,6 +1056,35 @@ export interface BrowserProxyView {
   locale: string | null;
 }
 
+/** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
+ *  and compute come from the same billed usage as the sandbox's `/usage`; bytes from the egress
+ *  meter at the current per-GiB prices. The newest minute or two is not in it yet. */
+export interface BrowserUsage {
+  estimate: true;
+  since: string;
+  /** Billed running time, in seconds. */
+  running_seconds: number;
+  egress_bytes: number;
+  /** Bytes through the residential (managed) proxy, billed on top of egress. */
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+}
+
+/** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
+export interface BrowserLimits {
+  running: number;
+  /** Browsers the pool fits with nothing else running. */
+  max_running: number;
+  /** Browsers that fit now, beside everything else the organization runs. */
+  available: number;
+  browser_size: { cpu: number; ram_mb: number; disk_gb: number };
+  pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
+  /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
+  default_idle_timeout_minutes: number;
+  max_duration_minutes_max: number;
+}
+
 /** A CDP URL is a credential: it carries a token and expires. */
 export interface BrowserCdpUrl {
   cdp_url: string;
@@ -1064,6 +1102,11 @@ export interface BrowserCreateOptions {
   /** Minutes idle before the browser pauses itself. 0 = never. */
   idle_timeout_minutes?: number;
   region?: string;
+  /** Pause the browser once it has run this long in one go (1-10080). Its clock starts again at
+   *  each resume. Omitted: no limit. */
+  max_duration_minutes?: number;
+  /** At `expires_at`: `'pause'` (default, the browser is kept) or `'delete'`. */
+  on_expire?: 'pause' | 'delete';
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
@@ -1561,6 +1604,8 @@ export class Platinum {
       if (opts?.name !== undefined) body.name = opts.name;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
+      if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
+      if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
@@ -1586,6 +1631,9 @@ export class Platinum {
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** GET /v1/browsers/limits — running browsers against how many the organization's pool fits. */
+    limits: async (): Promise<BrowserLimits> =>
+      this.request('GET', '/v1/browsers/limits'),
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {

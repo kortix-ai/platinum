@@ -182,6 +182,13 @@ export const DESTROY_SITES = {
     why: 'DELETE /v1/sandboxes/:id/schedules/:scheduleId soft-deletes ONE schedule row of a sandbox the caller owns; '
        + 'no sandbox, disk or backup is touched, and a run in progress finishes.',
   },
+  'browser-expired-delete': {
+    file: 'browsers/expiry.ts', sites: 1, safety: 'user-requested',
+    why: 'a browser created with on_expire "delete" is deleted once it has run max_duration_minutes in one go: the owner '
+       + 'asked for it on the create, and the default ("pause") stops the sandbox with memory and disk kept. The flagged '
+       + 'line marks the browsers row; its sandbox is then deleted through DELETE /v1/sandboxes/:id (user-delete-sandbox), '
+       + 'as DELETE /v1/browsers/:id does. Only a ready browser whose sandbox is running past its policy is selected.',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',
