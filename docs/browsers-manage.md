@@ -8,7 +8,7 @@ A browser runs until you pause or delete it. This page shows how to find your br
 
 ## List and get browsers
 
-List browsers with `list`, and read one with `get`. `list` returns one page as `{ rows, total, has_more }`. Neither returns a CDP URL.
+List your browsers, or read one by id. Neither returns a CDP URL.
 
 ```ts
 const { rows, total } = await client.browsers.list({ limit: 20 });
@@ -42,11 +42,11 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 | `failed` | Could not start. See `last_error`. |
 | `deleted` | Deleted. |
 
-A browser whose sandbox is deleted through the sandbox API shows as `deleted`. Within about 10 minutes it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
+A browser whose sandbox is deleted through the sandbox API shows as `deleted`.
 
 ## Pause and resume a browser
 
-Pause a browser with `pause`, and wake it with `resume`. Pausing closes every open CDP connection. `resume` returns once the browser is ready, with a fresh `cdp_url`.
+Pause a browser while it is idle, and resume it when you need it. Pausing closes every open CDP connection. `resume` returns once the browser is ready, with a fresh `cdp_url`.
 
 1. In **Browsers**, find the browser's row.
 2. Click the pause icon. To wake it, click the resume icon.
@@ -94,17 +94,9 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 These reset the idle timer: a new connection, an HTTP request, and every message your client sends on an open CDP connection. Events the browser sends to your client do not count. So a script that only listens still gets paused.
 
-### When a pause or resume fails
-
-| Code | Status | Meaning |
-| --- | --- | --- |
-| `browser_not_running` | 409 | `pause` needs a `running` browser. |
-| `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
-| `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Call `get`, and connect when it is `running`. |
-
 ## Mint a fresh CDP URL
 
-Mint a CDP URL with `cdp-url`. An expired URL opens no new connection, but a connection already open with it stays open. Minting works while the browser is paused.
+Mint a new CDP URL when the old one expires. An expired URL opens no new connection, but a connection already open with it stays open. Minting works while the browser is paused.
 
 ```ts
 const { cdp_url, expires_at } = await client.browsers.cdpUrl(browser.id, { ttlSeconds: 600 });
@@ -122,11 +114,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
   -d '{"ttl_seconds": 600}'
 ```
 
-`ttl_seconds` accepts 60 to 86400. The default is 3600, which is also the lifetime of the URL that `create` and `resume` return.
+A URL lasts one hour unless you set `ttl_seconds`.
 
 ### Rotate CDP URLs
 
-Rotate with `rotate: true`. Every earlier CDP URL of the browser stops working, and so does every connection already open with one. The browser must be `running`.
+Rotate to cut off every URL you handed out. Every earlier CDP URL of the browser stops working, and so does every connection already open with one. The browser must be `running`.
 
 ```ts
 const fresh = await client.browsers.cdpUrl(browser.id, { rotate: true });
@@ -143,13 +135,6 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
   -d '{"rotate": true}'
 ```
 
-### When minting fails
-
-| Code | Status | Meaning |
-| --- | --- | --- |
-| `browser_not_running` | 409 | The browser is `starting`, `failed` or `deleted`, or a rotate found it not `running`. |
-| `browser_not_ready` | 503 | Chromium is not answering. Retry after the `Retry-After` seconds. |
-
 ## Keep CDP URLs safe
 
 A CDP URL is a credential. Treat it like a password.
@@ -161,7 +146,7 @@ A CDP URL is a credential. Treat it like a password.
 
 ## Delete a browser
 
-Delete a browser with `delete`. This deletes its disk and the profile on it, permanently. It never deletes a [saved profile](browsers-profiles.md), so save the logins you want to keep first.
+Delete a browser, its disk and the profile on it, permanently. It never deletes a [saved profile](browsers-profiles.md), so save the logins you want to keep first.
 
 1. In **Browsers**, find the browser's row.
 2. Click the delete icon, then **Delete**.
@@ -179,4 +164,11 @@ pt browser rm brw_01...
 curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Deleting an already deleted browser succeeds again. It removes any sandbox the first delete left behind.
+## Errors
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser. |
+| `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
+| `browser_not_ready` | 503 | Chromium is not answering. Retry after the `Retry-After` seconds. |
+| `browser_not_ready` | 504 | `resume` finished, but Chromium was not ready in time. The browser stays running. Connect when it is `running`. |

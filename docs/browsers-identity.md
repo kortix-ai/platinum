@@ -9,7 +9,7 @@ Every browser presents one consistent desktop Chrome, and you choose where its t
 
 ## Set the fingerprint
 
-Set the fingerprint by passing `fingerprint` to `create`. Without it, the browser presents a US desktop on Linux.
+Pass `fingerprint` at create. Without it, the browser presents a US desktop on Linux.
 
 The user agent and client hints agree with the platform and never say `HeadlessChrome`. The browser also reports a screen and window size, core and memory counts, a WebGL GPU, languages, a locale and a timezone. The same values hold in every page, frame and worker.
 
@@ -70,12 +70,10 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `username`, `password` | At most 255 bytes each. |
 | `country` | ISO 3166-1 alpha-2. Sets only the timezone and languages; your proxy picks the exit. Without it, they follow the country of the exit IP. |
 
-Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country.
-
 - Your proxy is reached from inside the browser's sandbox, so it must be reachable from the internet.
 - The proxy resolves hostnames. Chromium resolves none itself.
 - WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address. HTTP/3 is off, because it is UDP.
-- Reads show `proxy` without the username or password. Platinum stores them encrypted and never returns them.
+- Platinum stores the username and password encrypted and never returns them.
 
 ## Use the managed residential proxy
 
@@ -99,21 +97,6 @@ In the dashboard, pick **Residential** under **Network**, and set an **Exit coun
 
 The managed proxy is billed per GiB, like [the residential proxy for sandboxes](billing.md). It needs an organization that has bought credits. It carries ports 80 and 443. Hosts on its default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
 
-If the exit lookup gets no answer, the browser makes a second request through the same exit. If that one answers, the browser starts with `exit_ip: null`. If neither answers, the create fails with `proxy_exit_unreachable`. Create the browser again to get a new exit.
-
-### When a proxy fails the create
-
-A proxy error leaves no browser behind.
-
-| Code | Status | Meaning |
-| --- | --- | --- |
-| `proxy_invalid` | 400 | The `server` is not a valid proxy URL, or the credentials are too long or given twice. |
-| `proxy_auth_failed` | 400 | Your proxy refused the username and password. |
-| `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
-| `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
-| `proxy_unreachable` | 502 | Your proxy could not be reached, or refused the connection. |
-| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. Create the browser again. |
-
 ## Sign requests with Web Bot Auth
 
 Sign every http(s) request a browser sends by passing `web_bot_auth: true`. The signatures follow Web Bot Auth (RFC 9421) under the platform's key. Sites that verify signed agents then recognise the browser.
@@ -132,4 +115,18 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"web_bot_auth": true}'
 ```
 
-Reads show `web_bot_auth: true`. The public keys are at `/.well-known/http-message-signatures-directory` on the API host. A create fails with `400 web_bot_auth_unavailable` when the deployment has no signing key. In the dashboard, tick **Sign requests (Web Bot Auth)**.
+The public keys are at `/.well-known/http-message-signatures-directory` on the API host. In the dashboard, tick **Sign requests (Web Bot Auth)**.
+
+## Errors
+
+A failed create leaves no browser behind.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `proxy_invalid` | 400 | The `server` is not a valid proxy URL, or the credentials are too long or given twice. |
+| `proxy_auth_failed` | 400 | Your proxy refused the username and password. |
+| `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `web_bot_auth_unavailable` | 400 | The deployment has no signing key. |
+| `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `proxy_unreachable` | 502 | Your proxy could not be reached, or refused the connection. |
+| `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. Create the browser again. |

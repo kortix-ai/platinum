@@ -91,7 +91,7 @@ In the dashboard, pick **Headful** under **Display**.
 
 ## Create a browser
 
-Create a browser by giving its options to `create`. The answer is the browser, a `cdp_url`, and its `cdp_url_expires_at`.
+Create a browser and get back its CDP URL.
 
 1. In **Browsers**, click **New browser**.
 2. Set a **Name**, a **Profile**, the **Display**, the **Network** and the **Idle timeout**. Every option has a default.
@@ -134,20 +134,6 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `web_bot_auth` | `false` | Sign every request the browser sends. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
 | `Idempotency-Key` header | none | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. |
 
-### When the create fails
-
-The create cleans up after itself. A failed create leaves no browser behind.
-
-| Code | Status | What to do |
-| --- | --- | --- |
-| `bad_request` | 400 | Fix the field the message names. |
-| `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
-| `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
-| `browser_init_failed` | 502 | The browser did not become ready. Create it again. |
-| `browser_template_unavailable` | 503 | Browsers are being set up. Retry after the `Retry-After` seconds. |
-
-Quota and credit errors are the same as for [sandboxes](sandboxes.md).
-
 ## Connect to a browser
 
 Connect to a browser by passing its CDP URL to Playwright's `connectOverCDP`. Any Chrome DevTools Protocol client works the same way.
@@ -167,7 +153,7 @@ Reuse the first context to see the cookies and storage already in the profile. A
 
 ### When a browser runs out of memory
 
-A browser whose Chromium exits or stops answering restarts it. Open tabs are lost. The profile on disk is kept. While it restarts, `get` shows `unresponsive`, and `cdp-url` returns `503 browser_not_ready` with a `Retry-After` header. Reconnect when the status is `running` again.
+A browser whose Chromium exits or stops answering restarts it. Open tabs are lost. The profile on disk is kept. While it restarts, its status is `unresponsive`. Reconnect when it is `running` again.
 
 ## Watch a browser in the dashboard
 
@@ -192,7 +178,20 @@ Use **Take control** to sign in by hand, then [save the login to a profile](brow
 | Saved profile state | 4 MiB of JSON |
 | Page size for `list` | 1 to 200, default 50 |
 
-A browser is a sandbox, so it counts against your organization's sandbox limits. Those depend on your tier. Read yours with `GET /v1/auth/orgs/quota`.
+A browser is a sandbox, so it counts against your organization's sandbox limits. Those depend on your [tier](billing.md#sandbox-limits).
+
+### Errors
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `bad_request` | 400 | Fix the field the message names. |
+| `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
+| `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
+| `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
+| `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | Browsers are being set up. Retry after the `Retry-After` seconds. |
+
+Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
 ## Billing
 

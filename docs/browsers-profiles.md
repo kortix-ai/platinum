@@ -72,7 +72,7 @@ Every browser started from one profile presents the same [fingerprint](browsers-
 
 ## Upload or download a profile
 
-Upload a `storageState` file with `PUT /v1/browsers/profiles/{id}/state`, and read it back with `GET` on the same path.
+Upload a `storageState` file into a profile, or download a profile's state.
 
 ```ts
 // PUT and GET /v1/browsers/profiles/{id}/state (see the curl tab).
@@ -94,11 +94,11 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-An upload replaces what the profile held. Downloading needs an API key with `browsers:write`.
+An upload replaces what the profile held.
 
 ## List and delete profiles
 
-List profiles with `GET /v1/browsers/profiles`, and delete one with `DELETE /v1/browsers/profiles/{id}`.
+List your profiles, or delete one.
 
 ```ts
 // GET /v1/browsers/profiles and DELETE /v1/browsers/profiles/{id} (see the curl tab).
@@ -116,9 +116,18 @@ curl "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN"
 curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Reads show the name, `cookie_count`, `origins`, `state_bytes` and `saved_at`, never the values. Deleting a profile does not change browsers already started from it.
+Deleting a profile does not change browsers already started from it.
 
-### When a profile call fails
+## Keep profiles safe
+
+A saved profile is a credential. Its session cookies can sign in without a password or a second factor.
+
+- Profiles are stored encrypted.
+- Every save, upload, and download is recorded in the [audit log](audit.md).
+- A `browsers:read` key sees profile metadata only. Reading the state needs `browsers:write`.
+- Keep downloaded state files out of source control.
+
+## Errors
 
 | Code | Status | Meaning |
 | --- | --- | --- |
@@ -130,12 +139,3 @@ Reads show the name, `cookie_count`, `origins`, `state_bytes` and `saved_at`, ne
 | `payload_too_large` | 413 | The state is over 4 MiB. |
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
-
-## Keep profiles safe
-
-A saved profile is a credential. Its session cookies can sign in without a password or a second factor.
-
-- Profiles are stored encrypted.
-- Every save, upload, and download is recorded in the [audit log](audit.md).
-- A `browsers:read` key sees profile metadata only. Reading the state needs `browsers:write`.
-- Keep downloaded state files out of source control.
