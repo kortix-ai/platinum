@@ -219,6 +219,10 @@
 /* phones and tablets: the bar on top and the "On this page" strip are cards too */
 .pt-docs-root #nd-subnav { background: var(--pt-docs-cell); border: 0; margin-bottom: 1px; }
 .pt-docs-root [class*='[grid-area:toc-popover]'] > header { background: var(--pt-docs-cell); border: 0; }
+/* below xl the "On this page" bar sits on top of the article: a rounded card of its own, 1 px above it, so the
+   article's corners don't meet a square strip */
+.pt-docs-root [class*='[grid-area:toc-popover]'] > header { border-radius: var(--pt-docs-r) !important; border-bottom-width: 0 !important; }
+.pt-docs-root [class*='[grid-area:toc-popover]'] { margin-bottom: 1px; }
 
 @media (max-width: 47.99rem) {
   .pt-docs-root #nd-page { min-height: 0; }

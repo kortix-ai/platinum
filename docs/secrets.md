@@ -6,7 +6,7 @@ description: "Let a sandbox spend an organization credential it never holds: the
 
 A secret is an organization credential that a sandbox can spend but never holds. You store the value once, and the egress proxy adds it to the sandbox's HTTPS requests to the exact hosts you allow.
 
-Manage secrets in the **Secrets** tab of the [dashboard](https://www.platinum.dev/dashboard#secrets). A control plane with no secrets keyring answers every `/v1/secrets` call with `503 secrets_unavailable`.
+Manage secrets in the **Secrets** tab of the [dashboard](https://www.platinum.dev/dashboard#secrets).
 
 ## Quickstart
 

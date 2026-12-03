@@ -6,7 +6,7 @@ description: Run GitHub Actions jobs on Platinum. Each job gets its own fresh sa
 
 Platinum Runners run your GitHub Actions jobs on Platinum. Each job gets its own fresh sandbox with a single-use runner, and Platinum deletes the sandbox when the job ends.
 
-Manage runners in the **Runners** tab of the [dashboard](https://www.platinum.dev/dashboard#runners). If the dashboard has no **Runners** tab and every `/v1/runners` call returns `404 not_found`, Runners are switched off on your deployment.
+Manage runners in the **Runners** tab of the [dashboard](https://www.platinum.dev/dashboard#runners).
 
 ## Quickstart
 

@@ -6,7 +6,7 @@ description: Call large language models through an OpenAI-compatible API, billed
 
 Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL to `$PT_API_URL/v1/inference` and pass a Platinum API key.
 
-See usage, models, a quickstart and a playground in the **Inference** tab of the [dashboard](https://www.platinum.dev/dashboard#inference). If every `/v1/inference` call returns `404 not_found`, inference is switched off for your organization.
+See usage, models, a quickstart and a playground in the **Inference** tab of the [dashboard](https://www.platinum.dev/dashboard#inference).
 
 ## Quickstart
 
@@ -271,7 +271,6 @@ A request refused before it reaches a model gets `{"error": "<message>", "code":
 | 402 | `insufficient_credits` | Your balance is empty. | Add credits. |
 | 403 | `insufficient_scope` | The key lacks the `inference` scope. | Use a key with `inference`. |
 | 403 | `inference_not_enabled` | This model is not enabled for your organization. | Pick another model from the list. |
-| 404 | `not_found` | Inference is switched off for your organization. | Contact support. |
 | 429 | | The model is busy. | Retry with backoff, starting at 1 second. |
 | 503 | | The model is unavailable for now. | Retry with backoff. |
 

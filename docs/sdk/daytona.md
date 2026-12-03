@@ -6,7 +6,7 @@ description: Run the Daytona SDK against Platinum with no code changes.
 
 The Daytona compatibility layer lets the Daytona SDK talk to Platinum. Point the SDK at a Platinum API key and Platinum's Daytona endpoint. Your Daytona code needs no changes.
 
-The layer uses an ordinary Platinum [API key](../api-keys.md). The native `/v1/*` API stays unchanged. If every call answers `404` with `not_found`, the layer is turned off on that deployment.
+The layer uses an ordinary Platinum [API key](../api-keys.md). The native `/v1/*` API stays unchanged.
 
 ## Setup
 

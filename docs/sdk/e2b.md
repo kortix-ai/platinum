@@ -6,7 +6,7 @@ description: Run the E2B SDK against Platinum by setting two environment variabl
 
 The E2B compatibility layer lets the E2B SDK talk to Platinum. Set a Platinum API key and Platinum's E2B domain. The `e2b` package for TypeScript or Python then creates Platinum sandboxes. Your E2B code needs no changes.
 
-The layer uses an ordinary Platinum [API key](../api-keys.md). The native `/v1/*` API stays unchanged. If every call answers `404` with `not_found`, the layer is turned off on that deployment.
+The layer uses an ordinary Platinum [API key](../api-keys.md). The native `/v1/*` API stays unchanged.
 
 ## Setup
 

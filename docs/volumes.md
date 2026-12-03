@@ -7,7 +7,7 @@ description: Named file systems that outlive sandboxes. Mount one into one sandb
 
 A volume is a named file system that outlives your sandboxes. Mount it into any sandbox in your organization to keep home directories, agent memory, datasets and build caches.
 
-Manage volumes in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes). If every `/v1/volumes` call returns `404 not_found`, volumes are not enabled for your organization.
+Manage volumes in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes).
 
 ## Quickstart
 

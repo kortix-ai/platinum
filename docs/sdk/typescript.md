@@ -257,7 +257,7 @@ See [Volumes](../volumes.md).
 
 ## Manage browsers
 
-Create a browser and connect to it over CDP. Browsers must be on for your organization. Each call returns `404` when they are off.
+Create a browser and connect to it over CDP.
 
 ```ts
 import { chromium } from "playwright";

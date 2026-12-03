@@ -7,7 +7,7 @@ description: Chromium in its own sandbox that you drive over a CDP URL, with a p
 
 A browser is a Chromium that runs in its own [sandbox](sandboxes.md) and keeps its profile on disk. Use it to give an agent or a script a real browser that stays signed in between runs.
 
-Manage browsers in the **Browsers** tab of the [dashboard](https://www.platinum.dev/dashboard#browsers). If every `/v1/browsers` call returns `404 not_found`, Browsers are switched off for your organization.
+Manage browsers in the **Browsers** tab of the [dashboard](https://www.platinum.dev/dashboard#browsers).
 
 ## Quickstart
 
