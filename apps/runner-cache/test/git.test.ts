@@ -228,6 +228,54 @@ describe('/git/v1', () => {
   });
 });
 
+describe('an organization runner, end to end', () => {
+  test("run-job.git.sh in job mode: nothing at boot, then the job's repository once the webhook has bound the runner", async () => {
+    const u = upstream();
+    const rc = await start({ up: u.url });
+    const ORG_VM = '10.42.0.15';
+    const started = binding({ repoId: OTHER_REPO, repoOnly: false, jobId: null, enriched: false, event: null });
+    rc.bindings.set(ORG_VM, started);
+    const seen: string[] = [];
+    const plainServer = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => {
+      const h = new Headers(req.headers); h.set('x-test-vm', ORG_VM);
+      const u2 = new URL(req.url);
+      seen.push(u2.pathname + u2.search);
+      return fetch(new Request(rc.url + u2.pathname + u2.search, { method: req.method, headers: h }));
+    } });
+    cleanups.push(() => plainServer.stop(true));
+    const root = tmp('rc-git-root-');
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, 'home/runner/actions-runner'), { recursive: true });
+    writeFileSync(join(root, 'home/runner/actions-runner/.env'), 'KEEP=1\n');
+    const boot = Bun.spawnSync(['bash', '-c', `. "${RUN_JOB_GIT}"`], {
+      env: { ...process.env, RUN_JOB_ROOT: root, CI_GIT_MIRROR: 'job', CI_CACHE_URL: `http://127.0.0.1:${plainServer.port}/` },
+    });
+    expect(boot.exitCode).toBe(0);
+    expect(seen).toEqual([]);
+    const base = join(root, 'var/lib/ci/git');
+    // The runner took a job of REPO (not OTHER_REPO, the one it was started for); the webhook lands as the hook asks.
+    setTimeout(() => rc.bindings.set(ORG_VM, { ...started, repoId: REPO, jobId: 7, enriched: true, event: 'push' }), 300);
+    const p = Bun.spawn(['bash', join(base, 'job-started.sh')], { env: { ...process.env, GITHUB_REPOSITORY_ID: String(REPO) }, stdout: 'pipe' });
+    const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()]);
+    expect(code).toBe(0);
+    expect(out).toMatch(/^Git warm cache: 2 refs, \d+ packs/);
+    expect(seen[0]).toBe(`/git/v1/manifest?wait=8&repo=${REPO}`);
+    const tpl = join(base, 'template');
+    const ws = join(root, 'ws');
+    mkdirSync(ws);
+    const co = (...args: string[]) => {
+      const r = Bun.spawnSync(['git', ...args], { cwd: ws, env: { ...process.env, ...gitEnv, GIT_TEMPLATE_DIR: tpl } });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+      return r.stdout.toString();
+    };
+    co('init', '-q');
+    co('fetch', '-q', '--no-tags', u.url.replace('file://', '') + '/acme/app.git', '+refs/heads/main:refs/remotes/origin/main');
+    expect(co('rev-parse', 'refs/remotes/origin/main').trim()).toBe(u.first);
+    expect(existsSync(join(ws, '.git/objects/info/alternates'))).toBe(false);
+    co('fsck', '--no-dangling');
+  });
+});
+
 describe('credentials from the control plane', () => {
   test('asks as this host for (org, repository); a 404 is "not mirrored" and is cached', async () => {
     const seen: Array<{ path: string; auth: string | null; body: unknown }> = [];
