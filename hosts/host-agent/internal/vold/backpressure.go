@@ -490,19 +490,33 @@ func (m *Mount) rpoCheck(now time.Time) {
 	alertS := p.RpoAlertS
 	if p.rpoTarget() > 0 {
 		target := time.Duration(p.rpoTarget()) * time.Second
+		// The brake goes by the age less the journal replay the oldest
+		// unsaved write has waited through: slowing writes cannot shorten
+		// a replay (fixedcost.go). The warning adds the replay its own save
+		// is expected to cost.
+		waited := min(m.fixed.within(at, monoclock.Now()), age)
 		var proj time.Duration
 		// The oldest unsaved write lands once a commit has run its fixed
 		// part and uploaded the bytes before it: both are in the projection.
-		rate, proj = rpoRate(age+m.fixedCost(target), dirty, m.drain(), usable, target)
+		// The journal replay it has already waited through is not (waited):
+		// slowing writes cannot shorten it.
+		rate, proj = rpoRate(age-waited+m.fixedCost(target), dirty, m.drain(), usable, target)
 		if lo := rpoLo(m.drain(), usable); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
 			rate = lo // more dirty than the host should hold, whatever the age
 		}
 		if alertS <= 0 {
 			alertS = p.rpoTarget()
 		}
-		if proj > target*3/4 && age <= target {
-			m.warnOnce(&m.rpoRiskAlert, &m.riskWarned, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s, %d dirty bytes, drain estimate %d B/s, %s): %s",
-				target, proj.Round(time.Second), dirty, m.drain(), throttleText(rate), why()), age)
+		// The replay its own save is expected to cost, beyond the fixed
+		// part the projection already holds.
+		pending := max(m.pendingReplay()-m.fixedCost(target), 0)
+		if risk := proj + waited + pending; risk > target*3/4 && age <= target {
+			replay := ""
+			if waited+pending > 0 {
+				replay = fmt.Sprintf(", %s of it journal replay of crash-consistent saves, which no brake shortens", (waited + pending).Round(time.Second))
+			}
+			m.warnOnce(&m.rpoRiskAlert, &m.riskWarned, now, "vold.rpo_at_risk", fmt.Errorf("a volume mount's unsaved writes are close to its RPO (target %s, projected %s%s, %d dirty bytes, drain estimate %d B/s, %s): %s",
+				target, risk.Round(time.Second), replay, dirty, m.drain(), throttleText(rate), why()), age)
 		}
 	} else {
 		over := (p.BackpressureS > 0 && age > time.Duration(p.BackpressureS)*time.Second) ||

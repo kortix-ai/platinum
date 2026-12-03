@@ -602,8 +602,16 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// decides, and a guest writing hard (or not answering) is exactly the
 	// one whose save must not wait on it.
 	cut, age, rpo := m.rpoBudget(o)
+	// Past the deadline, a mount whose crash-consistent saves cost a long
+	// journal replay gives the guest's sync a short budget first
+	// (fixedcost.go): a guest that answers inside it is frozen as briefly
+	// as any cadence commit's, and one that does not is cut at once.
+	var pastCut time.Duration
 	if rpo && age >= cut && !o.wantFrozen {
-		return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
+		pastCut = m.crashSyncBudget()
+		if pastCut <= 0 || !m.guestHas(GuestSyncCap) {
+			return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
+		}
 	}
 	g := m.d.guest()
 	if g == nil {
@@ -631,7 +639,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	if gs, ok := g.(GuestSyncer); ok && m.guestHas(GuestSyncCap) {
 		ts := time.Now()
 		sctx, scancel := ctx, context.CancelFunc(func() {})
-		if rpo {
+		if pastCut > 0 {
+			sctx, scancel = context.WithTimeout(ctx, pastCut)
+		} else if rpo {
 			// The sync may use what is left of the cut deadline, no more.
 			sctx, scancel = context.WithTimeout(ctx, max(cut-age, time.Second))
 		}
@@ -641,6 +651,12 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		if serr != nil && cutPreempted(ctx) {
 			// Called off, not the guest failing: nothing counts.
 			return nil, 0, context.Cause(ctx)
+		}
+		if serr != nil && pastCut > 0 {
+			// Past the deadline only a guest that synced in time is frozen.
+			log.Printf("[vold] %s guest sync past the RPO's cut deadline: %v; saving crash-consistently", m.key(), serr)
+			return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s, and the guest's sync did not answer in %s: %v",
+				age.Round(time.Second), cut, pastCut, serr)))
 		}
 		if serr != nil {
 			// A sync that ran out of time is the guest writing faster than
@@ -691,7 +707,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			m.putOff.Store(nil)
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
-		} else if m.deferCommit(o, tSync, false) {
+		} else if pastCut <= 0 && m.deferCommit(o, tSync, false) {
+			// Past the deadline the commit is not put off: the guest just
+			// answered, and the freeze is what saves it without a replay.
 			return nil, 0, nil
 		}
 	}
@@ -2187,9 +2205,14 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}()
 	base := m.ls.Load().base
+	m.replays.lastCrash.Store(e.crash)
 	if e.crash && e.rp() == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
 		tr := replayTimes{start: time.Now(), cold: m.coldReads.Load()}
+		// The brake leaves this stage out of the age it judges: slowing
+		// the guest's writes cannot shorten it (fixedcost.go).
+		m.fixed.begin(monoclock.Now())
+		defer func() { m.fixed.end(monoclock.Now()) }() // a replay that failed
 		// The replay becomes part of the base once this commit lands. A VM
 		// that is down reads none of it; a running guest's (e.live) is kept
 		// off its device by shieldReplay.
@@ -2250,6 +2273,8 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 		tr.shield = time.Since(tSettle)
 		tr.cold = m.coldReads.Load() - tr.cold
+		m.fixed.end(monoclock.Now())
+		m.replays.note(tr.slot + tr.helper + tr.shield)
 		how := "the whole log"
 		if out != nil && out.FromMark {
 			how = fmt.Sprintf("from the mark (transactions %d-%d, %d carried blocks still in the log, %d laid back)", from.Seq, out.EndSeq, len(out.Eligible), carried)
