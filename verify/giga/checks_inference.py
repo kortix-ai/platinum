@@ -10,6 +10,9 @@ config and the org's grants exactly as it found them. Needs the target's operato
 Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane: meta.cp_ssh) the box
 runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 
+  inference.kimi_k31_pro_served    Kimi K3.1 Pro is gone: not listed (nor its abliterated twin), and a
+                                   completion for it is not served under its id. The id is kept so a lane
+                                   running an older main's checks still finds it.
   inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0, not first,
                                    (1,000,000 context, text input only, efforts low/medium/high/xhigh/max,
                                    $1.50 / $0.04 / $3.75 per 1M) and no Kimi K3.1 Pro or its abliterated twin, and one tiny
@@ -290,6 +293,27 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
 
 ERGO = "ergo-1.0"
 RETIRED = "kimi-k3.1-pro"
+
+
+@check("inference.kimi_k31_pro_served", "inference", kind="correctness", cost="light")
+def kimi_k31_pro_served(ctx):
+    """Kimi K3.1 Pro left the catalog on 2026-12-03 (Amazon Ergo replaced it). The id is kept, so a lane
+    that runs an older main's check list still finds this name: it now proves Kimi is gone. /models lists
+    neither kimi-k3.1-pro nor its abliterated twin, and a completion for it is not served under that id."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    listed = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)}
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if gone in listed:
+            raise Fail(f"{gone} is still in /v1/inference/models")
+    admin = _operator_key(ctx)
+    code, b = _chat(ctx, RETIRED, headers=_as(admin) if admin else None)
+    if code == 200 and isinstance(b, dict) and b.get("model") == RETIRED:
+        raise Fail(f"{RETIRED} completion still answered 200 under its id")
+    ctx.metric("kimi_k31_pro_refused_status", code)
 
 
 @check("inference.ergo_served", "inference", kind="correctness", cost="light")
