@@ -1,0 +1,161 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-usage-limits",
+  "pr": 3929,
+  "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+  "claim": "A browser read now shows its usage and estimated cost, a create can cap its run time (paused at expires_at), orgs get a default idle timeout, and the running count has an endpoint.",
+  "metrics": [
+    {
+      "name": "GET /v1/browsers/limits answer on a local API with browsers switched on",
+      "unit": "http status",
+      "before": 404,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "verify/giga giga.py run --check browsers.cost_contract against bun src/server.ts on a throwaway Postgres 18: before, the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf, 'browser not found', /limits read as a browser id); after, the API at this branch (run 20261203T013441-2316a1)"
+    },
+    {
+      "name": "idle_timeout_minutes a create without one gets, org override browserIdleTimeoutMinutes 20",
+      "unit": "minutes",
+      "before": 0,
+      "after": 20,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the org default idle timeout applies when a create names none'; before, with browsers/service.ts and api/browsers.ts taken from gh/main a2b70cdfece3 (Expected 20, Received 0); after, at this commit"
+    },
+    {
+      "name": "POST /v1/browsers with max_duration_minutes 90",
+      "unit": "http status",
+      "before": 400,
+      "after": 201,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'max_duration_minutes rides on the sandbox'; before, the route from gh/main a2b70cdfece3 refused the field (strict body, Expected 201, Received 400); after, 201 with expires_at = started_at + 90 min"
+    },
+    {
+      "name": "usage read of one browser with 7 days of samples (20,160 uptime rows, 168 egress hours), p50",
+      "unit": "ms",
+      "after": 18.1,
+      "n": 21,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432: '[metric] browser usage read, 7 days of samples: p50=18.1ms p95=19.1ms max=20.1ms n=21'"
+    },
+    {
+      "name": "estimated cost a get reports for 1 h of a 2 vCPU / 2 GiB browser, 1.5 GiB egress and 256 MiB residential",
+      "unit": "USD",
+      "after": 2.1464,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'usage on a get': seeded billing_events (7200 vCPU-s at 9 µ$, 7200 GiB-s at 3 µ$) and sandbox_egress_hourly rows; compute 0.0864 matches getSandboxUsage, egress 0.06 and residential 2.0 at the registry prices"
+    },
+    {
+      "name": "browsers the expiry sweep acted on, of 2 past their policy and 5 that were not",
+      "unit": "browsers",
+      "after": 2,
+      "n": 7,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the expiry sweep pauses an expired browser': reapExpiredBrowsers paused 1 (sandbox.stop enqueued), deleted 1 (on_expire delete), left a younger, an uncapped, a paused and two forged policies running"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (6 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With browsers/service.ts and api/browsers.ts taken from gh/main a2b70cdfece3, 5 of 6 failed: usage undefined on a get (TypeError on u.estimate), create with max_duration_minutes answered 400, the org default idle timeout read 0 where 20 was set, and the running count test failed."
+    },
+    {
+      "id": "verify/giga/checks_browsers_cost.py::browsers.cost_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at this commit on Postgres 18: PASS, run 20261203T013441-2316a1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf): FAIL, GET /v1/browsers/limits answered 404 browser not found."
+    },
+    {
+      "id": "apps/api/src/browsers/usage.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/usage.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/limits.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/limits.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/destructivePaths.guard.test.ts src/noDestructionWithoutProof.test.ts (7 + 19 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/browser-usage.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/browser-usage.test.ts (3 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/test_browser_limits.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_browser_limits.py (2 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "result": "pass",
+      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T013441-2316a1): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
+      "source": "verify/giga/giga.py run --target usage-branch --check browsers.cost_contract; API: apps/api bun src/server.ts, Postgres 18 database platinum_usage"
+    },
+    {
+      "kind": "ci",
+      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; TS and Python codegen without drift; verify/sdk-parity.sh green; giga unit tests 1065 pass. Suite counts are in the PR body.",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun ../../apps/api/scripts/emit-openapi.ts --check; packages/sdk-ts bun run gen and packages/sdk-py/scripts/gen.sh then git status; bash verify/sdk-parity.sh; python3 unittest discover verify/giga test_*.py"
+    },
+    {
+      "kind": "ci",
+      "commit": "27c7a15202cdb344b918ee19cabc189526dbe8f9",
+      "result": "pass",
+      "detail": "git merge-tree --write-tree of this branch with each of 17 open browser branches: clean with every one. In sequence with all of them the conflict set is identical with and without this branch.",
+      "source": "git merge-tree --write-tree --name-only of this branch against each open browser branch head on gh: #3880 #3908 #3911-#3917 #3921-#3928, and a sequential commit-tree simulation from gh/main and from this branch"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.cost_guardrails (heavy) on the lane",
+      "why": "It creates browsers and waits for the sweep to pause one, so it needs a browser host and template; no host runs locally. The lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. A get adds two indexed reads, run beside its guest probe (18.1 ms p50 on 7 days of rows)."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development still serves main."
+    },
+    {
+      "what": "estimate against a real bill",
+      "why": "No browser ran for an hour on a metered host from this session; the int test checks the formula against seeded billing rows and the sandbox usage reader."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. No migration: the policy lives in sandbox metadata, which the reverted code ignores, so capped browsers simply stop expiring. browsers.default_idle_timeout_minutes stays 0 unless set.",
+  "links": [
+    "docs/browsers.md#cost-and-limits",
+    "apps/api/src/browsers/limits.ts",
+    "apps/api/src/browsers/usage.ts",
+    "apps/api/src/browsers/expiry.ts"
+  ]
+}
