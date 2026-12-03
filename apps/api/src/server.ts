@@ -58,7 +58,7 @@ import { cachesRoute } from './api/caches';
 import { volumeS3Front } from './api/volumeS3';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
-import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -89,7 +89,7 @@ import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
-import { startBrowserOrphanReaper } from './browsers/service';
+import { startBrowserOrphanReaper, startBrowserRetentionPurge } from './browsers/service';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -2231,6 +2231,8 @@ app.route('/v1/apps', appsRoute);
 // Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
+// A browser another region holds is forwarded there, as a sandbox is (crossRegionProxy.ts).
+app.use('/v1/browsers/:id/*', browserRegionRouter);
 app.route('/v1/browsers', browsersRoute);
 // Runners: GitHub Actions jobs on sandboxes. runners.enabled off: every route
 // 404s. On: all but the label catalog answer 503 until the runner GitHub App
@@ -3529,6 +3531,7 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // Region leader: app_deployments is regional. Remove with the apps feature.
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
+startBrowserRetentionPurge(() => regionLeader.isLeader());
 // Runners' abuse guard (runners/abuse.ts): stops runner VMs past their org's
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.

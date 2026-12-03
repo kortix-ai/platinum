@@ -10,7 +10,10 @@
 //     so it is only ever at rest as secrets.ts AES-256-GCM with an AAD naming
 //     the org and the profile, and never logged;
 //   - capture from a running browser and load into a starting one, both inside
-//     the guest against Chromium's own DevTools endpoint.
+//     the guest against Chromium's own DevTools endpoint;
+//   - export: a profile made or marked non-exportable (`exportable: false`, a
+//     "sealed profile" to the API) still loads, saves and uploads, but its
+//     state never leaves through a download, whoever asks. The mark is one way.
 // browsers/service.ts knows only that a create may carry a step to run before
 // the browser is handed out (prepare).
 //
@@ -28,6 +31,7 @@ import { decryptWithAad, encryptWithAad } from '../secrets';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import type { AuthCtx } from '../auth';
 import { browserProfiles } from './schema';
+import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { BrowserError, getBrowser } from './service';
 import { PROFILE_DIR } from './image';
 import { captureCmd, loadCmd } from './profileGuest';
@@ -42,6 +46,12 @@ type Row = typeof browserProfiles.$inferSelect;
 const notFound = () => new BrowserError(404, 'not_found', 'browser profile not found');
 const tooLarge = (bytes: number) => new BrowserError(413, 'payload_too_large',
   `the profile state is ${bytes} bytes, over the ${MAX_PROFILE_STATE_BYTES} bytes a profile holds`);
+/** The code a non-exportable profile answers a download, or an attempt to make it exportable again, with. */
+export const PROFILE_SEALED = 'profile_sealed';
+const notExportable = () => new BrowserError(403, PROFILE_SEALED,
+  'this profile is sealed (exportable: false): it loads into browsers and takes saves and uploads, but its state is never downloaded');
+const sealedForGood = () => new BrowserError(409, PROFILE_SEALED,
+  'a sealed profile stays sealed: exportable cannot be set back to true');
 
 // ── format ──────────────────────────────────────────────────────────────────
 
@@ -107,6 +117,7 @@ function view(r: Row) {
   return {
     id: r.id, name: r.name,
     cookie_count: r.cookieCount, origins: r.origins, state_bytes: r.stateBytes,
+    exportable: r.exportable, metadata: metadataView(r.metadata),
     saved_at: r.savedAt?.toISOString() ?? null,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
@@ -132,10 +143,14 @@ async function store(row: Row, state: StorageState, json: string): Promise<Profi
   return view(r);
 }
 
-export async function createProfile(auth: AuthCtx, name: string): Promise<ProfileView> {
+export type ProfileCreate = { name: string; exportable?: boolean; metadata?: Metadata };
+
+export async function createProfile(auth: AuthCtx, input: ProfileCreate): Promise<ProfileView> {
+  const { name } = input;
   try {
     const [r] = await dbGlobal.insert(browserProfiles).values({
       id: `bpf_${ulid()}`, orgId: auth.orgId, name, createdBy: auth.userId ?? null,
+      exportable: input.exportable ?? true, metadata: input.metadata ?? null,
     }).returning();
     return view(r);
   } catch (e) {
@@ -144,8 +159,9 @@ export async function createProfile(auth: AuthCtx, name: string): Promise<Profil
   }
 }
 
-export async function listProfiles(auth: AuthCtx, limit: number, offset: number) {
-  const where = orgScope(auth, browserProfiles);
+/** One page, newest first. `match`: only profiles whose metadata has every pair (metadata.ts). */
+export async function listProfiles(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
+  const where = and(orgScope(auth, browserProfiles), metadataWhere(browserProfiles.metadata, match));
   const [rows, [{ n }]] = await Promise.all([
     dbGlobal.select().from(browserProfiles).where(where)
       .orderBy(desc(browserProfiles.createdAt), desc(browserProfiles.id)).limit(limit).offset(offset),
@@ -158,7 +174,26 @@ export async function getProfile(auth: AuthCtx, id: string): Promise<ProfileView
   return view(await load(auth, id));
 }
 
-/** Gone for good: the sealed state with it. Browsers started from it keep what they loaded. */
+/**
+ * Seal a profile (`exportable: false`) or replace its metadata. Sealing is one
+ * way: `exportable: true` on a sealed profile is refused, and the column's
+ * trigger refuses it for any other writer too. Only `false` is ever written, so
+ * a seal racing this update can never be undone by it.
+ */
+export async function updateProfile(auth: AuthCtx, id: string, patch: { exportable?: boolean; metadata?: Metadata }): Promise<ProfileView> {
+  const row = await load(auth, id);
+  if (patch.exportable === true && !row.exportable) throw sealedForGood();
+  const set: Partial<Row> = { updatedAt: new Date() };
+  if (patch.exportable === false) set.exportable = false;
+  if (patch.metadata !== undefined) set.metadata = patch.metadata;
+  const [r] = await dbGlobal.update(browserProfiles).set(set).where(eq(browserProfiles.id, row.id)).returning();
+  // Deleted between the read and the write.
+  if (!r) throw notFound();
+  return view(r);
+}
+
+/** Gone for good: the encrypted state with it. Browsers started from it keep what they loaded.
+ *  A non-exportable profile is deleted the same way: its owner may always drop it. */
 export async function deleteProfile(auth: AuthCtx, id: string): Promise<{ id: string; deleted: true }> {
   const r = await load(auth, id);
   await dbGlobal.delete(browserProfiles).where(eq(browserProfiles.id, r.id));
@@ -171,9 +206,11 @@ export async function putProfileState(auth: AuthCtx, id: string, body: unknown):
   return store(row, state, json);
 }
 
-/** The stored state, as Playwright's storageState JSON text. */
+/** The stored state, as Playwright's storageState JSON text. A non-exportable profile is
+ *  refused before its state is decrypted, for every caller: an admin key included. */
 export async function getProfileState(auth: AuthCtx, id: string): Promise<{ name: string; json: string }> {
   const row = await load(auth, id);
+  if (!row.exportable) throw notExportable();
   return { name: row.name, json: openState(row) };
 }
 

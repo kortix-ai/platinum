@@ -45,6 +45,9 @@ from . import (
     _run_code_result,
     _key_body,
     _browser_wait,
+    _metadata_query,
+    _browser_list_query,
+    _next_cursor,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -559,6 +562,28 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class AsyncBrowserList:
+    """What ``AsyncPlatinum.browsers.list()`` returns. ``await`` it for the first page (a dict), or
+    ``async for`` over it for every browser: it follows ``next_cursor``, fetching each page as the
+    one before is used up."""
+
+    def __init__(self, fetch: Any) -> None:
+        self._fetch = fetch
+
+    def __await__(self) -> Any:
+        return self._fetch(None).__await__()
+
+    async def __aiter__(self) -> AsyncIterator[Dict[str, Any]]:
+        page: Dict[str, Any] = await self._fetch(None)
+        while True:
+            for b in page.get("rows") or []:
+                yield b
+            cur = _next_cursor(page)
+            if cur is None:
+                return
+            page = await self._fetch(cur)
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -572,7 +597,8 @@ class _AsyncBrowsers:
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
                headful: Optional[bool] = None,
-               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
+               web_bot_auth: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -588,17 +614,29 @@ class _AsyncBrowsers:
         create with ``proxy_auth_failed``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
-        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
+        ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
+        ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
-    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None, cursor: Optional[str] = None,
+             status: Union[str, List[str], None] = None, profile_id: Optional[str] = None,
+             created_after: Any = None, created_before: Any = None,
+             include_total: Optional[bool] = None) -> "AsyncBrowserList":
+        """Live browsers by default, newest first. ``await`` it for the first page,
+        ``{rows, has_more, next_cursor}``, or ``async for b in client.browsers.list(): ...`` for every
+        browser, page by page. The arguments are the sync client's."""
+        async def fetch(cur: Optional[str]) -> Dict[str, Any]:
+            return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query=_browser_list_query(
+                limit, offset, metadata, cur or cursor, status, profile_id, created_after, created_before, include_total)))
+        return AsyncBrowserList(fetch)
 
     async def get(self, browser_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
@@ -637,17 +675,30 @@ class _AsyncBrowserProfiles:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def create(self, name: str) -> dict[str, Any]:
-        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
-        return cast("dict[str, Any]", await self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
-
-    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``."""
+    async def create(self, name: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", await self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     async def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    async def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good) or replace its metadata.
+        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+        return cast("dict[str, Any]", await self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
+            json=_compact({"exportable": exportable, "metadata": metadata})))
 
     async def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""
@@ -659,7 +710,8 @@ class _AsyncBrowserProfiles:
             "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
 
     async def download(self, profile_id: str) -> dict[str, Any]:
-        """The state, ready for ``new_context(storage_state=...)``."""
+        """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
+        (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
 
 

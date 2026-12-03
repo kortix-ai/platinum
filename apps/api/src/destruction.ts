@@ -216,8 +216,17 @@ export const DESTROY_SITES = {
   },
   'browser-orphan-row-deleted': {
     file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'marks browsers rows deleted whose sandbox row already says deleted (reapOrphanedBrowsers); the flagged line is the '
-       + 'read of that sandbox state, used as proof. It writes no sandbox row and enqueues nothing; the browser row stays readable by id.',
+    why: 'marks browsers rows deleted (end_reason orphaned) whose sandbox row already says deleted (reapOrphanedBrowsers); the '
+       + 'flagged line is the read of that sandbox state, used as proof. It writes no sandbox row and enqueues nothing; the '
+       + 'browser row stays readable by id until the retention purge below.',
+  },
+  'browser-ended-row-purged': {
+    file: 'browsers/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'HARD-DELETES browsers rows that ended (deleted, failed or orphaned) more than ENDED_RETENTION_MS (30 days) ago '
+       + '(purgeEndedBrowsers, leader only, hourly): after it GET /v1/browsers/:id is 404 and the record of how the browser '
+       + 'ended is gone; that loss is the retention policy, documented in docs/browsers.md. The flagged line is the read of the '
+       + 'sandbox state, used as proof that no live sandbox is left that the row would be the only link to; a row whose '
+       + 'sandbox is alive, or whose sandbox row is missing, is kept. It writes no sandbox row and enqueues nothing.',
   },
   'org-tombstone-upsert': {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',

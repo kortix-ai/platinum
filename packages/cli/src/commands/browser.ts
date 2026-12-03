@@ -12,6 +12,25 @@ const COLS: Column[] = [
 ];
 
 const ID = { type: 'positional', required: true, description: 'Browser id (brw_…)' } as const;
+const METADATA = { type: 'string', description: 'A tag key=value. Repeatable' } as const;
+const METADATA_FILTER = { type: 'string', description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
+
+/** `--metadata k=v`, repeatable: citty gives a string for one and an array for several. */
+export function metadataPairs(v: unknown): Record<string, string> | undefined {
+  const items = v === undefined ? [] : (Array.isArray(v) ? v : [v]);
+  if (!items.length) return undefined;
+  const out: Record<string, string> = {};
+  for (const item of items) {
+    const s = String(item);
+    const i = s.indexOf('=');
+    if (i < 1 || i === s.length - 1) throw new CliError(`--metadata ${s}: expected key=value`);
+    out[s.slice(0, i)] = s.slice(i + 1);
+  }
+  return out;
+}
+/** The metadata[key]=value query both browser lists filter on. */
+export const metadataQuery = (v: unknown): Record<string, string> =>
+  Object.fromEntries(Object.entries(metadataPairs(v) ?? {}).map(([k, val]) => [`metadata[${k}]`, val]));
 
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
@@ -27,13 +46,55 @@ function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
   note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
 }
 
+/** How an ended browser ended, as a column only when a row has one (a list of live browsers has none). */
+const END_COL: Column = { key: 'ended', get: (r) => r.end_reason ?? '-' };
+const browserCols = (rows: any[]): Column[] => (rows.some((r) => r?.end_reason) ? [...COLS, END_COL] : COLS);
+
+/** A browser table that is not the whole list says so on stderr: how many of how many (when the
+ *  API counted them), and the flag for the next page. A region that did not answer is named. */
+function browserNotes(ctx: Ctx, r: any, offset: string | undefined, all: boolean): void {
+  if (ctx.output !== 'table' || !Array.isArray(r?.rows)) return;
+  const down = (r.regions?.unavailable ?? []).map((u: any) => u?.region).filter(Boolean);
+  if (down.length) note(ctx, `not listed: ${down.join(', ')} did not answer`);
+  const of = typeof r.total === 'number' ? ` of ${r.total}` : '';
+  if (all) { note(ctx, `${r.rows.length}${of} browser${r.rows.length === 1 ? '' : 's'}`); return; }
+  if (!r.has_more) return;
+  const next = offset !== undefined
+    ? `--offset ${(Number.parseInt(offset, 10) || 0) + r.rows.length}`
+    : `--cursor ${r.next_cursor}`;
+  note(ctx, `showing ${r.rows.length}${of}; next page: ${next} (or --all for every page)`);
+}
+
 const list = defineCommand({
-  meta: { name: 'list', description: 'List browsers.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
+  meta: { name: 'list', description: 'List browsers: live ones by default, newest first.' },
+  args: {
+    ...GLOBAL_ARGS,
+    status: { type: 'string', description: 'active (default), ended, all, or statuses comma separated (running,paused,failed,deleted,…)' },
+    all: { type: 'boolean', description: 'Every page, following the cursor, not just the first' },
+    limit: { type: 'string', description: 'Page size, 1-100 (default 50); with --all, the size of each request' },
+    cursor: { type: 'string', description: 'Start after this next_cursor from an earlier page' },
+    offset: { type: 'string', description: 'Legacy: rows to skip (prefer --cursor)' },
+    regions: { type: 'string', description: 'all: every region; local: only the one that answers' },
+    metadata: METADATA_FILTER,
+  },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers', { limit: args.limit, offset: args.offset });
-    render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
-    morePages(ctx, r, args.offset);
+    const query: Record<string, string | undefined> = {
+      limit: args.limit, cursor: args.cursor, offset: args.offset, status: args.status, regions: args.regions, ...metadataQuery(args.metadata),
+    };
+    let r = await ctx.client.get('/v1/browsers', query);
+    if (args.all) {
+      // Each next page from the last one's cursor; an empty page ends it, so a cursor that does
+      // not move cannot loop.
+      const first = r;
+      const rows: any[] = [...(r.rows ?? [])];
+      while (r?.has_more && r.next_cursor && r.rows?.length) {
+        r = await ctx.client.get('/v1/browsers', { ...query, offset: undefined, cursor: r.next_cursor });
+        rows.push(...(r.rows ?? []));
+      }
+      r = { rows, has_more: false, next_cursor: null, ...(typeof first.total === 'number' ? { total: first.total } : {}), ...(first.regions ? { regions: first.regions } : {}) };
+    }
+    render(ctx.output === 'table' ? r.rows : r, ctx.output, browserCols(r.rows ?? []));
+    browserNotes(ctx, r, args.offset, !!args.all);
   }),
 });
 const create = defineCommand({
@@ -46,10 +107,13 @@ const create = defineCommand({
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
+    metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     if (args.headful) body.headful = true;
+    const metadata = metadataPairs(args.metadata);
+    if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
@@ -101,6 +165,7 @@ const PROFILE_COLS: Column[] = [
   { key: 'cookies', get: (r) => r.cookie_count },
   { key: 'origins', get: (r) => (r.origins?.length ?? 0) },
   { key: 'saved_at', get: (r) => r.saved_at ?? '-' },
+  { key: 'sealed', get: (r) => (r.exportable === false ? 'yes' : '-') },
 ];
 
 const PROFILE_ID = { type: 'positional', required: true, description: 'Profile id (bpf_…)' } as const;
@@ -114,14 +179,34 @@ function printStored(ctx: { output: string }, p: any): void {
 
 const profileCreate = defineCommand({
   meta: { name: 'create', description: 'Create an empty saved profile.' },
-  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Profile name' } },
-  run: handler(async (ctx, args) => render(await ctx.client.post('/v1/browsers/profiles', { name: args.name }), ctx.output)),
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Profile name' },
+    sealed: { type: 'boolean', description: 'Never downloadable: it loads into browsers and takes saves, and `download` is refused for every key. Permanent' },
+    metadata: METADATA,
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = { name: args.name };
+    if (args.sealed) body.exportable = false;
+    const metadata = metadataPairs(args.metadata);
+    if (metadata) body.metadata = metadata;
+    render(await ctx.client.post('/v1/browsers/profiles', body), ctx.output);
+  }),
+});
+const profileSeal = defineCommand({
+  meta: { name: 'seal', description: 'Seal a saved profile: it keeps loading and saving, and is never downloaded again, by any key. Permanent.' },
+  args: { ...GLOBAL_ARGS, id: PROFILE_ID },
+  run: handler(async (ctx, args) => {
+    const p = await ctx.client.patch(`/v1/browsers/profiles/${resourceIdSegment(args.id, 'profile id')}`, { exportable: false });
+    if (ctx.output !== 'table') return render(p, ctx.output);
+    note(ctx, paint.green('✓') + ` sealed ${args.id}`);
+  }),
 });
 const profileList = defineCommand({
   meta: { name: 'list', description: 'List saved profiles.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' }, metadata: METADATA_FILTER },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit, offset: args.offset });
+    const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit, offset: args.offset, ...metadataQuery(args.metadata) });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, PROFILE_COLS);
     morePages(ctx, r, args.offset);
   }),
@@ -160,7 +245,7 @@ const profileDownload = defineCommand({
 });
 const profile = defineCommand({
   meta: { name: 'profile', description: 'Manage saved profiles (cookies + localStorage a browser starts with).' },
-  subCommands: { create: profileCreate, list: profileList, ls: profileList, get: profileGet, rm: profileRm, delete: profileRm, upload: profileUpload, download: profileDownload },
+  subCommands: { create: profileCreate, list: profileList, ls: profileList, get: profileGet, seal: profileSeal, rm: profileRm, delete: profileRm, upload: profileUpload, download: profileDownload },
 });
 const saveProfile = defineCommand({
   meta: { name: 'save-profile', description: 'Save a browser\'s cookies + localStorage into a profile.' },

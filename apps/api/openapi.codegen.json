@@ -339,7 +339,7 @@
               "failed",
               "deleted"
             ],
-            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`."
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`."
           },
           "sandbox_id": {
             "type": [
@@ -384,10 +384,48 @@
             "description": "The proxy the browser runs behind, or null. Never carries its username or password."
           },
           "created_at": {
-            "type": "string"
+            "type": "string",
+            "description": "RFC 3339, milliseconds. A list is ordered by it, newest first, then by id."
           },
           "updated_at": {
             "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "maxProperties": 50,
+            "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none."
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The saved profile the browser started from; null without one, and for browsers made before it was recorded."
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the browser ended; null while it lives, and for an end no path has recorded yet. An ended browser is kept 30 days after it ends, then a get is 404."
+          },
+          "end_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "deleted",
+              "failed",
+              "orphaned",
+              null
+            ],
+            "description": "How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque."
           }
         },
         "required": [
@@ -401,7 +439,11 @@
           "web_bot_auth",
           "last_error",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "metadata",
+          "profile_id",
+          "ended_at",
+          "end_reason"
         ]
       },
       "BrowserProxyView": {
@@ -601,6 +643,20 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "exportable": {
+            "type": "boolean",
+            "description": "false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed."
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "maxProperties": 50,
+            "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given."
           }
         },
         "required": [
@@ -611,7 +667,9 @@
           "state_bytes",
           "saved_at",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "exportable",
+          "metadata"
         ]
       },
       "BrowserStorageState": {
@@ -4749,6 +4807,65 @@
             "description": "Unauthorized"
           }
         }
+      },
+      "patch": {
+        "operationId": "patchV1BrowsersProfilesId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Give at least one field.",
+                "properties": {
+                  "exportable": {
+                    "type": "boolean",
+                    "description": "false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserProfile"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
       }
     },
     "/v1/browsers/{id}": {
@@ -6852,14 +6969,89 @@
         "operationId": "getV1Browsers",
         "parameters": [
           {
+            "name": "metadata",
+            "in": "query",
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 5
+            },
+            "description": "metadata[key]=value: only browsers whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400."
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 200,
-              "description": "Default 50."
+              "maximum": 100,
+              "description": "Rows per page. Default 50; a larger value is served at 100."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The `next_cursor` of the previous page. Send the same filters with it; `limit` may change."
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Comma separated or repeated: `starting`, `running`, `pausing`, `paused`, `resuming`, `failed`, `deleted`, or the groups `active` (every live status, the default), `ended` (`failed` and `deleted`) and `all`."
+            }
+          },
+          {
+            "name": "profile_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Only browsers started from this saved profile."
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "RFC 3339; browsers created at or after it."
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "RFC 3339; browsers created before it."
+            }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "total"
+              ],
+              "description": "`total` counts every match for a list that reaches into ended browsers."
             }
           },
           {
@@ -6868,7 +7060,18 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "deprecated": true,
+              "description": "Legacy: rows to skip. Use `cursor`; the two together are a 400."
+            }
+          },
+          {
+            "name": "regions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them."
             }
           }
         ],
@@ -6891,17 +7094,61 @@
                         "$ref": "#/components/schemas/Browser"
                       }
                     },
-                    "total": {
-                      "type": "integer"
-                    },
                     "has_more": {
-                      "type": "boolean"
+                      "type": "boolean",
+                      "description": "Another page follows; fetch it with `cursor` set to `next_cursor`."
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Opaque. Pass it as `cursor`, with the same filters, for the next page; null on the last page. Valid for 3 days."
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "Every browser the filters match, across the pages. Present when the list shows only live browsers (the default), with `include=total`, and on the legacy `offset` path."
+                    },
+                    "regions": {
+                      "type": "object",
+                      "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.",
+                      "properties": {
+                        "asked": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "The other regions asked, besides the one that served the request."
+                        },
+                        "unavailable": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "region": {
+                                "type": "string"
+                              },
+                              "error": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "region",
+                              "error"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "asked",
+                        "unavailable"
+                      ]
                     }
                   },
                   "required": [
                     "rows",
-                    "total",
-                    "has_more"
+                    "has_more",
+                    "next_cursor"
                   ]
                 }
               }
@@ -7005,6 +7252,16 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it."
                   }
                 }
               }
@@ -7047,6 +7304,22 @@
       "get": {
         "operationId": "getV1BrowsersProfiles",
         "parameters": [
+          {
+            "name": "metadata",
+            "in": "query",
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "schema": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 5
+            },
+            "description": "metadata[key]=value: only profiles whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400."
+          },
           {
             "name": "limit",
             "in": "query",
@@ -7121,6 +7394,21 @@
                     "minLength": 1,
                     "maxLength": 64,
                     "description": "Unique in the org."
+                  },
+                  "exportable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "false makes a sealed profile: it loads and saves, and its state is never downloaded."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    },
+                    "maxProperties": 50,
+                    "description": "String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it."
                   }
                 },
                 "required": [

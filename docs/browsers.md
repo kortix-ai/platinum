@@ -97,6 +97,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
+| `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ### Headful browsers
@@ -134,20 +135,24 @@ The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can crea
 
 ## List and get browsers
 
-`list` returns one page as `{ rows, total, has_more }`. Neither `list` nor `get` returns a CDP URL.
+`list` returns your live browsers, newest first, one page at a time. A page is `{ rows, has_more, next_cursor, total }`. Neither `list` nor `get` returns a CDP URL.
 
 ```ts
-const { rows, total } = await client.browsers.list({ limit: 20 });
+const page = await client.browsers.list({ limit: 20 });
+console.log(page.total, page.rows.length);
+for await (const b of client.browsers.list()) console.log(b.id, b.status);
 const one = await client.browsers.get(browser.id);
-console.log(total, one.status);
 ```
 ```python
-result = client.browsers.list(limit=20)
+page = client.browsers.list(limit=20)
+print(page["total"], len(page["rows"]))
+for b in client.browsers.list():
+    print(b["id"], b["status"])
 one = client.browsers.get(browser["id"])
-print(result["total"], one["status"])
 ```
 ```bash
 pt browser list
+pt browser list --all
 pt browser get brw_01...
 ```
 ```curl
@@ -155,7 +160,60 @@ curl "$PT_API_URL/v1/browsers?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+Iterating the result of `list` in the SDKs fetches page after page until the list ends. Python's async client uses `async for b in client.browsers.list()`. `pt browser list --all` does the same in the CLI.
+
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
+
+### Page through a list
+
+Pass a page's `next_cursor` as `cursor` to get the next page. Send the same filters with it. `next_cursor` is `null` on the last page.
+
+```ts
+const first = await client.browsers.list({ limit: 50 });
+const second = await client.browsers.list({ limit: 50, cursor: first.next_cursor! });
+```
+```python
+first = client.browsers.list(limit=50)
+second = client.browsers.list(limit=50, cursor=first["next_cursor"])
+```
+```bash
+pt browser list --limit 50
+pt browser list --limit 50 --cursor "$NEXT_CURSOR"
+```
+```curl
+curl "$PT_API_URL/v1/browsers?limit=50&cursor=$NEXT_CURSOR" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+A cursor page never repeats a browser or skips one, even while browsers are being created. A browser created after the first page appears on a new first page. A cursor is valid for 3 days. A cursor that was changed, or sent with other filters, fails with `400 invalid_cursor`.
+
+`limit` is 1 to 100, default 50. A larger value is served at 100. `offset` still works for older callers, but it can repeat rows while browsers are being created. Do not send `offset` and `cursor` together.
+
+### Filter a list
+
+| Parameter | Matches |
+|---|---|
+| `status` | `active` (default): every live status. `ended`: `failed` and `deleted`. `all`: both. Or statuses, comma separated, such as `running,paused`. |
+| `profile_id` | Browsers started from that [saved profile](#saved-profiles). |
+| `created_after` | Browsers created at or after this RFC 3339 time. |
+| `created_before` | Browsers created before this RFC 3339 time. |
+| `metadata[key]` | Browsers [tagged](#tag-browsers-and-profiles) with that value. |
+
+```ts
+const ended = await client.browsers.list({ status: "ended", created_after: "2026-12-01T00:00:00Z" });
+```
+```python
+ended = client.browsers.list(status="ended", created_after="2026-12-01T00:00:00Z")
+```
+```bash
+pt browser list --status ended
+```
+```curl
+curl "$PT_API_URL/v1/browsers?status=ended&created_after=2026-12-01T00:00:00Z" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`total` counts every browser the filters match. A list of live browsers always has it. A list that includes ended browsers has it only with `include=total` (`include_total` in the SDKs). A `status` of `unresponsive` fails with `400 bad_request`, because `list` does not check Chromium.
+
+An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`.
 
 ### Browser statuses
 
@@ -172,7 +230,17 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `last_error` is set when the status is `failed` or `unresponsive`.
 
-A browser whose sandbox is deleted through the sandbox API shows as `deleted`. About 10 minutes later it leaves `list` and its `total`. `get` still returns it by id, with `last_error` naming the cause.
+`failed` and `deleted` are ended statuses. An ended browser has `ended_at` and `end_reason`:
+
+| `end_reason` | Why the browser ended |
+|---|---|
+| `deleted` | You deleted it. |
+| `failed` | Its create failed, or a restart of the API interrupted the create. |
+| `orphaned` | Its sandbox was deleted through the sandbox API. |
+
+Treat an `end_reason` you do not know as opaque. A browser that failed and was deleted later keeps `failed`.
+
+`list` leaves ended browsers out unless `status` asks for them. `get` still returns an ended browser by id for 30 days after it ends. After that the browser is removed, and `get` fails with `404 not_found`.
 
 ### When a browser runs out of memory
 
@@ -267,6 +335,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
 
 Deleting a browser deletes its disk and the profile on it, permanently. It never deletes a [saved profile](#saved-profiles). To keep the browser's logins, save them to a profile first.
 
+The deleted browser stays readable with `get`, and in `list` with `status=ended`, for 30 days. Its `end_reason` is `deleted`.
+
 ```ts
 await client.browsers.delete(browser.id);
 ```
@@ -360,16 +430,126 @@ curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorizati
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`.
+Downloading needs an API key with `browsers:write`. The CLI writes the file with mode `0600`. No key can download a [sealed profile](#sealed-profiles).
 
 ### Manage profiles
 
-List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, and `saved_at`, never the values. Deleting a profile does not change browsers already started from it.
+List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show the name, cookie count, origins, size, `saved_at`, `exportable`, and `metadata`, never the values. Deleting a profile does not change browsers already started from it.
 
 | A profile holds | A profile does not hold |
 |---|---|
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
 | `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
+
+### Sealed profiles
+
+A sealed profile keeps its state inside Platinum. Browsers still start from it, and saves and uploads still replace it. No API key can download its state, an admin key included.
+
+Seal a profile when you create it, or seal it later. Sealing is permanent.
+
+```ts
+const sealed = await client.browsers.profiles.create("user-123", { exportable: false });
+await client.browsers.profiles.update(profile.id, { exportable: false });
+```
+```python
+sealed = client.browsers.profiles.create("user-123", exportable=False)
+client.browsers.profiles.update(profile["id"], exportable=False)
+```
+```bash
+pt browser profile create user-123 --sealed
+pt browser profile seal bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123", "exportable": false}'
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"exportable": false}'
+```
+
+Reads show a sealed profile with `exportable: false`.
+
+| Call | On a sealed profile |
+|---|---|
+| `create` with `profile_id` | Loads the state, as for any profile. |
+| `save-profile`, `upload` | Replace the state, as for any profile. |
+| `download` | Fails with `403 profile_sealed` for every API key. The audit log records each refusal. |
+| `update` with `exportable: true` | Fails with `409 profile_sealed`. A sealed profile stays sealed. |
+| `delete` | Deletes the profile and its state. |
+
+Sealing stops downloads through the API. Code that drives a browser started from the profile can still read its cookies over CDP. Give a browser's CDP URL only to code you trust with the account.
+
+## Tag browsers and profiles
+
+Tag a browser or a profile with `metadata` to tie it to your own records. A platform that runs all its users under one organization can tag each row with the user's id. Then it lists one user's browsers and profiles with a filter.
+
+`metadata` maps string keys to string values. Pass it to `create`, for a browser or a profile. Every read returns it, as `{}` when there is none.
+
+```ts
+const browser = await client.browsers.create({ metadata: { user_id: "user-123" } });
+const profile = await client.browsers.profiles.create("user-123-work", { metadata: { user_id: "user-123" } });
+```
+```python
+browser = client.browsers.create(metadata={"user_id": "user-123"})
+profile = client.browsers.profiles.create("user-123-work", metadata={"user_id": "user-123"})
+```
+```bash
+pt browser create --metadata user_id=user-123
+pt browser profile create user-123-work --metadata user_id=user-123
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"metadata": {"user_id": "user-123"}}'
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123-work", "metadata": {"user_id": "user-123"}}'
+```
+
+A browser keeps the metadata it was created with. To change a profile's metadata, pass a new map to `profiles.update`. It replaces the old map whole.
+
+```ts
+await client.browsers.profiles.update(profile.id, { metadata: { user_id: "user-456" } });
+```
+```python
+client.browsers.profiles.update(profile["id"], metadata={"user_id": "user-456"})
+```
+```bash
+pt api PATCH /v1/browsers/profiles/bpf_01... -d '{"metadata": {"user_id": "user-456"}}'
+```
+```curl
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"metadata": {"user_id": "user-456"}}'
+```
+
+### List one user's browsers and profiles
+
+Filter either list with `metadata[key]=value`. A row matches when its metadata holds every pair you pass, each value exactly. `total` and `has_more` count matching rows only. The browser list also takes the other [filters](#filter-a-list).
+
+```ts
+const { rows } = await client.browsers.list({ metadata: { user_id: "user-123" } });
+const profiles = await client.browsers.profiles.list({ metadata: { user_id: "user-123" } });
+```
+```python
+rows = client.browsers.list(metadata={"user_id": "user-123"})["rows"]
+profiles = client.browsers.profiles.list(metadata={"user_id": "user-123"})
+```
+```bash
+pt browser list --metadata user_id=user-123
+pt browser profile list --metadata user_id=user-123
+```
+```curl
+curl -g "$PT_API_URL/v1/browsers?metadata[user_id]=user-123" -H "Authorization: Bearer $PT_TOKEN"
+curl -g "$PT_API_URL/v1/browsers/profiles?metadata[user_id]=user-123" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`curl -g` stops curl from reading the brackets as a pattern.
+
+| Rule | Limit |
+|---|---|
+| Key | 1 to 64 characters: letters, digits, `_`, `.`, `:` and `-` |
+| Value | 1 to 512 characters |
+| Keys per browser or profile | 50, and 16 KiB of JSON in all |
+| Keys per filter | 5 |
+
+Metadata or a filter that breaks these rules fails with `400 bad_request`. The API never ignores a filter. Metadata is not secret: every key that can read the row sees it.
 
 ## Fingerprint
 
@@ -462,6 +642,7 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - Profiles are stored encrypted.
 - Every save, upload, and download is recorded in the [audit log](audit.md).
 - A `browsers:read` key sees profile metadata only. Downloading the state needs `browsers:write`.
+- No key can download a [sealed profile](#sealed-profiles), an admin key included.
 - Keep downloaded state files out of source control.
 
 ## Errors
@@ -471,13 +652,16 @@ Errors use the standard `{ error, code }` shape.
 | Code | Status | Meaning |
 |---|---|---|
 | `bad_request` | 400 | A field is invalid, or an uploaded state is not a valid `storageState`. |
+| `invalid_cursor` | 400 | The `cursor` was changed, has expired, or was sent with other filters than its page. Start again without it. |
 | `idempotency_key_invalid` | 400 | The `Idempotency-Key` is not 8 to 255 characters. |
 | `forbidden` | 403 | Downloading a profile's state needs `browsers:write`. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such browser or profile in your organization, or Browsers are not enabled. |
 | `browser_not_running` | 409 | The call needs a `running` browser, such as pause, rotate, or save-profile. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `profile_sealed` | 409 | You cannot make a sealed profile exportable again. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
@@ -503,6 +687,11 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
 | Idle timeout | 0 (never) to 43200 minutes |
 | Saved profile size | 4 MiB of state JSON |
-| Page size for `list` | 1 to 200, default 50 |
+| Page size for browser `list` | 1 to 100, default 50 |
+| Page size for profile `list` | 1 to 200, default 50 |
+| Cursor lifetime | 3 days |
+| Ended browser kept | 30 days after it ends |
+| Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
+| Metadata filter keys per `list` | 5 |
 
 A browser is billed as a sandbox of its size. See [billing](billing.md).

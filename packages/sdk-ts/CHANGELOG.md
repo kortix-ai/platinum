@@ -3,8 +3,18 @@
 ## Unreleased
 
 ### Added
+- `browsers.list()` pages by cursor and lists live browsers by default. Await it for one page (`rows`, `has_more`,
+  `next_cursor`, and `total` when counted); `for await (const b of client.browsers.list())` yields every browser, page by
+  page. New options: `cursor`, `status`, `profile_id`, `created_after`, `created_before`, `include_total`. A browser carries
+  `profile_id`, `ended_at` and `end_reason`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `browsers.create({ metadata })` and `browsers.profiles.create(name, { metadata })` tag a browser or a saved profile with
+  string pairs that reads return; `browsers.list({ metadata })` and `browsers.profiles.list({ metadata })` keep the rows that
+  carry every pair. A browser and a profile carry `metadata`.
+- `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
+  sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
+  `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
 
 ## 0.10.1
 

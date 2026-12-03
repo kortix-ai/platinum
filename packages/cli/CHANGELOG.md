@@ -1,5 +1,17 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Added
+- `pt browser list` pages by cursor and lists live browsers by default. `--status` takes `active`, `ended`, `all` or
+  statuses; `--all` follows the cursor to the last page; `--cursor` continues from a page's `next_cursor`. A page that is
+  not the whole list prints the next `--cursor` on stderr, and a list of ended browsers shows how each ended.
+- `pt browser create --metadata key=value` and `pt browser profile create <name> --metadata key=value` tag a browser or a
+  saved profile; `pt browser list --metadata key=value` and `pt browser profile list --metadata key=value` show only the
+  rows that carry every pair. Repeat the flag for more pairs.
+- `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
+  it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+
 ## 0.8.2
 
 ### Fixed

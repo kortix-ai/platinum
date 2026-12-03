@@ -12,7 +12,9 @@ import { z } from 'zod';
 
 const calls = { regional: [] as string[], loads: 0, checks: 0, creates: 0, audits: [] as string[] };
 
+const realRegionalCreate = await import('../regionalCreate');
 mock.module('../regionalCreate', () => ({
+  ...realRegionalCreate,
   // eu-west is served here; us-east is forwarded with the caller's credential.
   regionalCreate: async (c: any, region: string) => {
     calls.regional.push(region);
@@ -20,29 +22,31 @@ mock.module('../regionalCreate', () => ({
     return Response.json({ forwarded_to: region, authorization: c.req.header('authorization'), body: JSON.parse(await c.req.text()) }, 201);
   },
 }));
-class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
-}
+// Every mock keeps the module's real exports: a stub that lists only what this file uses breaks
+// the route the moment it imports one more name (and, in a shared process, every later importer).
+const real = {
+  service: await import('../browsers/service'),
+  profiles: await import('../browsers/profiles'),
+  proxy: await import('../browsers/proxy'),
+  audit: await import('../audit'),
+  config: await import('../config'),
+};
 mock.module('../browsers/service', () => ({
-  BrowserError, DEFAULT_CDP_TTL_S: 3600,
+  ...real.service,
   createBrowser: async () => { calls.creates++; return { status: 201, body: { id: 'brw_local' } }; },
-  buildTemplate: async () => ({ status: 200, body: {} }), cdpUrl: async () => ({}), deleteBrowser: async () => ({}),
-  getBrowser: async () => ({}), listBrowsers: async () => ({ rows: [], total: 0, has_more: false }),
-  pauseBrowser: async () => ({}), resumeBrowser: async () => ({}),
+  listBrowsers: async () => ({ rows: [], total: 0, has_more: false, next_cursor: null }),
 }));
 mock.module('../browsers/profiles', () => ({
+  ...real.profiles,
   profileLoader: async () => { calls.loads++; return async () => {}; },
-  MAX_PROFILE_STATE_BYTES: 4 * 1024 * 1024,
-  createProfile: async () => ({}), deleteProfile: async () => ({}), getProfile: async () => ({}),
-  getProfileState: async () => ({ json: '{}' }), listProfiles: async () => ({ rows: [] }),
-  putProfileState: async () => ({}), saveProfile: async () => ({}),
 }));
 mock.module('../browsers/proxy', () => ({
+  ...real.proxy,
   ProxyInput: z.object({ type: z.string() }).passthrough(),
   checkProxy: () => { calls.checks++; },
 }));
-mock.module('../audit', () => ({ audit: async (_c: any, action: string) => { calls.audits.push(action); } }));
-mock.module('../config', () => ({ browsersEnabled: () => true }));
+mock.module('../audit', () => ({ ...real.audit, audit: async (_c: any, action: string) => { calls.audits.push(action); } }));
+mock.module('../config', () => ({ ...real.config, browsersEnabled: () => true }));
 
 const { browsersRoute } = await import('./browsers');
 const app = new Hono<{ Variables: { auth: any } }>();

@@ -1,0 +1,180 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-list-v2",
+  "pr": 3928,
+  "commit": "3f833d4106865e19da05c05868f6d73768d52734",
+  "claim": "Paging GET /v1/browsers by its signed cursor repeats 0 of 30 rows while 3 browsers are created per page, down from 18 by offset; the default list shows 0 ended browsers, down from 8 of 12.",
+  "metrics": [
+    {
+      "name": "rows repeated while paging 30 browsers 7 per page, 3 created between pages",
+      "unit": "rows",
+      "before": 18,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "python3 -I measure_paging.py against two local APIs on one throwaway Postgres 18 (bun src/server.ts): 448d5833d paging by offset, 3 runs, repeated 18, 18, 18 of 48 rows read; this head paging by next_cursor, 3 runs, repeated 0, 0, 0 of 30, missing 0 in both. Rows written straight into browsers, tagged and filtered by metadata[run]."
+    },
+    {
+      "name": "ended browsers (failed or deleted) in the default GET /v1/browsers",
+      "unit": "browsers",
+      "before": 8,
+      "after": 0,
+      "n": 12,
+      "where": "local",
+      "source": "python3 -I measure_default.py over 12 seeded browsers (4 deleted, 4 failed, 4 creates interrupted an hour ago) on the same two local APIs: 448d5833d listed the 8 not deleted, all status failed; this head lists none (status=ended lists them)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/list.int.test.ts::browsers created while a caller pages never repeat or push a row out, across created_at ties",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_blv2 bun test src/browsers/list.int.test.ts: 10 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the keyset predicate cut back to created_at alone (no id tie-break), the run failed: 3 of the 5 browsers sharing one millisecond across the page 2/3 boundary were skipped (Expected - 3, Received + 0)."
+    },
+    {
+      "id": "apps/api/src/browsers/list.int.test.ts::the route refuses a tampered cursor, a cursor under other filters, and a cursor with an offset",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_blv2 bun test src/browsers/list.int.test.ts -t 'refuses a tampered'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With readCursor no longer checking the HMAC, the edited-position cursor was not refused and the test failed: 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/browsers/list.test.ts (11 tests: limits, status values, totals, filters, cursor binding, tamper and expiry refusals, region merge)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/list.test.ts: 11 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Reverted one at a time: no MAC check failed the tamper test; a default of every status failed the defaults test; a merge without the key sort failed the merge test (1 fail each)."
+    },
+    {
+      "id": "apps/api/src/browsers/list.int.test.ts (status SQL parity, default live list, filters, end_reason per path, check constraint, retention purge)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_blv2 bun test src/browsers/list.int.test.ts src/browsers/orphans.int.test.ts: 14 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each failed with its behaviour reverted: failed-start mapped to resuming in statusSql; a default of every status; DELETE, the orphan sweep or the unrecorded-end sweep writing no end; a purge without the sandbox proof."
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts::a failed start deletes its sandbox and the browser ends failed",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_blv2 bun test src/api/browsers.int.test.ts: 26 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With failAndClean writing no ended_at and end_reason, the test failed on the row's end_reason: 0 pass, 1 fail."
+    },
+    {
+      "id": "apps/api/src/api/browsers.regions.test.ts::a cursor pages the merged list in order: every row once, each page the global top n",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/browsers.regions.test.ts: 11 pass, 0 fail (real route, real fan-out, a real HTTP peer)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With mergePages no longer sorting the regions' rows by (created_at, id), the paging test failed: 0 pass, 1 fail."
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts (for await over browsers.list, one awaited page, legacy offset then cursors)",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts test/sdk.test.ts: 109 pass, 0 fail; tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the iterator returning after the first page, both iteration tests failed, 1 fail each."
+    },
+    {
+      "id": "packages/sdk-py/tests/test_unit.py (sync and async iteration by cursor, filters, legacy offset, empty page)",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_unit.py: 158 passed; mypy --strict on platinum/__init__.py and aio.py clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With BrowserPage.__iter__ stopping after the first page, 3 tests failed; with AsyncBrowserList.__aiter__ stopping there, the async half failed."
+    },
+    {
+      "id": "packages/cli/test/browser-list.test.ts (9 tests: cursor hint, --cursor, legacy --offset, --all, --status, JSON, unanswered region)",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test: 308 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With --all reading one page, both --all tests failed; with the hint always naming --offset, the cursor-hint test failed."
+    },
+    {
+      "id": "apps/web/test/browser-list.test.ts (7 tests, node:test: cursor pages, creates while paging, status filter paths)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test: 611 pass, 0 fail; bun run typecheck clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With fetchUpTo paging by offset, 3 of 7 failed, among them the test that creates browsers between pages (rows repeated)."
+    },
+    {
+      "id": "verify/giga/checks_browsers_list.py::browsers.list_cursor",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets-local.json python3 -I giga.py run --target localhead --check browsers.list_cursor: PASS, run 20261203T010043-f2821d",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the API at 448d5833d on the same database (run 20261203T010043-e1be9c): FAIL, GET /v1/browsers answered has_more, rows, total with no next_cursor."
+    },
+    {
+      "id": "apps/api unit suite: the 752 of 754 files other than src/vol/sweepBoundedSpill.test.ts and src/vol/sweepIncremental.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | bash scripts/test-files.sh (8 at a time): 752 files ok, 8495 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api integration suite: the 754 of 755 files other than src/purgeRestorable.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && find src scripts -name '*.int.test.ts' | TEST_DATABASE_TEMPLATE_URL=(migrated platinum_test_blv2) bash scripts/test-files.sh 4 jobs, a fresh clone per file: 754 files ok, 5561 pass, 70 skip",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3f833d4106865e19da05c05868f6d73768d52734",
+      "result": "pass",
+      "detail": "browsers.list_cursor PASS on a local API at this commit (run 20261203T010043-f2821d): 12 browsers in 6 pages of 2, equal to one single read, and the tampered, other-filter and offset cursors each answered 400.",
+      "source": "verify/giga/giga.py run --target localhead --check browsers.list_cursor, API from bun src/server.ts on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "3f833d4106865e19da05c05868f6d73768d52734",
+      "result": "pass",
+      "detail": "Local run at this commit: tsc --noEmit clean in apps/api, packages/sdk-ts and packages/cli; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; verify/sdk-parity.sh 133 of 133; giga guards 1065 tests OK; db:gen reports no schema changes.",
+      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; verify/sdk-parity.sh; python3 unittest discover verify/giga; bun run db:gen"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "src/purgeRestorable.int.test.ts, src/vol/sweepIncremental.test.ts and src/vol/sweepBoundedSpill.test.ts green on this head",
+      "why": "On this box at 448d5833d, the merge base without this change: purgeRestorable fails its RESTRICT-holder test the same way (16 pass, 1 fail), and sweepIncremental times out at 600 s (717 s run). sweepBoundedSpill passes 11 of 11 alone. This branch changes no file under src/vol or the sandbox purge."
+    },
+    {
+      "what": "giga browsers.list_paging (heavy) passing on the lane or Dev",
+      "why": "It creates browsers, which needs a browser template and hosts. On Dev it skipped (run 20261203T005852-aa9fa1): browsers are switched off for the run key's org and the box has no Dev operator key. The lane runs it once ready-for-test is on."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development serves main (a2b70cdfe), and browsers answer 404 for the Dev key's org."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR after #3908 and #3912 land and main is merged in."
+    },
+    {
+      "what": "list and count latency on an org with many browsers",
+      "why": "The keyset page and the live count read new indexes (browsers_org_created_id_idx, browsers_org_active_idx); not timed on production-sized data."
+    }
+  ],
+  "rollback": "Revert this PR's commits on main and promote the revert. Migration 0224 is expand-only and stays: its columns are nullable, an older build never reads or writes them, and browsers_end_ck binds only a write that sets ended_at.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3928",
+    "apps/api/src/browsers/list.ts",
+    "apps/api/src/browsers/cursor.ts",
+    "apps/api/src/browsers/service.ts",
+    "apps/api/drizzle/migrations/0224_browser_list_v2.sql",
+    "apps/api/src/browsers/list.int.test.ts",
+    "verify/giga/checks_browsers_list.py",
+    "docs/browsers.md"
+  ]
+}

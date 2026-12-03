@@ -2246,6 +2246,7 @@ _ASYNC_SYNC_TWIN_OK = {
     "sandbox.exposed_url": "reads the handle's own state — makes no request",
     "sandbox.volumes.get": "builds a mount handle — makes no request",
     "client.volumes.list": "returns a listing that is awaitable (first page) and async-iterable (every volume)",
+    "client.browsers.list": "returns a listing that is awaitable (first page) and async-iterable (every browser)",
     "client.volumes.temp": "returns an object that is awaitable and an async context manager (`async with dn.volumes.temp()`)",
 }
 
@@ -2609,6 +2610,121 @@ def test_async_browser_profiles_routes():
     ]
     assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def test_browser_metadata_and_sealed_profiles_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.params, req.content))
+        return httpx.Response(200, json={"id": "bpf_1", "rows": [], "total": 0, "has_more": False})
+
+    def calls(dn):
+        dn.browsers.create(name="x", metadata={"owner": "u1"})
+        dn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+        dn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+        dn.browsers.profiles.list(metadata={"owner": "u1"})
+        dn.browsers.profiles.update("bpf_1", exportable=False)
+        dn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    def check():
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("POST", "/v1/browsers/profiles"),
+            ("GET", "/v1/browsers/profiles"), ("PATCH", "/v1/browsers/profiles/bpf_1"), ("PATCH", "/v1/browsers/profiles/bpf_1"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "x", "metadata": {"owner": "u1"}}
+        assert dict(seen[1][2]) == {"limit": "5", "metadata[owner]": "u 1&x", "metadata[team]": "t"}
+        assert json.loads(seen[2][3]) == {"name": "work", "exportable": False, "metadata": {"owner": "u1"}}
+        assert dict(seen[3][2]) == {"metadata[owner]": "u1"}
+        assert json.loads(seen[4][3]) == {"exportable": False}
+        assert json.loads(seen[5][3]) == {"metadata": {"owner": "u2"}}
+
+    calls(make_client(handler))
+    check()
+    # An empty value would be dropped from the query and the list would answer with every row.
+    with pytest.raises(ValueError):
+        make_client(handler).browsers.list(metadata={"owner": ""})
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(name="x", metadata={"owner": "u1"})
+            await adn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+            await adn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+            await adn.browsers.profiles.list(metadata={"owner": "u1"})
+            await adn.browsers.profiles.update("bpf_1", exportable=False)
+            await adn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    run(go())
+    check()
+
+
+def _browser_pages(ids, stuck=False):
+    """GET /v1/browsers over ``ids``, newest first: keyset pages of ``limit``, as the API answers them."""
+    seen = []
+
+    def handler(req):
+        q = dict(req.url.params)
+        seen.append(q)
+        limit = int(q.get("limit", 50))
+        start = ids.index(q["cursor"].removeprefix("cur:")) + 1 if q.get("cursor") else 0
+        if stuck and start:
+            return httpx.Response(200, json={"rows": [], "has_more": True, "next_cursor": "cur:stuck"})
+        rows = [{"id": i, "status": "running"} for i in ids[start:start + limit]]
+        more = start + limit < len(ids)
+        return httpx.Response(200, json={"rows": rows, "has_more": more,
+                                         "next_cursor": f"cur:{rows[-1]['id']}" if more else None, "total": len(ids)})
+    return handler, seen
+
+
+def test_browsers_list_iterates_every_page_by_cursor_sync_and_async():
+    ids = [f"brw_{i}" for i in range(7)]
+    handler, seen = _browser_pages(ids)
+    page = make_client(handler).browsers.list(limit=3, status=["running", "paused"], metadata={"owner": "u1"})
+    # The call is the first page, a dict as before; iterating it walks every page.
+    assert [b["id"] for b in page["rows"]] == ids[:3]
+    assert page["has_more"] is True and page["next_cursor"] == "cur:brw_2"
+    assert len(seen) == 1
+    assert [b["id"] for b in page] == ids
+    assert [q.get("cursor") for q in seen] == [None, "cur:brw_2", "cur:brw_5"]
+    for q in seen:
+        assert (q["limit"], q["status"], q["metadata[owner]"]) == ("3", "running,paused", "u1")
+
+    handler, seen = _browser_pages(ids)
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            first = await adn.browsers.list(limit=3)
+            assert [b["id"] for b in first["rows"]] == ids[:3]
+            return [b["id"] async for b in adn.browsers.list(limit=3)]
+
+    assert run(go()) == ids
+    assert [q.get("cursor") for q in seen] == [None, None, "cur:brw_2", "cur:brw_5"]
+
+
+def test_browsers_list_filters_and_the_legacy_offset():
+    from datetime import datetime, timezone
+    ids = ["brw_0", "brw_1", "brw_2", "brw_3"]
+    handler, seen = _browser_pages(ids)
+    dn = make_client(handler)
+    dn.browsers.list(limit=2, status="all", include_total=True, profile_id="bpf_1",
+                     created_after=datetime(2026, 12, 1), created_before="2026-12-02T00:00:00Z")
+    assert seen[0] == {"limit": "2", "status": "all", "include": "total", "profile_id": "bpf_1",
+                       "created_after": "2026-12-01T00:00:00+00:00", "created_before": "2026-12-02T00:00:00Z"}
+    seen.clear()
+    assert [b["id"] for b in dn.browsers.list(limit=2, offset=0)] == ids
+    assert seen[0].get("offset") == "0" and "offset" not in seen[1] and seen[1]["cursor"] == "cur:brw_1"
+    # The next page by hand, from the cursor a page gave.
+    seen.clear()
+    nxt = dn.browsers.list(limit=2, cursor="cur:brw_1")
+    assert [b["id"] for b in nxt["rows"]] == ["brw_2", "brw_3"] and nxt["next_cursor"] is None
+    assert datetime(2026, 1, 1, tzinfo=timezone.utc)  # aware datetimes pass through as they are
+
+
+def test_browsers_list_stops_on_an_empty_page():
+    handler, seen = _browser_pages(["brw_0", "brw_1", "brw_2"], stuck=True)
+    assert [b["id"] for b in make_client(handler).browsers.list(limit=2)] == ["brw_0", "brw_1"]
+    assert len(seen) == 2
 
 
 def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():

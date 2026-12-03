@@ -38,7 +38,7 @@ import httpx
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
 
 __all__ = [
-    "Platinum", "Sandbox", "Template", "ExecResult",
+    "Platinum", "Sandbox", "Template", "ExecResult", "BrowserPage",
     # managed processes
     "Process", "ProcessLogs", "ProcessEvent",
     # errors
@@ -414,6 +414,70 @@ _BROWSER_WAIT_S = 260.0
 
 def _browser_wait(client: Any) -> float:
     return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
+
+
+def _metadata_query(metadata: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """``{"owner": "u1"}`` as the ``metadata[owner]=u1`` query a browser list filters on. An empty
+    value raises: the query drops empty values, and a filter dropped on the way lists every row."""
+    out: Dict[str, str] = {}
+    for k, v in (metadata or {}).items():
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"metadata filter {k}: give a non-empty string value")
+        out[f"metadata[{k}]"] = v
+    return out
+
+
+def _instant(v: Any) -> Optional[str]:
+    """A ``datetime`` (naive means UTC) or an RFC 3339 string, as a list's time filter sends it."""
+    if v is None:
+        return None
+    from datetime import datetime, timezone
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).isoformat()
+    return str(v)
+
+
+def _browser_list_query(limit: Optional[int], offset: Optional[int], metadata: Optional[Dict[str, str]],
+                        cursor: Optional[str], status: Union[str, List[str], None], profile_id: Optional[str],
+                        created_after: Any, created_before: Any, include_total: Optional[bool]) -> Dict[str, Any]:
+    """The query of one ``GET /v1/browsers`` page. A cursor page sends no ``offset``: the cursor
+    carries the position."""
+    statuses = [status] if isinstance(status, str) else list(status or [])
+    return {"limit": limit, "cursor": cursor, "offset": None if cursor else offset,
+            "status": ",".join(statuses) or None, "profile_id": profile_id,
+            "created_after": _instant(created_after), "created_before": _instant(created_before),
+            "include": "total" if include_total else None, **_metadata_query(metadata)}
+
+
+def _next_cursor(page: Dict[str, Any]) -> Optional[str]:
+    """The cursor of the page after ``page``, or None at the end. An empty page ends a list
+    whatever it says, so iterating cannot loop on a cursor that does not move."""
+    cur = page.get("next_cursor")
+    return cur if page.get("has_more") and page.get("rows") and isinstance(cur, str) and cur else None
+
+
+class BrowserPage(Dict[str, Any]):
+    """One page of ``GET /v1/browsers``, as ``browsers.list()`` returns it: a dict with ``rows``,
+    ``has_more``, ``next_cursor`` and, when counted, ``total``. Iterating it yields every browser
+    of this page and then of the pages after it, each fetched as the one before is used up::
+
+        for b in client.browsers.list(status="all"):
+            ...
+
+    ``page["rows"]`` is this page alone."""
+
+    def __init__(self, data: Dict[str, Any], fetch: Any) -> None:
+        super().__init__(data)
+        self._fetch = fetch
+
+    def __iter__(self) -> Iterator[Dict[str, Any]]:  # type: ignore[override]
+        page: Dict[str, Any] = self
+        while True:
+            yield from (page.get("rows") or [])
+            cur = _next_cursor(page)
+            if cur is None:
+                return
+            page = self._fetch(cur)
 
 
 class Platinum:
@@ -1301,7 +1365,8 @@ class _Browsers:
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
                headful: Optional[bool] = None,
-               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
+               web_bot_auth: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1317,17 +1382,34 @@ class _Browsers:
         create with ``proxy_auth_failed``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
-        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
+        ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
+        ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
-    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None, cursor: Optional[str] = None,
+             status: Union[str, List[str], None] = None, profile_id: Optional[str] = None,
+             created_after: Any = None, created_before: Any = None,
+             include_total: Optional[bool] = None) -> "BrowserPage":
+        """Live browsers by default, newest first: the first page, ``{rows, has_more, next_cursor}``
+        (plus ``total`` for a live list or with ``include_total=True``). Iterate the result for
+        every browser, page by page: ``for b in client.browsers.list(): ...``.
+        ``limit`` is the page size (1-100, default 50). ``cursor`` starts after an earlier page's
+        ``next_cursor``; ``offset`` is the legacy alternative. ``status``: ``"active"`` (default),
+        ``"ended"``, ``"all"``, or statuses (a list or comma separated). ``profile_id``,
+        ``created_after`` (inclusive) and ``created_before`` (exclusive, ``datetime`` or RFC 3339)
+        and ``metadata`` (every pair) narrow it."""
+        def fetch(cur: Optional[str]) -> Dict[str, Any]:
+            return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query=_browser_list_query(
+                limit, offset, metadata, cur or cursor, status, profile_id, created_after, created_before, include_total)))
+        return BrowserPage(fetch(None), fetch)
 
     def get(self, browser_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
@@ -1366,17 +1448,30 @@ class _BrowserProfiles:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str) -> dict[str, Any]:
-        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
-        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
-
-    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``."""
+    def create(self, name: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good) or replace its metadata.
+        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
+            json=_compact({"exportable": exportable, "metadata": metadata})))
 
     def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""
@@ -1388,7 +1483,8 @@ class _BrowserProfiles:
             "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
 
     def download(self, profile_id: str) -> dict[str, Any]:
-        """The state, ready for ``new_context(storage_state=...)``."""
+        """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
+        (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
 
 

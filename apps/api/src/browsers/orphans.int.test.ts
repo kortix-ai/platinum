@@ -3,13 +3,15 @@
 // deriveStatus reads such a browser as `deleted`, but nothing ever set its deleted_at, so it
 // stayed in GET /v1/browsers and in `total` forever (only DELETE /v1/browsers/:id set it).
 // reapOrphanedBrowsers marks it, on proof only: the sandbox row exists and says it is
-// deleted, past the grace window. Everything else is left exactly as it was.
+// deleted, past the grace window. Everything else is left exactly as it was. The mark carries
+// the stored end (ended_at, end_reason 'orphaned'), and a list of ended browsers shows it.
 //
 // Run: `bun test src/browsers/orphans.int.test.ts`
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { ORPHAN_GRACE_MS, ORPHAN_REASON, listBrowsers, reapOrphanedBrowsers } from './service';
+import { parseListQuery, type ListQuery } from './list';
 
 const pg = intPg(2);
 let orgId = '';
@@ -36,8 +38,9 @@ async function browser(o: Opts = {}): Promise<string> {
                    now() - interval '1 hour', now() - ${`${graceMin + 10} minutes`}::interval)`;
   return id;
 }
-const row = async (id: string) => (await pg`SELECT deleted_at, last_error FROM browsers WHERE id = ${id}`)[0];
+const row = async (id: string) => (await pg`SELECT deleted_at, last_error, ended_at, end_reason FROM browsers WHERE id = ${id}`)[0];
 const auth = () => ({ orgId, role: 'member', apiKeyId: null } as any);
+const query = (s: string) => parseListQuery(Object.fromEntries([...new URLSearchParams(s)].map(([k, v]) => [k, [v]])), orgId) as ListQuery;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -59,9 +62,10 @@ describe('a browser whose sandbox was deleted leaves the list', () => {
   dbTest('it is marked deleted with its reason, drops out of the list and its total, and a second pass is a no-op', async () => {
     const orphan = await browser({ sandbox: 'deleted' });
     const live = await browser({ sandbox: 'running' });
-    const before = await listBrowsers(auth(), 200, 0);
-    expect(before.rows.map((b: any) => b.id)).toContain(orphan);
-    expect(before.rows.find((b: any) => b.id === orphan)?.status).toBe('deleted');
+    // Before the mark it already reads as ended, with its reason: a list of live browsers leaves it out.
+    const before = await listBrowsers(auth(), query('status=all&limit=100&include=total'));
+    expect(before.rows.find((b: any) => b.id === orphan)).toMatchObject({ status: 'deleted', end_reason: 'orphaned' });
+    expect((await listBrowsers(auth(), query('limit=100'))).rows.map((b: any) => b.id)).not.toContain(orphan);
 
     const marked = await reapOrphanedBrowsers();
     expect(marked).toContain(orphan);
@@ -69,11 +73,17 @@ describe('a browser whose sandbox was deleted leaves the list', () => {
     const r = await row(orphan);
     expect(r.deleted_at).not.toBeNull();
     expect(r.last_error).toBe(ORPHAN_REASON);
+    // Ended when its sandbox was deleted, not when the sweep saw it.
+    expect(r.end_reason).toBe('orphaned');
+    expect(Math.abs(new Date(r.ended_at).getTime() - (Date.now() - (graceMin + 5) * 60_000))).toBeLessThan(60_000);
 
-    const after = await listBrowsers(auth(), 200, 0);
+    const after = await listBrowsers(auth(), query('limit=100'));
     expect(after.rows.map((b: any) => b.id)).not.toContain(orphan);
     expect(after.rows.map((b: any) => b.id)).toContain(live);
-    expect(after.total).toBe(before.total - 1);
+    const ended = await listBrowsers(auth(), query('status=ended&limit=100&include=total'));
+    expect(ended.rows.find((b: any) => b.id === orphan)).toMatchObject({ status: 'deleted', end_reason: 'orphaned' });
+    expect(ended.rows.map((b: any) => b.id)).not.toContain(live);
+    expect((await listBrowsers(auth(), query('status=all&limit=100&include=total'))).total).toBe(before.total);
 
     expect(await reapOrphanedBrowsers()).not.toContain(orphan);
   });
@@ -87,6 +97,7 @@ describe('a browser whose sandbox was deleted leaves the list', () => {
     const fresh = await browser({ sandbox: 'deleted', deletedAgo: '1 minute' });
     expect(await reapOrphanedBrowsers()).not.toContain(fresh);
     expect((await row(fresh)).deleted_at).toBeNull();
+    expect((await row(fresh)).ended_at).toBeNull();
   });
 
   dbTest('a failed browser, a browser that never became ready, and a missing sandbox row are left alone', async () => {

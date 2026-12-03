@@ -5,14 +5,15 @@
 // (internalRequest), so quota, credits, metering, audit, pause and delete are
 // the sandbox layer's, unchanged. This module only adds what a browser needs on
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
-// CDP URL, and a status read off the sandbox's state.
+// CDP URL, a status read off the sandbox's state, and the record of how the
+// browser ended (ended_at, end_reason) for as long as it is kept.
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, isNull, like, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
-import { browsers } from './schema';
+import { browsers, type EndReason } from './schema';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
@@ -30,6 +31,9 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { metadataView, metadataWhere, type Metadata } from './metadata';
+import { mintCursor, type Position } from './cursor';
+import { everyStatus, liveOnly, type ListQuery } from './list';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -76,6 +80,41 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { 
   }
 }
 
+/**
+ * deriveStatus as SQL, over the same browsers row and its LEFT JOINed sandbox, so a list filters
+ * on the status its rows will show and a page holds `limit` matching rows, not fewer. The two are
+ * kept in step by browsers/list.int.test.ts, which compares them on every branch. A list
+ * never probes Chromium, so `unresponsive` has no twin here (deriveStatus with cdpAnswers=true).
+ */
+export const statusSql: SQL<string> = sql<string>`CASE
+  WHEN ${browsers.deletedAt} IS NOT NULL THEN 'deleted'
+  WHEN ${browsers.failedAt} IS NOT NULL THEN 'failed'
+  WHEN ${browsers.readyAt} IS NULL THEN
+    CASE WHEN ${browsers.createdAt} < now() - make_interval(secs => ${sql.raw(String(STARTING_STALE_MS / 1000))}) THEN 'failed' ELSE 'starting' END
+  WHEN ${sandboxes.state} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL OR ${sandboxes.state} = 'deleted' THEN 'deleted'
+  WHEN ${sandboxes.state} = 'running' THEN 'running'
+  WHEN ${sandboxes.state} IN ('stopping', 'archiving') THEN 'pausing'
+  WHEN ${sandboxes.state} IN ('stopped', 'archived') THEN 'paused'
+  WHEN ${sandboxes.state} = 'failed-start' THEN 'failed'
+  ELSE 'resuming' END`;
+
+/**
+ * How a browser ended, as reads show it. The stored end, written by the path that ended it,
+ * wins. A browser that reads as ended before any path recorded it (its sandbox deleted behind
+ * its back, inside the sweep's grace window; a create interrupted by a restart; a sandbox that
+ * failed to start) still names its reason, so a terminal status always carries one; its
+ * `ended_at` is what is known so far, null when nothing is.
+ */
+function endOf(b: Row, sbx: Sbx, status: BrowserStatus): { ended_at: string | null; end_reason: EndReason | null } {
+  if (b.endedAt && b.endReason) return { ended_at: b.endedAt.toISOString(), end_reason: b.endReason };
+  if (status === 'deleted') {
+    if (b.deletedAt) return { ended_at: b.deletedAt.toISOString(), end_reason: 'deleted' };
+    return { ended_at: sbx?.deletedAt?.toISOString() ?? null, end_reason: 'orphaned' };
+  }
+  if (status === 'failed') return { ended_at: b.failedAt?.toISOString() ?? null, end_reason: 'failed' };
+  return { ended_at: null, end_reason: null };
+}
+
 function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   const { status, lastError } = deriveStatus(b, sbx, Date.now(), cdpAnswers);
   return {
@@ -84,7 +123,10 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    metadata: metadataView(b.metadata),
+    profile_id: b.profileId ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
+    ...endOf(b, sbx, status),
   };
 }
 type BrowserView = ReturnType<typeof view>;
@@ -311,7 +353,7 @@ async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
 // failed, and DELETE /v1/browsers/:id retries it.
 async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<void> {
   const now = new Date();
-  await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now })
+  await db.update(browsers).set({ failedAt: now, lastError: why, updatedAt: now, endedAt: now, endReason: 'failed' })
     .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
   if (row) await deleteSandboxes(auth, row).catch((e) => console.warn('[browsers] cleanup', id, (e as Error).message));
@@ -331,6 +373,8 @@ type CreateInput = {
   headful?: boolean;
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The caller's owner tags (metadata.ts), checked by the route. */
+  metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -361,6 +405,9 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    metadata: input.metadata ?? null, profileId: input.profileId ?? null,
+    // Milliseconds, as the column's default truncates (schema.ts): the list's cursor compares it.
+    createdAt: new Date(),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -543,17 +590,50 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   return view(row, sbx);
 }
 
-export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
-  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
-  const [rows, [{ n }]] = await Promise.all([
+/** What one region's page is asked: list.ts parseListQuery's answer, `limit` and `offset` free
+ *  to differ (a merge asks a region for more than one page's worth). */
+export type ListOptions = Pick<ListQuery, 'limit' | 'offset' | 'after' | 'filter' | 'total' | 'hash'>;
+
+/** The cursor of the page after `row`. */
+export const cursorAfter = (row: { created_at: string; id: string }, hash: string): string =>
+  mintCursor({ t: row.created_at, i: row.id } satisfies Position, hash);
+
+/**
+ * One page of this region's browsers, newest first: (created_at DESC, id DESC) after the cursor's
+ * position, or `offset` rows in for a legacy caller. Every filter is a condition of the query
+ * (list.ts), the status one through statusSql, so the page holds `limit` matching rows when that
+ * many exist. One row more than the page is read to know whether another follows; `total` is
+ * counted only when the query asks for it (list.ts says when that is).
+ */
+export async function listBrowsers(auth: AuthCtx, q: ListOptions) {
+  const { filter } = q;
+  const where = and(
+    orgScope(auth, browsers),
+    // Implied by any live status (browsers_end_ck), and what lets the default list read the
+    // partial index of live rows.
+    liveOnly(filter.statuses) ? isNull(browsers.endedAt) : undefined,
+    everyStatus(filter.statuses) ? undefined : sql`${statusSql} IN (${sql.join(filter.statuses.map((s) => sql`${s}`), sql`, `)})`,
+    filter.profileId ? eq(browsers.profileId, filter.profileId) : undefined,
+    filter.createdAfter ? gte(browsers.createdAt, new Date(filter.createdAfter)) : undefined,
+    filter.createdBefore ? lt(browsers.createdAt, new Date(filter.createdBefore)) : undefined,
+    metadataWhere(browsers.metadata, filter.metadata),
+  );
+  const page = and(where, q.after ? sql`(${browsers.createdAt}, ${browsers.id}) < (${q.after.t}::timestamptz, ${q.after.i})` : undefined);
+  const [found, counted] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
-      .where(where).orderBy(desc(browsers.createdAt), desc(browsers.id)).limit(limit).offset(offset),
-    db.select({ n: count() }).from(browsers).where(where),
+      .where(page).orderBy(desc(browsers.createdAt), desc(browsers.id)).limit(q.limit + 1).offset(q.offset ?? 0),
+    q.total
+      ? db.select({ n: count() }).from(browsers).leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).where(where)
+      : Promise.resolve(null),
   ]);
+  const rows = found.slice(0, q.limit).map((r) => view(r.row, r.sbx?.state ? (r.sbx as NonNullable<Sbx>) : null));
+  const hasMore = found.length > q.limit;
   return {
-    rows: rows.map((r) => view(r.row, r.sbx?.state ? (r.sbx as NonNullable<Sbx>) : null)),
-    total: Number(n), has_more: offset + rows.length < Number(n),
+    rows,
+    has_more: hasMore,
+    next_cursor: hasMore && rows.length ? cursorAfter(rows[rows.length - 1], q.hash) : null,
+    ...(counted ? { total: Number(counted[0].n) } : {}),
   };
 }
 
@@ -615,7 +695,12 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
   await deleteSandboxes(auth, row);
   if (!row.deletedAt) {
     const now = new Date();
-    await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
+    // A browser that had already failed keeps that end: it ended when it failed.
+    await db.update(browsers).set({
+      deletedAt: now, updatedAt: now,
+      endedAt: sql`COALESCE(${browsers.endedAt}, ${now.toISOString()}::timestamptz)`,
+      endReason: sql`COALESCE(${browsers.endReason}, 'deleted')`,
+    }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
   return { id, status: 'deleted' };
 }
@@ -631,29 +716,75 @@ export const ORPHAN_REASON = 'the browser sandbox was deleted outside the browse
 /**
  * A browser whose sandbox was deleted behind its back (through the sandbox API, an
  * org's cleanup, a reaper) reads as `deleted` (deriveStatus) but kept its row, so it
- * stayed in every list and in `total` for good. This marks those rows deleted, on
- * proof only: the sandbox row exists and says it is deleted, for longer than
- * ORPHAN_GRACE_MS. A missing sandbox row is never proof (production never removes one),
- * and a browser that never became ready, or failed, is left as it is. The row stays
- * readable by id with its reason; only lists stop showing it. Regional, like the table.
+ * stayed in every list and in `total` for good. This marks those rows deleted, ended
+ * `orphaned` when the sandbox was, on proof only: the sandbox row exists and says it is
+ * deleted, for longer than ORPHAN_GRACE_MS. A missing sandbox row is never proof (production
+ * never removes one), and a browser that never became ready, or failed, is left as it is. The
+ * row stays readable by id with its reason; only lists of live browsers stop showing it.
+ * Regional, like the table.
  */
 export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> {
   const cutoff = new Date(now.getTime() - ORPHAN_GRACE_MS);
   // DESTROY(browser-orphan-row-deleted): a browsers row only; the sandbox state is read as proof.
   const rows = await db.execute(sql`
     UPDATE browsers SET deleted_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
+                        ended_at = COALESCE(o.sandbox_deleted_at, ${now.toISOString()}::timestamptz), end_reason = 'orphaned',
                         last_error = COALESCE(browsers.last_error, ${ORPHAN_REASON})
-     WHERE browsers.id IN (
-       SELECT b.id FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+      FROM (
+       SELECT b.id, s.deleted_at AS sandbox_deleted_at FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
         WHERE b.deleted_at IS NULL AND b.failed_at IS NULL AND b.ready_at IS NOT NULL
           AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
           AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
-        LIMIT ${ORPHAN_BATCH})
-       AND browsers.deleted_at IS NULL
+        LIMIT ${ORPHAN_BATCH}) o
+     WHERE browsers.id = o.id AND browsers.deleted_at IS NULL
     RETURNING browsers.id`) as unknown as { id: string }[];
   const ids = Array.from(rows, (r) => r.id);
   if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
   return ids;
+}
+
+/**
+ * Ends no path recorded. A create a restart interrupted (no ready_at, no failure, older than
+ * STARTING_STALE_MS) reads as failed but nothing marked it, and a failed or deleted row written
+ * by a build from before the end was stored has no end_reason. Each is marked as it reads: the
+ * interrupted create failed (with INTERRUPTED), the others with the end their marker says.
+ *
+ * An interrupted create is marked only when no live sandbox is left for it: neither a recorded
+ * sandbox still alive nor one tagged with its id (the create may have made one before recording
+ * it). One that has a sandbox keeps reading failed, in lists of ended browsers, until its owner's
+ * DELETE removes the sandbox: this sweep removes no sandbox.
+ */
+export async function recordUnrecordedEnds(now = new Date()): Promise<{ interrupted: string[]; recorded: string[] }> {
+  const at = now.toISOString();
+  const stale = new Date(now.getTime() - STARTING_STALE_MS).toISOString();
+  const interrupted = await db.execute(sql`
+    UPDATE browsers SET failed_at = ${at}::timestamptz, updated_at = ${at}::timestamptz, ended_at = ${at}::timestamptz,
+                        end_reason = 'failed', last_error = COALESCE(browsers.last_error, ${INTERRUPTED})
+     WHERE browsers.id IN (
+       SELECT b.id FROM browsers b
+        WHERE b.ready_at IS NULL AND b.failed_at IS NULL AND b.deleted_at IS NULL AND b.ended_at IS NULL
+          AND b.created_at < ${stale}::timestamptz
+          AND NOT EXISTS (
+            SELECT 1 FROM sandboxes s
+             WHERE s.org_id = b.org_id AND s.deleted_at IS NULL AND s.state <> 'deleted'
+               AND (s.id = b.sandbox_id OR (b.sandbox_id IS NULL AND s.metadata ->> 'browser_id' = b.id)))
+        LIMIT ${ORPHAN_BATCH})
+       AND browsers.failed_at IS NULL AND browsers.ready_at IS NULL
+    RETURNING browsers.id`) as unknown as { id: string }[];
+  const recorded = await db.execute(sql`
+    UPDATE browsers SET ended_at = COALESCE(browsers.failed_at, browsers.deleted_at),
+                        end_reason = CASE WHEN browsers.failed_at IS NOT NULL THEN 'failed'
+                                          WHEN browsers.last_error = ${ORPHAN_REASON} THEN 'orphaned' ELSE 'deleted' END
+     WHERE browsers.id IN (
+       SELECT b.id FROM browsers b
+        WHERE b.ended_at IS NULL AND (b.failed_at IS NOT NULL OR b.deleted_at IS NOT NULL)
+        LIMIT ${ORPHAN_BATCH})
+       AND browsers.ended_at IS NULL
+    RETURNING browsers.id`) as unknown as { id: string }[];
+  const out = { interrupted: Array.from(interrupted, (r) => r.id), recorded: Array.from(recorded, (r) => r.id) };
+  if (out.interrupted.length) console.log(`[browsers] marked ${out.interrupted.length} interrupted create(s) failed`);
+  if (out.recorded.length) console.log(`[browsers] recorded the end of ${out.recorded.length} browser(s) marked without one`);
+  return out;
 }
 
 let orphanReaperStarted = false;
@@ -663,6 +794,57 @@ export function startBrowserOrphanReaper(isLeader: () => boolean): void {
   orphanReaperStarted = true;
   setInterval(() => {
     if (!isLeader()) return;
-    reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+    reapOrphanedBrowsers()
+      .then(() => recordUnrecordedEnds())
+      .catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
   }, 5 * 60_000).unref?.();
+}
+
+// ── retention ───────────────────────────────────────────────────────────────
+
+/** How long an ended browser stays readable (get, and lists of ended browsers) before it is purged. */
+export const ENDED_RETENTION_MS = 30 * 86_400_000;
+/** Rows purged per batch, and batches per pass; the next pass takes the rest. */
+const PURGE_BATCH = 1000;
+const PURGE_BATCHES = 10;
+
+/**
+ * Removes the rows of browsers that ended more than ENDED_RETENTION_MS ago. After it a get is
+ * 404 and no list shows the browser. A row goes only once nothing outlives it: its sandbox row
+ * says it is deleted, or it never recorded one and no live sandbox carries its id. A row whose
+ * sandbox is still alive (a failed create whose cleanup was refused) stays, so DELETE
+ * /v1/browsers/:id can still remove that sandbox. A missing sandbox row is not proof either
+ * (production never removes one). Regional, like the table.
+ */
+export async function purgeEndedBrowsers(now = new Date()): Promise<string[]> {
+  const cutoff = new Date(now.getTime() - ENDED_RETENTION_MS).toISOString();
+  const ids: string[] = [];
+  for (let i = 0; i < PURGE_BATCHES; i++) {
+    // DESTROY(browser-ended-row-purged): the browsers row of an ended browser; the sandbox state is read as proof.
+    const rows = await db.execute(sql`
+      DELETE FROM browsers WHERE browsers.id IN (
+        SELECT b.id FROM browsers b LEFT JOIN sandboxes s ON s.id = b.sandbox_id
+         WHERE b.ended_at IS NOT NULL AND b.ended_at < ${cutoff}::timestamptz
+           AND ((b.sandbox_id IS NOT NULL AND (s.deleted_at IS NOT NULL OR s.state = 'deleted'))
+             OR (b.sandbox_id IS NULL AND NOT EXISTS (
+                   SELECT 1 FROM sandboxes t
+                    WHERE t.org_id = b.org_id AND t.deleted_at IS NULL AND t.metadata ->> 'browser_id' = b.id)))
+         LIMIT ${PURGE_BATCH})
+      RETURNING browsers.id`) as unknown as { id: string }[];
+    for (const r of rows) ids.push(r.id);
+    if (rows.length < PURGE_BATCH) break;
+  }
+  if (ids.length) console.log(`[browsers] purged ${ids.length} browser(s) ended more than ${ENDED_RETENTION_MS / 86_400_000} days ago`);
+  return ids;
+}
+
+let retentionPurgeStarted = false;
+/** Region leader only: browsers is regional. Every hour. */
+export function startBrowserRetentionPurge(isLeader: () => boolean): void {
+  if (retentionPurgeStarted) return;
+  retentionPurgeStarted = true;
+  setInterval(() => {
+    if (!isLeader()) return;
+    purgeEndedBrowsers().catch((e: any) => console.warn(`[browsers] retention purge failed: ${e?.message ?? e}`));
+  }, 60 * 60_000).unref?.();
 }

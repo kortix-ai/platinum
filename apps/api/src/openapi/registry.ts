@@ -16,9 +16,26 @@
 // A future refinement could source request bodies from a zod-only schema module.
 
 import { API_SANDBOX_STATES } from '../sandboxState';
+import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
+
+// A browser's or a saved profile's owner tags (browsers/metadata.ts).
+const OwnerMetadata = (extra = ''): JSON => ({
+  type: 'object',
+  additionalProperties: { type: 'string', minLength: 1, maxLength: METADATA_VALUE_MAX },
+  maxProperties: METADATA_MAX_KEYS,
+  description: `String tags, such as the id of the end user a platform runs this for. At most ${METADATA_MAX_KEYS} keys of `
+    + `1-${METADATA_KEY_MAX} characters from A-Z a-z 0-9 _ . : -, values of 1-${METADATA_VALUE_MAX} characters, 16 KiB in all.${extra}`,
+});
+// metadata[key]=value on a list: exact match on each pair, all of them.
+const metadataFilterParam = (what: string): JSON => ({
+  name: 'metadata', in: 'query', required: false, style: 'deepObject', explode: true,
+  schema: { type: 'object', additionalProperties: { type: 'string', minLength: 1 }, maxProperties: METADATA_FILTER_MAX_KEYS },
+  description: `metadata[key]=value: only ${what} whose metadata has every pair given, each value exactly. `
+    + `At most ${METADATA_FILTER_MAX_KEYS} keys; any other metadata parameter is a 400.`,
+});
 
 // Inline image spec (mirror of ImageSpecZ input).
 const ImageSpec: JSON = {
@@ -135,7 +152,8 @@ export const COMPONENTS: Record<string, JSON> = {
       status: {
         type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
         description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
-          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. '
+          + '`failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`.',
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
@@ -147,10 +165,18 @@ export const COMPONENTS: Record<string, JSON> = {
         oneOf: [ref('BrowserProxyView'), { type: 'null' }],
         description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
       },
-      created_at: { type: 'string' },
+      created_at: { type: 'string', description: 'RFC 3339, milliseconds. A list is ordered by it, newest first, then by id.' },
       updated_at: { type: 'string' },
+      metadata: OwnerMetadata(' `{}` when the create gave none.'),
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser started from; null without one, and for browsers made before it was recorded.' },
+      ended_at: { type: ['string', 'null'], description: 'When the browser ended; null while it lives, and for an end no path has recorded yet. An ended browser is kept 30 days after it ends, then a get is 404.' },
+      end_reason: {
+        type: ['string', 'null'], enum: ['deleted', 'failed', 'orphaned', null],
+        description: 'How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or '
+          + 'was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque.',
+      },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata', 'profile_id', 'ended_at', 'end_reason'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -221,8 +247,14 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      exportable: {
+        type: 'boolean',
+        description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+      },
+      metadata: OwnerMetadata(' `{}` when none was given.'),
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1441,12 +1473,25 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
     },
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
-    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+    },
     required: ['name'],
+  },
+  'PATCH /v1/browsers/profiles/{id}': {
+    type: 'object',
+    description: 'Give at least one field.',
+    properties: {
+      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+    },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
@@ -1810,8 +1855,31 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
-      required: ['rows', 'total', 'has_more'],
+      properties: {
+        rows: { type: 'array', items: ref('Browser') },
+        has_more: { type: 'boolean', description: 'Another page follows; fetch it with `cursor` set to `next_cursor`.' },
+        next_cursor: { type: ['string', 'null'], description: 'Opaque. Pass it as `cursor`, with the same filters, for the next page; null on the last page. Valid for 3 days.' },
+        total: {
+          type: 'integer',
+          description: 'Every browser the filters match, across the pages. Present when the list shows only live browsers (the default), '
+            + 'with `include=total`, and on the legacy `offset` path.',
+        },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
+      required: ['rows', 'has_more', 'next_cursor'],
     },
   },
   'GET /v1/browsers/{id}': { '200': ref('Browser') },
@@ -1828,6 +1896,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {
       type: 'object',
@@ -2338,7 +2407,20 @@ const putFileMode = q('mode', 'string', false, {
 });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 100, description: 'Rows per page. Default 50; a larger value is served at 100.' }),
+    q('cursor', 'string', false, { description: 'The `next_cursor` of the previous page. Send the same filters with it; `limit` may change.' }),
+    q('status', 'string', false, {
+      description: 'Comma separated or repeated: `starting`, `running`, `pausing`, `paused`, `resuming`, `failed`, `deleted`, or the groups '
+        + '`active` (every live status, the default), `ended` (`failed` and `deleted`) and `all`.',
+    }),
+    q('profile_id', 'string', false, { description: 'Only browsers started from this saved profile.' }),
+    q('created_after', 'string', false, { format: 'date-time', description: 'RFC 3339; browsers created at or after it.' }),
+    q('created_before', 'string', false, { format: 'date-time', description: 'RFC 3339; browsers created before it.' }),
+    q('include', 'string', false, { enum: ['total'], description: '`total` counts every match for a list that reaches into ended browsers.' }),
+    q('offset', 'integer', false, { minimum: 0, deprecated: true, description: 'Legacy: rows to skip. Use `cursor`; the two together are a 400.' }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
@@ -2401,6 +2483,9 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
+// Both browser lists take the metadata filter, ahead of their paging parameters.
+QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
+QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],

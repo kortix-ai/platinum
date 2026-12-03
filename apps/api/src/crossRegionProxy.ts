@@ -29,6 +29,10 @@
 // the target checks the credential against its own copy. If it was revoked
 // between hops, the target rejects it — which is the correct answer.
 //
+// BROWSERS: a browser's row lives where its sandbox is (db/ownership.ts) and its
+// id names no region, so /v1/browsers/brw_… needs the same routing. It uses the
+// same discovery and the same remembered owner (browserRegionRouter below).
+//
 // SCOPE: HTTP only. WebSocket and streaming upgrades are NOT tunnelled here —
 // see the note on shouldProxy(). They need a socket-level relay, which is a
 // separate piece of work; until it exists the client reaches those endpoints
@@ -38,8 +42,9 @@
 import type { Context, Next } from 'hono';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
-import { sandboxes, hosts } from './db/schema';
+import { sandboxes, hosts, browsers } from './db/schema';
 import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion, resolveRegionToDatacenters, listRegions } from './regions';
+import { suspendServerIdleTimeout } from './responseStream';
 
 /** Marks a request as already proxied, so two CPs cannot bounce it forever. */
 export const PROXY_HEADER = 'x-pt-proxied';
@@ -182,7 +187,7 @@ async function readHostRegion(sandboxId: string): Promise<{ region: string | nul
 }
 
 /** Test-only. */
-export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); ownerTtlMs = PLACED_TTL_MS; }
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); browserHere.clear(); ownerTtlMs = PLACED_TTL_MS; }
 
 /** Test-only: shorten how long a discovered owner is remembered. */
 export function __setRememberedOwnerTtlForTests(ms: number): void { ownerTtlMs = ms; }
@@ -223,15 +228,24 @@ async function discoverOwner(sandboxId: string, request: Request, dcs: string[])
   const peers = listRegions().filter(r => !r.datacenters.some(dc => dcs.includes(dc)))
     .map(r => ({ region: r.key, origin: apiOriginForRegion(r.key) }))
     .filter(p => { if (seen.has(p.origin)) return false; seen.add(p.origin); return true; });
-  const decision = await discoverSandboxProxy(sandboxId, request, peers);
+  const decision = await discoverSandboxProxy(sandboxId, request, peers, isBrowserId(sandboxId) ? BROWSER_DISCOVERY_TIMEOUT_MS : undefined);
   if (decision.kind === 'proxy') rememberOwner(sandboxId, decision.region, decision.origin);
   return decision;
 }
+
+/** A browser id (brw_…): routed like a sandbox, discovered at /v1/browsers/:id. */
+const isBrowserId = (id: string) => id.startsWith('brw_');
+
+// The owner's GET /v1/browsers/:id asks Chromium once (browsers/service.ts
+// checkedView: one exec, up to 6 s when the guest does not answer it), so a
+// peer gets long enough to finish that read before it counts as unreachable.
+const BROWSER_DISCOVERY_TIMEOUT_MS = 8_000;
 
 /** Read-only ownership discovery; never fan out the caller's mutation. Sandbox
  * write scopes imply read. Each peer re-authenticates the original
  * bearer/cookie and enforces ownership. The caller (discoverOwner) may remember
  * WHERE a verified owner lives; nothing about the caller's authority is kept.
+ * A browser id is asked at /v1/browsers/:id (browsers:write implies read too).
  */
 export async function discoverSandboxProxy(
   sandboxId: string, request: Request,
@@ -246,7 +260,8 @@ export async function discoverSandboxProxy(
   if (!headers.has('authorization') && !headers.has('cookie')) return { kind: 'local' };
   const replies = await Promise.all(peers.map(async peer => {
     try {
-      const response = await fetch(new URL(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, peer.origin), {
+      const collection = isBrowserId(sandboxId) ? 'browsers' : 'sandboxes';
+      const response = await fetch(new URL(`/v1/${collection}/${encodeURIComponent(sandboxId)}`, peer.origin), {
         method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
       });
       // No existence disclosure for another tenant or rejected credential.
@@ -259,7 +274,11 @@ export async function discoverSandboxProxy(
         return { kind: 'unavailable' as const };
       }
       const body = await response.json() as { id?: string; region?: string };
-      if (body.id !== sandboxId || body.region !== peer.region) return { kind: 'unavailable' as const };
+      // A browser's `region` is the one its create asked for until its sandbox
+      // exists (browsers/service.ts view), so it may be null. Its row is
+      // regional and the peer answered from its own table (the hop header stops
+      // it forwarding), so the id it names is the proof.
+      if (body.id !== sandboxId || (!isBrowserId(sandboxId) && body.region !== peer.region)) return { kind: 'unavailable' as const };
       return { kind: 'proxy' as const, ...peer };
     } catch {
       return { kind: 'unavailable' as const };
@@ -377,6 +396,7 @@ export async function forwardToRegion(
 const OWNERSHIP_MISS = new Set([401, 403, 404]);
 
 function regionRefusal(c: Context, d: Extract<ProxyDecision, { kind: 'unavailable' | 'ambiguous' | 'loop' }>, id: string): Response {
+  const noun = isBrowserId(id) ? 'browser' : 'sandbox';
   if (d.kind === 'loop') {
     // Second hop and we still do not own it — a stale region map or a mis-tagged
     // host. Bouncing it back would loop two control planes until one fell over.
@@ -386,7 +406,7 @@ function regionRefusal(c: Context, d: Extract<ProxyDecision, { kind: 'unavailabl
     }, 502);
   }
   return c.json({
-    error: d.kind === 'unavailable' ? 'sandbox region could not be reached' : 'sandbox has ambiguous regional ownership',
+    error: d.kind === 'unavailable' ? `${noun} region could not be reached` : `${noun} has ambiguous regional ownership`,
     code: d.kind === 'unavailable' ? 'region_unavailable' : 'cross_region_ambiguous',
   }, d.kind === 'unavailable' ? 503 : 502);
 }
@@ -424,6 +444,20 @@ async function forwardRemembered(c: Context, id: string, d: Extract<ProxyDecisio
   return regionRefusal(c, again, id);
 }
 
+/** One router per id-addressed collection: the decision differs, the delivery does not. */
+function ownerRouter(prefix: string, decide: (id: string, alreadyProxied: boolean, request: Request) => Promise<ProxyDecision>,
+  deliver: (c: Context, forward: () => Promise<Response | void>) => Promise<Response | void> = (_c, forward) => forward()) {
+  return async (c: Context, next: Next): Promise<Response | void> => {
+    const id = c.req.param('id');
+    if (!id || !id.startsWith(prefix)) return next();
+    if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
+    const d = await decide(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
+    if (d.kind === 'local') return next();
+    if (d.kind !== 'proxy') return regionRefusal(c, d, id);
+    return deliver(c, () => d.remembered ? forwardRemembered(c, id, d, next) : forwardToRegion(c, d.origin));
+  };
+}
+
 /**
  * Cross-region routing for /v1/sandboxes/:id/*. Sits in FRONT of the sandbox
  * routes so a request that landed on the wrong control plane is forwarded
@@ -432,13 +466,50 @@ async function forwardRemembered(c: Context, id: string, d: Extract<ProxyDecisio
  * single-region fleet: decideProxy() returns 'local' whenever myDatacenters()
  * is null.
  */
-export async function sandboxRegionRouter(c: Context, next: Next): Promise<Response | void> {
-  const id = c.req.param('id');
-  if (!id || !id.startsWith('sbx_')) return next();
-  if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
-  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
-  if (d.kind === 'local') return next();
-  if (d.kind !== 'proxy') return regionRefusal(c, d, id);
-  if (d.remembered) return forwardRemembered(c, id, d, next);
-  return forwardToRegion(c, d.origin);
+export const sandboxRegionRouter = ownerRouter('sbx_', decideProxy);
+
+// browser → this region holds its row, remembered briefly. A browser never
+// changes region and its row outlives a delete (deleted_at), so a hit stays
+// true; a miss is never remembered here (ownerOf remembers the peer instead).
+const browserHere = new Map<string, number>();
+
+async function browserIsHere(browserId: string): Promise<boolean> {
+  const expires = browserHere.get(browserId);
+  if (expires && expires > Date.now()) return true;
+  const rows = await db.execute(sql`SELECT 1 AS here FROM ${browsers} b WHERE b.id = ${browserId} LIMIT 1`) as unknown[];
+  if (!rows.length) return false;
+  if (browserHere.size >= REGION_CACHE_CAP) browserHere.clear();
+  browserHere.set(browserId, Date.now() + PLACED_TTL_MS);
+  return true;
 }
+
+/**
+ * Where should this browser's request be served?
+ *
+ * The browsers table is regional, so a row here means the browser is here,
+ * whatever its sandbox's host. A miss is not a fleet-wide 404: the browser may
+ * live in another region, which a remembered discovery or a fresh one finds,
+ * exactly as for a sandbox. A request that already hopped is served here, so
+ * two control planes can never bounce it (the local handler answers 404).
+ */
+export async function decideBrowserProxy(browserId: string, alreadyProxied: boolean, request: Request): Promise<ProxyDecision> {
+  const dcs = myDatacenters();
+  if (!dcs || alreadyProxied || process.env.PT_REGIONAL_API !== '1') return { kind: 'local' };
+  // Only a discovery after a local miss is remembered, so a remembered owner is never this region.
+  const known = rememberedOwner(browserId);
+  if (known && bodyIsHoldable(request)) return { kind: 'proxy', origin: known.origin, region: known.region, remembered: true };
+  if (await browserIsHere(browserId)) return { kind: 'local' };
+  return discoverOwner(browserId, request, dcs);
+}
+
+/**
+ * Cross-region routing for /v1/browsers/:id/* (get, pause, resume, cdp-url,
+ * save-profile, delete). Profiles (/v1/browsers/profiles…) are global and the
+ * create is regionalCreate's, so neither is a brw_ id and both pass through.
+ * A forwarded call waits as long as the owner's handler would hold it: resume
+ * waits for Chromium for minutes, longer than this server's idle timeout.
+ */
+export const browserRegionRouter = ownerRouter('brw_', decideBrowserProxy, async (c, forward) => {
+  const restore = suspendServerIdleTimeout(c.env, c.req.raw);
+  try { return await forward(); } finally { restore(false); }
+});

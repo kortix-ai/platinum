@@ -120,7 +120,7 @@ class SandboxKeyMinted(SandboxKey):
 
 class Status(Enum):
     """
-    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`.
     """
     starting = 'starting'
     running = 'running'
@@ -130,6 +130,16 @@ class Status(Enum):
     resuming = 'resuming'
     failed = 'failed'
     deleted = 'deleted'
+
+
+class EndReason(Enum):
+    """
+    How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque.
+    """
+    deleted = 'deleted'
+    failed = 'failed'
+    orphaned = 'orphaned'
+    NoneType_None = None
 
 
 class Type(Enum):
@@ -204,6 +214,8 @@ class BrowserProfile(BaseModel):
     saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
     created_at: str
     updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
 
 
 class SameSite(Enum):
@@ -1456,7 +1468,7 @@ class SandboxSecrets(BaseModel):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `failed` and `deleted` are ended: `end_reason` says how. A list shows only the others unless asked with `status`.')
     sandbox_id: str | None
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     region: str | None
@@ -1464,8 +1476,12 @@ class Browser(BaseModel):
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
-    created_at: str
+    created_at: str = Field(..., description='RFC 3339, milliseconds. A list is ordered by it, newest first, then by id.')
     updated_at: str
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
+    profile_id: str | None = Field(..., description='The saved profile the browser started from; null without one, and for browsers made before it was recorded.')
+    ended_at: str | None = Field(..., description='When the browser ended; null while it lives, and for an end no path has recorded yet. An ended browser is kept 30 days after it ends, then a get is 404.')
+    end_reason: EndReason | None = Field(..., description='How it ended, set when `status` is `failed` or `deleted`: `deleted` (DELETE /v1/browsers/{id}), `failed` (its create failed or was interrupted), `orphaned` (its sandbox was deleted outside the browsers API). Treat a value you do not know as opaque.')
 
 
 class BrowserWithCdpUrl(Browser):

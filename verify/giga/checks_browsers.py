@@ -470,14 +470,15 @@ def _wait_template(ctx, deadline):
 
 
 @contextlib.contextmanager
-def browsers_on(ctx):
+def browsers_on(ctx, template=True):
     """Browsers switched on for the length of a check, and back to how they were after.
 
     Already on: nothing is changed. Off: the target's operator credential turns the flag on
     (which also starts the browser template build), the namespace is waited for, and the flag is
     put back in a finally. No credential: Skip. Either way it returns once a browser template is
-    ready. A template it caused to be built stays. The flag is global, so a check using this is
-    serial: an off-contract check must never run while it is on."""
+    ready (template=False: a check that starts no browser does not wait for one). A template it
+    caused to be built stays. The flag is global, so a check using this is serial: an
+    off-contract check must never run while it is on."""
     code, _, _ = ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)
     restore = None
     key = None
@@ -496,7 +497,8 @@ def browsers_on(ctx):
                 if time.monotonic() > end:
                     raise Fail(f"{FLAG} is on but /v1/browsers still answers 404 after {FLAG_OPEN_S} s")
                 time.sleep(2)
-        _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
+        if template:
+            _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
         yield
     finally:
         if restore is False:

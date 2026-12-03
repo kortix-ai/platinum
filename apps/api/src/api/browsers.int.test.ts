@@ -302,6 +302,14 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
   expect(got.body.status).toBe('failed');
   expect(got.body.last_error).toContain('failed to start');
+  // The end is recorded with the failure: a list of live browsers leaves it out, a list of
+  // failed ones shows it, and a get says how it ended.
+  const [ended] = await pg`SELECT ended_at, end_reason FROM browsers WHERE id = ${row.id}`;
+  expect(ended.end_reason).toBe('failed');
+  expect(ended.ended_at).not.toBeNull();
+  expect(got.body.end_reason).toBe('failed');
+  expect((await call(orgA, 'GET', '/v1/browsers?limit=100')).body.rows.map((b: any) => b.id)).not.toContain(row.id);
+  expect((await call(orgA, 'GET', '/v1/browsers?status=failed&limit=100')).body.rows.map((b: any) => b.id)).toContain(row.id);
 }, 20_000);
 
 dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {
@@ -309,11 +317,15 @@ dbTest('a browser deleted while it starts leaves no sandbox behind', async () =>
   bootState = 'running';
   calls.length = 0;
   let deleted: { status: number; body: any } | null = null;
-  duringCreate = async (browserId) => { deleted = await call(orgA, 'DELETE', `/v1/browsers/${browserId}`); };
+  let deletedId = '';
+  duringCreate = async (browserId) => { deletedId = browserId; deleted = await call(orgA, 'DELETE', `/v1/browsers/${browserId}`); };
   const r = await call(orgA, 'POST', '/v1/browsers', { name: 'deleted-while-starting' });
   expect(deleted!.status).toBe(200);
   expect(r.status).toBe(404);
   expect(r.body.code).toBe('not_found');
+  // Its caller ended it: recorded as deleted, not as a failed create.
+  const gone = await call(orgA, 'GET', `/v1/browsers/${deletedId}`);
+  expect(gone.body).toMatchObject({ status: 'deleted', end_reason: 'deleted' });
 
   const sid = lastSandbox;
   const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;

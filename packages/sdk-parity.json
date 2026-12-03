@@ -34,6 +34,7 @@
     { "op": "browsers.profiles.create", "ts": "browsers.profiles.create", "py": "browsers.profiles.create" },
     { "op": "browsers.profiles.list", "ts": "browsers.profiles.list", "py": "browsers.profiles.list" },
     { "op": "browsers.profiles.get", "ts": "browsers.profiles.get", "py": "browsers.profiles.get" },
+    { "op": "browsers.profiles.update", "ts": "browsers.profiles.update", "py": "browsers.profiles.update" },
     { "op": "browsers.profiles.delete", "ts": "browsers.profiles.delete", "py": "browsers.profiles.delete" },
     { "op": "browsers.profiles.upload", "ts": "browsers.profiles.upload", "py": "browsers.profiles.upload" },
     { "op": "browsers.profiles.download", "ts": "browsers.profiles.download", "py": "browsers.profiles.download" },

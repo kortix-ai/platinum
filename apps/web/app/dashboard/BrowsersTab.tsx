@@ -32,7 +32,7 @@ import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
 import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
-import { PAGE_STEP, fetchUpTo, moreLabel, nextStep } from './browser-list';
+import { PAGE_STEP, STATUS_FILTERS, fetchUpTo, listPath, moreLabel, nextStep } from './browser-list';
 
 const h = React.createElement as any;
 
@@ -846,7 +846,9 @@ export function BrowsersTab({ api, me, ui }) {
   const [showNew, setShowNew] = useState(false);
   const [openId, setOpenId] = useState(null);
   const [pending, setPending] = useState({});   // id -> 'pausing…' | 'resuming…' | 'deleting…'
-  // The newest `want` browsers, read page by page (browser-list.ts); `total` is every one.
+  // The newest `want` browsers of the status filter, read page by page by cursor (browser-list.ts);
+  // `total` is every one the filter matches. Live browsers by default, as the API lists them.
+  const [filter, setFilter] = useState('active');
   const [want, setWant] = useState(PAGE_STEP);
   const [total, setTotal] = useState(0);
 
@@ -854,12 +856,12 @@ export function BrowsersTab({ api, me, ui }) {
 
   useEffect(() => {
     let cancelled = false;
-    fetchUpTo((url) => api.get(url, { quiet: true }), '/v1/browsers', want)
+    fetchUpTo((url) => api.get(url, { quiet: true }), listPath(filter), want)
       .then((r) => { if (!cancelled) { setRows(r.rows); setTotal(r.total); setErr(''); } })
       .catch((e) => { if (!cancelled) setErr(reportPageError(e, errText(e))); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [api, tick, want]);
+  }, [api, tick, want, filter]);
 
   // Poll while any row is in flight.
   useEffect(() => {
@@ -889,19 +891,27 @@ export function BrowsersTab({ api, me, ui }) {
   };
 
   const cols = 5;
+  // The onboarding empty state is for an org with no live browsers; under another filter an
+  // empty list is just a table that says nothing matched.
+  const onboarding = filter === 'active' && rows.length === 0 && !err;
+  const firstRun = onboarding && !loading;
   return h(React.Fragment, null,
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
+      h(NativeSelect, {
+        className: 'w-[140px]', value: filter, 'aria-label': 'Show browsers',
+        onChange: (e) => { setFilter(e.target.value); setWant(PAGE_STEP); setLoading(true); },
+      }, STATUS_FILTERS.map((o) => h('option', { key: o.value, value: o.value }, o.label))),
       h('div', { className: 'flex-1' }),
       // An empty list's own empty state carries the one "New browser"; while
       // loading the header keeps its place hidden so nothing flashes or shifts.
       // A failed load keeps it, so there is always a way to create.
-      h(Button, { variant: 'accent', className: 'whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
-        'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
+      h(Button, { variant: 'accent', className: 'whitespace-nowrap' + (onboarding ? ' invisible' : ''),
+        'aria-hidden': onboarding ? true : undefined, tabIndex: onboarding ? -1 : undefined,
         onClick: () => setShowNew(true) }, h(AddIcon), 'New browser'),
     ),
 
-    !loading && rows.length === 0 && !err
+    firstRun
       ? h(EmptyState, {
           art: EaArt.browser(), title: 'No browsers yet',
           hint: 'A browser is a headless Chromium you drive over CDP, with a profile that persists across pauses.',
@@ -916,6 +926,8 @@ export function BrowsersTab({ api, me, ui }) {
             h('tbody', { className: 'divide-y divide-zinc-900' },
               loading && rows.length === 0
                 ? h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+                : rows.length === 0
+                ? h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500' }, 'no browsers match this filter'))
                 : rows.map((b) => {
                     const busy = pending[b.id];
                     return h('tr', { key: b.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(b.id) },
