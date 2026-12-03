@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
+  cookies, request bodies or files. The create's answer carries `cdp_access`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 

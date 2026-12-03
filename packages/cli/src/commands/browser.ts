@@ -43,6 +43,7 @@ const create = defineCommand({
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
+    'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display instead of headless' },
@@ -54,6 +55,10 @@ const create = defineCommand({
     if (args['browser-profile']) body.profile_id = resourceIdSegment(args['browser-profile'], 'browser profile id');
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args.region) body.region = args.region;
+    if (args['cdp-access'] !== undefined) {
+      if (args['cdp-access'] !== 'full' && args['cdp-access'] !== 'restricted') throw new CliError('--cdp-access must be full or restricted');
+      body.cdp_access = args['cdp-access'];
+    }
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });

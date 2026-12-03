@@ -36,6 +36,8 @@ const CreateBody = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
+  cdp_access: z.enum(['full', 'restricted']).optional(),
   fingerprint: FingerprintBody.optional(),
   // Its credentials are never echoed: not in a read, a log, an audit row or an error.
   proxy: ProxyInput.optional(),

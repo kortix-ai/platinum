@@ -1057,6 +1057,8 @@ export interface BrowserCdpUrl {
 export interface BrowserWithCdp extends Browser {
   cdp_url: string;
   cdp_url_expires_at: string;
+  /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
+  cdp_access?: 'full' | 'restricted';
 }
 
 export interface BrowserCreateOptions {
@@ -1082,6 +1084,9 @@ export interface BrowserCreateOptions {
   /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
    *  platform's key, so sites that verify signed agents recognise it. Off by default. */
   web_bot_auth?: boolean;
+  /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
+   *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
+  cdp_access?: 'full' | 'restricted';
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1565,6 +1570,7 @@ export class Platinum {
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),

@@ -1,0 +1,126 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restricted-cdp",
+  "pr": 3914,
+  "commit": "365c3f525a731b6b6c81654b18518d6943ac8d1c",
+  "claim": "A browser created with cdp_access restricted returns no credential to 12 of 12 CDP export attempts, down from 12 of 12 returned, while Playwright still runs 36 of 38 page actions.",
+  "metrics": [
+    {
+      "name": "credential-export CDP attempts through the guest proxy that return a credential (cookie, password, token, file)",
+      "unit": "attempts",
+      "before": 12,
+      "after": 0,
+      "n": 12,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=<Chrome for Testing 159.0.8154.6> PT_TEST_PLAYWRIGHT=<playwright-core 1.65.2> bun test src/browsers/guest/restricted.e2e.test.ts (bun 1.4.2): prints 'full 12/12, restricted 0/12' at 365c3f525a73, the same in 7 runs; before = the full-access guest, the only mode before this change; with cdp-proxy.cjs restored from gh/main the restricted guest also returns 12/12"
+    },
+    {
+      "name": "Playwright 1.65.2 connectOverCDP page actions that succeed through the guest proxy",
+      "unit": "actions",
+      "before": 38,
+      "after": 36,
+      "n": 38,
+      "where": "local",
+      "source": "node compat.mjs playwright full|restricted (session scratchpad): Chrome for Testing 159 with the guest's CHROMIUM_FLAGS behind node cdp-proxy.cjs at 365c3f525a73, without and with PT_CDP_FILTER_FILE; the 2 refused in restricted are context.cookies() and storageState() (Storage.getCookies)"
+    },
+    {
+      "name": "Puppeteer 26.0.0 connect page actions that succeed through the guest proxy",
+      "unit": "actions",
+      "before": 15,
+      "after": 13,
+      "n": 15,
+      "where": "local",
+      "source": "node compat.mjs puppeteer full|restricted (session scratchpad), same rig as the Playwright row; the 2 refused are page.cookies() (Network.getCookies) and browser.cookies() (Storage.getCookies)"
+    },
+    {
+      "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384)",
+      "unit": "chars",
+      "before": 15222,
+      "after": 15469,
+      "n": 1,
+      "where": "local",
+      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at 552b38f6a (gh/main) and at 365c3f525a73; the filter itself (22557 bytes, 6012 chars minified+brotli+base64) is written by the create instead"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/restricted.e2e.test.ts (7 tests: the 12-attempt count, page-script limit, live view and find-and-click, chrome:// pages, fail-closed proxy, the create's proof, Playwright connectOverCDP)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome PT_TEST_PLAYWRIGHT=.../playwright-core/index.mjs bun test src/browsers/guest/restricted.e2e.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/api/src/browsers/guest/cdp-proxy.cjs restored from gh/main, bun test of restricted.e2e.test.ts and restrictedCdp.test.ts (log: without-change.log in the session scratchpad, '5 pass, 6 fail'): restricted 12/12 credentials returned; 6 tests fail in all, 5 of the 7 e2e tests plus restrictedCdp.test.ts's path test"
+    },
+    {
+      "id": "verify/giga/checks_browsers_restricted.py::browsers.restricted_cdp_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.restricted_cdp_contract against bun src/server.ts at 365c3f525a73: PASS, run 20261202T182430-39b9e4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same run against an API at 552b38f6a (gh/main) with only the check copied in (run 20261202T181138-c2cc4b): FAIL, cdp_access open -> 400: body: Unrecognized key: cdp_access"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.test.ts (23 tests: allowlist, parameters, smuggling, malformed, event stripping, sessions, relay over sockets)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/cdp-filter.test.ts: 23 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts (4 tests: step order, default, failure cleanup, previous template 503)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<throwaway Postgres 18, all migrations> bun test src/browsers/restrictedCdp.int.test.ts: 4 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.test.ts, packages/sdk-ts/test/browser-cdp-access.test.ts, packages/cli/test/browser-cdp-access.test.ts, packages/sdk-py/tests/test_browser_cdp_access.py",
+      "kind": "unit",
+      "command": "bun test (apps/api 4 pass; sdk-ts 1 pass; cli 1 pass) and python -m pytest tests/test_browser_cdp_access.py (2 passed)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "365c3f525a731b6b6c81654b18518d6943ac8d1c",
+      "result": "pass",
+      "detail": "browsers.restricted_cdp_contract PASS on a local API at this commit (run 20261202T182430-39b9e4): restricted accepted, any other cdp_access value refused by name, before any browser is made.",
+      "source": "verify/giga/giga.py run --target local --check browsers.restricted_cdp_contract, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "365c3f525a731b6b6c81654b18518d6943ac8d1c",
+      "result": "pass",
+      "detail": "Local run at this commit: apps/api, sdk-ts and cli tsc clean; emit-openapi --check up to date; merge-tree of gh/main with #3900 #3902 #3903 #3904 #3905 #3908 #3907 #3880 #3912 and this branch clean in both orders, and on that tree restrictedCdp.int 4, browsers.int 26, browsers.tenancy.int 7, guest+image+proxy 70 tests pass.",
+      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; git merge-tree --write-tree chained through git commit-tree; bun test on the merged tree"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.restricted_cdp (heavy) on the lane",
+      "why": "It creates a real browser, so it needs a browser host and the new template; no host runs locally. The bench lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "create latency of a restricted browser",
+      "why": "A restricted create skips the restored fast path and adds one guest write and one in-guest proof; no browser host was available to time it. The proof waits at most 20 s."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. Full-access browsers change only by the proxy hook's file check per upgrade."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development still serves main."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Existing restricted browsers keep their guest filter until deleted; new creates refuse cdp_access with a 400. No migration or flag.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3914",
+    "apps/api/src/browsers/guest/cdp-filter.cjs",
+    "apps/api/src/browsers/guest/restricted.e2e.test.ts",
+    "verify/giga/checks_browsers_restricted.py",
+    "docs/browsers.md"
+  ]
+}
