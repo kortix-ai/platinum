@@ -282,8 +282,11 @@ df -Pk /work | tail -1; cat /work/.pt/clean.log | cut -f2,3,4 | head -40; tail -
 n=0; while [ "$want" -gt 0 ]; do n=$((n + 1)); s=$((want > 4096 ? 4096 : want)); f=/work/.cache/huggingface/hub/fill-$n.bin
   fallocate -l ${s}M $f; touch -a -d "$((60 - n)) days ago" $f; want=$((want - s)); done; chown -R dev:dev /work/.cache; df -P /work | tail -1""", 280)
         t2 = int(time.time())
-        c, o, e = lane.x("runuser -u dev -- env HOME=/home/dev bash -lc 'ptxp work clean --plan 2>&1 | tail -8; ptxp work clean 2>&1 | tail -3'; df -P /work | tail -1", 1800)
-        res["phase2"] = {"exit": c, "out": (o + e)[-3000:], "psi": psi_stats(lane, t2, int(time.time()))}
+        # Through a managed process (the exec API caps a request at 300 s).
+        lane.proc("runuser -u dev -- env HOME=/home/dev bash -lc 'ptxp work clean --plan 2>&1 | tail -8; ptxp work clean 2>&1 | tail -3' > /root/hk-phase2.out 2>&1; df -P /work | tail -1 >> /root/hk-phase2.out; echo PHASE2-DONE >> /root/hk-phase2.out", "hk-phase2-run")
+        lane.wait_file("/root/hk-phase2.out", "PHASE2-DONE", 3600)
+        _, o, _ = lane.x("cat /root/hk-phase2.out", 60)
+        res["phase2"] = {"out": o[-3000:], "s": int(time.time()) - t2, "psi": psi_stats(lane, t2, int(time.time()))}
         # Phase 3: placement on (what still holds build output kept as it is, so
         # the scans time finding and deciding, not copying gigabytes). The
         # agent's first scan, then scans timed by hand: settled, and with the
@@ -298,7 +301,10 @@ s=$(date +%s%N); find /work -maxdepth 6 \( -name node_modules -o -name target -o
   while read -r g; do find "${g%/.git}" -maxdepth 5 \( -name .git -o -name node_modules -o -name target -o -name .next -o -name .turbo -o -name .venv -o -name dist -o -name build \) -prune -o -type f -name package.json -print >/dev/null 2>&1; done
 echo "old-walks $(( ($(date +%s%N) - s) / 1000000 )) ms"
 wc -l < /scratch/.pt/settled; wc -l < /run/pt/checkouts.tsv; grep '^placement:' /tmp/hk-agent.log | tail -5"""
-        _, o, _ = lane.x(timed, 1200)
+        lane.put(timed.encode(), "/root/hk-phase3.sh")
+        lane.proc("bash /root/hk-phase3.sh > /root/hk-phase3.out 2>&1; echo PHASE3-DONE >> /root/hk-phase3.out", "hk-phase3-run")
+        lane.wait_file("/root/hk-phase3.out", "PHASE3-DONE", 3600)
+        _, o, _ = lane.x("cat /root/hk-phase3.out", 60)
         res["phase3_scans"] = o
         return res
     except Exception as ex:  # the cleanup below still runs
@@ -339,7 +345,7 @@ def main():
         raise SystemExit("only a throwaway e2e-* box")
     key = stor.token(a.profile)
     res = run(a, key, secrets.token_hex(3))
-    keys = ("machine", "before", "phase1_s", "phase1_record", "phase1_during", "phase1_psi", "never_lost", "phase1_state", "phase2", "phase3_placement", "error")
+    keys = ("machine", "agent_version", "before", "phase1_s", "phase1_record", "phase1_during", "phase1_psi", "never_lost", "phase1_state", "phase2", "phase3_agent", "phase3_scans", "error")
     print(json.dumps({k: res.get(k) for k in keys}, indent=1))
     if a.out:
         with open(a.out, "w") as f:
