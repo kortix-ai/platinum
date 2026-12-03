@@ -183,13 +183,22 @@ cat > "$T/bin/fdbbackup" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/fdbbackup.calls"
 printf '%s\n' "\${FDB_TLS_CA_FILE:-unset}" > "$T/fdbbackup.ca"
+env | grep -c very-secret >> "$T/fdbbackup.envsecret"
 [ "\$1" = status ] && cat "$T/bstatus" 2>/dev/null
 # A started backup reads restorable when $T/restorable_after_start exists.
 [ "\$1" = start ] && [ -f "$T/restorable_after_start" ] && echo "The backup on tag \\\`default' is restorable but continuing to blobstore://..." > "$T/bstatus"
 exit 0
 EOF
-chmod +x "$T/bin/fdbbackup"
-bk() { PT_FDB_BACKUP_WAIT_S=0 PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
+# jq logs its arguments and environment, then runs as itself.
+realjq=$(command -v jq)
+mkdir -p "$T/jqwrap"
+cat > "$T/jqwrap/jq" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/jq.args"; env >> "$T/jq.args"
+exec "$realjq" "\$@"
+EOF
+chmod +x "$T/bin/fdbbackup" "$T/jqwrap/jq"
+bk() { PATH="$T/jqwrap:$PATH" PT_FDB_BACKUP_WAIT_S=0 PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_CONF="$T/fdb.conf" PT_FDBBACKUP="$T/bin/fdbbackup" \
        PT_FDB_BACKUP_SKIP_MODE_CHECK=1 PT_FDB_BACKUP_SKIP_CHOWN=1 bash "$F/fdb-backup.sh" "$@" 2>&1; }
 [ "$(bk url)" = 'blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams' ] \
   && pass "the backup URL: key@nl-ams endpoint, container, bucket, region; no secret" || fail "url: $(bk url)"
@@ -201,6 +210,7 @@ echo "$sect" | grep -q "^blob-credentials = $T/creds.json$" && echo "$sect" | gr
   && pass "setup points [backup_agent] at it and at the CA bundle the object storage TLS is verified against" || fail "conf: $(cat "$T/fdb.conf")"
 bk setup >/dev/null; [ "$(grep -c '^blob-credentials' "$T/fdb.conf")" = 1 ] && [ "$(grep -c '^tls-ca-file' "$T/fdb.conf")" = 1 ] && pass "setup twice adds them once" || fail "setup idempotent"
 echo "$out" | grep -q very-secret && fail "setup printed the secret" || pass "setup prints no secret"
+[ -s "$T/jq.args" ] && ! grep -q very-secret "$T/jq.args" && pass "setup hands the secret to jq on stdin: not in its arguments or environment" || fail "secret in jq argv/env"
 rm -f "$T/fdbbackup.calls"; echo "No previous backups found." > "$T/bstatus"; bk start >/dev/null
 grep -q -- "^start -C .* -t default -d blobstore://SCWKEY123@s3.nl-ams.scw.cloud/platinum-sfs-eu?bucket=platinum-fdb-backup&region=nl-ams -s 3600 -z --blob-credentials $T/creds.json$" "$T/fdbbackup.calls" \
   && ! grep -q '^modify' "$T/fdbbackup.calls" \
@@ -213,6 +223,7 @@ grep -q -- '^modify -C .* -t default -s 86400 --active-snapshot-interval 86400$'
 rm -f "$T/fdbbackup.calls"; echo "The backup on tag \`default' is restorable but continuing to blobstore://..." > "$T/bstatus"; bk start >/dev/null
 ! grep -q '^start' "$T/fdbbackup.calls" && pass "start leaves a running backup alone" || fail "start twice"
 rm -f "$T/fdbbackup.calls"; bk expire >/dev/null
+[ -s "$T/fdbbackup.envsecret" ] && ! grep -qv '^0$' "$T/fdbbackup.envsecret" && pass "fdbbackup never inherits the backup secret" || fail "fdbbackup env has the secret"
 grep -q '^modify .* -s 86400 ' "$T/fdbbackup.calls" && grep -q -- '--delete-before-days 14 --min-restorable-days 7$' "$T/fdbbackup.calls" && ! grep -q -- ' -f\b\|--force' "$T/fdbbackup.calls" \
   && pass "expire (daily) keeps snapshots daily, keeps 14 days and never forces below 7 restorable" || fail "expire: $(cat "$T/fdbbackup.calls")"
 chmod 644 "$T/backup.env"
