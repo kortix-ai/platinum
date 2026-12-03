@@ -191,8 +191,18 @@ curl -sH "$A" -XPOST $U -d '{"volumes":["vol_…"],"rollback":true}'            
 Watch while it runs: `pg_stat_activity` count, metad latency, the shared meter, the outcomes'
 `pauseMs`. Rerun an org until only `busy` is left; `busy` ones convert as their sandboxes stop.
 A drive with its own `retention` is never moved: an org's listing leaves it out, and a dry run
-that names it in `volumes` lists it with `blocked: "own_retention"`. A move that stops after its
-copy because a `PATCH` gave the volume a retention removes that copy (the outcome's detail says so).
+that names it in `volumes` lists it with `blocked: "own_retention"`. `max` counts only the drives a
+run will try, so a named blocked one never takes a slot. A move that stops after its copy because a
+`PATCH` gave the volume a retention removes that copy, every root entry of it (the outcome's detail
+says how many; a partial failure says how many failed and how many remain).
+
+One move of a volume at a time, across control planes: a move holds a lease row in `leader_lease`
+(scope `drive-to-shared:<volume id>`, 10 min TTL, renewed every minute) from its first step to its
+outcome. A second move meanwhile answers `busy` at `check` ("another run is moving it"). A stopped
+move removes its copy only while it still holds the lease, and the flip checks in its transaction
+that the lease is still its own and that the shared copy's head stamp is the one the final pass
+left; either check failing is `failed` at `flip`, and the volume stays block. A control plane that
+dies mid-move frees the volume one TTL later.
 
 ## 10. Open decisions
 

@@ -348,3 +348,136 @@ t('a move stopped at its copy: the copy stays for the next run, unless the volum
     expect(row!.fs_type).toBe('block');
   }
 }, 180_000);
+
+/** A drive in this org whose head is one commit holding `files` (path to body). */
+async function driveOf(name: string, files: Array<[string, string]>): Promise<string> {
+  const { newVolumeId } = await import('./paths');
+  const id = newVolumeId();
+  const c0 = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, fs_type)
+           VALUES (${id}, ${orgId}, ${name}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive', 'block')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
+           VALUES (${c0}, ${id}, ${orgId}, 1, true, 'api', 'api_key', ${sha(`${name}0`)}, ${sha(`${name}x`)}, 1073741824, true, '')`;
+  await pg`UPDATE volumes SET head_commit_id = ${c0} WHERE id = ${id}`;
+  const mtime = Date.now() - 3600_000;
+  trees.set(c0, new Map(files.map(([p, body]) => [p, { body, mtime }])));
+  return id;
+}
+const sharedPaths = async (id: string) => (await (await import('./sharedfsFiles')).sfsFiles.list(id, { path: '/', recursive: true, max: 5000 })).entries.map((e) => e.path).sort();
+
+t('two moves of one volume: the second stops at the check while the first is past its copy, so nothing empties the copy the first flips onto', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('two-moves', [['cfg.json', '{"a":1}']]);
+  let second: any = null;
+  // The reviewer's sequence: A is past its copy; a PATCH gives the volume a
+  // retention; B starts; the PATCH is undone; A flips.
+  const a = await convertDrive(id, {
+    log: () => {},
+    beforeFlip: async () => {
+      await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`;
+      second = await convertDrive(id, { log: () => {} });
+      await pg`UPDATE volumes SET retention = NULL WHERE id = ${id}`;
+    },
+  });
+  expect(second).toMatchObject({ volumeId: id, result: 'busy', step: 'check', detail: 'another run is moving it' });
+  expect(a.result).toBe('converted');
+  expect(await sharedPaths(id)).toEqual(['/cfg.json']);
+  const a2 = await app();
+  expect(await (await a2.request(`/v1/volumes/${id}/files/content?path=/cfg.json`)).text()).toBe('{"a":1}');
+  // Both runs let go of the lease.
+  expect((await pg`SELECT count(*)::int AS n FROM leader_lease WHERE scope = ${`drive-to-shared:${id}`}`)[0]!.n).toBe(0);
+}, 180_000);
+
+t('a move whose lease lapsed while another move of the volume emptied the copy does not flip: the volume stays block and keeps its drive', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lease-lapsed', [['cfg.json', '{"b":2}']]);
+  const [before] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${id}`;
+  let second: any = null;
+  const a = await convertDrive(id, {
+    log: () => {},
+    beforeFlip: async () => {
+      // A stalled past its lease's TTL: B may claim the volume.
+      await pg`UPDATE leader_lease SET expires_at = now() - interval '1 second' WHERE scope = ${`drive-to-shared:${id}`}`;
+      // B passes its check, then a PATCH gives the volume a retention while B copies; B's copy stops and empties the namespace.
+      onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+      second = await convertDrive(id, { log: () => {}, failAt: 'copy' });
+      // The PATCH is undone before A flips.
+      await pg`UPDATE volumes SET retention = NULL WHERE id = ${id}`;
+    },
+  });
+  expect(second).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(second.detail).toContain('own_retention: the shared copy is removed (1 root entry)');
+  expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(a.detail).toContain('this run no longer holds the move lease');
+  const [row] = await pg`SELECT fs_type, head_commit_id FROM volumes WHERE id = ${id}`;
+  expect(row).toEqual({ fs_type: 'block', head_commit_id: before!.head_commit_id });
+}, 180_000);
+
+t('a move that lost its lease to another move does not empty the copy when it stops, even for a volume with its own retention', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const id = await driveOf('lease-taken', [['cfg.json', '{"d":4}']]);
+  const scope = `drive-to-shared:${id}`;
+  const a = await convertDrive(id, {
+    log: () => {},
+    beforeFlip: async () => {
+      // Another move claimed the volume (A stalled past the TTL), and a PATCH gave it a retention.
+      await pg`UPDATE leader_lease SET holder = 'another-move', expires_at = now() + interval '10 minutes' WHERE scope = ${scope}`;
+      await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`;
+    },
+  });
+  await pg`DELETE FROM leader_lease WHERE scope = ${scope}`;
+  expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease)');
+  expect(await sharedPaths(id)).toEqual(['/cfg.json']);
+}, 180_000);
+
+t('a move whose shared copy changed after the final pass does not flip: the volume stays block', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('copy-changed', [['cfg.json', '{"c":3}'], ['keep.txt', 'k']]);
+  const a = await convertDrive(id, { log: () => {}, beforeFlip: async () => { await sfsFiles.remove(id, '/cfg.json', false); } });
+  expect(a).toMatchObject({ result: 'failed', step: 'flip' });
+  expect(a.detail).toContain('the shared copy changed after the final pass');
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
+}, 180_000);
+
+t('a stopped move empties the whole shared copy of a volume with its own retention, past one listing page', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  // 1,005 root entries: the file API lists 1,000 per page.
+  const files = Array.from({ length: 1005 }, (_, i) => [`f${String(i).padStart(4, '0')}`, ''] as [string, string]);
+  const id = await driveOf('many-roots', files);
+  onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"window","days":30,"keep_last":200}'::jsonb WHERE id = ${id}`; };
+  const o = await convertDrive(id, { log: () => {}, failAt: 'copy', parallel: 16 });
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.passes![0]!.files).toBe(1005);
+  expect(o.detail).toContain('own_retention: the shared copy is removed (1005 root entries)');
+  expect(await sharedPaths(id)).toEqual([]);
+}, 180_000);
+
+t('a stopped move whose removes fail in part says how many it removed, how many failed and how many remain', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  const id = await driveOf('part-removed', [['a', '1'], ['b', '2'], ['c', '3'], ['d', '4']]);
+  onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = '{"mode":"never_expire"}'::jsonb WHERE id = ${id}`; };
+  const remove = sfsFiles.remove;
+  sfsFiles.remove = (vol, path, recursive) => (vol === id && (path === '/b' || path === '/d') ? Promise.reject(new Error('refused (test)')) : remove(vol, path, recursive));
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, failAt: 'copy' }); } finally { sfsFiles.remove = remove; }
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.detail).toMatch(/own_retention: the shared copy is NOT fully removed: 2 root entries removed, 2 failed, 2 remain \(\/[bd]: refused \(test\)\)/);
+  expect(await sharedPaths(id)).toEqual(['/b', '/d']);
+}, 180_000);
+
+t('a stop whose retention read fails keeps its outcome: the real step, its detail and "retention not checked"', async () => {
+  const { convertDrive } = await import('./driveToShared');
+  const { db } = await import('../db/client');
+  const id = await driveOf('read-fails', [['cfg.json', '{}']]);
+  const text = (q: any) => (q?.queryChunks ?? []).map((c: any) => (Array.isArray(c?.value) ? c.value.join('') : '')).join('');
+  const execute = db.execute;
+  (db as any).execute = (q: any) => (text(q).includes('SELECT fs_type, retention FROM volumes') ? Promise.reject(new Error('connection lost (test)')) : execute.call(db, q));
+  let o: any;
+  try { o = await convertDrive(id, { log: () => {}, failAt: 'copy' }); } finally { (db as any).execute = execute; }
+  expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+  expect(o.detail).toBe('forced failure after the first pass (failAt copy); retention not checked (connection lost (test))');
+  expect((await pg`SELECT fs_type FROM volumes WHERE id = ${id}`)[0]!.fs_type).toBe('block');
+}, 180_000);

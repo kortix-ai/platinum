@@ -90,6 +90,32 @@ dbTest('named by id, a drive with its own retention is listed blocked with own_r
   expect(rows.map((x: any) => x.fs_type)).toEqual(['block', 'block']);
 }, 60_000);
 
+dbTest('named with max, a blocked drive takes no slot: {volumes:[a,b], max:1} with a blocked lists both and runs b', async () => {
+  const { listDriveCandidates, startDriveBatch, driveBatch } = await import('./driveToShared');
+  // a is blocked and smaller, so it sorts first.
+  const a = await drive({ mode: 'never_expire' });
+  const b = await drive(null);
+  await pg`UPDATE volumes SET logical_bytes = 10 WHERE id = ${a}`;
+  await pg`UPDATE volumes SET logical_bytes = 20 WHERE id = ${b}`;
+  const listed = await listDriveCandidates({ only: [a, b], limit: 1 });
+  expect(listed.map((c) => [c.id, c.blocked])).toEqual([[a, 'own_retention'], [b, null]]);
+
+  const r = await (await admin()).request('/internal/admin/vol/drive-to-shared', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ volumes: [a, b], max: 1, dry_run: true }),
+  });
+  expect((await r.json() as any).candidates.map((c: any) => [c.id, c.blocked])).toEqual([[a, 'own_retention'], [b, null]]);
+
+  const run = startDriveBatch({ only: [a, b], max: 1 });
+  while (driveBatch(run.id)!.state === 'running') await pg`SELECT 1`;
+  const done = driveBatch(run.id)!;
+  expect(done.total).toBe(2);
+  const of = new Map(done.outcomes.map((o) => [o.volumeId, o]));
+  expect(of.get(a)).toMatchObject({ result: 'blocked', step: 'check', detail: 'own_retention' });
+  // b was tried: it reached its own checks (this test has no shared volume file API), not left out.
+  expect(of.get(b)).toBeDefined();
+  expect(of.get(b)!.detail).not.toBe('own_retention');
+}, 60_000);
+
 dbTest('a move of a drive with its own retention stops at the check with own_retention, and the row is unchanged', async () => {
   const { convertDrive } = await import('./driveToShared');
   for (const retention of [{ mode: 'never_expire' }, { mode: 'window', days: 30, keep_last: 200 }]) {

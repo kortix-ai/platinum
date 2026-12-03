@@ -23,8 +23,10 @@
 //             mounts that did come off are put back, and the volume converts
 //             on a later run, when its sandbox has stopped (its mount parked).
 //   4. final  the last pass, from the head after the final commits.
-//   5. flip   one transaction: the head is still the one copied and nothing
-//             holds a device, so fs_type turns 'sharedfs'; parked and held
+//   5. flip   one transaction: the head is still the one copied, the move
+//             still holds the volume's move lease, the shared copy is still
+//             what the final pass left, and nothing holds a device, so
+//             fs_type turns 'sharedfs'; parked and held
 //             rows become node shares (their next boot mounts the shared
 //             volume); each detached sandbox gets a shared attachment at the
 //             same path (volume.share.attach).
@@ -49,6 +51,8 @@
 // the block sweep stops billing the volume (it bills fs_type 'block' only)
 // while the shared meter starts (it meters fs_type 'sharedfs').
 
+import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volLimits } from '../config';
@@ -175,19 +179,110 @@ async function sharedTree(volumeId: string): Promise<TreeEntry[]> {
   return r.entries.map(fromSfs);
 }
 
+/** Root entries per listing page of emptySharedCopy (the file API's default page; a list that is not recursive ignores max). */
+const EMPTY_PAGE = 1000;
+
+/** Every root entry of a volume's shared namespace, page by page (each page of the state the first one read). */
+async function rootEntries(volumeId: string): Promise<string[]> {
+  const out: string[] = [];
+  let cursor: string | undefined;
+  let at: string | undefined;
+  for (;;) {
+    const page = await retrying(() => sfsFiles.list(volumeId, { path: '/', limit: EMPTY_PAGE, cursor, at }));
+    at ??= page.stamp ?? undefined;
+    out.push(...page.entries.map((e) => e.path));
+    if (!page.next_cursor || out.length >= MAX_ENTRIES) return out;
+    cursor = page.next_cursor;
+  }
+}
+
+/** What emptySharedCopy did: root entries removed, removes that failed, root entries left after it (null: the last listing failed). */
+export type EmptyResult = { removed: number; failed: number; remaining: number | null; error?: string };
+
 /**
- * Remove what a stopped move copied into a volume's shared namespace: each
- * entry of its root, with what it holds. The namespace stays, empty: a drop
- * would refuse the volume's id for good (hosts/sharedfs/internal/metad/drop.go
- * step 1), and a later move of the volume copies into it again. Returns how
- * many root entries it removed.
+ * Remove what a stopped move copied into a volume's shared namespace: every
+ * entry of its root (all pages of the listing), with what it holds. A remove
+ * that fails does not stop the others; a last listing counts what is left.
+ * The namespace stays, empty: a drop would refuse the volume's id for good
+ * (hosts/sharedfs/internal/metad/drop.go step 1), and a later move of the
+ * volume copies into it again. Only a move that holds the volume's move lease
+ * calls it (convertDrive leave). Throws only when the first listing fails.
  */
-async function emptySharedCopy(volumeId: string): Promise<number> {
-  const root = await sfsFiles.list(volumeId, { path: '/', max: MAX_ENTRIES });
-  await pool(root.entries, 4, async (e) => {
-    await sfsFiles.remove(volumeId, e.path, true).catch((x) => { if (!notFound(x)) throw x; });
+export async function emptySharedCopy(volumeId: string): Promise<EmptyResult> {
+  const paths = await rootEntries(volumeId);
+  const out: EmptyResult = { removed: 0, failed: 0, remaining: null };
+  await pool(paths, 4, async (p) => {
+    try {
+      await retrying(() => sfsFiles.remove(volumeId, p, true));
+      out.removed++;
+    } catch (e: any) {
+      if (notFound(e)) { out.removed++; return; }
+      out.failed++;
+      out.error ??= `${p}: ${e?.message ?? e}`;
+    }
   });
-  return root.entries.length;
+  out.remaining = await rootEntries(volumeId).then((xs) => xs.length, (e: any) => { out.error ??= `last listing: ${e?.message ?? e}`; return null; });
+  return out;
+}
+
+const rootCount = (n: number) => `${n} root entr${n === 1 ? 'y' : 'ies'}`;
+/** The outcome's words for an emptySharedCopy. */
+export function emptyDetail(r: EmptyResult): string {
+  if (r.failed === 0 && r.remaining === 0) return `own_retention: the shared copy is removed (${rootCount(r.removed)})`;
+  return `own_retention: the shared copy is NOT fully removed: ${rootCount(r.removed)} removed, ${r.failed} failed, `
+    + `${r.remaining === null ? 'an unknown number' : r.remaining} remain${r.error ? ` (${r.error})` : ''}`;
+}
+
+// ── the move lease ─────────────────────────────────────────────────────────
+
+/**
+ * One move of a volume at a time, across every control plane: a lease row in
+ * leader_lease (scope drive-to-shared:<volume id>), the shape leader.ts and
+ * the block sweep use, which a transaction pooler cannot break as it breaks
+ * a session advisory lock. A move claims it before its first step and holds
+ * it to its outcome; a second move of the volume meanwhile stops at the check
+ * (busy). Renewed on a timer, so a control plane that dies mid-move frees the
+ * volume one TTL later. The two steps that act on what another move may hold
+ * check it in the database: the flip (FOR UPDATE on the row, in the flip's
+ * transaction) and the emptying of a stopped move's copy (a renew first).
+ */
+const MOVE_LEASE_S = 600;
+const MOVE_LEASE_RENEW_MS = 60_000;
+const moveScope = (volumeId: string) => `drive-to-shared:${volumeId}`;
+
+export type MoveLease = { holder: string; renew(): Promise<boolean>; release(): Promise<void> };
+
+/** Claim or renew `holder`'s lease on the volume; true iff it holds it afterwards. */
+async function moveLeaseRequest(volumeId: string, holder: string): Promise<boolean> {
+  const ttl = `${MOVE_LEASE_S} seconds`;
+  const rows = await db.execute(sql`
+    INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
+    VALUES (${moveScope(volumeId)}, ${holder}, now(), now(), now() + ${ttl}::interval)
+    ON CONFLICT (scope) DO UPDATE
+      SET holder = ${holder},
+          acquired_at = CASE WHEN leader_lease.holder = ${holder} THEN leader_lease.acquired_at ELSE now() END,
+          renewed_at = now(), expires_at = now() + ${ttl}::interval
+      WHERE leader_lease.holder = ${holder} OR leader_lease.expires_at < now()
+    RETURNING holder`) as Array<{ holder: string }>;
+  return rows.length > 0 && rows[0]!.holder === holder;
+}
+
+/** The volume's move lease, or null when another move holds it. Throws when the database does not answer. */
+export async function claimMoveLease(volumeId: string): Promise<MoveLease | null> {
+  const holder = `d2s-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  if (!(await moveLeaseRequest(volumeId, holder))) return null;
+  const timer = setInterval(() => { void moveLeaseRequest(volumeId, holder).catch(() => false); }, MOVE_LEASE_RENEW_MS);
+  timer.unref?.();
+  return {
+    holder,
+    renew: () => moveLeaseRequest(volumeId, holder),
+    async release() {
+      clearInterval(timer);
+      // Scoped to holder: a run that lost its lease never deletes its successor's.
+      await db.execute(sql`DELETE FROM leader_lease WHERE scope = ${moveScope(volumeId)} AND holder = ${holder}`)
+        .catch((e: any) => console.warn(`[drive-to-shared] ${volumeId}: move lease release failed (it expires in ${MOVE_LEASE_S} s): ${e?.message ?? e}`));
+    },
+  };
 }
 
 /**
@@ -507,8 +602,13 @@ export type D2sOutcome = {
   totalMs?: number;
 };
 
-/** failAt: a fault point for the e2e (the copy throws after its first pass; every shared attach reads as failed). */
-type Hooks = { parallel?: number; log?: (s: string) => void; failAt?: 'copy' | 'attach' };
+/**
+ * failAt: a fault point for the e2e (the copy throws after its first pass;
+ * every shared attach reads as failed). beforeFlip: a test seam, run after the
+ * final pass and before the flip's transaction (what another process does
+ * while a move is past its copy).
+ */
+type Hooks = { parallel?: number; log?: (s: string) => void; failAt?: 'copy' | 'attach'; beforeFlip?: () => Promise<void> };
 
 async function loadVol(volumeId: string): Promise<VolumeRecord | undefined> {
   const [v] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -550,10 +650,33 @@ export function driveBlocker(v: Pick<VolumeRecord, 'syncMode' | 'mountPath' | 'd
   return null;
 }
 
-/** Move one drive to a shared volume. Idempotent; a rerun resumes at the copy (which skips what matches). */
+/**
+ * Move one drive to a shared volume. Idempotent; a rerun resumes at the copy
+ * (which skips what matches). One move of a volume at a time, across control
+ * planes (the move lease): a second one stops at the check, busy.
+ */
 export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise<D2sOutcome> {
   const t0 = Date.now();
   const log = hooks.log ?? ((s: string) => console.log(s));
+  let lease: MoveLease | null;
+  try {
+    lease = await claimMoveLease(volumeId);
+  } catch (e: any) {
+    log(`[drive-to-shared] ${volumeId}: failed at check: the move lease could not be read: ${e?.message ?? e}`);
+    return { volumeId, result: 'failed', step: 'check', detail: `the move lease could not be read: ${e?.message ?? e}`, totalMs: Date.now() - t0 };
+  }
+  if (!lease) {
+    log(`[drive-to-shared] ${volumeId}: busy at check: another run is moving it`);
+    return { volumeId, result: 'busy', step: 'check', detail: 'another run is moving it', totalMs: Date.now() - t0 };
+  }
+  try {
+    return await convertLeased(volumeId, hooks, lease, t0, log);
+  } finally {
+    await lease.release();
+  }
+}
+
+async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t0: number, log: (s: string) => void): Promise<D2sOutcome> {
   const parallel = Math.max(1, Math.min(16, hooks.parallel ?? 8));
   const vol = await loadVol(volumeId);
   const out: D2sOutcome = { volumeId, orgId: vol?.orgId, result: 'converted', passes: [] };
@@ -589,14 +712,22 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   // shared namespace, for the next run that moves it: a copy skips what
   // matches. No run moves a volume that has its own retention (driveBlocker
   // own_retention; a PATCH can set one at any moment of the move), so for
-  // that volume the copy is removed before the stop. A setting given after
-  // the stop leaves the copy in place.
+  // that volume the copy is removed before the stop, all of it, and only
+  // while this run still holds the move lease: no other move of the volume
+  // is then past its check, so none can flip onto the emptied namespace. A
+  // setting given after the stop leaves the copy in place. leave never
+  // throws: the outcome (and a "NOT put back" list) is what the run reports.
   const leave = async (result: D2sOutcome['result'], step: string, detail: string) => {
-    const [row] = await db.execute(sql`SELECT fs_type, retention FROM volumes WHERE id = ${volumeId}`) as any[];
+    let row: any;
+    try {
+      [row] = await db.execute(sql`SELECT fs_type, retention FROM volumes WHERE id = ${volumeId}`) as any[];
+    } catch (e: any) {
+      return stop(result, step, `${detail}; retention not checked (${e?.message ?? e})`);
+    }
     if (row?.fs_type !== 'block' || row.retention == null) return stop(result, step, detail);
-    const copy = await emptySharedCopy(volumeId).then(
-      (n) => `own_retention: the shared copy is removed (${n} root entr${n === 1 ? 'y' : 'ies'})`,
-      (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
+    const held = await lease.renew().catch(() => false);
+    if (!held) return stop(result, step, `${detail}; own_retention: the shared copy is NOT removed (this run no longer holds the move lease)`);
+    const copy = await emptySharedCopy(volumeId).then(emptyDetail, (e: any) => `own_retention: the shared copy is NOT removed (${e?.message ?? e})`);
     return stop(result, step, `${detail}; ${copy}`);
   };
 
@@ -650,15 +781,19 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   };
   if (refusals.length) return putBack('busy', 'fence', `a mount could not be detached (it converts once its sandbox stops): ${refusals.join('; ')}`);
 
-  // 4: the final pass, from the head after the final commits.
+  // 4: the final pass, from the head after the final commits, and the shared
+  // copy's head stamp once it is written: what the flip checks again.
   let final: string;
+  let copied: string | null;
   try {
     if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
     final = await drive.head();
     await pass(final, at);
+    copied = await retrying(() => sfsFiles.head(volumeId));
   } catch (e: any) {
     return putBack('failed', 'final', e?.message ?? String(e));
   }
+  if (hooks.beforeFlip) await hooks.beforeFlip();
 
   // 5: flip, and attach the shared volume where the drive was.
   let attaches: Array<{ cmd: string; slot: Slot }> = [];
@@ -670,6 +805,15 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
       // A PATCH gave it its own retention after the check (driveBlocker own_retention).
       if (v.retention != null) throw new Error('own_retention: the volume was given its own retention meanwhile');
       if (v.head_commit_id !== final) throw new Error('the head moved after the final pass');
+      // Still this run's move: held to the commit (FOR UPDATE), so no other
+      // move can claim the volume, nor empty its copy, before the flip lands.
+      const [l] = await tx.execute(sql`SELECT 1 AS held FROM leader_lease
+        WHERE scope = ${moveScope(volumeId)} AND holder = ${lease.holder} AND expires_at > now() FOR UPDATE`) as any[];
+      if (!l) throw new Error('this run no longer holds the move lease');
+      // The shared copy is the one the final pass wrote: nothing removed or
+      // wrote there since (a stopped move that emptied it, any other writer).
+      const head = await sfsFiles.head(volumeId);
+      if (head !== copied) throw new Error(`the shared copy changed after the final pass (head ${copied ?? 'none'}, now ${head ?? 'none'})`);
       const now = await liveRows(volumeId, tx);
       const held = now.filter((r) => !deviceless(r));
       if (held.length) throw new Error(`a mount came up meanwhile: ${held.map((r) => `${r.id}=${r.state}`).join(', ')}`);
@@ -820,11 +964,15 @@ export type D2sCandidate = { id: string; org_id: string; name: string; logical_b
  * with its own retention is never moved (driveBlocker own_retention): a
  * listing by org leaves it out, and one that names it in `only` lists it with
  * blocked 'own_retention', so a dry run says why a run will not move it.
+ * `limit` counts only the drives a run will try: a named blocked one is
+ * listed besides them and never takes the place of one.
  */
 export async function listDriveCandidates(opts: { orgs?: string[]; only?: string[]; limit?: number; rollback?: boolean }): Promise<D2sCandidate[]> {
   const arr = (xs: string[]) => sql`ARRAY[${sql.join(xs.map((x) => sql`${x}`), sql`, `)}]::text[]`;
   const orgs = opts.orgs ?? [];
-  return await db.execute(sql`
+  // Named (and not a rollback), blocked rows can be listed: the limit is applied below, to the rest.
+  const named = !opts.rollback && !!opts.only?.length;
+  const rows = await db.execute(sql`
     SELECT v.id, v.org_id, v.name, v.logical_bytes::bigint AS logical_bytes, v.file_count::bigint AS file_count,
            (SELECT count(*)::int FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state = 'mounted') AS live,
            CASE WHEN v.retention IS NOT NULL THEN 'own_retention' END AS blocked
@@ -839,8 +987,11 @@ export async function listDriveCandidates(opts: { orgs?: string[]; only?: string
        ${orgs.length ? sql`AND v.org_id = ANY(${arr(orgs)})` : sql``}
        ${opts.only?.length ? sql`AND v.id = ANY(${arr(opts.only)})` : sql``}
      ORDER BY ${orgs.length ? sql`array_position(${arr(orgs)}, v.org_id),` : sql``} v.logical_bytes, v.id
-     ${opts.limit ? sql`LIMIT ${opts.limit}` : sql``}
+     ${opts.limit && !named ? sql`LIMIT ${opts.limit}` : sql``}
   `) as D2sCandidate[];
+  if (!named || !opts.limit) return rows;
+  let tried = 0;
+  return rows.filter((r) => r.blocked != null || tried++ < opts.limit!);
 }
 
 export type D2sRun = {
@@ -849,7 +1000,7 @@ export type D2sRun = {
 };
 
 const runs = new Map<string, D2sRun & { stop?: boolean }>();
-/** Volumes a run of this process is moving now: a second run skips them. */
+/** Volumes a run of this process is moving now: a second run skips them (the move lease, convertDrive, covers other processes). */
 const inFlight = new Set<string>();
 
 /**
