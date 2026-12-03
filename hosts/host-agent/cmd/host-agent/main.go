@@ -1913,10 +1913,6 @@ func heartbeatLoop(ctx context.Context) {
 		// hosts whose fingerprint matches the volume's storage.
 		volBeatFields(body)
 		body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
-		// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Unconditional, so
-		// absent means an agent that predates it; the giga check reads it to tell an old host
-		// from a fork stop that degraded.
-		body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
 		// Which executors this host can run, for the CP's placement gate.
 		// Unconditional, same discipline as secretsV and casTrashV above: a
 		// field that is sometimes present would make "absent" ambiguous

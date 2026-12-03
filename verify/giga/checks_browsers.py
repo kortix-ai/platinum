@@ -656,6 +656,7 @@ def browsers_pause_keeps_tabs(ctx):
                              headers={"Authorization": f"Bearer {key}"})
         if code != 200 or not isinstance(b, dict):
             raise Fail(f"PUT {FORK_FLAG} -> {code}: {str(b)[:160]}")
+        old = b.get("old")  # what the flag was before this run (restored below)
         try:
             time.sleep(25)  # every control-plane instance reads config again within ~20 s
             bid, sid, _ = _create_running(ctx)
@@ -693,9 +694,12 @@ def browsers_pause_keeps_tabs(ctx):
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         finally:
-            # False, the default, not what the PUT read: an overlapping run read our True.
-            ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": False}, retry_503=False,
-                    headers={"Authorization": f"Bearer {key}"})
+            # Put back only what this run changed: a flag that was already on (a deliberate rollout)
+            # stays on; one this run turned on goes back off. An overlapping run that read our True
+            # leaves it on until this run's restore, which turns it off.
+            if old is not True:
+                ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": False}, retry_503=False,
+                        headers={"Authorization": f"Bearer {key}"})
 
 
 # A state in Playwright's storageState shape. Nothing here is fetched: loading and
