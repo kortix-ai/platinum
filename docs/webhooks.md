@@ -49,7 +49,7 @@ The test sends a `ping` event through the real delivery path, with the same sign
 
 ## Choose events
 
-A webhook gets every event (`["*"]`) unless you name events. Name them exactly: a pattern such as `"sandbox.*"` is refused with `400 bad_request`.
+A webhook gets every event (`["*"]`) unless you name events. Name them exactly: a pattern such as `"sandbox.*"` is refused.
 
 | Event | Fires when | `data` fields |
 |---|---|---|
@@ -57,7 +57,7 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `sandbox.state_updated` | A sandbox changes state | `sandbox_id, state, internal_ip`. A stop the host confirms adds `memory_saved`. See [Sandboxes](sandboxes.md). |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
 | `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts | `sandbox_id, mount` |
-| `snapshot.created` | A snapshot from `POST /v1/sandboxes/:id/snapshot`, or a fork's snapshot, is recorded. Once per snapshot. | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` or `"fork"`) |
+| `snapshot.created` | A snapshot you take, or a fork's snapshot, is recorded. Once per snapshot. | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` or `"fork"`) |
 | `snapshot.removed` | A snapshot is deleted, alone or with its sandbox. Once per snapshot. | `snapshot_id, sandbox_id, reason` (`"deleted"` or `"sandbox_deleted"`) |
 | `template.state_updated` | An async template build ends | `template_id, state` (`ready` or `failed`), `image` |
 | `org.usage_alert` | Month-to-date spend crosses the alert amount | `spend_micros, alert_micros` |
@@ -108,7 +108,7 @@ curl -X POST "$PT_API_URL/v1/webhooks" \
 | `events` | Optional. Default `["*"]`. |
 | `secret` | Optional. Your own signing secret, at least 16 characters. Generated when you leave it out. |
 
-A URL that resolves to a loopback, link-local, or private address is refused with `400`. To test a local server, expose it through a public tunnel.
+A URL that resolves to a loopback, link-local, or private address is refused. To test a local server, expose it through a public tunnel.
 
 ## Verify a delivery
 
@@ -258,14 +258,22 @@ curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH
 
 | Limit | Value |
 |---|---|
-| Webhooks per organization | 20. The 21st create gets `409`. |
+| Webhooks per organization | 20 |
 | URL length | 2048 characters |
 | Signing secret | At least 16 characters |
 | Response time | 5 seconds |
 | Attempts per delivery | 6 |
-| Test sends | 5 per webhook, then 1 every 10 s. 20 per organization, then 1 every 3 s. Else `429 rate_limited`. |
-| Manual retries | 10 per webhook, then 1 every 10 s. 60 per organization, then 1 per second. Else `429 rate_limited`. |
+| Test sends | 5 per webhook, then 1 every 10 s. 20 per organization, then 1 every 3 s |
+| Manual retries | 10 per webhook, then 1 every 10 s. 60 per organization, then 1 per second |
 | `list` and `deliveries` page size | Default 50, at most 200 |
+
+## Errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | `bad_request` | An event pattern such as `sandbox.*`, or a URL that resolves to a private address. |
+| `409` | | The organization has 20 webhooks. |
+| `429` | `rate_limited` | Over the test or manual retry rate. |
 
 ## Billing
 

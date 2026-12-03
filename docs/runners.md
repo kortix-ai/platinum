@@ -114,7 +114,7 @@ Debug a failed job by keeping its sandbox and opening a shell in it. Only an own
 | Idle runner | Deleted after 10 minutes with no job |
 | Debug hold | 60 minutes at most |
 | Platforms | Linux x64 only. Windows, macOS and arm64 are not available. |
-| Size of one runner | Your tier's limit for one sandbox. Read it with `GET /v1/auth/orgs/quota`. |
+| Size of one runner | Your [tier's limit](billing.md#sandbox-limits) for one sandbox |
 
 ## Billing
 

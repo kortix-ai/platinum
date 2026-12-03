@@ -6,7 +6,7 @@ description: Share your link, earn 10% of what the people you refer pay for 12 m
 
 The referral program pays you for the people you bring to Platinum. Each person who signs up through your link earns you a share of what they pay. Your link, your numbers and your payouts are on the [Referrals page](https://platinum.dev/dashboard#referrals) of the dashboard.
 
-Referrals are personal, so they live in the dashboard only. The API refuses an API key or an OAuth token here with `403 session_required`, and the SDKs and CLI have no referral commands.
+Referrals are personal, so they live in the dashboard only.
 
 ## How it works
 
