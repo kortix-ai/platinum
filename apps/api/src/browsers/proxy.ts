@@ -298,9 +298,11 @@ const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'num
  * opts.geo false: something else (the fingerprint) owns the timezone and languages. opts.follow:
  * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
+ * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
+ * Chromium's env, and the check alone runs.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null } = {},
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -346,6 +348,9 @@ export async function applyProxy(
     return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
   }
   const withGeo = opts.geo !== false;
+  // opts.launch false: Chromium already started with these switches (the create's env, image.ts
+  // LAUNCH_FLAGS_ENV), so nothing is written and Chromium is not restarted.
+  if (opts.launch === false && !withGeo) return { exitIp: lookup?.ip ?? null, geo };
   await applyLaunch(sandboxId, {
     flags: launchFlags(withGeo ? geo : null, p.type),
     env: withGeo ? launchEnv(geo) : [],

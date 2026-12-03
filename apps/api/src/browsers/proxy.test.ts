@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR, guestFiles } from './image';
+import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
@@ -185,6 +185,19 @@ test('a managed exit that answers neither request fails with 502 proxy_exit_unre
   }
 });
 
+test('a managed check with the switches already in Chromium writes nothing and restarts nothing', async () => {
+  guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.30', country: 'US' } }) });
+  probed.length = 0; wroteFlags.length = 0;
+  const r = await applyProxy('sbx_t', managed(), { geo: false, launch: false });
+  expect(r.exitIp).toBe('198.51.100.30');
+  expect(probed.map(([, u]) => u)).toEqual([GEO_LOOKUP_URL]);
+  expect(wroteFlags).toEqual([]);
+  // With the geo to apply (no fingerprint), the launch file is still written: launch false is only
+  // for switches the env already carries.
+  await applyProxy('sbx_t', managed(), { geo: true, launch: false });
+  expect(wroteFlags.length).toBe(1);
+});
+
 test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer passes, with no second request', async () => {
   guest(() => say(NO_ANSWER));
   const r = await applyProxy('sbx_t', resolveProxy(ProxyInput.parse({ server: 'http://p.example:3128' })));
@@ -193,6 +206,8 @@ test('a custom proxy keeps its own check: a tunnel whose lookup gets no answer p
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
+  // Switches a create already knows come from the env, and a launch file written later replaces them.
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) expect(sup).toContain('x=$PT_BROWSER_LAUNCH_FLAGS; [ -f $L/flags ] && x=$(cat $L/flags)');
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
   expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
   expect(BROWSER_SUPERVISOR).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);

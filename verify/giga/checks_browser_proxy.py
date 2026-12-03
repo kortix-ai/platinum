@@ -109,6 +109,12 @@ def _no_secret(where, body, secret):
         raise Fail(f"{where} carries the proxy password")
 
 
+# The browser's main Chromium process (no --type=, with the DevTools port): its command line.
+MAIN_CHROMIUM_CMDLINE = ("for d in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $d/cmdline 2>/dev/null); "
+                         "case \"$c\" in *--type=*) ;; */chromium*--remote-debugging-port*) echo \"$c\"; break;; esac; done")
+MANAGED_SWITCHES = ("--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
+
+
 @check("browsers.proxy", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_proxy(ctx):
     """A browser on its own proxy: geo of the exit country, no WebRTC around it, no credential in any read."""
@@ -203,14 +209,21 @@ def _proxy(ctx):
             ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
 
     # Managed: the residential proxy's own answer, whichever this target gives.
-    code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-proxy-managed", "proxy": {"type": "managed", "country": "US"}},
-                         timeout=240, retry_503=False)
+    code, b, ms = ctx.req("POST", "/v1/browsers", {"name": "giga-proxy-managed", "proxy": {"type": "managed", "country": "US"}},
+                          timeout=240, retry_503=False)
     if code == 201:
         try:
             p = b.get("proxy") or {}
             if (p.get("type"), p.get("country"), p.get("server")) != ("managed", "US", None):
                 raise Fail(f"managed proxy reads {p}")
             ctx.metric("managed_proxy", {k: p.get(k) for k in ("exit_ip", "timezone", "locale")})
+            ctx.time("managed_proxy_create", ms)
+            # Chromium carries the proxy's switches from its first start: they ride on the create's
+            # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart.
+            out = ctx.exec(b["sandbox_id"], MAIN_CHROMIUM_CMDLINE, check_rc=False)[0]
+            for sw in MANAGED_SWITCHES:
+                if sw not in out:
+                    raise Fail(f"a managed browser's Chromium runs without {sw}: {out[:200]!r}")
         finally:
             ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
     elif (code, b.get("code")) in ((400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment")):
