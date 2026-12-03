@@ -295,9 +295,6 @@
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; gap: 0.25rem; }
 /* the automation policy, one quiet line at the foot of the sidebar */
-.pt-foot-note { margin: 0.25rem 0 0; font-size: 0.75rem; line-height: 1.5; color: var(--color-fd-muted-foreground); text-wrap: pretty; }
-.pt-foot-note a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-@media (hover: hover) and (pointer: fine) { .pt-foot-note a:hover { color: var(--color-fd-foreground); } }
 
 /* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
    32 px icon buttons; the current theme is filled */

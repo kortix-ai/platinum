@@ -5,7 +5,6 @@
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import { source } from '@/lib/source';
-import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 import { AskAI } from '@/components/ask-ai';
 import { DocsThemeToggle } from '@/components/docs-theme-toggle';
 import { DocsSidebarShortcut } from '@/components/docs-sidebar-shortcut';
@@ -38,14 +37,9 @@ export default function Layout({ children }: { children: ReactNode }) {
               { title: 'Documentation', description: 'Concepts, guides & SDKs', url: '/docs', urls: DOCS_URLS },
               { title: 'API reference', description: 'Every endpoint, live', url: '/docs/api' },
             ],
-            // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the automation policy as one
-            // quiet line (it used to be a strip above every page), then the theme buttons and the X link.
+            // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the theme buttons and the X link.
             footer: (
               <>
-                <p className="pt-foot-note" aria-label="Automation guidance">
-                  {AUTOMATION_POLICY}{' '}
-                  <a href="/automation.md">Automation guidance</a>.
-                </p>
                 <DocsThemeToggle />
               </>
             ),
