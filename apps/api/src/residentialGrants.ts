@@ -1,6 +1,6 @@
 // Which sandboxes on a host get the residential proxy URL right now
-// (POST /internal/hosts/:id/residential-proxy, residentialProxy.ts), and which
-// orgs may ask for it at all.
+// (POST /internal/hosts/:id/residential-proxy, residentialProxy.ts), from which
+// provider, and which orgs may ask for it at all.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -8,7 +8,13 @@ import { sandboxes } from './db/schema';
 import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
 import { cfgBool, cfgJson, K } from './config';
-import { residentialProxyConfigured, residentialProxyUrl } from './residentialProxy';
+import { residentialHealth } from './residentialHealth';
+import { residentialBudget } from './residentialBudget';
+import {
+  chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyBudgetExhausted, ResidentialProxyUnavailable,
+  residentialProviderUrl, residentialProxyConfigured, residentialSessionKey,
+  type ResidentialProviderDecision, type ResidentialRefusalCode,
+} from './residentialProxy';
 
 /** A credential is configured AND flags.residential_proxy_enabled is on. */
 export function residentialProxyEnabled(): boolean {
@@ -102,11 +108,229 @@ export function browserProfileOf(r: { orgId: string; metadata: unknown }): { org
   return typeof profileId === 'string' && profileId ? { orgId: r.orgId, profileId } : null;
 }
 
-/** The proxy URL one granted sandbox gets: a browser started from a saved
- *  profile shares that profile's session (residentialProxy.ts residentialSessionId),
- *  anything else has its own. */
+// WHICH PROVIDER. A deployment can list several (RESIDENTIAL_PROXY_PROVIDERS,
+// residentialProxy.ts); chooseResidentialProvider picks one per SESSION from
+// the provider the session already has, the operator's per-org choice (first
+// grant only), and this node's health view (residentialHealth.ts).
+//
+// ONE RECORD PER SESSION, because one session is one exit IP. A browser started
+// from a saved profile shares the profile's session (residentialSessionKey):
+// recording the provider per sandbox let two browsers of one profile sit on two
+// providers, so two IPs, for as long as both ran, and sent the profile's next
+// browser to whichever provider was first that minute rather than to where the
+// profile was. So:
+//   - a profile's session (org, profile, country) is recorded in region_state
+//     under residential.session.<key>, written with a compare-and-set so two
+//     nodes granting two of its browsers at once agree on one provider;
+//   - a session of its own (any other sandbox) is recorded on the sandbox row,
+//     sandboxes.metadata.residentialProvider (+ residentialProviderMovedAt);
+//   - every sandbox row also carries residentialProvider for attribution.
+// The sandbox keys are platform keys: callers cannot set them, a fork or clone
+// does not carry them, vendor APIs do not echo them. Every record is written
+// only when it changes (and a profile's at most daily otherwise, so the prune
+// below keeps it), so a grant refresh costs no write. No migration.
+//
+// region_state is the region's database, so a profile used in two regions has a
+// record in each. Each region decides from the same order and override, so they
+// differ only after one region failed over on its own (OPS.md 6c).
+//
+// A SANDBOX THAT PREDATES THIS has no record and was on IPRoyal, the only
+// provider there was. Choosing for it afresh would move it (a new IP) whenever
+// the order puts another provider first. So a session with no record whose
+// sandbox has already sent residential traffic (sandbox_egress_cursor) is
+// recorded on IPRoyal, while IPRoyal is configured. A sandbox that never sent a
+// byte has no IP to keep and is placed normally.
+export const RESIDENTIAL_PROVIDER_KEY = 'residentialProvider';
+export const RESIDENTIAL_PROVIDER_MOVED_KEY = 'residentialProviderMovedAt';
+const SESSION_STATE_PREFIX = 'residential.session.';
+/** The provider every sandbox that predates the provider list was on. */
+const LEGACY_PROVIDER = 'iproyal';
+/** A profile session's record is touched this often while in use, and pruned after RECORD_TTL_DAYS idle. */
+const RECORD_TOUCH_MS = 24 * 3_600_000;
+export const RECORD_TTL_DAYS = 30;
+
+/** Where a session's grants come from, and when it last moved. */
+export interface ResidentialSessionRecord {
+  provider: string;
+  /** Epoch ms of the session's last move from one provider to another; null = never moved. */
+  movedAt: number | null;
+}
+
+/** The provider recorded on a sandbox row, or null. */
+export function residentialProviderOf(r: { metadata: unknown }): string | null {
+  const v = (r.metadata as Record<string, unknown> | null | undefined)?.[RESIDENTIAL_PROVIDER_KEY];
+  return typeof v === 'string' && v ? v : null;
+}
+
+/** A sandbox's own session record (its metadata), or null. */
+export function sandboxSessionRecord(r: { metadata: unknown }): ResidentialSessionRecord | null {
+  const provider = residentialProviderOf(r);
+  if (!provider) return null;
+  const m = (r.metadata as Record<string, unknown>)[RESIDENTIAL_PROVIDER_MOVED_KEY];
+  const movedAt = typeof m === 'number' ? m : typeof m === 'string' ? Date.parse(m) : NaN;
+  return { provider, movedAt: Number.isFinite(movedAt) ? movedAt : null };
+}
+
+/** limits.org_overrides[orgId].residentialProvider: the provider an operator puts
+ *  this org's NEW sessions on. A name that is not configured here is ignored (the
+ *  normal order applies); anything but a string reads as absent. */
+export function residentialProviderOverride(orgId: string): string | null {
+  try {
+    const v = (cfgJson<Record<string, { residentialProvider?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.residentialProvider;
+    return typeof v === 'string' && v ? v.toLowerCase() : null;
+  } catch { return null; }
+}
+
+/** residential.failover_past_cap: an exhausted provider is failed over like a down one. */
+export function residentialFailoverPastCap(): boolean {
+  try { return cfgBool(K.RESIDENTIAL_FAILOVER_PAST_CAP); } catch { return false; }
+}
+
+/** What a grant reads of a node's health (residentialHealth.ts ResidentialHealth).
+ *  A bare function is `healthy`, with down = not healthy and nothing exhausted. */
+export interface ResidentialHealthView {
+  healthy: (name: string) => boolean;
+  down?: (name: string) => boolean;
+  exhausted?: (name: string) => boolean;
+}
+type HealthArg = ResidentialHealthView | ((name: string) => boolean);
+const viewOf = (h: HealthArg): ResidentialHealthView => (typeof h === 'function' ? { healthy: h } : h);
+
+export type ResidentialGrant =
+  | { provider: string; url: string; moved: boolean }
+  | { refused: ResidentialRefusalCode; provider: string };
+
+/**
+ * The provider and proxy URL one granted sandbox gets, given its session's record
+ * (`session`; absent: the sandbox's own, from its metadata). A browser started
+ * from a saved profile shares that profile's session (residentialProxy.ts
+ * residentialSessionKey), anything else has its own.
+ */
+export function residentialGrantFor(
+  r: { id: string; orgId: string; metadata: unknown },
+  country: string | null,
+  health: HealthArg = residentialHealth,
+  session?: ResidentialSessionRecord | null,
+  opts: { failoverPastCap?: boolean; now?: number } = {},
+): ResidentialGrant {
+  const view = viewOf(health);
+  const rec = session === undefined ? sandboxSessionRecord(r) : session;
+  const d: ResidentialProviderDecision | null = chooseResidentialProvider({
+    order: configuredResidentialProviders(),
+    current: rec?.provider ?? null,
+    movedAt: rec?.movedAt ?? null,
+    preferred: residentialProviderOverride(r.orgId),
+    healthy: view.healthy,
+    down: view.down,
+    exhausted: view.exhausted,
+    failoverPastCap: opts.failoverPastCap ?? residentialFailoverPastCap(),
+    now: opts.now,
+  });
+  if (!d) throw new ResidentialProxyUnavailable();
+  if ('refused' in d) return d;
+  const key = residentialSessionKey(r.id, { country, profile: browserProfileOf(r) });
+  return { provider: d.provider, moved: d.moved, url: residentialProviderUrl(d.provider, { key, country }) };
+}
+
+/** The proxy URL one granted sandbox's first grant gets, every provider healthy. */
 export function residentialGrantUrl(r: { id: string; orgId: string; metadata: unknown }, country: string | null): string {
-  return residentialProxyUrl(r.id, { country, profile: browserProfileOf(r) });
+  const g = residentialGrantFor(r, country, () => true, null);
+  if ('refused' in g) throw new ResidentialProxyUnavailable();
+  return g.url;
+}
+
+/** A new residential request while this deployment is at its spend ceiling
+ *  (residentialBudget.ts): the error to answer (503), or null. */
+export async function residentialBudgetRefusal(): Promise<ResidentialProxyBudgetExhausted | null> {
+  return (await residentialBudget.state()).exhausted ? new ResidentialProxyBudgetExhausted() : null;
+}
+
+type StoredRecord = ResidentialSessionRecord & { touchedAt: number };
+
+const recordValue = (rec: ResidentialSessionRecord, orgId: string) =>
+  JSON.stringify({ provider: rec.provider, movedAt: rec.movedAt == null ? null : new Date(rec.movedAt).toISOString(), orgId });
+
+function parseStored(value: unknown, updatedAt: unknown): StoredRecord | null {
+  const v = (typeof value === 'string' ? JSON.parse(value) : value) as { provider?: unknown; movedAt?: unknown } | null;
+  if (!v || typeof v.provider !== 'string' || !v.provider) return null;
+  const moved = typeof v.movedAt === 'string' ? Date.parse(v.movedAt) : NaN;
+  return { provider: v.provider, movedAt: Number.isFinite(moved) ? moved : null, touchedAt: new Date(String(updatedAt)).getTime() || 0 };
+}
+
+/** The recorded profile sessions among `keys`, by state key. */
+async function readSessionRecords(keys: string[]): Promise<Map<string, StoredRecord>> {
+  const out = new Map<string, StoredRecord>();
+  if (!keys.length) return out;
+  const rows = await db.execute(sql`
+    SELECT key, value, updated_at FROM region_state
+     WHERE key IN (SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))`) as unknown as Array<{ key: string; value: unknown; updated_at: unknown }>;
+  for (const r of rows) {
+    const rec = parseStored(r.value, r.updated_at);
+    if (rec) out.set(r.key, rec);
+  }
+  return out;
+}
+
+/**
+ * Writes a profile session's record if it is still what this node read
+ * (`expected`: the provider read, null when there was no row). Returns the
+ * record that holds afterwards: this one, or the one another node wrote first.
+ * A failed write is logged and this node's decision stands for this grant.
+ */
+async function writeSessionRecord(key: string, expected: string | null, rec: ResidentialSessionRecord, orgId: string): Promise<ResidentialSessionRecord> {
+  try {
+    const won = expected === null
+      ? await db.execute(sql`
+          INSERT INTO region_state (key, value, updated_by, updated_at)
+          VALUES (${key}, ${recordValue(rec, orgId)}::jsonb, 'residential-grants', now())
+          ON CONFLICT (key) DO NOTHING RETURNING key`)
+      : await db.execute(sql`
+          UPDATE region_state SET value = ${recordValue(rec, orgId)}::jsonb, updated_by = 'residential-grants', updated_at = now()
+           WHERE key = ${key} AND value->>'provider' = ${expected} RETURNING key`);
+    if ((won as unknown as unknown[]).length) return rec;
+    return (await readSessionRecords([key])).get(key) ?? rec;
+  } catch (e) {
+    console.warn(`[residential] could not record provider ${rec.provider} for a profile session: ${(e as Error)?.message ?? e}`);
+    return rec;
+  }
+}
+
+async function touchSessionRecord(key: string): Promise<void> {
+  try {
+    await db.execute(sql`UPDATE region_state SET updated_at = now() WHERE key = ${key}`);
+  } catch { /* the next grant touches it again */ }
+}
+
+/** Drops profile-session records no grant has touched for RECORD_TTL_DAYS (region leader, billing.ts). */
+export async function pruneResidentialSessions(): Promise<void> {
+  await db.execute(sql`
+    DELETE FROM region_state
+     WHERE key LIKE ${SESSION_STATE_PREFIX + '%'} AND updated_at < now() - make_interval(days => ${RECORD_TTL_DAYS})`);
+}
+
+/** Records the provider a sandbox's grant now comes from on its row; `movedAt`
+ *  when its own session moved. A failed write is logged, not thrown: the grant
+ *  is still right, and the next refresh retries. */
+async function recordSandboxProvider(sandboxId: string, provider: string, movedAt?: number): Promise<void> {
+  const patch: Record<string, unknown> = { [RESIDENTIAL_PROVIDER_KEY]: provider };
+  if (movedAt !== undefined) patch[RESIDENTIAL_PROVIDER_MOVED_KEY] = new Date(movedAt).toISOString();
+  try {
+    await db.execute(sql`
+      UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb
+       WHERE id = ${sandboxId}`);
+  } catch (e) {
+    console.warn(`[residential] could not record provider ${provider} on ${sandboxId}: ${(e as Error)?.message ?? e}`);
+  }
+}
+
+/** Which of `ids` already sent residential traffic: the sandboxes that predate the provider list. */
+async function sentResidentialTraffic(ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await db.execute(sql`
+    SELECT DISTINCT sandbox_id FROM sandbox_egress_cursor
+     WHERE sandbox_id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+       AND residential_last_bytes > 0`) as unknown as Array<{ sandbox_id: string }>;
+  return new Set(rows.map((r) => r.sandbox_id));
 }
 
 /**
@@ -115,18 +339,77 @@ export function residentialGrantUrl(r: { id: string; orgId: string; metadata: un
  * spend and that has paid (residentialProxyPaidFor). Every other id is left
  * out, which the host reads as a refusal. This is what withdraws a grant made
  * before either answer changed, within the host's re-check interval.
+ *
+ * Also left out, with the refusal code logged:
+ *   - every sandbox, while this deployment is at residential.monthly_cap_gb
+ *     (residential_proxy_budget_exhausted, residentialBudget.ts);
+ *   - a sandbox whose session's provider is exhausted, unless
+ *     residential.failover_past_cap (residential_provider_exhausted).
+ * A session whose provider changed (its first grant, or a move) has it recorded.
  */
-export async function residentialGrants(hostId: string, sandboxIds: string[]): Promise<Array<{ sandboxId: string; url: string }>> {
+export async function residentialGrants(
+  hostId: string,
+  sandboxIds: string[],
+  health: HealthArg = residentialHealth,
+): Promise<Array<{ sandboxId: string; url: string }>> {
   if (!residentialProxyEnabled() || sandboxIds.length === 0) return [];
+  if ((await residentialBudget.state()).exhausted) {
+    console.warn(`[residential] host ${hostId}: ${sandboxIds.length} grant(s) refused: residential_proxy_budget_exhausted`);
+    return [];
+  }
   const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
     .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));
-  const out: Array<{ sandboxId: string; url: string }> = [];
+  const items: Array<{ r: typeof rows[number]; country: string | null; key: string; stateKey: string | null }> = [];
   for (const r of rows) {
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
-    out.push({ sandboxId: r.id, url: residentialGrantUrl(r, res.country) });
+    const profile = browserProfileOf(r);
+    const key = residentialSessionKey(r.id, { country: res.country, profile });
+    items.push({ r, country: res.country, key, stateKey: profile ? SESSION_STATE_PREFIX + key : null });
   }
+  if (!items.length) return [];
+
+  const stored = await readSessionRecords([...new Set(items.map((i) => i.stateKey).filter((k): k is string => !!k))]);
+  const recordOf = (i: typeof items[number]): ResidentialSessionRecord | null =>
+    (i.stateKey ? stored.get(i.stateKey) : null) ?? sandboxSessionRecord(i.r);
+  const legacy = configuredResidentialProviders().includes(LEGACY_PROVIDER)
+    ? await sentResidentialTraffic(items.filter((i) => !recordOf(i)).map((i) => i.r.id))
+    : new Set<string>();
+
+  const view = viewOf(health);
+  const failoverPastCap = residentialFailoverPastCap();
+  const now = Date.now();
+  const settled = new Map<string, ResidentialSessionRecord>();
+  const refused: string[] = [];
+  const out: Array<{ sandboxId: string; url: string }> = [];
+  for (const i of items) {
+    let rec = (i.stateKey ? settled.get(i.stateKey) : undefined) ?? recordOf(i)
+      ?? (legacy.has(i.r.id) ? { provider: LEGACY_PROVIDER, movedAt: null } : null);
+    let g = residentialGrantFor(i.r, i.country, view, rec, { failoverPastCap, now });
+    if (i.stateKey && !settled.has(i.stateKey)) {
+      const persisted = stored.get(i.stateKey) ?? null;
+      const want: ResidentialSessionRecord = 'refused' in g ? rec! : { provider: g.provider, movedAt: g.moved ? now : rec?.movedAt ?? null };
+      if (want && (!persisted || persisted.provider !== want.provider)) {
+        const holds = await writeSessionRecord(i.stateKey, persisted?.provider ?? null, want, i.r.orgId);
+        if (holds.provider !== want.provider) {
+          // Another node recorded this session first: follow it.
+          rec = holds;
+          g = residentialGrantFor(i.r, i.country, view, holds, { failoverPastCap, now });
+        }
+      } else if (persisted && now - persisted.touchedAt > RECORD_TOUCH_MS) {
+        await touchSessionRecord(i.stateKey);
+      }
+      if (!('refused' in g)) settled.set(i.stateKey, { provider: g.provider, movedAt: g.moved ? now : rec?.movedAt ?? null });
+    }
+    if ('refused' in g) { refused.push(`${i.r.id} (${g.provider}: ${g.refused})`); continue; }
+    // The row: its attribution, and for a session of its own the session's record too.
+    if (g.provider !== residentialProviderOf(i.r)) {
+      await recordSandboxProvider(i.r.id, g.provider, !i.stateKey && g.moved ? now : undefined);
+    }
+    out.push({ sandboxId: i.r.id, url: g.url });
+  }
+  if (refused.length) console.warn(`[residential] host ${hostId}: grant refused for ${refused.join(', ')}`);
   return out;
 }

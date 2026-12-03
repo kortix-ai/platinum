@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -744,9 +744,11 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // service sets it through serviceMetadataOf below. browser_profile_id is the
 // saved profile that browser started from, and picks its residential session
 // (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
-// another profile's exit IP.
+// another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
+// is the residential provider a sandbox's grants come from, which keeps it
+// there: a caller's would pick the provider the operator chooses.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
   return rest;
 }
 
@@ -2215,7 +2217,9 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * is that browser's saved profile, which keys its residential session
  * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
  * own. `probationProbe` marks a host-probation probe, which probation.ts
- * evaluates and removes.
+ * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
+ * is the provider the source's residential grants come from (residentialGrants.ts);
+ * a copy has its own session and gets its provider on its own first grant.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2236,6 +2240,7 @@ const UNCARRIED_METADATA = new Set([
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
+  'residentialProvider', 'residentialProviderMovedAt',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -4503,6 +4508,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
       const e = new ResidentialProxyRequiresPayment();
       return c.json({ error: e.message, code: e.code }, 402);
+    }
+    // The deployment's residential spend ceiling (residentialBudget.ts): at it,
+    // every grant is refused, so a new residential sandbox would only fail its
+    // web connections. Same place as the payment rule, for the same reasons.
+    if (netPolicy?.residential) {
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -12490,6 +12502,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

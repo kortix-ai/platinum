@@ -436,11 +436,11 @@ The list lives in the memory of the host-agent that runs the sandbox. It is clea
 
 ## Exit through a residential IP
 
-A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address. If the residential provider itself goes down, the sandbox moves to another provider when one is available, which also gives it a new exit IP. A short blip does not move it, and it does not move back when the first provider recovers.
 
 [Browsers](browsers.md#one-exit-ip-per-profile) started from one saved profile share one exit IP for each country. They keep it while the provider keeps it. The provider can replace it, on average after days. Two browsers from one profile running at once share the IP.
 
-The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`.
+The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`. When the platform's residential traffic for the month reaches its limit, a request that turns it on gets `503` with code `residential_proxy_budget_exhausted`, and residential sandboxes fail their web connections closed until the limit is lifted. They never fall back to the datacenter address.
 
 Warning: `updateNetwork`, `update_network`, and `pt sandbox network` replace the whole policy. Sending only the residential proxy removes your allow, deny, and header rules. An update without it turns the proxy off. Read the policy with `pt sandbox network $ID --show`, then send all of it in one call.
 

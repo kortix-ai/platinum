@@ -220,7 +220,7 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
-      + '402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null.',
@@ -1398,8 +1398,18 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: ref('BrowserPoolUse'),
       default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
       max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+      prices: ref('BrowserPrices'),
     },
-    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max'],
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max', 'prices'],
+  },
+  BrowserPrices: {
+    type: 'object',
+    description: 'What a browser\'s bytes bill at now, in US dollars per GiB, read from the live pricing configuration.',
+    properties: {
+      residential_gib_usd: { type: 'number', description: 'Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.' },
+      egress_gib_usd: { type: 'number', description: 'Per GiB the browser sends to the internet.' },
+    },
+    required: ['residential_gib_usd', 'egress_gib_usd'],
   },
   BrowserSize: {
     type: 'object',
@@ -1437,7 +1447,7 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit.',
       oneOf: [
         { type: 'boolean' },
         { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },

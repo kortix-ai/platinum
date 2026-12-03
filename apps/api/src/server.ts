@@ -152,6 +152,7 @@ import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startResidentialRefill } from './residentialRefill';
+import { startResidentialHealthProbe } from './residentialHealth';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
 import { listRegions } from './regions';
@@ -3621,6 +3622,9 @@ startCacheNodeStaleWatch(() => globalLeader.isLeader());
 // Leader-only: keeps the residential proxy sub-user of this deployment topped up
 // from the provider account pool, and pages when it cannot. See residentialRefill.ts.
 startResidentialRefill(() => globalLeader.isLeader());
+// Every node: probes each residential provider once a minute while two or more
+// are configured, so this node's grants skip one that fails. See residentialHealth.ts.
+startResidentialHealthProbe();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());

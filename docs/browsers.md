@@ -373,6 +373,7 @@ curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
 | `available` | Browsers that fit now, beside your other sandboxes. |
 | `pool` | `used` and `cap` of vCPU, memory and disk. |
 | `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+| `prices` | Dollars per GiB, as billed now: `residential_gib_usd` through the managed proxy (both directions), on top of `egress_gib_usd` for bytes sent. |
 
 A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
 
@@ -811,6 +812,7 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `proxy_exit_unreachable` | 502 | The managed proxy's exit answers no request. The create leaves nothing behind. Create the browser again to get a new exit. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |

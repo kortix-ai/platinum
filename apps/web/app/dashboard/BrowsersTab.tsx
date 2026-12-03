@@ -27,7 +27,7 @@ import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { Checkbox } from '@/components/ui/choice';
-import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, SUPPORTED_COUNTRIES, buildCreateBody, countryLabel, curlFor } from './browser-create';
+import { DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, PLATFORMS, PROXY_COUNTRIES, buildCreateBody, countriesByName, countryLabel, curlFor, residentialNote, startSeconds } from './browser-create';
 import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
@@ -683,6 +683,20 @@ function useRegions(api) {
   return regions;
 }
 
+// The per-GiB prices the residential proxy bills now (GET /v1/browsers/limits `prices`, read from
+// the API's pricing config); null while they load or if the read fails, which leaves the note
+// without a number.
+function useGibPrices(api) {
+  const [prices, setPrices] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/limits', { quiet: true })
+      .then((r) => { if (!cancelled) setPrices(r?.prices ?? null); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return prices;
+}
+
 // ui.Field's label is not tied to its control, so each control carries its own name.
 const NB_LABEL = {
   name: 'Name', profileId: 'Saved profile', managedCountry: 'Exit country', proxyServer: 'Proxy server',
@@ -704,10 +718,20 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
   const { Drawer, Field, toast } = ui;
   const profiles = useProfiles(api);
   const regions = useRegions(api);
+  const prices = useGibPrices(api);
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM }));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [bad, setBad] = useState('');           // the form field the error is about
+  // How long this create has run, shown live on the button: the honest number, not the API's
+  // worst-case timeout (a warm create answers in about a second).
+  const [startedAt, setStartedAt] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!busy || !startedAt) return undefined;
+    const t = setInterval(() => setElapsed(Date.now() - startedAt), 100);
+    return () => clearInterval(t);
+  }, [busy, startedAt]);
   // Closing the panel does not stop a create: once it answers, the list reloads.
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -722,11 +746,13 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
     if (busy) return;
     const out = buildCreateBody(form);
     if (out.error) return refuse(out);
+    const t0 = Date.now();
+    setStartedAt(t0); setElapsed(0);
     setBusy(true); setErr(''); setBad('');
     try {
-      // The API answers once Chromium is reachable: up to about 90 s.
+      // The API answers once the browser can take a CDP connection.
       const r = await api.post('/v1/browsers', out.body, { quiet: true });
-      toast.success('browser ready');
+      toast.success(`browser ready in ${startSeconds(Date.now() - t0)}`);
       onCreated(r, alive.current);
     } catch (e) {
       if (alive.current) { setErr(errText(e)); setBusy(false); } else toast.error(errText(e));
@@ -768,7 +794,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
       h('div', { className: 'flex-1' }),
       h(Button, { variant: 'secondary', disabled: busy, onClick: onClose }, 'Cancel'),
       h(Button, { variant: 'accent', disabled: busy, onClick: create },
-        h(BusyLabel, { busy, idle: 'Create', working: 'Starting… (up to 90 s)' }))));
+        h(BusyLabel, { busy, idle: 'Create', working: `Starting… ${startSeconds(elapsed)}` }))));
 
   return h(Drawer, {
     title: 'New browser', subtitle: 'Every option has a default. Create as is for a headless browser.',
@@ -794,8 +820,8 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         seg('network', 'Network', [['direct', 'Direct'], ['managed', 'Residential'], ['custom', 'Your own proxy']]),
         form.network === 'direct' && h(Note, null, 'No proxy. The browser reaches sites directly from its sandbox.'),
         form.network === 'managed' && h('div', { className: 'mt-4' },
-          field('Exit country (optional)', country('managedCountry', 'Any, or a code such as US')),
-          h(Note, null, 'Platinum’s residential proxy. Billed per GiB, like the residential proxy for sandboxes. Needs an organization that has bought credits.')),
+          field('Exit country', select('managedCountry', [['', 'Any country'], ...countriesByName(PROXY_COUNTRIES).map((c) => [c, countryLabel(c)])])),
+          h(Note, null, residentialNote(prices))),
         form.network === 'custom' && h('div', { className: 'mt-4' },
           field('Server', text('proxyServer', { placeholder: 'socks5://proxy.example.com:1080' }), 'scheme://host:port, with http, https or socks5.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
@@ -810,7 +836,7 @@ function NewBrowserPanel({ api, ui, onClose, onCreated }) {
         form.identity === 'auto' && h(Note, null, 'One consistent desktop Chrome. Every browser started from the same profile is the same machine. Its country follows the proxy’s country, else US.'),
         form.identity === 'off' && h(Note, null, 'Plain Chromium, for a client that applies a fingerprint of its own.'),
         form.identity === 'custom' && h('div', { className: 'mt-4' },
-          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...SUPPORTED_COUNTRIES.map((c) => [c, countryLabel(c)])]),
+          field('Country', select('fpCountry', [['', 'From the proxy’s country, else US'], ...countriesByName().map((c) => [c, countryLabel(c)])]),
             'Picks the languages and the timezone. Give your proxy’s exit country.'),
           h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-x-3' },
             field('Timezone (optional)', text('fpTimezone', { placeholder: 'Europe/Berlin' })),
