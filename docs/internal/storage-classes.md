@@ -303,9 +303,30 @@ already on the scratch disk. A worktree goes with `git worktree remove`
 `/work/.pt/clean.log` with its branch and commit. `ptxp work clean --plan`
 shows the next pass.
 
-**Placement on for existing boxes (`EXISTING_BOXES`).** The founder's ask
-above stands; the evidence from main2's opt-in is in the PR that added this
-section.
+**Placement on for existing boxes (`EXISTING_BOXES`): not yet (2026-12-03).**
+main2 opted in (`on`) at 19:32. What its log and state showed, read-only:
+
+- The first scan took ~17 min (5 of them `apt-get install xfsprogs`: main2's
+  image predates it) and moved one folder; 40 scans in the next 90 min moved
+  a few folders each, with 12–43 waiting behind the box-wide "a build is
+  running" check. No move failed and no deps filesystem was remade.
+- Its status was invisible: `/run/pt/placement.txt` could not be written
+  (fixed: #3974).
+- **Moving a pnpm `node_modules` by copying multiplies it.** On `/work` the
+  worktrees' `node_modules` shared their files with pnpm's store through hard
+  links; `cp -a` to the deps filesystem made each a full copy (5.5–5.9 GB per
+  suna worktree, `.next` 6–7 GB). In ~45 min the deps filesystem went from 24
+  to 80 GB of 89 (91%) while `/work` fell only from 52% to 48%. Placement
+  stops moving when the deps filesystem has no room, but builds writing into
+  placed folders would then fail with no space.
+
+Before `EXISTING_BOXES` is turned on: (1) a pnpm `node_modules` (one with a
+`.modules.yaml`) moves by a reinstall from the store on the deps filesystem
+(clones) instead of a copy, and only with no process in its worktree; (2)
+idle worktrees' placed build output on the scratch disk is trimmed when the
+deps filesystem fills, by the rules of the Housekeeping table; (3) #3974 and
+#3978 have run on main2 for a day. New boxes are not affected: they place
+`node_modules` before the first install, so nothing is ever copied.
 
 ## Why bind mounts, not links (measured)
 
