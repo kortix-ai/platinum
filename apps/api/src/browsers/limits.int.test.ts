@@ -23,9 +23,14 @@ let templateId = '';
 let hostId = '';
 const mySandboxes: string[] = [];
 
+// Each mock keeps the real module's other exports and replaces only what this file controls
+// (as browsers.regioncreate.test.ts does), so a new import elsewhere never breaks this file at load.
+const real = { dispatch: await import('../compat/core/dispatch'), invm: await import('../invmAgent') };
+
 // The sandbox layer: a create lands a running row of the browser's size on our host, with the
 // caller's metadata and the private port-3000 exposure the real create writes; delete tombstones it.
 mock.module('../compat/core/dispatch', () => ({
+  ...real.dispatch,
   internalRequestRaw: async () => { throw new Error('unused'); },
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body });
@@ -46,9 +51,8 @@ mock.module('../compat/core/dispatch', () => ({
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
   },
 }));
-const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
-  ...realInvm,
+  ...real.invm,
   // Every exec is the CDP probe, and Chromium answers.
   execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }),
 }));

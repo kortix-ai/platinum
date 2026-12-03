@@ -92,6 +92,8 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `name` | Optional label, 1 to 64 characters. |
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
+| `max_duration_minutes` | Pause the browser once it has run this long in one go, 1 to 10080. See [Cost and limits](#cost-and-limits). CLI: `--max-duration`. |
+| `on_expire` | `pause` (the default) or `delete`, at `expires_at`. Needs `max_duration_minutes`. CLI: `--on-expire`. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
@@ -221,6 +223,98 @@ Memory may not survive. Plan for these to be lost:
 - logins that depend on any of the above
 
 Write your code to reconnect, and to sign in again when a login is gone. To keep a login reliably, [save it to a profile](#saved-profiles).
+
+## Cost and limits
+
+A running browser is billed until it is paused or deleted. These four tools keep a forgotten one from running up a bill.
+
+### See what a browser has cost
+
+`get` returns `usage`: what the browser has used since it was created, and an estimated cost.
+
+```ts
+const one = await client.browsers.get(browser.id);
+console.log(one.usage?.running_seconds, one.usage?.estimated_cost_usd);
+```
+```python
+one = client.browsers.get(browser["id"])
+print(one["usage"]["running_seconds"], one["usage"]["estimated_cost_usd"])
+```
+```bash
+# Prints the browser, then its usage and expiry on stderr.
+pt browser get brw_01...
+```
+```curl
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Field | Meaning |
+|---|---|
+| `running_seconds` | Billed running time. |
+| `egress_bytes` | Bytes the browser sent to the internet. |
+| `residential_bytes` | Bytes through the managed proxy, both directions. |
+| `estimated_cost_usd` | The sum of `breakdown_usd`: `compute`, `storage`, `requests`, `egress` and `residential`. |
+
+The numbers are an estimate, not your bill. Running time and compute are the billed usage, as on the sandbox's `/usage`. Bytes are priced at the current per-GiB prices. Usage is metered about once a minute, so the last minute or two is missing. A `list` row has no `usage`.
+
+### Cap how long a browser runs
+
+Set `max_duration_minutes` on create, from 1 to 10080 (seven days). The browser is paused once it has run that long in one go. Reads show `expires_at`, when that happens.
+
+```ts
+const capped = await client.browsers.create({ max_duration_minutes: 60 });
+console.log(capped.expires_at);
+```
+```python
+capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+print(capped["expires_at"])
+```
+```bash
+pt browser create --max-duration 60
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"max_duration_minutes": 60}'
+```
+
+The clock starts at each start: the create, a resume, or a client connecting to the paused browser. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
+
+Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why.
+
+### Your organization's idle timeout
+
+A create without `idle_timeout_minutes` gets your organization's default. It is `0` (never) unless your operator sets one. An operator sets it per organization, per plan, or for everyone. A create that names its own timeout keeps it.
+
+The idle timer counts messages your client sends over CDP, so a script that is working is not paused.
+
+### Running browsers and your limit
+
+`list` sends an `X-Total-Running` header: how many of your browsers are running now. `limits` returns that count against how many browsers your resource pool fits.
+
+```ts
+const limits = await client.browsers.limits();
+console.log(`${limits.running} running, ${limits.available} more fit`);
+```
+```python
+limits = client.browsers.limits()
+print(limits["running"], limits["available"])
+```
+```bash
+pt api /v1/browsers/limits
+```
+```curl
+curl "$PT_API_URL/v1/browsers/limits" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+| Field | Meaning |
+|---|---|
+| `running` | Browsers running now. |
+| `max_running` | Browsers your pool fits with nothing else running. |
+| `available` | Browsers that fit now, beside your other sandboxes. |
+| `pool` | `used` and `cap` of vCPU, memory and disk. |
+| `default_idle_timeout_minutes` | What a create without `idle_timeout_minutes` gets. |
+
+A browser is a sandbox of 2 vCPU, 2048 MB and 10 GB. Your sandboxes share the same pool. Both counts are for the region that answers.
 
 ## Get a fresh CDP URL
 
@@ -502,6 +596,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | Chromium per browser | One, with one profile. Create more browsers to work in parallel. |
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
 | Idle timeout | 0 (never) to 43200 minutes |
+| Maximum run time | 1 to 10080 minutes in one go, or none |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
 
