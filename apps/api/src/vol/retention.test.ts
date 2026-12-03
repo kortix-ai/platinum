@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { canonical, openMatches, parseRetention, retentionOpts, sameRetention } from './retention';
 import { volumeStoredBudget } from './limits';
+import { __setConfigValueForTest, K } from '../config';
 
 const GIB = 1024 ** 3;
 const code = (v: unknown) => { try { return parseRetention(v); } catch (e: any) { return `${e.status} ${e.code}: ${e.message}`; } };
@@ -67,7 +68,7 @@ test('retention options: the default policy, never_expire and a window', () => {
   expect(retentionOpts({ mode: 'window', days: 90, keep_last: 1000 }, h)).toEqual({ keepLast: 1000, days: 90 });
 });
 
-test('the stored-bytes budget: size x factor; never_expire: max_stored_bytes, else the larger of the ceiling and size x factor', () => {
+test('the stored-bytes budget: size x factor; never_expire: the larger of the setting and size x factor, max_stored_bytes only lowers it', () => {
   const v = { maxBytes: 10 * GIB, sizeGb: 10 };
   expect(volumeStoredBudget({ ...v, retention: null }, 4)).toBe(40 * GIB);
   expect(volumeStoredBudget({ ...v, retention: { mode: 'window', days: 30, keep_last: 50 } }, 4)).toBe(40 * GIB);
@@ -77,8 +78,32 @@ test('the stored-bytes budget: size x factor; never_expire: max_stored_bytes, el
   const big = { maxBytes: 1024 * GIB, sizeGb: 1024 };
   expect(volumeStoredBudget({ ...big, retention: null }, 4)).toBe(4096 * GIB);
   expect(volumeStoredBudget({ ...big, retention: { mode: 'never_expire' } }, 4)).toBe(4096 * GIB);
-  // A named budget is that budget, below size x factor too.
+  // A smaller max_stored_bytes is the budget, below size x factor too.
   expect(volumeStoredBudget({ ...big, retention: { mode: 'never_expire', max_stored_bytes: 300 * GIB } }, 4)).toBe(300 * GIB);
+});
+
+describe('the operator lowers limits.vol_never_expire_stored_bytes to 100 GiB (a max_stored_bytes of 300 GiB was stored under 400 GiB)', () => {
+  const lowered = <T>(f: () => T): T => {
+    __setConfigValueForTest(K.VOL_NEVER_EXPIRE_STORED_BYTES, 100 * GIB);
+    try { return f(); } finally { __setConfigValueForTest(K.VOL_NEVER_EXPIRE_STORED_BYTES, undefined); }
+  };
+  const small = { maxBytes: 10 * GIB, sizeGb: 10 }; // size x 4 = 40 GiB, below the setting
+  const large = { maxBytes: 50 * GIB, sizeGb: 50 }; // size x 4 = 200 GiB, above the setting
+  test('a volume whose budget comes from the setting drops at once, also when its max_stored_bytes is higher', () => {
+    lowered(() => {
+      expect(volumeStoredBudget({ ...small, retention: { mode: 'never_expire', max_stored_bytes: 300 * GIB } }, 4)).toBe(100 * GIB);
+      expect(volumeStoredBudget({ ...small, retention: { mode: 'never_expire' } }, 4)).toBe(100 * GIB);
+    });
+  });
+  test('a large volume keeps size x factor, never less', () => {
+    lowered(() => {
+      expect(volumeStoredBudget({ ...large, retention: { mode: 'never_expire', max_stored_bytes: 300 * GIB } }, 4)).toBe(200 * GIB);
+      expect(volumeStoredBudget({ ...large, retention: { mode: 'never_expire' } }, 4)).toBe(200 * GIB);
+    });
+  });
+  test('a large volume with a smaller max_stored_bytes gets that value', () => {
+    lowered(() => expect(volumeStoredBudget({ ...large, retention: { mode: 'never_expire', max_stored_bytes: 150 * GIB } }, 4)).toBe(150 * GIB));
+  });
 });
 
 test('an open matches by mode, a window\'s numbers, and max_stored_bytes only when the open names it', () => {

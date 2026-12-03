@@ -3,6 +3,9 @@
 // commits), paging across the two, a block commit id that still resolves,
 // and new versions as the volume is written (vol/sharedfsCheckpoint.ts).
 // Reads and restores at a block commit go to a stand-in block gateway.
+// A move that stops after its copy leaves the copy for the next run, unless
+// the volume has its own retention by then: no run moves it, so the copy is
+// removed.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -304,7 +307,44 @@ t('a volume given its own retention while it is moved stays block: the flip refu
   const o = await convertDrive(id, { log: () => {} });
   expect(onGatewayRequest).toBeNull();
   expect(o).toMatchObject({ result: 'failed', step: 'flip' });
-  expect(o.detail).toContain('own_retention');
+  expect(o.detail).toContain('own_retention: the volume was given its own retention meanwhile');
   const [row] = await pg`SELECT fs_type, retention FROM volumes WHERE id = ${id}`;
   expect(row).toEqual({ fs_type: 'block', retention: { mode: 'never_expire' } });
+  // The copy ran (cfg.json), and no later run moves this volume: nothing of the copy stays in its shared namespace.
+  expect(o.passes![0]!.files).toBe(1);
+  expect(o.detail).toContain('own_retention: the shared copy is removed (1 root entry)');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  expect((await sfsFiles.list(id, { path: '/', recursive: true, max: 100 })).entries).toEqual([]);
+}, 180_000);
+
+t('a move stopped at its copy: the copy stays for the next run, unless the volume has its own retention by then', async () => {
+  const { newVolumeId } = await import('./paths');
+  const { convertDrive } = await import('./driveToShared');
+  const { sfsFiles } = await import('./sharedfsFiles');
+  for (const [name, retention] of [['copy-kept', null], ['copy-removed', '{"mode":"window","days":30,"keep_last":200}']] as const) {
+    const id = newVolumeId();
+    const c0 = newCommitId();
+    await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, fs_type)
+             VALUES (${id}, ${orgId}, ${name}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'drive', 'block')`;
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, sub_path)
+             VALUES (${c0}, ${id}, ${orgId}, 1, true, 'api', 'api_key', ${sha(`${name}0`)}, ${sha(`${name}x`)}, 1073741824, true, '')`;
+    await pg`UPDATE volumes SET head_commit_id = ${c0} WHERE id = ${id}`;
+    trees.set(c0, new Map([['cfg.json', { body: '{}', mtime: Date.now() - 3600_000 }]]));
+    // A PATCH lands while the move copies; the copy then fails after its first pass.
+    if (retention) onGatewayRequest = async () => { await pg`UPDATE volumes SET retention = ${retention}::jsonb WHERE id = ${id}`; };
+    const o = await convertDrive(id, { log: () => {}, failAt: 'copy' });
+    expect(onGatewayRequest).toBeNull();
+    expect(o).toMatchObject({ result: 'failed', step: 'copy' });
+    expect(o.passes![0]!.files).toBe(1);
+    const left = (await sfsFiles.list(id, { path: '/', recursive: true, max: 100 })).entries.map((e) => e.path);
+    if (retention) {
+      expect(o.detail).toContain('own_retention: the shared copy is removed (1 root entry)');
+      expect(left).toEqual([]);
+    } else {
+      expect(o.detail).not.toContain('shared copy');
+      expect(left).toEqual(['/cfg.json']);
+    }
+    const [row] = await pg`SELECT fs_type FROM volumes WHERE id = ${id}`;
+    expect(row!.fs_type).toBe('block');
+  }
 }, 180_000);

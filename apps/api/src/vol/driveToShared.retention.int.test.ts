@@ -1,10 +1,13 @@
 // The drive-to-shared move (vol/driveToShared.ts) and a volume's own history
 // retention (volumes.retention). A shared volume keeps its history on the
 // default policy (vol/sharedfsHistory.ts), so a volume with a setting stays
-// block: the batch does not list it, a move of it stops at the check with
-// own_retention and changes nothing, and a PATCH that names a setting after a
-// move flipped the volume is refused.
+// block: a batch by org does not list it; named by id, the candidate list and
+// the admin dry run show it blocked with own_retention, and a run stops it at
+// the check; a move of it stops at the check with own_retention and changes
+// nothing; and a PATCH that names a setting after a move flipped the volume is
+// refused.
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { objectStorageForFile } from '../test/objectStorage';
@@ -21,6 +24,15 @@ beforeAll(async () => {
   await loadConfig();
   orgId = await makeOrg(pg);
 });
+
+/** The admin routes, as an operator's admin token reaches them. */
+async function admin() {
+  const { adminRoute } = await import('../api/admin');
+  const a = new Hono<{ Variables: { auth: any } }>();
+  a.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId, apiKeyId: null, userId: null }); await next(); });
+  a.route('/internal/admin', adminRoute);
+  return a;
+}
 
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -48,8 +60,34 @@ dbTest('the batch lists a drive with no setting and leaves out one with never_ex
   expect(listed).toContain(plain);
   expect(listed).not.toContain(forever);
   expect(listed).not.toContain(win);
-  // Named by id too: the setting still keeps it out.
-  expect((await listDriveCandidates({ only: [forever, win] })).length).toBe(0);
+  expect((await listDriveCandidates({ orgs: [orgId] })).find((c) => c.id === plain)!.blocked).toBeNull();
+}, 60_000);
+
+dbTest('named by id, a drive with its own retention is listed blocked with own_retention: the candidate list, the admin dry run, and the run outcome', async () => {
+  const { listDriveCandidates, startDriveBatch, driveBatch } = await import('./driveToShared');
+  const plain = await drive(null);
+  const forever = await drive({ mode: 'never_expire' });
+  const win = await drive({ mode: 'window', days: 30, keep_last: 200 });
+  const named = await listDriveCandidates({ only: [plain, forever, win] });
+  expect(new Map(named.map((c) => [c.id, c.blocked]))).toEqual(new Map<string, 'own_retention' | null>([[plain, null], [forever, 'own_retention'], [win, 'own_retention']]));
+
+  const r = await (await admin()).request('/internal/admin/vol/drive-to-shared', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ volumes: [forever, win], dry_run: true }),
+  });
+  const body = await r.json() as any;
+  expect(r.status, JSON.stringify(body)).toBe(200);
+  expect(body.candidates.map((c: any) => [c.id, c.blocked]).sort()).toEqual([[forever, 'own_retention'], [win, 'own_retention']].sort());
+
+  // A run that names them stops each at the check with that reason, and changes nothing.
+  const run = startDriveBatch({ only: [forever, win] });
+  // No timer: each turn is a query while the run, in this process, finishes.
+  while (driveBatch(run.id)!.state === 'running') await pg`SELECT 1`;
+  const done = driveBatch(run.id)!;
+  expect(done.total).toBe(2);
+  expect(done.outcomes.map((o) => [o.volumeId, o.result, o.step, o.detail]).sort()).toEqual([
+    [forever, 'blocked', 'check', 'own_retention'], [win, 'blocked', 'check', 'own_retention']].sort());
+  const rows = await pg`SELECT fs_type FROM volumes WHERE id IN ${pg([forever, win])}`;
+  expect(rows.map((x: any) => x.fs_type)).toEqual(['block', 'block']);
 }, 60_000);
 
 dbTest('a move of a drive with its own retention stops at the check with own_retention, and the row is unchanged', async () => {

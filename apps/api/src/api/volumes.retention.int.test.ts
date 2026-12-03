@@ -4,7 +4,13 @@
 //   - POST creates a block volume with each setting and returns it; a bad one
 //     is a 400 that creates nothing; naming it on an explicit shared volume is
 //     a 400, and naming it without a type asks for a block volume;
-//   - GET and the list return it, and the volume's stored-bytes limit follows it;
+//   - GET and the list return it, and the volume's stored-bytes limit follows it:
+//     GET's limits.stored_bytes is the budget a write is held to
+//     (assertStoredBudget), at the default limits.vol_never_expire_stored_bytes
+//     and after the operator lowers it; max_stored_bytes only lowers it;
+//   - the 403 past it names the way out that raises it: a PATCH of
+//     max_stored_bytes when that value holds it down (and after that PATCH the
+//     same write passes), else a window retention or the operator;
 //   - PUT (open-by-name) creates with it; on an existing volume it never
 //     changes it: a different one is a 409 retention_mismatch, as a different
 //     sync_mode is, and an open without it opens whatever exists; the compare
@@ -12,7 +18,8 @@
 //     an existing shared volume answers the same 400 as create and PATCH;
 //   - PATCH changes it, writes a volume.update audit entry with the old and
 //     the new setting before it answers, and drops the volume's retention
-//     mark so the next retention run reads it; on a shared volume it is a 400.
+//     mark so the next retention run reads it; on a shared volume it is a 400,
+//     and a PATCH that names no retention still renames a shared volume.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
@@ -210,4 +217,127 @@ dbTest('PATCH changes the setting, writes the audit entry, and drops the retenti
   expect(s.status).toBe(400);
   expect(((await s.json()) as any).error).toMatch(/retention applies to block volumes only/);
   expect((await send('PATCH', `/${sharedId}`, { retention: null })).status).toBe(200);
+  // A PATCH that names no retention is not held to block volumes: the shared volume is renamed.
+  const renamed = await send('PATCH', `/${sharedId}`, { name: name('shared-renamed') });
+  expect(renamed.status, await renamed.clone().text()).toBe(200);
+  expect(((await renamed.json()) as any).name).toBe(name('shared-renamed'));
+}, 60_000);
+
+/** A block volume of `sizeGb` GiB with `retention`, storing `uniqueBytes` (swept now: no growth since). */
+async function block(label: string, sizeGb: number, retention: unknown, uniqueBytes = 0): Promise<string> {
+  const { newVolumeId } = await import('../vol/paths');
+  const id = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, fs_type,
+             unique_bytes, swept_at, retention)
+           VALUES (${id}, ${org}, ${name(label)}, 'vol', 'vold', 'volume', 'available', ${sizeGb}, ${sizeGb * GIB}, ${'d'.repeat(64)}, 2, 'block',
+             ${uniqueBytes}, now(), ${retention === null ? null : pg.json(retention as any)})`;
+  return id;
+}
+const record = async (id: string) => {
+  const { db } = await import('../db/client');
+  const { volumes } = await import('../db/schema');
+  const { eq } = await import('drizzle-orm');
+  return (await db.select().from(volumes).where(eq(volumes.id, id)))[0]!;
+};
+const refusal = (p: Promise<unknown>) => p.then(() => null, (e: any) => ({ status: e.status, code: e.code, message: e.message as string, extra: e.extra }));
+/** The org's own stored-bytes budget out of the way (0: none), so only the volume's is judged. */
+async function withoutOrgBudget(f: () => Promise<void>): Promise<void> {
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(org, { set: { volMaxStoredGiB: 0 } }, 'volumes.retention.int');
+  try { await f(); } finally { await patchOrgOverride(org, { unset: ['volMaxStoredGiB'] }, 'volumes.retention.int'); }
+}
+/**
+ * GET's limits.stored_bytes, and what assertStoredBudget does at it: storing
+ * exactly that, a write of 0 more bytes passes and one of 1 more is refused
+ * with that max.
+ */
+async function enforced(id: string) {
+  const { assertStoredBudget } = await import('../vol/service');
+  const g = await (await send('GET', `/${id}`)).json() as any;
+  const budget = g.limits.stored_bytes as number;
+  await pg`UPDATE volumes SET unique_bytes = ${budget} WHERE id = ${id}`;
+  expect(await refusal(assertStoredBudget(await record(id), 0))).toBeNull();
+  const r = await refusal(assertStoredBudget(await record(id), 1));
+  expect(r).toMatchObject({ status: 403, code: 'quota_exceeded', extra: { limit: 'stored_bytes', scope: 'volume', max: budget } });
+  return { budget, refused: r! };
+}
+/**
+ * The way out a stored_bytes refusal names: 'raise' (raise max_stored_bytes up
+ * to the platform limit, or remove it), 'remove' (it is at or past that limit:
+ * remove it), with `without` the budget without it; 'operator'; or 'wait'.
+ */
+function expectWayOut(r: { message: string; extra: any }, way: 'raise' | 'remove' | 'operator' | 'wait', without?: number, ceiling = 400 * GIB) {
+  if (way === 'wait') {
+    expect(r.message).toContain('wait for retention');
+    expect(r.extra.retention).toBeUndefined();
+    expect(r.extra.max_without_max_stored_bytes).toBeUndefined();
+    return;
+  }
+  expect(r.extra.retention).toBe('never_expire');
+  expect(r.message).not.toContain('wait for retention');
+  if (way === 'raise' || way === 'remove') {
+    expect(r.message).toContain(way === 'raise'
+      ? `Raise retention.max_stored_bytes (at most ${ceiling}) or remove it with PATCH (without it the budget is ${without})`
+      : `Remove retention.max_stored_bytes with PATCH (without it the budget is ${without})`);
+    expect(r.message).not.toContain('ask the operator');
+    expect(r.extra.max_without_max_stored_bytes).toBe(without);
+  } else {
+    expect(r.message).toContain('Set a window retention (the next retention run expires the commits outside it), or ask the operator (limits.vol_never_expire_stored_bytes)');
+    expect(r.message).not.toContain('max_stored_bytes with PATCH');
+    expect(r.extra.max_without_max_stored_bytes).toBeUndefined();
+  }
+}
+
+dbTest('limits.stored_bytes is the budget a write is held to, in each case, and drops at once when the operator lowers limits.vol_never_expire_stored_bytes', async () => {
+  const { __setConfigValueForTest, K } = await import('../config');
+  // label, size GiB, retention; then, at the default 400 GiB and at 100 GiB: the budget in GiB and the way out the refusal names.
+  type Way = 'raise' | 'remove' | 'operator' | 'wait';
+  const cases: Array<[string, number, unknown, [number, Way], [number, Way]]> = [
+    ['b-small-max', 10, { mode: 'never_expire', max_stored_bytes: 300 * GIB }, [300, 'raise'], [100, 'operator']],
+    ['b-large-max', 50, { mode: 'never_expire', max_stored_bytes: 300 * GIB }, [300, 'raise'], [200, 'operator']],
+    // At 100 GiB its 150 GiB is past the setting: a PATCH can only remove it.
+    ['b-large-small-max', 50, { mode: 'never_expire', max_stored_bytes: 150 * GIB }, [150, 'raise'], [150, 'remove']],
+    ['b-large', 50, { mode: 'never_expire' }, [400, 'operator'], [200, 'operator']],
+    ['b-small', 10, { mode: 'never_expire' }, [400, 'operator'], [100, 'operator']],
+    ['b-window', 50, { mode: 'window', days: 30, keep_last: 200 }, [200, 'wait'], [200, 'wait']],
+    ['b-default', 50, null, [200, 'wait'], [200, 'wait']],
+  ];
+  await withoutOrgBudget(async () => {
+    const ids = new Map<string, string>();
+    for (const [label, size, retention] of cases) ids.set(label, await block(label, size, retention));
+    // The budget without max_stored_bytes: the larger of the setting and size x 4.
+    const without = (size: number, setting: number) => Math.max(setting, size * 4) * GIB;
+    for (const [label, size, , [gib, way]] of cases) {
+      const { budget, refused } = await enforced(ids.get(label)!);
+      expect(budget, label).toBe(gib * GIB);
+      expectWayOut(refused, way, without(size, 400));
+    }
+    __setConfigValueForTest(K.VOL_NEVER_EXPIRE_STORED_BYTES, 100 * GIB);
+    try {
+      for (const [label, size, , , [gib, way]] of cases) {
+        const { budget, refused } = await enforced(ids.get(label)!);
+        expect(budget, label).toBe(gib * GIB);
+        expectWayOut(refused, way, without(size, 100), 100 * GIB);
+      }
+    } finally {
+      __setConfigValueForTest(K.VOL_NEVER_EXPIRE_STORED_BYTES, undefined);
+    }
+  });
+}, 60_000);
+
+dbTest('a 200 GiB never_expire volume at its 400 GiB max_stored_bytes: the 403 names the PATCH that removes the value, and after it the same write passes', async () => {
+  const { assertStoredBudget } = await import('../vol/service');
+  await withoutOrgBudget(async () => {
+    // size x 4 = 800 GiB; max_stored_bytes 400 GiB holds the budget down, and the volume stores 400 GiB.
+    const id = await block('p1', 200, { mode: 'never_expire', max_stored_bytes: 400 * GIB }, 400 * GIB);
+    expect(((await (await send('GET', `/${id}`)).json()) as any).limits.stored_bytes).toBe(400 * GIB);
+    const r = await refusal(assertStoredBudget(await record(id), GIB));
+    expect(r).toMatchObject({ status: 403, code: 'quota_exceeded', extra: { limit: 'stored_bytes', scope: 'volume', max: 400 * GIB, bytes: 400 * GIB } });
+    // 400 GiB is the platform limit: no PATCH raises the value, removing it gives 800 GiB.
+    expectWayOut(r!, 'remove', 800 * GIB);
+    const p = await send('PATCH', `/${id}`, { retention: { mode: 'never_expire' } });
+    expect(p.status, await p.clone().text()).toBe(200);
+    expect(((await (await send('GET', `/${id}`)).json()) as any).limits.stored_bytes).toBe(800 * GIB);
+    expect(await refusal(assertStoredBudget(await record(id), GIB))).toBeNull();
+  });
 }, 60_000);
