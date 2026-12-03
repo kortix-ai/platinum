@@ -197,10 +197,13 @@ def _day(ctx):
 
 
 def _warm(ctx, tag):
-    """Headful creates without a profile until two restored the template's memory image (or
-    WARM_TRIES), then the random state of those two. Each create is classified from the guest's
-    uptime against the sandbox row (create_phases: a restored guest booted before its row)."""
+    """Headful creates without a profile until two restored the SAME captured image (or WARM_TRIES),
+    then the random state of those two. Each create is classified from the guest's uptime against the
+    sandbox row (create_phases: a restored guest booted before its row). Each host captures its own
+    image, so two restores are copies of one image only when their kernel boot_id matches: values
+    from two hosts' images differ even if the 2026-11-24 bug came back."""
     restored, tries = [], []
+    pair = None
     try:
         for i in range(WARM_TRIES):
             sent = time.time()
@@ -208,22 +211,27 @@ def _warm(ctx, tag):
             ph = _read_create_phases(ctx, b["sandbox_id"], sent, time.time())
             warm = bool(ph and ph.get("warm"))
             tries.append([ms, warm])
-            if warm:
-                restored.append((b["id"], b["cdp_url"], ms))
-            else:
-                _delete(ctx, b["id"])
-            if len(restored) >= 2:
-                break
             if not warm:
+                _delete(ctx, b["id"])
                 time.sleep(WARM_GAP_S)
+                continue
+            boot = ctx.exec(b["sandbox_id"], "cat /proc/sys/kernel/random/boot_id", check_rc=False)[0].strip()
+            twin = next((r for r in restored if boot and r[3] == boot), None)
+            restored.append((b["id"], b["cdp_url"], ms, boot))
+            if twin:
+                pair = (twin, restored[-1])
+                break
         ctx.metric("humanoid_warm_tries_ms_restored", tries)
         if restored:
             ctx.time("humanoid_create_headful_warm", min(r[2] for r in restored))
         if len(restored) < 2:
             raise Fail(f"{len(restored)} of {len(tries)} headful creates restored a warm image ({tries} [ms, restored]): "
                        "the rest cold-booted")
+        if not pair:
+            raise Fail(f"{len(restored)} headful creates restored, but no two from the same captured image "
+                       f"(boot ids {sorted({r[3][:8] for r in restored})}): their random state was not compared")
         seen = []
-        for _, url, _ in restored[:2]:
+        for _, url, _, _ in pair:
             cdp = _Cdp(url)
             try:
                 ses = _tab(cdp)
@@ -238,5 +246,5 @@ def _warm(ctx, tag):
             raise Fail(f"two headful browsers restored from one image share random state: {seen}")
         ctx.metric("humanoid_restored_random_distinct", True)
     finally:
-        for bid, _, _ in restored:
+        for bid, _, _, _ in restored:
             _delete(ctx, bid)

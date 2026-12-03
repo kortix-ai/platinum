@@ -24,7 +24,7 @@ import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 import { creditGateBlockReason, type GateBlockReason } from "./billingGate";
-import { currentBrowserTemplates } from "./browsers/currentTemplates";
+import { warmBrowserTemplates } from "./browsers/currentTemplates";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -311,7 +311,7 @@ function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; 
 // a region where nobody opened a headful browser for a week must still start the next from memory,
 // not a cold boot (60 s on a host's first, 2026-12-03).
 async function statefulWarmEligible() {
-  const always = await currentBrowserTemplates();
+  const always = await warmBrowserTemplates();
   return sql`(
   COALESCE(${templates.lastUsedAt}, ${templates.createdAt}) >= NOW() - INTERVAL '7 days'
   OR EXISTS (SELECT 1 FROM sandboxes

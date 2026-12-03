@@ -332,14 +332,16 @@ const WARM_PROFILE = `${RUN_DIR}/warm-profile`;
  *  warm-up Chromium draws on the display, which starts before the hold (supervisor). The display
  *  server and window manager hold nothing of a browser's own (no auth, no profile, no random state
  *  a page can read), so the image keeps them running and a restored headful browser starts only
- *  Chromium, as a headless one does. A headful builder is captured only once its warm-up Chromium
- *  answered: one that never came up (no display) would leave an image without the warm page cache,
- *  so it is not marked ready and the capture is retried. The headless text is unchanged, so its
- *  template name is too. */
+ *  Chromium, as a headless one does. A headful builder waits up to 60 s for the display and stops
+ *  waiting for a warm-up Chromium that died; it is marked ready either way, and says so loudly when
+ *  the warm-up never answered: that image lacks only the warm page cache and still restores, while
+ *  refusing it would abort the capture, and three aborts set the shared template's capture to
+ *  'none' (seedBaker.ts), a cold boot for every headful create. The headless text is unchanged,
+ *  so its template name is too. */
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
 const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
-const READY_IF_WARM = `  if [ -n "$w" ]; then : >${CAPTURE_READY}; else echo "[pt-browser] the warm-up Chromium never answered on the display; not ready for capture"; fi\n`;
+const READY_IF_WARM = `  [ -n "$w" ] || echo "[pt-browser] WARNING: the warm-up Chromium never answered on the display; captured without its warm page cache"\n  : >${CAPTURE_READY}\n`;
 function captureHold(display: boolean): string {
   return `if [ -n "$${CAPTURE_ENV}" ]; then
   mkdir -p ${WARM_PROFILE} && chown -h kernel:kernel ${WARM_PROFILE}
