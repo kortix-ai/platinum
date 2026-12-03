@@ -95,7 +95,7 @@ const { K, __setConfigValueForTest, cfgJson } = await import('../config');
 const { flushAudit } = await import('../audit');
 const { db } = await import('../db/client');
 const { sql } = await import('drizzle-orm');
-const { clockRestartSql, notDeletingSql } = await import('./lifetimeKey');
+const { clockRestartSql, notDeletingSql, browserDeleting } = await import('./lifetimeKey');
 /** What the /start and /resume claims do to the row (api/sandboxes.ts), minus the state move. */
 async function claimStart(sandboxId: string) {
   await db.execute(sql`UPDATE sandboxes SET lifecycle_claimed_at = NOW(), ${clockRestartSql()} WHERE id = ${sandboxId}`);
@@ -514,6 +514,26 @@ dbTest('a pending delete never takes a browser its owner resumed, and a resume d
     duringDelete = null;
   }
 }, 60_000);
+
+dbTest('the delete mark holds only from 5 minutes back to 60 s ahead of the database clock, and the routes can tell it from a start in flight', async () => {
+  const org = orgs[6];
+  const r = await call(org, 'POST', '/v1/browsers', { name: 'marked', max_duration_minutes: 30 });
+  const sid = (await sandboxOf(r.body.id)).id as string;
+  const mark = async (offsetMs: number) => {
+    await pg`UPDATE sandboxes SET state = 'stopped', metadata = jsonb_set(metadata, '{browser_lifetime,deleting}', to_jsonb(${Date.now() + offsetMs}::bigint)) WHERE id = ${sid}`;
+  };
+  await mark(0);
+  expect(await browserDeleting(db, sid)).toBe(true);      // the routes answer 409 sandbox_deleting
+  expect(await resumeClaim(sid)).toBe(false);
+  await mark(30_000);                                      // a little ahead (clock skew): still a mark
+  expect(await browserDeleting(db, sid)).toBe(true);
+  await mark(-600_000);                                    // left by a pass that died
+  expect(await browserDeleting(db, sid)).toBe(false);
+  await mark(86_400_000);                                  // a day ahead: no mark, nothing is blocked for good
+  expect(await browserDeleting(db, sid)).toBe(false);
+  expect(await resumeClaim(sid)).toBe(true);
+  expect(await browserDeleting(db, 'sbx_no_such_sandbox')).toBe(false);
+}, 30_000);
 
 dbTest('pending deletes are retried least recently tried first', async () => {
   const org = orgs[6];

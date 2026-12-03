@@ -56,7 +56,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
-import { LIFETIME_KEY, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -9604,6 +9604,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(claimed as any[]).length) {
       // A memory fork still pinning this box's stop image holds the claim.
       if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a start in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
@@ -11768,6 +11770,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }

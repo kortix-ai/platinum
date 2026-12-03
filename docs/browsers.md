@@ -281,7 +281,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 The clock starts when the browser is ready. It starts again when you resume it, or when a client connects to it while paused. Nothing else restarts it: not a host move, a restart, a crash recovery or a failed pause. A paused browser has no `expires_at`. The pause comes within a minute of `expires_at`, and it keeps the profile, as any pause does.
 
-Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why. A browser whose sandbox has a live child sandbox is paused instead, and deleted once the child is gone. Resuming it cancels the pending delete.
+Set `on_expire` to `delete` to delete the browser instead. A deleted browser's `last_error` says why. A browser whose sandbox has a live child sandbox is paused instead, and deleted once the child is gone. Resuming it cancels the pending delete. While the delete runs, a resume answers `409 sandbox_deleting`.
 
 ### Your organization's idle timeout
 

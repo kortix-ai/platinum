@@ -51,17 +51,38 @@ export function clockRestartSql(): SQL {
 
 /** How long the sweep's delete mark holds off starts: a mark older than this was left by a pass that died. */
 export const DELETING_HOLD_MS = 5 * 60_000;
+/** How far ahead of the database clock a mark may be and still count: past it, a mark is no mark. */
+export const DELETING_SKEW_MS = 60_000;
 
 /**
  * True while the expiry sweep holds a pending delete of the browser: metadata.browser_lifetime.deleting,
- * the epoch ms it took the mark (browsers/expiry.ts), for DELETING_HOLD_MS. `p` qualifies the columns.
+ * the epoch ms it took the mark (browsers/expiry.ts), for DELETING_HOLD_MS. A mark from more than
+ * DELETING_SKEW_MS ahead of the database clock holds nothing, so no stored value can block starts
+ * for good. `p` qualifies the columns.
  */
 export function deletingSql(p: '' | 's.' = ''): SQL {
   const mark = sql`(${sql.raw(`${p}metadata`)} -> ${LIFETIME_KEY} -> 'deleting')`;
+  const nowMs = sql`EXTRACT(EPOCH FROM clock_timestamp()) * 1000`;
   return sql`(CASE WHEN jsonb_typeof(${mark}) = 'number'
-      THEN (${mark})::text::numeric >= EXTRACT(EPOCH FROM clock_timestamp()) * 1000 - ${DELETING_HOLD_MS}
+      THEN (${mark})::text::numeric >= ${nowMs} - ${DELETING_HOLD_MS}
+       AND (${mark})::text::numeric <= ${nowMs} + ${DELETING_SKEW_MS}
       ELSE false END)`;
 }
+
+/**
+ * Whether a start claim lost to the sweep's delete mark: the start and resume routes then answer
+ * 409 sandbox_deleting instead of in_progress (the edge's auto-resume stops on it). `ex` runs the read.
+ */
+export async function browserDeleting(ex: { execute: (q: SQL) => Promise<unknown> }, sandboxId: string): Promise<boolean> {
+  const rows = await ex.execute(sql`SELECT ${deletingSql()} AS deleting FROM sandboxes WHERE id = ${sandboxId}`) as Array<{ deleting?: unknown }>;
+  return Array.isArray(rows) && rows[0]?.deleting === true;
+}
+
+/** The 409 a start or resume answers while the sweep deletes the browser. */
+export const SANDBOX_DELETING = {
+  error: 'this browser sandbox is being deleted at its max_duration_minutes (on_expire "delete")',
+  code: 'sandbox_deleting',
+} as const;
 
 /**
  * The WHERE term the sandbox start claims add: no start while the expiry sweep holds a pending
