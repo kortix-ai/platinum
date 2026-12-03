@@ -73,7 +73,8 @@
   --pt-docs-cell: var(--color-fd-background);
   --pt-docs-cell-2: hsl(240 10% 99%);
   --pt-docs-line: hsl(234 8% 86%);
-  --pt-docs-r: 8px;
+  /* square cards: the owner rejected the rounded corners (2026-12-04) */
+  --pt-docs-r: 0px;
   --pt-docs-sans: var(--font-inter, ui-sans-serif), system-ui, sans-serif;
   --pt-docs-mono: var(--font-obel, ui-monospace), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -304,7 +305,7 @@
    32 px icon buttons; the current theme is filled */
 .pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .pt-theme-seg { display: inline-flex; gap: 2px; }
-.pt-theme-row :is(.pt-theme-seg button, .pt-foot-x) {
+.pt-theme-row .pt-theme-seg button {
   display: inline-grid;
   place-items: center;
   width: 2rem;
@@ -322,7 +323,7 @@
   border-color: var(--pt-docs-line);
 }
 @media (hover: hover) and (pointer: fine) {
-  .pt-theme-row :is(.pt-theme-seg button[aria-checked='false'], .pt-foot-x):hover { color: var(--color-fd-foreground); }
+  .pt-theme-row .pt-theme-seg button[aria-checked='false']:hover { color: var(--color-fd-foreground); }
 }
 
 /* ── article ── */
