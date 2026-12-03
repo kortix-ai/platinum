@@ -57,7 +57,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
   -d '{"template":"pt-base","parent_id":"sbx_01K…"}'
 ```
 
-`parent_id` is fixed at create. You cannot move a sandbox to another parent. A parent that is deleted, or in another organization, answers `404 parent_not_found`.
+`parent_id` is fixed at create. You cannot move a sandbox to another parent.
 
 ## List a sandbox's children
 
@@ -88,7 +88,7 @@ A list without `parent_id` returns every sandbox in the organization. A fork is 
 
 ## Delete a tree
 
-Delete the children first, then the parent. A delete of a parent with live children answers `409 sandbox_has_children` and lists them.
+Delete the children first, then the parent.
 
 ```ts
 for (const kid of await client.sandboxes.children(parent.id)) await client.sandboxes.delete(kid.id);

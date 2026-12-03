@@ -55,8 +55,6 @@ The stop saved memory, and the start resumed it. Processes that ran before the s
 | `failed-start` | The sandbox did not come up. If it ran before, `start` tries again. |
 | `deleted` | The sandbox and its disk are gone. |
 
-Read the state with `get` (see [Find a sandbox](sandboxes.md#find-a-sandbox)) or wait for one with `waitRunning()` (Python: `wait_running()`).
-
 ## Stop a sandbox
 
 Stop a `running` sandbox. It keeps its memory, processes and disk.
@@ -75,8 +73,6 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" \
   -H "Authorization: Bearer $PT_TOKEN"
 # {"id":"sbx_…","state":"stopped","memory_saved":true}
 ```
-
-A stop of a sandbox that is not `running` answers `409 sandbox_not_running`. A second stop while one is in progress answers `409 in_progress`.
 
 ## Start a sandbox
 
@@ -97,19 +93,11 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" \
 # {"id":"sbx_…","state":"running","host_id":"host_…","restore":"memory","ram_restored":true}
 ```
 
-Start is safe to call again. It answers by the state the sandbox is in:
-
-| State | Answer |
-|---|---|
-| `running` | `200` with `state: "running"`. Nothing changes. |
-| `starting`, `unarchiving`, `resuming` | `202`. The call joins the start in progress. |
-| `stopping` | The call waits up to 45 seconds for the stop to finish, then starts. |
-| `archiving`, `provisioning` | `409 in_progress`. Call again when the state settles. |
-| `failed-start` that never ran | `409 sandbox_not_startable` |
+Start is safe to call again. On a running sandbox it changes nothing, during a start it joins the start in progress, and during a stop it waits for the stop to finish.
 
 ### When a wait runs out
 
-`wait_for_state` holds the call for `wait_timeout_ms`: 30 seconds by default, 60 seconds at most. When the sandbox is still on its way, the call answers `202` with `wait_timed_out: true` and `Retry-After: 5`. Call again, or poll the state. The SDKs keep polling until their own `waitTimeoutMs` (Python: `wait_timeout_ms`) runs out.
+`wait_for_state` waits up to `wait_timeout_ms`, 30 seconds by default and 60 at most. If the sandbox is not there yet, the call returns `wait_timed_out: true`: call again, or poll the state. The SDKs keep polling until their own timeout runs out.
 
 ## Check what a stop kept
 
@@ -155,7 +143,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bear
 # {"id":"sbx_…","state":"archiving"}
 ```
 
-`start` brings an archived sandbox back with its memory: there is no separate unarchive call. A sandbox that is not `stopped` answers `409`. By default a stopped sandbox archives itself after 7 days: see [Auto-stop & cleanup](sandboxes-auto-stop.md).
+`start` brings an archived sandbox back with its memory: there is no separate unarchive call. By default a stopped sandbox archives itself after 7 days: see [Auto-stop & cleanup](sandboxes-auto-stop.md).
 
 ## Resume a sandbox on a call
 
@@ -177,7 +165,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec?resume=true" \
 # {"result":{"ok":true,"stdout":"42\n","exit_code":0}}
 ```
 
-Without it, a call to a stopped sandbox answers `409 sandbox_not_running`. `resume=true` works on `exec`, `run-code`, the file routes and the process routes. The start counts against the call's own time limit. When the sandbox is still starting at the end, the call answers `409 sandbox_not_running` with `resumed: true`: call again. The key needs `sandboxes:write`, also on a read such as `GET /files`.
+`resume=true` works on `exec`, `run-code`, the file routes and the process routes. The start counts against the call's own time limit. The key needs `sandboxes:write`, also on a read such as `GET /files`.
 
 ## Turn off wake on preview
 
@@ -199,6 +187,15 @@ curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" \
 ```
 
 Pass `auto_resume: false` at create to start with it off. With it off, only `start` brings the sandbox back. `?resume=true` on an API call still works.
+
+## Errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| `409` | `sandbox_not_running` | The sandbox is not `running`. Start it, or add `?resume=true`. With `resumed: true`, the sandbox was still starting when the call ran out: call again. |
+| `409` | `in_progress` | Another stop, start or archive is in progress. Call again when the state settles. |
+| `409` | `sandbox_not_startable` | The sandbox failed its first start and never ran. |
+| `409` | | Archive needs a `stopped` sandbox. |
 
 ## Billing
 

@@ -90,40 +90,6 @@ The size comes from the template unless you set it. A waited create returns once
 
 The create also takes `expose` ([Networking](networking.md)), `volumes` ([Volumes](volumes.md)), `secrets` ([Secrets](secrets.md)) and `ssh_keys` ([Terminal](terminal.md)). Every field is in the [API reference](/docs/api).
 
-### When the create fails
-
-The create answers an error with a `code` and changes nothing.
-
-| Status | `code` | Fix |
-|---|---|---|
-| `400` | `spec_over_tier_cap` | Ask for less `cpu`, `ram_mb` or `disk_gb`. The body names the `field` and its `cap`. |
-| `400` | `spec_below_minimum` | Ask for more. The body names the `minimum`. |
-| `403` | `region_not_enabled` | Pick a region your organization can use. |
-| `404` | `parent_not_found` | Use a live sandbox of your organization as `parent_id`. |
-| `409` | `name_taken` | Pick another `name`, or delete the sandbox that has it. |
-| `429` | `pool_exceeded` | Stop or delete sandboxes. Running sandboxes count against your organization's total. |
-
-```ts
-import { PlatinumError } from "@platinum-dev/sdk";
-
-try {
-  await client.sandboxes.create({ template: "pt-base", name: "agent-1" });
-} catch (e) {
-  if (e instanceof PlatinumError && e.code === "name_taken") console.log("pick another name");
-  else throw e;
-}
-```
-```python
-from platinum import PlatinumError
-
-try:
-    client.sandboxes.create(template="pt-base", name="agent-1")
-except PlatinumError as e:
-    if e.code != "name_taken":
-        raise
-    print("pick another name")
-```
-
 ## Find a sandbox
 
 List sandboxes by state, or get one by id.
@@ -151,7 +117,7 @@ curl -sS "$PT_API_URL/v1/sandboxes?state=running&limit=100&paginated=true" \
 curl -sS "$PT_API_URL/v1/sandboxes/sbx_01K…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The list is newest first. `limit` is 50 by default and 200 at most. `get` returns the record. `connect` returns a handle to call methods on. A sandbox of another organization, or a deleted one, answers `404 sandbox_not_found`.
+The list is newest first. `connect` returns a handle to call methods on.
 
 ## Rename a sandbox
 
@@ -173,8 +139,6 @@ curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" \
   -d '{"name":"agent-2"}'
 ```
 
-A name another live sandbox has answers `409 name_taken`.
-
 ## Change environment variables
 
 Change variables by passing a map. A `null` value removes that key. Keys you leave out stay as they are.
@@ -195,7 +159,7 @@ curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX/env" \
   -d '{"env":{"API_TOKEN":"new-value","OLD_KEY":null}}'
 ```
 
-The next `exec`, `run-code` or process sees the change, removals included. Processes that already run keep the old values until the next cold boot. So do services started at boot and terminal shells. `applies` is `next_exec` for a running sandbox and `next_start` for a stopped one. The answer names the keys and never echoes a value.
+The next `exec`, `run-code` or process sees the change, removals included. Processes that already run keep the old values until the next cold boot. So do services started at boot and terminal shells.
 
 ## Delete a sandbox
 
@@ -216,7 +180,7 @@ pt sandbox rm $SBX
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The call returns at once and the teardown finishes in the background. A sandbox with live children answers `409 sandbox_has_children`: delete the children first.
+The call returns at once and the teardown finishes in the background. Delete a sandbox's children first.
 
 ## Limits
 
@@ -225,14 +189,51 @@ The call returns at once and the teardown finishes in the background. A sandbox 
 | vCPU per sandbox | 1 to 16, and at most your tier's limit |
 | Memory per sandbox | 256 MB to 32,768 MB, and at most your tier's limit |
 | Disk per sandbox | 1 GB to 100 GB, and at most your tier's limit |
-| Size below the template's | refused with `400` |
 | `name` | 1 to 63 characters: letters, digits, spaces, `.`, `_` and `-`, starting with a letter or digit |
 | `metadata` | 16 KiB as JSON |
-| One environment variable | 128 KiB as `KEY=VALUE` (`400 env_var_too_large`) |
-| All environment variables, on a change | 256 KiB (`413 env_too_large`) |
+| One environment variable | 128 KiB as `KEY=VALUE` |
+| All environment variables, on a change | 256 KiB |
 | List page | 50 by default, 200 at most |
 
-Your tier also caps how much your organization runs at once. See [Sandbox limits](billing.md#sandbox-limits), or read your own with `GET /v1/auth/orgs/quota`.
+Your tier also caps how much your organization runs at once. See [Sandbox limits](billing.md#sandbox-limits).
+
+## Errors
+
+A failed call changes nothing.
+
+| Status | `code` | Fix |
+|---|---|---|
+| `400` | `spec_over_tier_cap` | Ask for less `cpu`, `ram_mb` or `disk_gb`. The body names the `field` and its `cap`. |
+| `400` | `spec_below_minimum` | Ask for more. The body names the `minimum`. |
+| `400` | `env_var_too_large` | One variable is over 128 KiB. |
+| `403` | `region_not_enabled` | Pick a region your organization can use. |
+| `404` | `sandbox_not_found` | No live sandbox of your organization has that id. |
+| `404` | `parent_not_found` | Use a live sandbox of your organization as `parent_id`. |
+| `409` | `name_taken` | Pick another `name`, or delete the sandbox that has it. |
+| `409` | `sandbox_has_children` | Delete the children first. |
+| `413` | `env_too_large` | All variables together are over 256 KiB. |
+| `429` | `pool_exceeded` | Stop or delete sandboxes. Running sandboxes count against your organization's total. |
+
+```ts
+import { PlatinumError } from "@platinum-dev/sdk";
+
+try {
+  await client.sandboxes.create({ template: "pt-base", name: "agent-1" });
+} catch (e) {
+  if (e instanceof PlatinumError && e.code === "name_taken") console.log("pick another name");
+  else throw e;
+}
+```
+```python
+from platinum import PlatinumError
+
+try:
+    client.sandboxes.create(template="pt-base", name="agent-1")
+except PlatinumError as e:
+    if e.code != "name_taken":
+        raise
+    print("pick another name")
+```
 
 ## Billing
 

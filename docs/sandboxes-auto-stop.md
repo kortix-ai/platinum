@@ -115,4 +115,4 @@ The count starts at the stop, not at the archive. A fork or clone keeps all thre
 | `auto_archive_days` | 0 to 365, lowered to your organization's retention limit (7 by default, at most 30) |
 | `auto_delete_days` | 0 to 365 |
 
-The timers are set at create. A value out of range answers `400 bad_request`.
+The timers are set at create.

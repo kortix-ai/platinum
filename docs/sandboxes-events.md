@@ -52,7 +52,7 @@ pt sandbox events $SBX --limit 50
 curl -sS "$PT_API_URL/v1/sandboxes/$SBX/events?limit=50" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`next_cursor` is `null` on the last page. A sandbox of another organization, or a deleted one, answers `404 sandbox_not_found`.
+`next_cursor` is `null` on the last page.
 
 ## Know the event types
 

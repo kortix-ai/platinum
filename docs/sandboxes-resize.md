@@ -107,7 +107,17 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" \
 
 The sandbox boots again from its disk at the new size. Files are kept. Processes and memory from before the stop are gone. A `failed-start` sandbox can be resized the same way.
 
-### When the resize fails
+## Limits
+
+| Limit | Value |
+|---|---|
+| `cpu` | 1 to 16, at most your tier's limit |
+| `ram_mb` | 256 to 32,768, at most your tier's limit |
+| `disk_gb` | grows only, up to 100, at most your tier's limit |
+
+See [Sandbox limits](billing.md#sandbox-limits) for each tier.
+
+## Errors
 
 | Status | `code` | Cause |
 |---|---|---|
@@ -119,16 +129,6 @@ The sandbox boots again from its disk at the new size. Files are kept. Processes
 | `503` | `capacity` | Its host has no room for the new size now. Try again later. |
 
 A failed resize leaves the sandbox at its old size.
-
-## Limits
-
-| Limit | Value |
-|---|---|
-| `cpu` | 1 to 16, at most your tier's limit |
-| `ram_mb` | 256 to 32,768, at most your tier's limit |
-| `disk_gb` | grows only, up to 100, at most your tier's limit |
-
-See [Sandbox limits](billing.md#sandbox-limits) for each tier.
 
 ## Billing
 
