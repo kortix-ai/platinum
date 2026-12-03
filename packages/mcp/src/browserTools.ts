@@ -629,15 +629,17 @@ export function registerBrowserTools(
           + 'desktop browser (screen size, fonts, WebGL). Same size and billing. Omit for headless.'),
       web_bot_auth: z.boolean().optional().describe('Sign every request the browser sends (Web Bot Auth), so sites that '
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
+      cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
+        + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
