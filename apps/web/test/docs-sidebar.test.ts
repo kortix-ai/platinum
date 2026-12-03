@@ -178,10 +178,12 @@ test('the /docs landing shows the sidebar\'s groups, in its order, each card tit
   const sectionOfPage = (page: string) => ALL.find((x) => x.kind === 'page' && x.path === page)?.section ?? '';
   const order = sections.map((s) => HEADINGS.indexOf(s.label === 'Products' ? sectionOfPage(s.items[0]?.page ?? '') : s.label));
   assert.ok(order.every((i) => i >= 0), `every landing group is a sidebar group: ${sections.map((s) => s.label).join(', ')}`);
-  const products = sections.find((s) => s.label === 'Products');
-  if (products) {
-    assert.deepEqual(products.items.map((i) => sectionOfPage(i.page)), ONE_PAGE_GROUPS, 'Products holds every one-page group, in order');
-  }
+  // the product map above the groups: one card per product, every one-page group among them, in the sidebar's order
+  const productMap = src.slice(src.indexOf('const PRODUCTS'), src.indexOf('const GROUP_ICON'));
+  const productPages = [...productMap.matchAll(/href: '\/docs\/([^']+)'/g)].map((m) => m[1]);
+  const productGroups = productPages.map(sectionOfPage).filter((g) => ONE_PAGE_GROUPS.includes(g));
+  assert.deepEqual(productGroups, ONE_PAGE_GROUPS, 'the product map has a card for every one-page group, in order');
+  for (const p of productPages) assert.ok(ALL.some((e) => e.kind === 'page' && e.path === p), `/docs/${p} on the product map is a sidebar page`);
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in the sidebar\'s order');
   for (const s of sections) {
     for (const { page, title } of s.items) {

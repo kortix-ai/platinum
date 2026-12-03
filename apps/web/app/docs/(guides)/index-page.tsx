@@ -1,31 +1,33 @@
-// The /docs landing — a designed page, not a rendered markdown file. One card, like a guide page: a head, the three
-// places to start, then a section per sidebar group under a `// group` heading, each a plain grid of link cards.
-// Server component, zero JS.
+// The /docs landing: a designed page, not a rendered markdown file. One card, like a guide page: the hero with the
+// install lines, the product map (one card per product, its icon in an accent circle like the page eyebrow), then
+// every sidebar group as a compact column of links. Server component, zero JS.
 import Link from 'next/link';
-import { ArrowRight } from '@phosphor-icons/react/dist/ssr';
+import type { ComponentType } from 'react';
+import {
+  ArrowRight, Browser, BracketsAngle, Buildings, Command, CubeFocus, GithubLogo, HardDrive, Lightbulb, Lightning,
+  Robot, ArrowsLeftRight, Sparkle, Stack, Wrench,
+} from '@phosphor-icons/react/dist/ssr';
 
-const START = [
-  {
-    href: '/docs/quickstart',
-    title: 'Quickstart',
-    desc: 'API key to a running sandbox and first exec, in under a minute.',
-  },
-  {
-    href: '/docs/sandboxes',
-    title: 'Sandboxes',
-    desc: 'Create, run, and manage the core unit.',
-  },
-  {
-    href: '/docs/api',
-    title: 'API reference',
-    desc: 'Every endpoint, with a live request playground.',
-  },
+type Icon = ComponentType<{ size?: number; weight?: 'regular' | 'bold' | 'fill' }>;
+
+// One card per product, in the sidebar's order. test/docs-sidebar.test.ts checks every one-page sidebar group is here.
+const PRODUCTS: { href: string; title: string; desc: string; icon: Icon }[] = [
+  { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'A microVM per agent: its own kernel and disk. Stop, resume, snapshot and fork it.', icon: CubeFocus },
+  { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.', icon: Stack },
+  { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.', icon: HardDrive },
+  { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.', icon: Browser },
+  { href: '/docs/runners', title: 'Runners', desc: 'GitHub Actions jobs, each in its own fresh sandbox.', icon: GithubLogo },
+  { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models behind one API key.', icon: Sparkle },
 ];
 
-// The sidebar's groups, in its order, under its names (docs/meta.json), and each card titled as its page is in the
-// sidebar: test/docs-sidebar.test.ts fails when the two drift apart. The one-page groups (Volumes, Browsers, Runners,
-// Inference) share one "Products" row. Get started, Compare, API reference and Self-hosting are left out: the start
-// cards above cover the first and third, and the others are for readers who already know where to look.
+const GROUP_ICON: Record<string, Icon> = {
+  Sandboxes: CubeFocus, 'Run code': Lightning, 'Templates & builds': Wrench, 'SDKs & CLI': Command, Account: Buildings,
+  Examples: Lightbulb, 'Agent frameworks': Robot, Migrate: ArrowsLeftRight,
+};
+
+// The sidebar's dropdown groups, in its order, under its names (docs/meta.json), each link titled as its page is in
+// the sidebar: test/docs-sidebar.test.ts fails when the two drift apart. Get started, Compare, API reference and
+// Self-hosting are left out: the hero covers the first and third, and the others are for readers who know where to look.
 const SECTIONS: { label: string; items: { href: string; title: string; desc: string }[] }[] = [
   {
     label: 'Sandboxes',
@@ -50,15 +52,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     items: [
       { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
       { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define a template image as code and build it from the SDK.' },
-    ],
-  },
-  {
-    label: 'Products',
-    items: [
-      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.' },
-      { href: '/docs/browsers', title: 'Browsers', desc: 'Headless Chromium you drive with Playwright over CDP.' },
-      { href: '/docs/runners', title: 'Runners', desc: 'GitHub Actions jobs, each in its own fresh sandbox.' },
-      { href: '/docs/inference', title: 'Inference', desc: 'OpenAI-compatible models at one fixed price per model.' },
     ],
   },
   {
@@ -113,40 +106,61 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
 export function DocsIndex() {
   return (
     <main className="pt-index">
-      <header className="pt-index-cell pt-index-hero">
-        <span className="pt-index-eyebrow">Documentation</span>
+      <header className="pt-index-hero">
+        <span className="pt-docs-eyebrow pt-index-chip">
+          <span className="pt-docs-eyebrow-icon" aria-hidden><BracketsAngle /></span>
+          <span>Documentation</span>
+        </span>
         <h1 className="pt-index-title">The sandbox cloud <strong>for AI agents.</strong></h1>
         <p className="pt-index-lede">
-          Give an agent its own microVM: own kernel, own disk, hardware-isolated. Boot one in
-          under a second, run any code, and keep the state between calls. From the SDK, API, or CLI.
+          Give an agent its own microVM: own kernel, own disk, hardware-isolated. Run any code, keep the state between
+          calls, and drive it from the SDK, the API or the CLI.
         </p>
+        <div className="pt-index-actions">
+          <Link href="/docs/quickstart" className="pt-index-btn pt-index-btn-primary">
+            Quickstart <ArrowRight size={14} weight="bold" aria-hidden />
+          </Link>
+          <Link href="/docs/api" className="pt-index-btn">API reference</Link>
+        </div>
+        <div className="pt-index-install" aria-label="Install">
+          <code><span className="pt-index-prompt">$</span> npm i @platinum-dev/sdk</code>
+          <code><span className="pt-index-prompt">$</span> pip install platinum-sdk</code>
+          <code><span className="pt-index-prompt">$</span> npm i -g @platinum-dev/cli</code>
+        </div>
       </header>
 
-      <nav className="pt-index-row" aria-label="Start here">
-        {START.map((c) => (
-          <Link key={c.href} href={c.href} className="pt-card pt-index-cell pt-card-start">
-            <span className="pt-card-title">{c.title}</span>
-            <span className="pt-card-desc">{c.desc}</span>
-            <ArrowRight className="pt-card-arrow" size={16} aria-hidden />
-          </Link>
-        ))}
-      </nav>
+      <section className="pt-index-section" aria-label="Products">
+        <h2 className="pt-index-h2">Products</h2>
+        <div className="pt-index-products">
+          {PRODUCTS.map(({ href, title, desc, icon: Icon }) => (
+            <Link key={href} href={href} className="pt-product">
+              <span className="pt-product-icon" aria-hidden><Icon size={18} /></span>
+              <span className="pt-product-title">{title}</span>
+              <span className="pt-product-desc">{desc}</span>
+              <ArrowRight className="pt-product-arrow" size={16} aria-hidden />
+            </Link>
+          ))}
+        </div>
+      </section>
 
-      {SECTIONS.map((s) => (
-        <section key={s.label} className="pt-index-section" aria-label={s.label}>
-          <div className="pt-index-cell pt-index-head">
-            <h2>{s.label}</h2>
-          </div>
-          <div className="pt-index-row">
-            {s.items.map((c) => (
-              <Link key={c.href} href={c.href} className="pt-card pt-index-cell">
-                <span className="pt-card-title">{c.title}</span>
-                <span className="pt-card-desc">{c.desc}</span>
-              </Link>
-            ))}
-          </div>
-        </section>
-      ))}
+      <section className="pt-index-section" aria-label="Browse the docs">
+        <h2 className="pt-index-h2">Browse the docs</h2>
+        <div className="pt-index-groups">
+          {SECTIONS.map((s) => {
+            const Icon = GROUP_ICON[s.label];
+            return (
+              <nav key={s.label} className="pt-index-group" aria-label={s.label}>
+                <h3>{Icon ? <Icon size={14} /> : null}{s.label}</h3>
+                <ul>
+                  {s.items.map((c) => (
+                    <li key={c.href}><Link href={c.href} title={c.desc}>{c.title}</Link></li>
+                  ))}
+                </ul>
+              </nav>
+            );
+          })}
+        </div>
+      </section>
     </main>
   );
 }
