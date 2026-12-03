@@ -442,6 +442,7 @@ dbTest('the clock starts when the browser is ready, not when its create was call
     const r = await call(org, 'POST', '/v1/browsers', { name: 'slow-create', max_duration_minutes: 30 });
     expect(r.status).toBe(201);
     const started = (await sandboxOf(r.body.id)).metadata.browser_lifetime.started_ms as number;
+    console.log(`[metric] clock start after a create that took 1.5 s: ${started - t0} ms after the create call`);
     expect(started).toBeGreaterThanOrEqual(t0 + 1400);
     expect(r.body.expires_at).toBe(new Date(started + 30 * 60_000).toISOString());
   } finally { createDelayMs = 0; }
