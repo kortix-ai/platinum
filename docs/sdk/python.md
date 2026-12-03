@@ -40,8 +40,6 @@ sbx.delete()
 client.close()
 ```
 
-This creates a sandbox, runs one command in it, and deletes it.
-
 | Argument | Default |
 | --- | --- |
 | `token` | `PT_TOKEN`. The constructor raises `ValueError` when neither is set |

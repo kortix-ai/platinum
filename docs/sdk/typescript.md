@@ -31,8 +31,6 @@ console.log(r.exit_code, r.stdout);   // 0 "hello\n"
 await sbx.delete();
 ```
 
-This creates a sandbox, runs one command in it, and deletes it.
-
 | Option | Default |
 | --- | --- |
 | `token` | `PT_TOKEN`. The constructor throws `missing_token` when neither is set |
