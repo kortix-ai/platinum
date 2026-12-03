@@ -1713,11 +1713,15 @@ export const volumeDirectory = pgTable('volume_directory', {
 // can be rebuilt from the bucket alone.
 // When the retention pass next has a reason to read a volume (vol/gc.ts
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
-// and org-usage triggers, and this row is written on every read.
+// and org-usage triggers, and this row is written on every read. retention:
+// the setting (volumes.retention) the visit that wrote the row applied; NULL
+// also for a row written before 0218. A never_expire value means none of the
+// volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),
   visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
   nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+  retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
 });
 
 // A customer's bucket connected to a volume (vol/source): its objects are
