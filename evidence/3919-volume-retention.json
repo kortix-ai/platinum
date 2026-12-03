@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-retention",
   "pr": 3919,
-  "commit": "8ace17a2f5db5a97fe33cf81544a6b1bb74f1e6d",
+  "commit": "bf5347495fc9d9793c7f1cd557c6726ed77eddd5",
   "claim": "A block volume with retention never_expire keeps a commit 10 days old through a retention run (55 -> 56 of 56 kept), and a named merge commit is no longer thinned (0 -> 1 of 1).",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 56,
       "n": 56,
       "where": "local",
-      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = 8ace17a2f5db: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
+      "source": "scratch probe, not in the repo (Postgres 16, bun 1.4.3): two synthetic volumes with the same history, one stored with retention {mode: never_expire}, one null, then runRetention(now). before = base 25fe7548ebe0 (no setting is read): 55 of 56 on both; after = bf5347495fc9: 56 of 56 on never_expire, 55 of 56 on the default volume. volumeRetention.int.test.ts 'done check' asserts the same"
     },
     {
       "name": "a named merge commit older than 1 h, outside the newest 50, kept by a retention run",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = 8ace17a2f5db: kept (52 of 53), the unnamed one still expires"
+      "source": "same scratch probe: one bucket 2 h back with an unnamed merge, a named merge and a newer unnamed merge, plus 50 newer commits. before = 25fe7548ebe0: the named merge expired (51 of 53 kept); after = bf5347495fc9: kept (52 of 53), the unnamed one still expires"
     }
   ],
   "tests": [
@@ -31,7 +31,7 @@
       "command": "cd apps/api && bun test src/vol/volumeRetention.int.test.ts (Postgres 16, bun run db:migrate): 20 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on a0f5acf9b1 (the previous head): 12 pass, 8 fail: each never_expire visit sent its revive to volume_commits (it waited on a locked table) and its mark held no setting; the revive had no batches; the 403 said a PATCH cannot raise the budget. The batch, purge, window-revive, count and first-mark tests kill mutations R2, R1, R9, R10, N10 and N11"
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 19 pass, 1 fail: a never_expire volume that stored 401 GiB with a 8 GiB max_stored_bytes was told to remove max_stored_bytes with PATCH, although the budget without it is 400 GiB. The edge case kills mutations S5-edge and S5-helps"
     },
     {
       "id": "apps/api/src/api/volumes.retention.int.test.ts",
@@ -44,10 +44,10 @@
     {
       "id": "apps/api/src/vol/driveToShared.retention.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts (Postgres 16): 4 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts (Postgres 16): 5 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on a0f5acf9b1 (the previous head): 2 pass, 2 fail: candidates had no blocked field, and a drive named by id with its own retention was missing from the list and from the admin dry run"
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 4 pass, 1 fail: {volumes:[a,b], max:1} with a blocked and smaller listed only a, so b was never tried"
     },
     {
       "id": "apps/api/src/vol/driveToShared.test.ts",
@@ -60,10 +60,18 @@
     {
       "id": "apps/api/src/vol/driveHistory.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 5 pass, 0 fail",
+      "command": "cd apps/api && bun test src/vol/driveHistory.int.test.ts (Postgres 16, Go metad, stand-in TLS gateway): 12 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with this round's test file on a0f5acf9b1 (the previous head): 3 pass, 2 fail: a move stopped after its copy, for a volume given its own retention meanwhile, left that copy in the shared namespace"
+      "without_change": "with this round's test file on afe757b6d4 (the previous head) plus the beforeFlip seam alone: 5 pass, 7 fail: a second move of the volume ran; a move flipped onto a copy another move had emptied (converted); 5 of 1,005 root entries stayed; a partial remove failure said NOT removed; a failed retention read threw"
+    },
+    {
+      "id": "apps/api/src/vol/purgeRevive.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/purgeRevive.int.test.ts (Postgres 16, in-process S3): 3 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 1 pass, 2 fail: a revive that landed while the purge deleted a commit's files kept the commit (1 row), then the purge deleted its files and marked it purged; the first case has no seam there (__onPurgeRead is not a function)"
     },
     {
       "id": "apps/api/src/vol/retention.test.ts",
@@ -95,14 +103,22 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with the test file of 66a8dbd9f533 against the client of 1b33eb1e49: 1 failed, 34 passed (create() got an unexpected keyword argument retention)"
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts: 34 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with this round's test file on afe757b6d4 (the previous head): 33 pass, 1 fail: QuotaExceededError.maxWithoutMaxStoredBytes was undefined for a body with max_without_max_stored_bytes 400 GiB"
     }
   ],
   "eval": [
     {
       "kind": "bench",
-      "commit": "8ace17a2f5db5a97fe33cf81544a6b1bb74f1e6d",
+      "commit": "bf5347495fc9d9793c7f1cd557c6726ed77eddd5",
       "result": "pass",
-      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against 8ace17a2f5db: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
+      "detail": "one runRetention(now) pass over 3 synthetic volumes on local Postgres 16, base 25fe7548ebe0 against bf5347495fc9: never_expire kept 56 of 56 (base 55 of 56), the default volume 55 of 56 on both, the named merge kept (base expired it)",
       "source": "scratch probe, not in the repo, run with ROOT set to the apps/api folder of each tree; DATABASE_URL on a local postgres:16 container; the probe deletes its rows after the run. The committed tests volumeRetention.int.test.ts and gc.test.ts assert the same outcomes"
     }
   ],
@@ -140,6 +156,8 @@
     "apps/api/src/vol/driveToShared.retention.int.test.ts",
     "apps/api/src/vol/volumeRetention.int.test.ts",
     "docs/volumes.md",
-    "verify/giga/checks_volume_retention.py"
+    "verify/giga/checks_volume_retention.py",
+    "apps/api/src/vol/purgeRevive.int.test.ts",
+    "apps/api/src/vol/driveHistory.int.test.ts"
   ]
 }
