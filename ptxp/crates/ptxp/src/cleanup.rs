@@ -542,7 +542,7 @@ mod tests {
         const { assert!(CLEAN_AT_PCT < URGENT_PCT && URGENT_PCT < AUTOGROW_AT_PCT) };
         // The control plane's number, read from its source: a change there must change this.
         let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/api/src/diskGrow.ts")).unwrap();
-        assert!(ts.contains(&format!("export const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
+        assert!(ts.lines().any(|l| l.trim_start().trim_start_matches("export ") == format!("const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
     }
 
     #[test]
