@@ -622,6 +622,7 @@ const server = Bun.serve<WSData>({
             upstreamUrl = `ws://${again.route.internalIp}:${parsed.port}${pathAndQs}`;
             // The rejudge may have woken it (a CDP client connecting while its browser paused).
             const woken = again.justWoke === true;
+            if (woken) { try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {} }
             prepared = await dialWithWakeRetry(() => prepareTo(upstreamUrl, req.signal), { justWoke: woken, signal: req.signal, log: (l) => console.log(l) });
           } else {
             prepared = out.value;
