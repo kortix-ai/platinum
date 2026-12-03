@@ -943,13 +943,18 @@ export async function dropIdleSubimages(before: number): Promise<void> {
 }
 
 /**
- * Delete the commit dirs of commits expired before `before`, and of deleted
- * volumes' commits, then mark them purged. Pages of 2000, 16 commits at a
+ * Purge commits expired before `before`, and deleted volumes' commits: mark
+ * each purged by a claim that holds only while it is still what the read
+ * found, then delete its commit dir (a failed delete takes the mark back).
+ * Pages of 2000, 16 commits at a
  * time, until nothing is left or the pass has run PURGE_BUDGET_MS: at a few
  * hundred commits a second fleet-wide a fixed cap per hour fell behind for
  * good.
  */
 const PURGE_BUDGET_MS = 20 * 60_000;
+/** Test seam: called after each purge read, before its claims, with the ids it read. */
+let afterPurgeRead: ((ids: string[]) => Promise<void> | void) | null = null;
+export function __onPurgeRead(fn: typeof afterPurgeRead): void { afterPurgeRead = fn; }
 async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
@@ -985,11 +990,31 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
+    if (afterPurgeRead) await afterPurgeRead(todo.map((r) => r.id));
     await eachLimit(todo, 16, async (r) => {
       const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
       try {
-        await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
-        await sdb.update(volumeCommits).set({ purgedAt: new Date(), expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())` }).where(eq(volumeCommits.id, r.id));
+        // Claim the commit before its files go: purged_at is written only
+        // while the commit is still what the read found (expired before the
+        // cut, or of a volume deleted before it). A revive since the read
+        // (a never_expire visit, a new pin: expired_at NULL where purged_at
+        // is NULL) makes the claim write nothing, and the files stay. Once
+        // claimed, no revive touches the row (each requires purged_at NULL).
+        const [claimed] = await sdb.execute(sql`
+          UPDATE volume_commits c SET purged_at = now(), expired_at = COALESCE(c.expired_at, now())
+           WHERE c.id = ${r.id} AND c.purged_at IS NULL AND c.meta_flushed
+             AND ((c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz)
+                  OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = c.volume_id AND v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz))
+          RETURNING c.purged_at::text AS at`) as unknown as Array<{ at: string }>;
+        if (!claimed) return;
+        try {
+          await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
+        } catch (e) {
+          // As before the claim: a failed delete leaves the commit unpurged
+          // (still expired), for the next pass to try again.
+          await sdb.execute(sql`UPDATE volume_commits SET purged_at = NULL WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
+          throw e;
+        }
         n++;
       } catch (e: any) {
         failed.add(r.id);
