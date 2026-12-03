@@ -99,6 +99,11 @@ export async function orgPoolViolation(
   ex: Exec, orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeId?: string,
 ): Promise<PoolRefusal | null> {
   const pool = effectiveOrgPool(orgId, await regionSupply());
+  return poolViolationForUsage(pool, await orgPoolUsage(ex, orgId, excludeId), addCpu, addRamMb, addDiskGb);
+}
+
+/** What the org holds allocated here now: the sum orgPoolViolation checks, minus `excludeId`. */
+export async function orgPoolUsage(ex: Exec, orgId: string, excludeId?: string): Promise<{ cpu: number; ramMb: number; diskGb: number }> {
   const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::bigint AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
@@ -107,7 +112,7 @@ export async function orgPoolViolation(
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        AND id <> COALESCE(${excludeId ?? null}, '__none__')`) as any;
   const u = (Array.isArray(rows) ? rows : rows?.rows ?? [])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
-  return poolViolationForUsage(pool, { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) }, addCpu, addRamMb, addDiskGb);
+  return { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) };
 }
 
 /** Evaluate an authoritative post-commit usage snapshot with the SAME policy. */

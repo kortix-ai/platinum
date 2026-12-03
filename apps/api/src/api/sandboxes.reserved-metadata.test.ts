@@ -45,6 +45,35 @@ test('the browsers service\'s marker is read from the dispatcher\'s env only, an
   expect(of!({ env: { __serviceMetadata: { browser_id: id, pool: 'true' } } })).toEqual({ browser_id: id });
 });
 
+// browser_profile_id is the saved profile a browser started from, and it keys
+// the browser's residential session (residentialGrants.ts browserProfileOf): a
+// caller who set it would put any sandbox on another profile's exit IP.
+test('a caller cannot put a sandbox on a profile\'s residential session: browser_profile_id is reserved', () => {
+  expect(stripReservedMetadata({
+    browser_id: 'brw_01KZ00000000000000000000AA', browser_profile_id: 'bpf_01KZ00000000000000000000AA', team: 'growth',
+  })).toEqual({ team: 'growth' });
+  expect(stripReservedMetadata({ browser_profile_id: 'bpf_01KZ00000000000000000000AA' })).toEqual({});
+});
+
+// residentialProvider keeps a sandbox on the residential provider it has
+// (residentialGrants.ts); a caller who set it would pick the provider.
+test('a caller cannot pick the residential provider: residentialProvider is reserved', () => {
+  expect(stripReservedMetadata({ residentialProvider: 'massive', team: 'growth' })).toEqual({ team: 'growth' });
+  // Nor hold it against a move: the move hold reads residentialProviderMovedAt.
+  expect(stripReservedMetadata({ residentialProviderMovedAt: '2999-01-01T00:00:00.000Z', team: 'growth' })).toEqual({ team: 'growth' });
+});
+
+test('the service channel carries the browser\'s profile only beside its browser_id, and only in its shape', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA';
+  expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: profile } } }))
+    .toEqual({ browser_id: id, browser_profile_id: profile });
+  expect(of({ env: { __serviceMetadata: { browser_profile_id: profile } } })).toBeNull();
+  for (const bad of ['bpf_x', 'brw_01KZ00000000000000000000AA', `${profile}/../x`, 42, null, '']) {
+    expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: bad } } })).toEqual({ browser_id: id });
+  }
+});
+
 test('wiring: the create applies the marker right after the caller\'s metadata is stripped, and the dispatcher carries it', () => {
   const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
   expect(src).toMatch(/const raw = CreateBody\.parse\(createJson\);\s*(\/\/[^\n]*\n\s*)*const serviceMeta = serviceMetadataOf\(c\);\s*if \(serviceMeta\) raw\.metadata = \{ \.\.\.raw\.metadata, \.\.\.serviceMeta \};/);

@@ -21,7 +21,9 @@ fi
 poll="${DISPATCH_POLL_SECONDS:-15}" # seconds between status reads; tests shorten it
 [[ "$poll" =~ ^[1-9][0-9]*$ ]] || poll=15
 
-dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+# Look back 60 s: createdAt has 1 s resolution and a runner clock ahead of the API's hid the
+# run just dispatched (2 Dec 2026 promotions). The newest run of this exact sha still wins.
+dispatched_at="$(date -u -d '60 seconds ago' +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -v-60S +'%Y-%m-%dT%H:%M:%SZ')"
 gh workflow run "$workflow" --ref "$ref"
 
 run_id=""

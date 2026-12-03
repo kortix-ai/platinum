@@ -2583,6 +2583,64 @@ def test_browser_create_sends_proxy():
     ]
 
 
+KID = "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U"
+
+
+def _signing_key_calls(seen):
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/signing-keys"), ("POST", "/v1/browsers/signing-keys"), ("GET", "/v1/browsers/signing-keys"),
+        ("GET", f"/v1/browsers/signing-keys/{KID}"), ("POST", f"/v1/browsers/signing-keys/{KID}/rotate"),
+        ("POST", "/v1/browsers"), ("DELETE", f"/v1/browsers/signing-keys/{KID}"),
+    ]
+    assert json.loads(seen[0][2]) == {}
+    assert json.loads(seen[1][2]) == {"name": "agent", "signature_agent": "https://bots.example", "private_key": {"kty": "OKP", "crv": "Ed25519", "d": "dd"}}
+    assert json.loads(seen[4][2]) == {"overlap_seconds": 3600}
+    assert json.loads(seen[5][2]) == {"web_bot_auth": {"key_id": KID}}
+
+
+def test_browser_signing_keys_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    with make_client(handler) as dn:
+        dn.browsers.signing_keys.create()
+        dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                        private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+        dn.browsers.signing_keys.list()
+        dn.browsers.signing_keys.get(KID)
+        dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+        dn.browsers.create(web_bot_auth={"key_id": KID})
+        dn.browsers.signing_keys.delete(KID)
+        with pytest.raises(ValidationError):
+            dn.browsers.signing_keys.get("../x")
+    _signing_key_calls(seen)
+
+
+def test_async_browser_signing_keys_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.signing_keys.create()
+            await dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                                  private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+            await dn.browsers.signing_keys.list()
+            await dn.browsers.signing_keys.get(KID)
+            await dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+            await dn.browsers.create(web_bot_auth={"key_id": KID})
+            await dn.browsers.signing_keys.delete(KID)
+
+    run(go())
+    _signing_key_calls(seen)
+
+
 def test_async_browser_profiles_routes():
     seen = []
 
@@ -2609,6 +2667,53 @@ def test_async_browser_profiles_routes():
     ]
     assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
     assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def test_browser_metadata_and_sealed_profiles_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.params, req.content))
+        return httpx.Response(200, json={"id": "bpf_1", "rows": [], "total": 0, "has_more": False})
+
+    def calls(dn):
+        dn.browsers.create(name="x", metadata={"owner": "u1"})
+        dn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+        dn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+        dn.browsers.profiles.list(metadata={"owner": "u1"})
+        dn.browsers.profiles.update("bpf_1", exportable=False)
+        dn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    def check():
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("POST", "/v1/browsers/profiles"),
+            ("GET", "/v1/browsers/profiles"), ("PATCH", "/v1/browsers/profiles/bpf_1"), ("PATCH", "/v1/browsers/profiles/bpf_1"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "x", "metadata": {"owner": "u1"}}
+        assert dict(seen[1][2]) == {"limit": "5", "metadata[owner]": "u 1&x", "metadata[team]": "t"}
+        assert json.loads(seen[2][3]) == {"name": "work", "exportable": False, "metadata": {"owner": "u1"}}
+        assert dict(seen[3][2]) == {"metadata[owner]": "u1"}
+        assert json.loads(seen[4][3]) == {"exportable": False}
+        assert json.loads(seen[5][3]) == {"metadata": {"owner": "u2"}}
+
+    calls(make_client(handler))
+    check()
+    # An empty value would be dropped from the query and the list would answer with every row.
+    with pytest.raises(ValueError):
+        make_client(handler).browsers.list(metadata={"owner": ""})
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(name="x", metadata={"owner": "u1"})
+            await adn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+            await adn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+            await adn.browsers.profiles.list(metadata={"owner": "u1"})
+            await adn.browsers.profiles.update("bpf_1", exportable=False)
+            await adn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    run(go())
+    check()
 
 
 def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():

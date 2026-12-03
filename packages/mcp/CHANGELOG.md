@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
+  hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
+- `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with
+  `@platinum-dev/captcha-turnstile` over CDP input. It returns `{ ok, kind, ms, clicks }`, never the token, and refuses
+  a browser created with `web_bot_auth`.
 - `browser_create` takes `headful: true`: a real Chromium window on a virtual 1920x1080 display instead of headless
   Chromium. Browser rows carry `headful`.
 - Browser tools. `browser_create`, `browser_list`, `browser_get`, `browser_pause`, `browser_resume` and `browser_delete`

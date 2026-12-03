@@ -6,11 +6,14 @@ import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, REFUSED_COOLDOWN_MS, 
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
-function harness(script: { resume: number; poll: Array<number | { running: true } | { deleted: true } | { state: string }> }, resumeMs = 30_000) {
+function harness(script: { resume: number; resumeBody?: unknown; poll: Array<number | { running: true } | { deleted: true } | { state: string }> }, resumeMs = 30_000) {
   const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = String(url);
-    if (u.endsWith('/resume')) { calls.push('POST resume'); return new Response(null, { status: script.resume }); }
+    if (u.endsWith('/resume')) {
+      calls.push('POST resume');
+      return new Response(script.resumeBody === undefined ? null : JSON.stringify(script.resumeBody), { status: script.resume });
+    }
     calls.push('GET state');
     const step = script.poll[Math.min(pollIdx++, script.poll.length - 1)];
     if (typeof step === 'number') return new Response('{}', { status: step });
@@ -190,4 +193,16 @@ test("currentRoute (staleRoute.ts's question): the sandbox now, `gone` on a 404,
   signals.length = 0;
   await answer(200, row).routeViaCP('sbx_A');
   expect(signals).toEqual([undefined]);
+});
+
+test('409 sandbox_deleting (the browsers expiry sweep is deleting the box) ends the wake and holds the cooldown; 409 in_progress still polls', async () => {
+  const h = harness({ resume: 409, resumeBody: { error: 'being deleted', code: 'sandbox_deleting' }, poll: [{ running: true }] });
+  expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.clock()).toBe(0);
+  expect(h.logs.some((l) => l.includes('refused (409 sandbox_deleting)'))).toBe(true);
+  expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();   // within the cooldown: no second POST
+  expect(h.calls).toEqual(['POST resume']);
+  const busy = harness({ resume: 409, resumeBody: { error: 'resume already in progress', code: 'in_progress' }, poll: [{ running: true }] });
+  expect((await busy.ar.wakeIfNeeded('a', stopped))?.state).toBe('running');
 });

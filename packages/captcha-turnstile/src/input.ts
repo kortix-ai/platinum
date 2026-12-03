@@ -10,8 +10,10 @@
 // apart (screen coordinates inside out-of-process iframes have been reported wrong, and the
 // pointer has no motion between dispatches unless the caller sends it).
 import { spawn } from 'node:child_process';
-import type { Page } from 'playwright-core';
 import { movePath, dragPath, rng, type Point, type Rng, type Step } from './human.ts';
+
+/** What OsInput reads the window geometry with: a Playwright page fits. */
+export interface EvaluatePage { evaluate<R>(fn: () => R | Promise<R>): Promise<R> }
 
 /** A pointer in *page viewport* CSS pixels. Implementations map to their own coordinate space. */
 export interface Pointer {
@@ -36,11 +38,12 @@ export interface ViewportOrigin { x: number; y: number; scale: number }
  * tall at the top and the side borders are (outerWidth - innerWidth) / 2. Pass `origin` to
  * OsInput yourself when the window has a frame or a different layout (app/kiosk mode).
  */
-export async function viewportOrigin(page: Page): Promise<ViewportOrigin> {
-  const g = await page.evaluate(() => ({
-    sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight,
-    iw: window.innerWidth, ih: window.innerHeight, z: window.devicePixelRatio,
-  }));
+export async function viewportOrigin(page: EvaluatePage): Promise<ViewportOrigin> {
+  // globalThis is the page's window; typed here so the module builds without the DOM lib (cdp.ts imports it)
+  const g = await page.evaluate(() => {
+    const w = globalThis as unknown as Record<'screenX' | 'screenY' | 'outerWidth' | 'outerHeight' | 'innerWidth' | 'innerHeight' | 'devicePixelRatio', number>;
+    return { sx: w.screenX, sy: w.screenY, ow: w.outerWidth, oh: w.outerHeight, iw: w.innerWidth, ih: w.innerHeight, z: w.devicePixelRatio };
+  });
   const side = Math.max(0, (g.ow - g.iw) / 2);
   return { x: g.sx + side, y: g.sy + Math.max(0, g.oh - g.ih - side), scale: g.z };
 }
@@ -73,7 +76,7 @@ export class OsInput implements Pointer {
   }
 
   /** Builds an OsInput for `page` on `display`, reading the viewport origin from the page. */
-  static async forPage(page: Page, display: string, opts: { seed?: number; start?: Point } = {}): Promise<OsInput> {
+  static async forPage(page: EvaluatePage, display: string, opts: { seed?: number; start?: Point } = {}): Promise<OsInput> {
     return new OsInput(display, await viewportOrigin(page), opts);
   }
 
@@ -110,12 +113,19 @@ export class OsInput implements Pointer {
   }
 }
 
+/** The mouse CdpInput moves: a Playwright page's, or cdpMouse() (cdp.ts) on a raw CDP session. */
+export interface MouseLike {
+  move(x: number, y: number): Promise<void>;
+  down(): Promise<void>;
+  up(): Promise<void>;
+}
+
 export class CdpInput implements Pointer {
   readonly kind = 'cdp' as const;
   position: Point;
-  readonly page: Page;
+  readonly page: { mouse: MouseLike };
   private r: Rng;
-  constructor(page: Page, opts: { seed?: number; start?: Point } = {}) {
+  constructor(page: { mouse: MouseLike }, opts: { seed?: number; start?: Point } = {}) {
     this.page = page;
     this.r = rng(opts.seed);
     this.position = opts.start ?? { x: 300 + this.r() * 600, y: 300 + this.r() * 300 };
@@ -155,7 +165,7 @@ export class CdpInput implements Pointer {
 }
 
 /** OS input when an X display is given, CDP input otherwise. */
-export async function pointerFor(page: Page, display?: string, opts: { seed?: number } = {}): Promise<Pointer> {
+export async function pointerFor(page: EvaluatePage & { mouse: MouseLike }, display?: string, opts: { seed?: number } = {}): Promise<Pointer> {
   if (display) { const p = await OsInput.forPage(page, display, opts); await p.warp(); return p; }
   return new CdpInput(page, opts);
 }
