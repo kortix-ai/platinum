@@ -1,5 +1,5 @@
 ---
-icon: Database
+icon: Circuitry
 title: Storage
 description: Where sandbox disks, snapshots, templates and volumes live, on the host and in object storage.
 ---

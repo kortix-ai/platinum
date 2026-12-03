@@ -1,5 +1,5 @@
 ---
-icon: ShieldCheck
+icon: Graph
 title: Security model
 description: What Platinum trusts, where the isolation boundaries sit, and how credentials stay out of sandboxes.
 ---

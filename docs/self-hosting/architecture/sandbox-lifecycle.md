@@ -1,5 +1,5 @@
 ---
-icon: RefreshCw
+icon: Recycle
 title: Sandbox lifecycle
 description: The states a sandbox moves through, and what the control plane and host do at each step.
 ---

@@ -36,5 +36,3 @@ multi-region-db.md
 us-east-deploy-runbook.md
 us-east-readiness.md
 
-# Self-hosting needs the private repo and private images (install.sh and ghcr pulls fail anonymously): off the site until they are public.
-self-hosting/

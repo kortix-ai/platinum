@@ -1,5 +1,5 @@
 ---
-icon: Waypoints
+icon: ShareNetwork
 title: Networking
 description: How sandboxes reach the internet, how they are kept apart, and how the control plane reaches a sandbox.
 ---
