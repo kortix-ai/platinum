@@ -2,7 +2,8 @@
 # cleanup"): finished worktrees, package-manager caches, dangling Docker.
 # `ptxp agent` runs it by itself, as dev, at the lowest CPU and IO priority.
 # The header sets MODE (plan|apply), WORK, AGE_MIN, AGE_OTHER_MIN, CACHES,
-# DOCKER_ALL, STORES, ALLOW and ALLOW_ALL.
+# DOCKER_ALL, STORES, ALLOW, ALLOW_ALL and CHECKOUTS (the checkout list
+# workscan.rs found without walking /work), and starts with pace.sh.
 #
 # Nothing with work in it is removed, whoever made it and wherever it lives:
 # a linked worktree goes only when it is on this box's own disk (never a
@@ -145,14 +146,31 @@ EOF
   return 0
 }
 
+# Placed folders (placement.sh: bind mounts from the scratch disk) under a
+# worktree let go first, so git can delete their mount points; placement's
+# next scan frees what they held. The git wrapper does this for a person's
+# `git worktree remove`, but this pass runs git past the wrapper.
+release() {
+  awk -v w="$1" 'index($5, w "/") == 1 { print length($5) "\t" $5 }' /proc/self/mountinfo 2>/dev/null | sort -rn | cut -f2- |
+    while IFS= read -r m; do
+      if [ "$(id -u)" = 0 ]; then umount -l "$m" 2>/dev/null; elif [ "${PTXP_CLEAN_NO_SUDO:-0}" != 1 ]; then sudo -n umount -l "$m" 2>/dev/null; fi
+    done
+}
+
 # ── worktrees ────────────────────────────────────────────────────────────────
-# Every repository under /work (a worktree's .git is a file naming its
-# repository, so worktrees made anywhere, by any agent, are found through it).
+# Every repository with a checkout under /work and its worktrees, from the
+# list workscan.rs read from git's own registry (worktrees made anywhere, by
+# any agent, are found through their repository). Without a list (an older
+# caller), found the old way.
 if [ "${PTXP_CLEAN_SHARED:-0}" = 1 ] || ! local_fs "$WORK"; then
   emit wt keep "$WORK" "" "" "shared /work: other boxes may be in its worktrees"
 else
-  find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" \) -prune -o -name .git -print -prune 2>/dev/null |
-    while IFS= read -r g; do git -C "${g%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; done | sort -u > "$CWDS.repos"
+  if [ -n "${CHECKOUTS:-}" ] && [ -f "$CHECKOUTS" ]; then
+    cut -f2 "$CHECKOUTS" | awk '!s[$0]++' > "$CWDS.repos"
+  else
+    find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" \) -prune -o -name .git -print -prune 2>/dev/null |
+      while IFS= read -r g; do git -C "${g%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; done | sort -u > "$CWDS.repos"
+  fi
   while IFS= read -r common <&3; do
     { git --git-dir="$common" worktree list --porcelain 2>/dev/null; echo; } > "$CWDS.wt" || continue
     # The first entry is the main worktree (or the bare repository): never an item.
@@ -169,6 +187,7 @@ else
                 emit wt remove "$wt" "$(kb "$wt")" "$(nfiles "$wt")" "$R"
               elif allowed "$wt"; then
                 k=$(kb "$wt"); n=$(nfiles "$wt")
+                release "$wt"
                 if e=$(git --git-dir="$common" worktree remove "$wt" 2>&1 </dev/null); then emit wt removed "$wt" "$k" "$n" "$R"
                 else emit wt failed "$wt" "" "" "$(oneline "$e")"; fi
               fi
@@ -224,8 +243,8 @@ for s in $STORES; do
     emit store remove "$s" "$(kb "$s")" "$(nfiles "$s")" "$why"
   elif allowed "$s"; then
     k=$(kb "$s"); n=$(nfiles "$s")
-    if e=$(rm -rf -- "$s" 2>&1); then emit store removed "$s" "$k" "$n" "$why"
-    else emit store failed "$s" "" "" "$(oneline "$e")"; fi
+    if del_paced "$s"; then emit store removed "$s" "$k" "$n" "$why"
+    else emit store failed "$s" "" "" "could not remove all of it"; fi
   fi
 done
 
@@ -291,7 +310,7 @@ if [ "${CACHES:-0}" = 1 ]; then
     if [ "$kind" = pnpm ]; then
       e=$(cd / && timeout 1800 pnpm store prune 2>&1 </dev/null) || { emit cache failed "$dir" "" "" "$(oneline "$e")"; continue; }
     else
-      e=$(find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>&1) || { emit cache failed "$dir" "" "" "$(oneline "$e")"; continue; }
+      for x in "$dir"/* "$dir"/.[!.]*; do del_paced "$x"; done
     fi
     a=$(kb "$dir"); f=$((k - ${a:-0})); [ "$f" -gt 0 ] || f=0
     emit cache removed "$dir" "$f" "" "$why"
