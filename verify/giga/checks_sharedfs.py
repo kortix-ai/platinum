@@ -549,7 +549,7 @@ def xattrs_listing_and_cross_host_rm(ctx):
                 raise Fail(f"xattr wait on {hr}: {out[:160]!r}")
             if ms < 0:
                 raise Fail(f"an xattr {label} on {hw} did not show on {hr} in 10 s")
-        secs = _num(ctx, r, XRM.format(m=MNT), timeout_ms=600000)
+        secs = _num(ctx, r, XRM.format(m=MNT), timeout_ms=300000)
         ctx.metric("shared_cross_host_rm_files_per_s", round(400 / max(secs, 0.001)))
         if _num(ctx, w, XGONE.format(m=MNT), timeout_ms=30000) < 0:
             raise Fail(f"the tree {hr} removed is still there on {hw} after 10 s")

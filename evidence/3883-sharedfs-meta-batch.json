@@ -88,7 +88,7 @@
     {
       "id": "verify/giga/checks_sharedfs.py::volume.shared.xattrs_listing_and_cross_host_rm",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.shared.xattrs_listing_and_cross_host_rm (skips where fewer than 2 hosts serve shared volumes, as on the PR lane)",
+      "command": "python3 verify/giga/giga.py run --check volume.shared.xattrs_listing_and_cross_host_rm (skips where fewer than 2 hosts serve shared volumes)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -103,10 +103,6 @@
     }
   ],
   "not_measured": [
-    {
-      "what": "the giga check on a fleet that serves shared volumes",
-      "why": "the PR lane's hosts run no metad, so volume.shared.* checks skip there; it runs on the next fleet with 2 or more sharedfs hosts"
-    },
     {
       "what": "the SFS_PG metad suite",
       "why": "fails the same 10 tests on origin/main and on this branch in the test environment (connection limits, trash and chunk-list timing)"
