@@ -213,15 +213,25 @@ EOF
 cat > "$T/bin/pt-sharedfs" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/sfs.calls"
-echo "reach all: inodes=\$(cat "$T/inodes") list_blocks=3 chunks=40" >&2
+case "\$*" in
+  *" -verify "*)
+    [ "\$S3_ACCESS_KEY:\$S3_SECRET_KEY" = "AKX:SKX" ] && echo "keys in env" >> "$T/sfs.calls"
+    m=\$(cat "$T/missing")
+    [ "\$m" = 0 ] || echo "reach verify: unreadable: v1 abc: no recipe" >&2
+    echo "reach verify: inodes=\$(cat "$T/inodes") chunks=40 blobs=2 read=40 missing=\$m" >&2
+    [ "\$m" = 0 ] ;;
+  *) echo "reach all: inodes=\$(cat "$T/inodes") list_blocks=3 chunks=40" >&2 ;;
+esac
 EOF
 chmod +x "$T/bin/fdbrestore" "$T/bin/pt-sharedfs"
 NOWU=1794400000
 rs() { PATH="$T/bin:$PATH" PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_BACKUP_SKIP_MODE_CHECK=1 \
        PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW=$NOWU \
-       bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" "$@" 2>&1; }
+       bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" --metad-env "$T/metad.env" "$@" 2>&1; }
 prep_rs() { rm -f "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
-            echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; }
+            echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; echo 0 > "$T/missing"
+            printf '%s\n' 'METAD_ARGS="-kv fdb -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root=r/vol -durability s3"' \
+              'S3_ACCESS_KEY=AKX' 'S3_SECRET_KEY=SKX' > "$T/metad.env"; }
 prep_rs; out=$(rs --expect-min-inodes 1000); rc=$?
 [ $rc = 0 ] && echo "$out" | grep -q 'restored to version 90000000000 and verified' && pass "a restore into a fresh cluster verifies" || fail "restore: rc=$rc $out"
 grep -q -- '-v 90000000000 -w$' "$T/fdbrestore.calls" && pass "it restores to exactly the version the dry run resolved, and waits" || fail "restore args: $(cat "$T/fdbrestore.calls")"
@@ -237,6 +247,18 @@ prep_rs; echo '{"client":{"database_status":{"available":true}},"cluster":{"laye
 prep_rs; echo $((NOWU - 4000)) > "$T/canary"; out=$(rs); [ "$(echo "$out" | grep -c FAIL)" = 1 ] && echo "$out" | grep -q 'FAIL the canary is 4000 s older' \
   && pass "a restore older than --max-canary-age fails verification" || fail "old canary: $out"
 prep_rs; echo 10 > "$T/inodes"; out=$(rs --expect-min-inodes 1000); echo "$out" | grep -q 'FAIL metad-reach found 10 inodes' && pass "too few inodes fails verification" || fail "inodes: $out"
+prep_rs; out=$(rs); grep -q -- '^metad-reach -kv fdb -cluster .* -all -verify -verify-read 2000 -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root r/vol$' "$T/sfs.calls" \
+  && grep -qx 'keys in env' "$T/sfs.calls" && ! grep -q 'AKX\|SKX' <(echo "$out"; grep -v 'keys in env' "$T/sfs.calls") \
+  && pass "it checks the chunks with metad's bucket settings, the keys in the environment only" || fail "verify args: $(cat "$T/sfs.calls") $out"
+prep_rs; echo 3 > "$T/missing"; out=$(rs); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q 'FAIL chunks the restored history names cannot be read' && ! echo "$out" | grep -q 'and verified' \
+  && pass "a restore whose metadata names chunks the bucket no longer holds fails verification" || fail "missing chunks: rc=$rc $out"
+prep_rs; out=$(rs --metadata-only); rc=$?
+[ $rc = 0 ] && ! grep -q -- '-verify' "$T/sfs.calls" && echo "$out" | grep -q 'metadata verified only (chunks not checked)' \
+  && pass "--metadata-only skips the chunk check and says so" || fail "metadata only: rc=$rc $out"
+prep_rs; rm -f "$T/metad.env"; out=$(rs); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q 'metad-env .* is missing' && ! [ -f "$T/fdbrestore.calls" ] \
+  && pass "without metad's env file the restore is refused before it starts" || fail "no env: rc=$rc $out"
 
 for s in "$F"/*.sh; do bash -n "$s" || fail "bash -n $s"; done
 if command -v shellcheck >/dev/null 2>&1; then

@@ -223,7 +223,13 @@ Into a scratch cluster, never the live one:
    restores to one resolved version V; runs `advanceversion V+1e8`; then checks the read version is in
    (V, V+6e8], that the backup canary (`\x01platinum/backup-canary`, written each minute by the live
    cluster's watch) is at most 15 minutes older than the restore point, and that
-   `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume of the restored store.
+   `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume of the restored store. Last,
+   `metad-reach -all -verify` checks that every chunk the restored history names is still in the
+   bucket (recipe and packs, trash included) and reads `--verify-read` of them whole; it takes the
+   bucket settings and keys from `--metad-env` (default `/etc/platinum/sharedfs-metad-fdb.env`, copy
+   the live metad's onto the scratch box). The backup keeps restore points (7 to 14 days) longer than
+   the object sweep keeps an unreferenced chunk, so an older restore point can fail here: only a pass
+   of this step means the restore is readable. `--metadata-only` skips it and says so.
 3. Optional, deeper: start a metad on the scratch cluster with `-files` on loopback and no clients,
    read a few files through the file API, compare with the live volume.
 4. Record the restore time and the canary age. Delete the scratch box.
