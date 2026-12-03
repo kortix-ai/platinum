@@ -50,7 +50,11 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
   expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
   // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
-  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+  // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
+  // HEADFUL_FILES): read the script it runs, those files put back where they are sourced.
+  const files = guestFiles(HEADFUL_SUPERVISOR);
+  const headful = HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', files['display.sh']).replace('. $R/hold.sh\n', files['hold.sh']);
+  for (const sup of [BROWSER_SUPERVISOR, headful]) {
     const lines = sup.split('\n');
     const write = lines.findIndex((l) => l.includes(RESTRICTED_POLICY_FILE));
     expect(write).toBeGreaterThan(-1);
@@ -63,6 +67,7 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
     expect(write).toBeLessThan(lines.findIndex((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile')));
     expect(write).toBeLessThan(lines.findIndex((l) => l.includes('cdp-proxy.js')));
     const restored = lines.findIndex((l) => l.includes('restored from the template image'));
-    if (restored >= 0) expect(write).toBeGreaterThan(restored);
+    expect(restored).toBeGreaterThan(-1);
+    expect(write).toBeGreaterThan(restored);
   }
 });

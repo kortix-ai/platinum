@@ -106,7 +106,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 ### Headful browsers
 
-With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price; the display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -117,6 +117,14 @@ browser = client.browsers.create(headful=True)
 ```bash
 pt browser create --headful
 ```
+
+### Browser images
+
+Every browser starts from a prebuilt image that all organizations share, one per kind: headless and headful. You never build or set one up. Platinum builds both images by itself in its home region when a release starts, and checks them every 10 minutes. Every region uses those images.
+
+While an image is built for the first time, a create of that kind answers `503 browser_template_unavailable` with `Retry-After: 60`. Retry after that delay. After a release that changes an image, creates keep starting on the previous image until the new one is ready. A create with `proxy` or `web_bot_auth` needs the new image, so it gets the same `503` until then. If a build fails, the `503` says so, and the build is retried automatically, waiting longer after each failure.
+
+On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` on the home region (admin only; send `{"headful": true}` for the headful image). This is optional.
 
 ## Connect
 
@@ -217,6 +225,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
 
 Each browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections. It is `null` while the browser starts and for one that never became ready. The dashboard shows it for each browser and the median above the list.
+
+An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
 ### Browser statuses
 
@@ -982,7 +992,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
-| `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

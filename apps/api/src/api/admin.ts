@@ -3019,13 +3019,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
-      // Turning Browsers on is the only step: the pinned browser template is
-      // built with this admin's own authority if it is missing (a no-op when it
-      // is ready or already building). It runs in the background, ~1-2 min.
-      if (key === K.BROWSERS_ENABLED && value === true && auth) {
-        import('../browsers/service').then(({ buildTemplate }) => buildTemplate(auth))
-          .then((r) => { if (r.status >= 400) console.warn(`[browsers] template build on enable -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`); })
-          .catch((e) => console.warn(`[browsers] template build on enable: ${(e as Error).message}`));
+      // Turning Browsers on is the only step: every kind's pinned template
+      // (headless and headful) starts building if it is missing (a no-op for
+      // one that is ready or already building), as this admin, so the build's
+      // audit row names them. In the background, ~1-2 min. Only the home
+      // region builds (browsers/service.ts); its leader's keeper builds
+      // whatever this one did not.
+      if (key === K.BROWSERS_ENABLED && value === true) {
+        import('../browsers/service').then(({ buildBrowserTemplates }) => buildBrowserTemplates(auth ?? undefined))
+          .catch((e) => console.warn(`[browsers] template builds on enable: ${(e as Error).message}`));
       }
       // A secret's old and new values are never echoed or audited: only whether each is set.
       const secret = isSecretKey(key);
