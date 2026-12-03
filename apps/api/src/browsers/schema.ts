@@ -7,7 +7,7 @@
 //
 // Re-exported from db/schema.ts so drizzle-kit and the migrator see it.
 
-import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, boolean, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 import type { ProxyView } from './proxy';
@@ -43,6 +43,8 @@ export const browsers = pgTable('browsers', {
   // `{ v: 2, n, c }` with an AAD naming the org and the browser.
   proxy: jsonb('proxy').$type<ProxyView>(),
   proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
+  // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
+  metadata: jsonb('metadata').$type<Record<string, string>>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)
@@ -67,6 +69,12 @@ export const browserProfiles = pgTable('browser_profiles', {
   cookieCount: integer('cookie_count').notNull().default(0),
   origins: jsonb('origins').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
   savedAt: timestamp('saved_at', { withTimezone: true }),
+  // false = non-exportable (a "sealed profile" to the API): the state loads into
+  // browsers and takes saves and uploads, and is never downloaded, by any key.
+  // One way: a trigger (migration 0218) refuses setting it back to true.
+  exportable: boolean('exportable').notNull().default(true),
+  // The caller's owner tags (browsers/metadata.ts): string to string, null when none.
+  metadata: jsonb('metadata').$type<Record<string, string>>(),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

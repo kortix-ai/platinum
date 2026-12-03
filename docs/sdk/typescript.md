@@ -259,13 +259,14 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 
 | `client.browsers` | |
 |---|---|
-| `create({ name?, idle_timeout_minutes?, region?, profile_id?, fingerprint?, idempotencyKey? })` | Create a browser, signed in from a saved profile when `profile_id` is given, presenting the [fingerprint](../browsers.md#fingerprint) drawn from it; returns it with `cdp_url` and `cdp_url_expires_at` |
-| `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
+| `create({ name?, idle_timeout_minutes?, region?, profile_id?, fingerprint?, metadata?, idempotencyKey? })` | Create a browser, signed in from a saved profile when `profile_id` is given, presenting the [fingerprint](../browsers.md#fingerprint) drawn from it; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `list({ limit?, offset?, metadata? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL. `metadata` keeps the browsers [tagged](../browsers.md#tag-browsers-and-profiles) with every pair |
 | `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
 | `delete(id)` | Delete the browser and its profile permanently |
 | `saveProfile(id, profileId)` | Overwrite a saved profile with this running browser's cookies and localStorage |
-| `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
+| `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values. `exportable: false` makes a [sealed profile](../browsers.md#sealed-profiles) |
+| `profiles.update(id, { exportable?, metadata? })` | Seal a profile (`exportable: false`, permanent) or replace its metadata |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates

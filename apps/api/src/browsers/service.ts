@@ -20,6 +20,8 @@ import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
+import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
+import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
@@ -30,10 +32,12 @@ import {
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
-type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null } | null;
+type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
+  cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -81,15 +85,18 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
+    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it.
+    ...lifetimeView(sbx, status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
 type BrowserView = ReturnType<typeof view>;
 
-const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name };
+const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name, cpu: sandboxes.cpu, ...LIFETIME_COLS };
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
@@ -325,18 +332,27 @@ type CreateInput = {
   fingerprint?: FingerprintInput | false;
   /** The saved profile the browser starts from: its fingerprint's seed. */
   profileId?: string;
+  /** Paused (or deleted) once it has run this long in one go (limits.ts). */
+  max_duration_minutes?: number; on_expire?: OnExpire;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
   proxy?: ProxyRequest;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The caller's owner tags (metadata.ts), checked by the route. */
+  metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
+  // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
+  // timeout gets the org's default.
+  const lifetimeError = lifetimeInputError(input);
+  if (lifetimeError) throw new BrowserError(400, 'bad_request', lifetimeError);
+  input = { ...input, idle_timeout_minutes: idleTimeoutFor(auth, input.idle_timeout_minutes) };
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
   const prior = async () => idemKey
     ? (await db.select().from(browsers).where(and(eq(browsers.orgId, auth.orgId), eq(browsers.actorKey, actorKey), eq(browsers.idempotencyKey, idemKey))).limit(1))[0]
@@ -361,6 +377,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    metadata: input.metadata ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -431,6 +448,8 @@ async function initialize(
       expose: [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
+      // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
+      ...lifetimeCreateBody(input),
       wait: true,
       ...BROWSER_KINDS[kind].sandbox,
       ...(input.region ? { region: input.region } : {}),
@@ -484,6 +503,9 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
+
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -533,9 +555,14 @@ async function replay(auth: AuthCtx, b: Row) {
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
-export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
+export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView & { usage: Awaited<ReturnType<typeof browserUsage>> | null }> {
   const { row, sbx } = await load(auth, id);
-  return checkedView(row, sbx);
+  // Usage (usage.ts) is two indexed reads, run while the guest is asked whether Chromium answers.
+  // A failed read is `usage: null`, never a failed get; a request another region forwards (its
+  // ownership probe or a forwarded call, usage.ts withoutUsage) skips it.
+  const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
+  const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
+  return { ...v, usage: u };
 }
 
 /** The view right after an operation that already knows where Chromium stands. */
@@ -544,8 +571,10 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   return view(row, sbx);
 }
 
-export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
-  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
+/** One page of this region's browsers, newest first. `match`: only browsers whose metadata
+ *  has every pair (metadata.ts). */
+export async function listBrowsers(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
+  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt), metadataWhere(browsers.metadata, match));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))

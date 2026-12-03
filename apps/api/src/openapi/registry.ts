@@ -16,9 +16,26 @@
 // A future refinement could source request bodies from a zod-only schema module.
 
 import { API_SANDBOX_STATES } from '../sandboxState';
+import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
+
+// A browser's or a saved profile's owner tags (browsers/metadata.ts).
+const OwnerMetadata = (extra = ''): JSON => ({
+  type: 'object',
+  additionalProperties: { type: 'string', minLength: 1, maxLength: METADATA_VALUE_MAX },
+  maxProperties: METADATA_MAX_KEYS,
+  description: `String tags, such as the id of the end user a platform runs this for. At most ${METADATA_MAX_KEYS} keys of `
+    + `1-${METADATA_KEY_MAX} characters from A-Z a-z 0-9 _ . : -, values of 1-${METADATA_VALUE_MAX} characters, 16 KiB in all.${extra}`,
+});
+// metadata[key]=value on a list: exact match on each pair, all of them.
+const metadataFilterParam = (what: string): JSON => ({
+  name: 'metadata', in: 'query', required: false, style: 'deepObject', explode: true,
+  schema: { type: 'object', additionalProperties: { type: 'string', minLength: 1 }, maxProperties: METADATA_FILTER_MAX_KEYS },
+  description: `metadata[key]=value: only ${what} whose metadata has every pair given, each value exactly. `
+    + `At most ${METADATA_FILTER_MAX_KEYS} keys; any other metadata parameter is a 400.`,
+});
 
 // Inline image spec (mirror of ImageSpecZ input).
 const ImageSpec: JSON = {
@@ -139,6 +156,19 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
+      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
+      on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
+      expires_at: {
+        type: ['string', 'null'],
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
+          + 'The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, '
+          + 'a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.',
+      },
+      usage: {
+        type: 'object',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. '
+          + 'null when the usage read failed or another region forwarded the request.',
+      },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
@@ -149,8 +179,9 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -221,8 +252,14 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      exportable: {
+        type: 'boolean',
+        description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+      },
+      metadata: OwnerMetadata(' `{}` when none was given.'),
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -1317,6 +1354,67 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
+  // ── Platinum Browsers: cost guardrails (browsers/limits.ts, browsers/usage.ts) ──
+  BrowserUsage: {
+    type: 'object',
+    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
+      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
+      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
+    properties: {
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      since: { type: 'string', description: 'The browser\'s creation.' },
+      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
+      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserCostBreakdown'),
+    },
+    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserCostBreakdown: {
+    type: 'object',
+    description: 'Estimated dollars by what was used.',
+    properties: {
+      compute: { type: 'number', description: 'vCPU and RAM while running.' },
+      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
+      requests: { type: 'number' },
+      egress: { type: 'number' },
+      residential: { type: 'number' },
+    },
+    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
+  },
+  BrowserLimits: {
+    type: 'object',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
+      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    properties: {
+      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
+      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      browser_size: ref('BrowserSize'),
+      pool: ref('BrowserPoolUse'),
+      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+    },
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max'],
+  },
+  BrowserSize: {
+    type: 'object',
+    description: 'The sandbox every browser runs in.',
+    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolUse: {
+    type: 'object',
+    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
+    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolResource: {
+    type: 'object',
+    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
+    required: ['used', 'cap'],
+  },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -1422,6 +1520,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      max_duration_minutes: {
+        type: 'integer', minimum: 1, maximum: 10080,
+        description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
+      },
+      on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
@@ -1441,12 +1545,25 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
     },
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
-    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+    },
     required: ['name'],
+  },
+  'PATCH /v1/browsers/profiles/{id}': {
+    type: 'object',
+    description: 'Give at least one field.',
+    properties: {
+      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+    },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
@@ -1828,6 +1945,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {
       type: 'object',
@@ -2401,6 +2519,9 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
+// Both browser lists take the metadata filter, ahead of their paging parameters.
+QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
+QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],

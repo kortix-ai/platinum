@@ -416,6 +416,17 @@ def _browser_wait(client: Any) -> float:
     return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
 
 
+def _metadata_query(metadata: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """``{"owner": "u1"}`` as the ``metadata[owner]=u1`` query a browser list filters on. An empty
+    value raises: the query drops empty values, and a filter dropped on the way lists every row."""
+    out: Dict[str, str] = {}
+    for k, v in (metadata or {}).items():
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"metadata filter {k}: give a non-empty string value")
+        out[f"metadata[{k}]"] = v
+    return out
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
@@ -1301,7 +1312,8 @@ class _Browsers:
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
                headful: Optional[bool] = None,
-               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
+               web_bot_auth: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1318,20 +1330,32 @@ class _Browsers:
         create with ``proxy_auth_failed``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
-        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421).
+        ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
+        ``list(metadata=...)`` finds the browsers that carry it."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
-    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the browsers whose tags hold every pair."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     def get(self, browser_id: str) -> dict[str, Any]:
+        """One browser. Carries ``usage``: an estimate of what it has used and cost since it was
+        created, and ``expires_at`` when it has a ``max_duration_minutes``."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def limits(self) -> dict[str, Any]:
+        """The organization's running browsers against how many its pool fits, in this region,
+        and the idle timeout a create that names none gets."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers/limits"))
 
     def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""
@@ -1367,17 +1391,30 @@ class _BrowserProfiles:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str) -> dict[str, Any]:
-        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``."""
-        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/profiles", json={"name": name}))
-
-    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        """One page: ``{rows, total, has_more}``."""
+    def create(self, name: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it."""
         return cast("dict[str, Any]", self._c.request(
-            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset}))
+            "POST", "/v1/browsers/profiles", json=_compact({"name": name, "exportable": exportable, "metadata": metadata})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
 
     def get(self, profile_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good) or replace its metadata.
+        ``exportable=True`` on a sealed profile is refused (409 ``profile_sealed``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}",
+            json=_compact({"exportable": exportable, "metadata": metadata})))
 
     def delete(self, profile_id: str) -> dict[str, Any]:
         """Browsers started from it keep what they loaded."""
@@ -1389,7 +1426,8 @@ class _BrowserProfiles:
             "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
 
     def download(self, profile_id: str) -> dict[str, Any]:
-        """The state, ready for ``new_context(storage_state=...)``."""
+        """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
+        (403 ``profile_sealed``)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
 
 

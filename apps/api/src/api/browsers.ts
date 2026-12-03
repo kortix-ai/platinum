@@ -15,9 +15,10 @@ import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
+import { MetadataBody, metadataFilter } from '../browsers/metadata';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
-  getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
+  getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
@@ -37,12 +38,17 @@ const CreateBody = z.object({
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
   fingerprint: FingerprintBody.optional(),
+  // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
+  max_duration_minutes: z.number().int().min(1).max(10080).optional(),
+  on_expire: z.enum(['pause', 'delete']).optional(),
   // Its credentials are never echoed: not in a read, a log, an audit row or an error.
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
   // Sign every request the browser sends (browsers/webBotAuth.ts).
   web_bot_auth: z.boolean().optional(),
+  // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
+  metadata: MetadataBody.optional(),
 }).strict();
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
@@ -122,7 +128,23 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // X-Total-Running on the list: the org's browsers running here (browsers/limits.ts), one COUNT
+  // beside the list's own read. A middleware, so the list handler is left as it is.
+  .use('/', async (c, next) => {
+    if (c.req.method !== 'GET') return next();
+    const running = import('../browsers/limits')
+      .then(({ runningBrowsers }) => runningBrowsers(c.get('auth').orgId)).catch(() => null);
+    await next();
+    const n = await running;
+    if (c.res.status === 200 && n !== null) c.header('X-Total-Running', String(n));
+  })
+
   .get('/', async (c) => {
+    // metadata[key]=value (browsers/metadata.ts): exact, every pair. Each listBrowsers below runs
+    // with it, and a region asked for its share of the list is sent the same query string.
+    const filter = metadataFilter(c.req.queries());
+    if ('error' in filter) return c.json({ error: filter.error, code: 'bad_request' }, 400);
+    const listBrowsers = (auth: AuthCtx, limit: number, offset: number) => listBrowsersMatching(auth, limit, offset, filter.match);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
     return c.json(await listBrowsers(c.get('auth'), limit, offset));
@@ -142,6 +164,18 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
+  })
+  // The org's running browsers against how many its pool fits (browsers/limits.ts). Loaded on
+  // use: importing this route must keep needing only browsersEnabled from ../config.
+  .get('/limits', async (c) => {
+    const { browserLimits } = await import('../browsers/limits');
+    return c.json(await browserLimits(c.get('auth')));
+  })
+  // A request another region forwarded (x-pt-proxied, crossRegionProxy.ts PROXY_HEADER) reads no usage.
+  .use('/:id', async (c, next) => {
+    if (c.req.header('x-pt-proxied') !== '1') return next();
+    const { withoutUsage } = await import('../browsers/usage');
+    return withoutUsage(next);
   })
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
