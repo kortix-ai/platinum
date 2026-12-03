@@ -102,6 +102,8 @@ jobs:
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
     env:

@@ -309,9 +309,15 @@ jobs:
           POSTGRES_PASSWORD: platinum
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
+        # The runner waits for `healthy`, re-checking 2 s, ~6 s and ~14 s after
+        # start. Postgres on tmpfs answers in about 1 s, but a 5 s interval
+        # reports healthy only at 5 s, so the job waited for the 6 s check;
+        # probing every 1 s while starting makes the 2 s check pass.
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
