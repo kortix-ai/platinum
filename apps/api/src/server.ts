@@ -124,7 +124,9 @@ import { startRunnerMaintenance } from './runners/maintenance';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
-import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
+import { compactReadFrom } from './usageSource';
+import { billingCycleGauges } from './billingCycleGauges';
+import { joinInFlight, runMetricsQueries, metricsQueryDurationLines } from './metricsQueries';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned } from './orgTombstone';
@@ -1852,10 +1854,11 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 app.get('/v1/apps/github/callback', handleGithubCallback);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
-// directory verifiers fetch (/.well-known/http-message-signatures-directory),
-// and the sign call a browser's in-guest signer makes with its own per-browser
-// token, checked in the handler (browsers/webBotAuth.ts). Both 404 while
-// PT_WEB_BOT_AUTH_KEYS is unset.
+// directories verifiers fetch (the platform's at
+// /.well-known/http-message-signatures-directory, 404 while PT_WEB_BOT_AUTH_KEYS
+// is unset; an org's own at /v1/web-bot-auth/directories/<wbd_id>), and the sign
+// call a browser's in-guest signer makes with its own per-browser token, checked
+// in the handler (browsers/webBotAuth.ts).
 app.route('/', webBotAuthRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
@@ -2460,28 +2463,49 @@ app.get('/metrics', async (c) => {
     hosts: hostsT,
     sandboxes: sbxT,
     hostCommands: hcT,
-    billingEvents,
   } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
-  const hRows = await db.execute(sqlExpr`
-    SELECT
-      (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy,
-      (SELECT count(*)::int FROM ${hostsT}) AS hosts_total,
-      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'running' AND deleted_at IS NULL) AS sandboxes_running,
-      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped,
-      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
-      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
-      -- Cells, separately. aec_sandboxes counts every runtime together, so a
-      -- fleet could go from zero cells to hundreds without a single series
-      -- moving — there is nothing to build a dashboard on.
+  const one = async (q: any) => (((await db.execute(q)) as any[])[0] ?? {}) as Record<string, any>;
+  // EVERY DATABASE READ OF THE SCRAPE, CONCURRENTLY AND ONCE (metricsQueries.ts).
+  //
+  // These ran one after another, so a scrape cost the SUM of their latencies and
+  // every concurrent scraper paid it again. Now each is a named task, at most
+  // METRICS_QUERY_LIMIT in flight, and a scrape arriving while a read is running
+  // joins that read. Nothing outlives the read: the next scrape reads afresh.
+  // Each task's duration is published as platinum_metrics_query_seconds.
+  //
+  // The two reads that cost ~9 s each on prod -- the last hour's usage µ$ and the
+  // oldest unsettled storage watermark -- are not here at all: the uptime
+  // sampler computes them once per cycle (billingCycleGauges.ts).
+  //
+  // A fleet or per-host read that throws fails the scrape, as it did when they
+  // were serial; the region, volume, runner, guard and health reads never throw.
+  const reads = await joinInFlight('metrics', () => runMetricsQueries({
+    hosts_healthy: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy`),
+    hosts_total: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${hostsT}) AS hosts_total`),
+    sandboxes_running: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'running' AND deleted_at IS NULL) AS sandboxes_running`),
+    sandboxes_stopped: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped`),
+    sandboxes_archived: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived`),
+    sandboxes_failed: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed`),
+    // Cells, separately. aec_sandboxes counts every runtime together, so a
+    // fleet could go from zero cells to hundreds without a single series
+    // moving — there is nothing to build a dashboard on.
+    cells_running: () => one(sqlExpr`SELECT
       (SELECT count(*)::int FROM ${sbxT}
-        WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL) AS cells_running,
-      -- The durability one. An org with exactly ONE running cell on a host has
-      -- no peer, so its durable writes ride the BUCKET (~90 ms, surviving only
-      -- object storage) instead of the fleet (~4 ms, surviving a lost microVM).
-      -- Same predicate as peerGroups.ts, which drops these groups, and as
-      -- cellPairingWatch.ts, which alerts on them: the alert says WHEN, this
-      -- says HOW MANY, and a dashboard needs the second.
+        WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL) AS cells_running`),
+    // The durability one. An org with exactly ONE running cell on a host has
+    // no peer, so its durable writes ride the BUCKET (~90 ms, surviving only
+    // object storage) instead of the fleet (~4 ms, surviving a lost microVM).
+    // Same predicate as peerGroups.ts, which drops these groups, and as
+    // cellPairingWatch.ts, which alerts on them: the alert says WHEN, this
+    // says HOW MANY, and a dashboard needs the second.
+    cells_unpaired: () => one(sqlExpr`SELECT
       (SELECT COALESCE(count(*)::int, 0) FROM (
          SELECT 1 FROM ${sbxT}
           WHERE runtime = 'cell' AND state = 'running' AND deleted_at IS NULL
@@ -2495,21 +2519,61 @@ app.get('/metrics', async (c) => {
             AND started_at IS NOT NULL
             AND started_at < NOW() - INTERVAL '10 minutes'
           GROUP BY host_id, org_id, worker HAVING count(*) = 1
-       ) unpaired) AS cells_unpaired,
-      (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
-      (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
-      (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
+       ) unpaired) AS cells_unpaired`),
+    commands_pending: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending`),
+    commands_in_progress: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress`),
+    commands_failed: () => one(sqlExpr`SELECT
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed`),
+    commands_oldest_in_progress: () => one(sqlExpr`SELECT
       (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::int, 0)
-         FROM ${hcT} WHERE status = 'in_progress') AS commands_oldest_in_progress_age_s,
-      -- Storage rows hold GiB-SECONDS against a per-GiB-HOUR price, so their µ$ is
-      -- quantity*price/3600. Omitting the divisor (as this did) overstates storage
-      -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
-      -- an operator watches to decide whether metering looks sane. Same CASE every
-      -- reader in billing.ts applies.
-      (SELECT COALESCE(SUM(${usageMicros()}), 0)::bigint
-         FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour
-  `);
-  const m = (hRows as any[])[0] ?? {};
+         FROM ${hcT} WHERE status = 'in_progress') AS commands_oldest_in_progress_age_s`),
+    // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
+    // probe is driven by ledgerDedupReady, which only the Stripe money path
+    // calls, so on a quiet control plane the gauge would report the state at
+    // boot for ever and an index that stopped enforcing at 03:00 would still
+    // read healthy. Driving the predicate here re-probes on its own 60s TTL: at
+    // most one catalogue query per minute regardless of scrape interval. The
+    // report is read below, after this has settled.
+    ledger_guard: () => ledgerDedupReady().catch(() => {}),
+    // The lag/size query reads catalogue estimates (reltuples) rather than
+    // counting rows: a count(*) over billing_events is a full scan of the
+    // largest table in the database, on a scrape interval. It lives in
+    // billingHealth.ts behind a 30s cache; see that module for what it no
+    // longer computes and why.
+    billing_health: () => readBillingHealth(db),
+    region_health: () => regionHealthLines(),
+    // Volumes v1: unflushed mounts, merge backlog and parked jobs, commit.json
+    // lag, and the GC passes' age. A failing query drops the block, never the scrape.
+    volumes: () => import('./vol/gc').then((m) => m.volumeMetricsLines()).catch((e: any) => {
+      console.warn(`[metrics] volume gauges: ${e?.message ?? e}`);
+      return [] as string[];
+    }),
+    // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
+    // operator the only signal that distinguishes "sold a lot of tickets" from
+    // "passengers are actually flying" — without it the scheduler-refusal at
+    // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+    hosts_detail: async () => (await db.execute(sqlExpr`
+      SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+             COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
+             COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
+             COALESCE((metadata->>'load1')::float, -1)        AS load1,
+             extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
+        FROM ${hostsT}
+       WHERE state <> 'lost'
+    `)) as any[],
+    // Runners (runners/ops/metrics.ts): its own registry; a failed read leaves the rest of the scrape whole.
+    runners: () => renderRunnerMetrics().catch((e) => `# runners metrics unavailable: ${String(e?.message ?? e).replace(/\n/g, ' ').slice(0, 200)}\n`),
+  }));
+  const m: Record<string, any> = Object.assign({},
+    reads.hosts_healthy, reads.hosts_total,
+    reads.sandboxes_running, reads.sandboxes_stopped, reads.sandboxes_archived, reads.sandboxes_failed,
+    reads.cells_running, reads.cells_unpaired,
+    reads.commands_pending, reads.commands_in_progress, reads.commands_failed, reads.commands_oldest_in_progress);
+  // Computed by the uptime sampler, not by this scrape. null in a process that
+  // does not run the sampler: the two sample lines are then omitted.
+  const cycle = billingCycleGauges();
   // ── billing health ────────────────────────────────────────────────────────
   // Bounded cardinality by construction: fleet totals, never a series per
   // organization. Everything here answers a question an operator currently has
@@ -2532,15 +2596,9 @@ app.get('/metrics', async (c) => {
   const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
-  // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
-  // probe is driven by ledgerDedupReady, which only the Stripe money path calls,
-  // so on a quiet control plane the gauge would report the state at boot for
-  // ever and an index that stopped enforcing at 03:00 would still read healthy.
-  // Awaiting the predicate here re-probes on its own 60s TTL: at most one
-  // catalogue query per minute regardless of scrape interval.
-  await ledgerDedupReady().catch(() => {});
+  // Read after ledger_guard above has driven the probe.
   const guard = ledgerGuardReport();
-  const bhm = await readBillingHealth(db);
+  const bhm = reads.billing_health;
   const sampler = billingSamplerCounters();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
@@ -2553,26 +2611,9 @@ app.get('/metrics', async (c) => {
   const ux = usageExportDiagnostics();
   const rsum = sentinel.summary;
 
-  // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
-  // operator the only signal that distinguishes "sold a lot of tickets" from
-  // "passengers are actually flying" — without it the scheduler-refusal at
-  // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
-  const regionLines = await regionHealthLines();
-  // Volumes v1: unflushed mounts, merge backlog and parked jobs, commit.json
-  // lag, and the GC passes' age. A failing query drops the block, never the scrape.
-  const volLines = await import('./vol/gc').then((m) => m.volumeMetricsLines()).catch((e: any) => {
-    console.warn(`[metrics] volume gauges: ${e?.message ?? e}`);
-    return [] as string[];
-  });
-  const perHost = await db.execute(sqlExpr`
-    SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
-           COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
-           COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
-           COALESCE((metadata->>'load1')::float, -1)        AS load1,
-           extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
-      FROM ${hostsT}
-     WHERE state <> 'lost'
-  `);
+  const regionLines = reads.region_health;
+  const volLines = reads.volumes;
+  const perHost = reads.hosts_detail;
   const hostLines: string[] = [
     `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
     `# TYPE aec_host_cpu_used_pct gauge`,
@@ -2634,16 +2675,16 @@ app.get('/metrics', async (c) => {
     `# HELP aec_commands_oldest_in_progress_age_s Seconds since the oldest in_progress command's created_at. Climbs when host-agents wedge or restore hangs.`,
     `# TYPE aec_commands_oldest_in_progress_age_s gauge`,
     `aec_commands_oldest_in_progress_age_s ${m.commands_oldest_in_progress_age_s ?? 0}`,
-    `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
+    `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour, as of the uptime sampler's last cycle. Only the process running the sampler (the region leader) reports it: 0 there until its first cycle after boot, absent on every other process.`,
     `# TYPE aec_billing_micros_last_hour counter`,
-    `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    ...(cycle ? [`aec_billing_micros_last_hour ${cycle.microsLastHour}`] : []),
     // ── billing settlement, admission and accounting health ────────────────
     `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox with a billable cpu/ram shape. MAX_SAMPLE_SECS caps what ONE cycle bills, but the watermark now advances only to the instant billed, so a backlog drains at ~15x wall-clock instead of being forgiven. A climb is deferred revenue and a settlement-latency problem; only platinum_billing_forgiven_secs_total is revenue actually written off.`,
     `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
     `platinum_billing_oldest_unsettled_compute_s ${Number(bhm.oldest_unsettled_compute_s ?? 0)}`,
-    `# HELP platinum_billing_oldest_unsettled_storage_s Age of the oldest unsettled STORAGE watermark, including sandboxes in 'stopped' — whose rootfs still accrues while the compute gauge above cannot see them at all.`,
+    `# HELP platinum_billing_oldest_unsettled_storage_s Age of the oldest unsettled STORAGE watermark, including sandboxes in 'stopped' — whose rootfs still accrues while the compute gauge above cannot see them at all. Read by the uptime sampler each cycle and aged by wall-clock since. Only the process running the sampler (the region leader) reports it: 0 there until its first cycle after boot, absent on every other process.`,
     `# TYPE platinum_billing_oldest_unsettled_storage_s gauge`,
-    `platinum_billing_oldest_unsettled_storage_s ${Number(bhm.oldest_unsettled_storage_s ?? 0)}`,
+    ...(cycle ? [`platinum_billing_oldest_unsettled_storage_s ${cycle.oldestUnsettledStorageS}`] : []),
     `# HELP platinum_billing_sample_cycles_total Uptime-sampler cycles this process has completed. Denominator for the batch-stop rate below.`,
     `# TYPE platinum_billing_sample_cycles_total counter`,
     `platinum_billing_sample_cycles_total ${sampler.cycles}`,
@@ -3112,6 +3153,7 @@ app.get('/metrics', async (c) => {
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
     ...userAgentMetricsLines(),
+    ...metricsQueryDurationLines(),
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3119,8 +3161,7 @@ app.get('/metrics', async (c) => {
     ...hbLines,
     ``,
   ];
-  // Runners (runners/ops/metrics.ts): its own registry; a failed read leaves the rest of the scrape whole.
-  const runnerText = await renderRunnerMetrics().catch((e) => `# runners metrics unavailable: ${String(e?.message ?? e).replace(/\n/g, ' ').slice(0, 200)}\n`);
+  const runnerText = reads.runners;
   return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still

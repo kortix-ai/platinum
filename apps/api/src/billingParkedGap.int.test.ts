@@ -19,6 +19,7 @@ import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 import { finalizeInterval, type Spec } from './billingFinalize';
 import { segmentInvariants } from './billingReconcile';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
+import { readBillingCycleGauges } from './billingCycleGauges';
 import { db } from './db/client';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
@@ -262,7 +263,7 @@ dbTest('the oldest-unsettled gauges do not report a just-returned sandbox as a b
   // Stamped by the trigger just now; not yet sampled.
   resetBillingHealthCache();
   const h = await readBillingHealth(db);
-  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeLessThan(20 * 3600);
+  expect(Math.max(0, (await readBillingCycleGauges(db)).storageAgeRawS ?? 0)).toBeLessThan(20 * 3600);
   expect(Number(h.oldest_unsettled_compute_s ?? 0)).toBeLessThan(20 * 3600);
   await pg!`UPDATE sandbox_billing_watermark SET finalized_at = now() WHERE sandbox_id = ${id}`;
 });

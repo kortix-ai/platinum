@@ -128,5 +128,11 @@ test('a failed probe serves the last good row and is not itself cached', async (
 test('the ledger-guard gauge drives its own probe rather than serving a boot-time cache', () => {
   const i = metricsFn.indexOf('const guard = ledgerGuardReport();');
   expect(i).toBeGreaterThan(-1);
-  expect(metricsFn.slice(Math.max(0, i - 500), i)).toContain('await ledgerDedupReady()');
+  // The probe is one of the scrape's reads, and the report is read only after
+  // those reads have all settled.
+  const probe = metricsFn.search(/ledger_guard:\s*\(\)\s*=>\s*ledgerDedupReady\(\)/);
+  const reads = metricsFn.indexOf('await joinInFlight(');
+  expect(probe).toBeGreaterThan(reads);
+  expect(reads).toBeGreaterThan(-1);
+  expect(i).toBeGreaterThan(probe);
 });

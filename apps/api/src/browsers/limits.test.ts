@@ -1,14 +1,16 @@
 // The pure half of the browser cost guardrails (limits.ts): reading the stored policy, the
 // sandbox create body that carries it, expires_at, and the org default idle timeout's
-// resolution (config.ts browserIdleTimeoutDefault). No database.
+// resolution (config.ts browserIdleTimeoutDefault), and the per-GiB prices the limits carry. No database.
 import { afterEach, expect, test } from 'bun:test';
-import { MAX_DURATION_MAX, expiresAt, lifetimeCreateBody, lifetimeInputError, lifetimeView, readLifetime } from './limits';
+import { MAX_DURATION_MAX, browserPrices, expiresAt, lifetimeCreateBody, lifetimeInputError, lifetimeView, readLifetime } from './limits';
 import { K, __setConfigValueForTest, browserIdleTimeoutDefault } from '../config';
 
 afterEach(() => {
   __setConfigValueForTest(K.BROWSERS_DEFAULT_IDLE_TIMEOUT, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   __setConfigValueForTest(K.TIERS, undefined);
+  __setConfigValueForTest(K.RESIDENTIAL_PRICE, undefined);
+  __setConfigValueForTest(K.EGRESS_PRICE, undefined);
 });
 
 test('a create with max_duration_minutes carries the policy and its clock start on its sandbox; pause is the default', () => {
@@ -63,4 +65,12 @@ test('the default idle timeout: the org override wins, then its tier, then the g
   // Never above the create's own ceiling.
   expect(browserIdleTimeoutDefault('org_c')).toBe(43200);
   expect(browserIdleTimeoutDefault('org_unlisted')).toBe(30);
+});
+
+test('the limits carry the live per-GiB prices in dollars: the config defaults, then whatever the config says now', () => {
+  // pricing.residential_proxy_gib_micros 8000000 and pricing.egress_gib_micros 40000.
+  expect(browserPrices()).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
+  __setConfigValueForTest(K.RESIDENTIAL_PRICE, 6_500_000);
+  __setConfigValueForTest(K.EGRESS_PRICE, 0);
+  expect(browserPrices()).toEqual({ residential_gib_usd: 6.5, egress_gib_usd: 0 });
 });

@@ -5,6 +5,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
@@ -32,7 +33,7 @@ const FingerprintBody = z.union([z.literal(false), z.object({
   platform: z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]).optional(),
 }).strict()]);
 
-const CreateBody = z.object({
+const CreateFields = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
@@ -47,11 +48,15 @@ const CreateBody = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
-  // Sign every request the browser sends (browsers/webBotAuth.ts).
+  // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
 }).strict();
+
+// web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
+// (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
+const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
 
@@ -96,6 +101,7 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
+  .route('/signing-keys', browserSigningKeysRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -116,11 +122,13 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      // An org key is checked before anything is made: another org's or a retired one is refused here.
+      const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

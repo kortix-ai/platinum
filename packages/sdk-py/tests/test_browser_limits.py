@@ -7,7 +7,10 @@ import httpx
 
 from platinum import AsyncPlatinum, Platinum
 
-LIMITS = {"running": 2, "max_running": 4, "available": 2, "default_idle_timeout_minutes": 0}
+LIMITS = {
+    "running": 2, "max_running": 4, "available": 2, "default_idle_timeout_minutes": 0,
+    "prices": {"residential_gib_usd": 8.0, "egress_gib_usd": 0.04},
+}
 BROWSER = {
     "id": "brw_1", "status": "running", "max_duration_minutes": 60, "on_expire": "pause",
     "expires_at": "2026-12-03T12:00:00Z",

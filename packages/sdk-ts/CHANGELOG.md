@@ -5,6 +5,9 @@
 ### Added
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
+- `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
+  uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
+  `web_bot_auth_key_id`.
 - `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
@@ -15,6 +18,8 @@
 - `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
+- `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
+  `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
 ## 0.10.1
 
