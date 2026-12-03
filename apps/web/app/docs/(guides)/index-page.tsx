@@ -74,15 +74,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     ],
   },
   {
-    label: 'Examples',
-    items: [
-      { href: '/docs/code-interpreter', title: 'Build a code interpreter', desc: 'A Python interpreter for a model, with state between calls.' },
-      { href: '/docs/claude-code', title: 'Run Claude Code', desc: 'Claude Code headless, one sandbox per task.' },
-      { href: '/docs/codex', title: 'Run Codex', desc: 'The Codex CLI headless, one sandbox per task.' },
-      { href: '/docs/dev-sandbox', title: 'Develop inside a sandbox', desc: 'A persistent development machine with an agent inside.' },
-    ],
-  },
-  {
     label: 'Agent frameworks',
     items: [
       { href: '/docs/sdk/adk', title: 'Google ADK', desc: 'Shell, code, and file tools for an ADK agent.' },

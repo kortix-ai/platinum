@@ -112,6 +112,5 @@ Never put a credential, a token or private account data in `User-Agent`. The ful
 
 - [Webhooks](webhooks.md) send sandbox events to your agent.
 - [Snapshots](snapshots.md) cover fork: a snapshot and a clone in one call.
-- [Run Claude Code in a cloud sandbox](claude-code.md) and [Run Codex in a cloud sandbox](codex.md) run one coding agent per task.
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) measures one snapshot with a fresh clone per rollout.
 - [Background agents](/blog/background-agents-infrastructure) runs agents in parallel, each in its own sandbox.

@@ -63,6 +63,11 @@ const nextConfig: NextConfig = {
       // The Referrals page is a dashboard view (app/dashboard/ReferralsTab.tsx); a
       // readable path to it for links and emails.
       { source: "/dashboard/referrals", destination: "/dashboard#referrals", permanent: false },
+      // The four example pages were removed from the docs (2026-12-04); posts and outside links still name them.
+      { source: "/docs/code-interpreter", destination: "/docs/exec#keep-state-between-calls", permanent: true },
+      { source: "/docs/claude-code", destination: "/docs/agents", permanent: true },
+      { source: "/docs/codex", destination: "/docs/agents", permanent: true },
+      { source: "/docs/dev-sandbox", destination: "/docs/sandboxes", permanent: true },
       // /pricing is a page of its own (app/pricing) since 2026-11-30; the old redirect to /#pricing is gone.
     ];
   },

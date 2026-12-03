@@ -19,7 +19,7 @@ The E2B SDK's sandbox, command and file calls run against Platinum unchanged. Se
 | Isolate agent code | An isolated [microVM](/docs/sandboxes) per sandbox | A Linux VM per sandbox ([docs](https://e2b.dev/docs), checked November 2026) | Choose a gVisor or VM runtime ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
 | Keep a workspace between turns | Persistent by default; stop/start returns to the same sandbox, subject to [retention timers](/docs/sandboxes-auto-stop) | Pause preserves filesystem and memory; paused sandboxes remain until killed ([docs](https://e2b.dev/docs), checked November 2026) | Default lifetime is 5 minutes; configurable up to 24 hours per sandbox ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
 | Share durable files | [Versioned volumes](/docs/volumes) mount into many sandboxes; each ordinary mount commits changes and pulls others' commits | Volumes outlive sandboxes; currently private beta ([docs](https://docs.e2b.dev/volumes.md), checked November 2026) | Sandboxes accept the named Images and Volumes used by Modal Functions ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
-| Keep interpreter variables | A named [code context](/docs/code-interpreter) keeps Python variables between calls and returns rich results such as `image/png`, through the REST API | Code Interpreter keeps variables between calls and returns rich results such as charts ([docs](https://e2b.dev/docs), checked November 2026) | Interpreter-variable persistence is not established by the cited [Sandboxes guide](https://modal.com/docs/guide/sandbox) (checked November 2026) |
+| Keep interpreter variables | A named [code context](/docs/exec#keep-state-between-calls) keeps Python variables between calls and returns rich results such as `image/png`, through the REST API | Code Interpreter keeps variables between calls and returns rich results such as charts ([docs](https://e2b.dev/docs), checked November 2026) | Interpreter-variable persistence is not established by the cited [Sandboxes guide](https://modal.com/docs/guide/sandbox) (checked November 2026) |
 
 ## Pick Platinum for persistent workspaces
 
@@ -43,13 +43,13 @@ The E2B SDK's sandbox, command and file calls run against Platinum unchanged. Te
 | Existing assumption | Change for Platinum |
 |---|---|
 | Connecting resumes the workspace | `connect()` returns a handle. Call `start()` or `resume()` explicitly. |
-| Code calls share Python variables | Name a `context` on `POST /v1/sandboxes/:id/run-code`. `runCode()` in the published SDKs is stateless. See [code interpreter](/docs/code-interpreter). |
+| Code calls share Python variables | Name a `context` on `POST /v1/sandboxes/:id/run-code`. `runCode()` in the published SDKs is stateless. See [code interpreter](/docs/exec#keep-state-between-calls). |
 | Command callbacks stream output | Use [managed processes](/docs/processes) for streaming instead of buffered `exec`. |
 | Fork includes attached data | Treat sandbox disk snapshots and volume history separately. |
 
 ## When to pick E2B
 
-Keep E2B when preserving your existing Code Interpreter behavior matters more than changing the workspace model. Its [Code Interpreter SDK](https://e2b.dev/docs) keeps variables between calls and returns rich results such as charts (checked November 2026). On Platinum, the same needs a named code context called through the REST API ([code interpreter](/docs/code-interpreter)): the published SDKs do not send it.
+Keep E2B when preserving your existing Code Interpreter behavior matters more than changing the workspace model. Its [Code Interpreter SDK](https://e2b.dev/docs) keeps variables between calls and returns rich results such as charts (checked November 2026). On Platinum, the same needs a named code context called through the REST API ([code interpreter](/docs/exec#keep-state-between-calls)): the published SDKs do not send it.
 
 Keep E2B when you need to branch loaded variables and running processes. Its [fork operation](https://docs.e2b.dev/sandbox/fork.md) captures filesystem and memory, unlike Platinum’s disk-only fork (checked November 2026). The original pauses during capture and active connections drop, so reconnect clients afterward. This distinction matters for an agent comparing several continuations of an already-loaded interpreter session.
 

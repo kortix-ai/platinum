@@ -142,8 +142,6 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
 # {"stdout":"","stderr":"","exit_code":0,"results":[{"type":"text/plain","data":"42"}],"exception":null,"context_started":false,…}
 ```
 
-[Build a Python code interpreter](code-interpreter.md#keep-state-between-calls) covers contexts in full.
-
 ### When the interpreter is missing
 
 The call still succeeds with exit code `127`, `code: "interpreter_not_found"`, and the reason in `stderr`. Check `exit_code`, or install the interpreter in your [template](templates.md).

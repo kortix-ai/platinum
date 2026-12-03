@@ -173,7 +173,7 @@ test('the /docs landing shows the sidebar\'s groups, in its order, each card tit
     label: m[1],
     items: [...m[2].matchAll(/href: '\/docs\/([^']+)', title: '([^']+)'/g)].map((i) => ({ page: i[1], title: i[2] })),
   }));
-  assert.ok(sections.length >= 8, 'SECTIONS parsed');
+  assert.ok(sections.length >= 7, 'SECTIONS parsed');
   // "Products" is the landing's one row for the one-page groups; it sits where the first of them sits in the sidebar.
   const sectionOfPage = (page: string) => ALL.find((x) => x.kind === 'page' && x.path === page)?.section ?? '';
   const order = sections.map((s) => HEADINGS.indexOf(s.label === 'Products' ? sectionOfPage(s.items[0]?.page ?? '') : s.label));
