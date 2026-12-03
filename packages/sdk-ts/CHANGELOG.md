@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
+  uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
+  `web_bot_auth_key_id`.
 - `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a

@@ -1464,6 +1464,13 @@
       "when": 1796231194784,
       "tag": "0218_browser_tenancy",
       "breakpoints": true
+    },
+    {
+      "idx": 219,
+      "version": "7",
+      "when": 1796236357689,
+      "tag": "0219_browser_signing_keys",
+      "breakpoints": true
     }
   ]
 }

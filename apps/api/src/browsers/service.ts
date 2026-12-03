@@ -90,6 +90,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     ...lifetimeView(sbx, status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
+    // The org's own key it signs with; null = the platform's key (or not signing).
+    web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
     metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
@@ -343,6 +345,8 @@ type CreateInput = {
   cdp_access?: CdpAccess;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
+  /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
+  web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
   /** The caller's owner tags (metadata.ts), checked by the route. */
@@ -370,7 +374,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
-  if (input.web_bot_auth && !webBotAuthConfigured()) {
+  if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
@@ -380,6 +384,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   const inserted = await db.insert(browsers).values({
+    ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     metadata: input.metadata ?? null,

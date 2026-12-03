@@ -192,6 +192,9 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
 | `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
 | `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
+| `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Sign every request the browser sends under the platform key / one of your signing keys. See [Web Bot Auth](browsers.md#web-bot-auth). |
+| `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Create a Web Bot Auth signing key: generated, or uploaded from a PEM or JWK file (`-` reads stdin). Never prints the private key. |
+| `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | List, show, rotate, or delete signing keys. |
 
 ## Deploy apps
 

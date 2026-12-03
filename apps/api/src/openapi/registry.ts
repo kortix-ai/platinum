@@ -171,6 +171,7 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       last_error: { type: ['string', 'null'] },
       proxy: {
@@ -296,6 +297,46 @@ export const COMPONENTS: Record<string, JSON> = {
         },
       },
     },
+  },
+  // Named, so each generated client names them once (an inline enum renumbers every later StatusN in the Python models).
+  BrowserSigningKeyJwk: {
+    type: 'object', description: 'A public key as a JWK, as the key directory lists it.',
+    properties: {
+      kty: { type: 'string', enum: ['OKP'] }, crv: { type: 'string', enum: ['Ed25519'] },
+      x: { type: 'string', description: 'base64url public key.' }, kid: { type: 'string', description: 'Its thumbprint.' },
+    },
+    required: ['kty', 'crv', 'x', 'kid'],
+  },
+  BrowserSigningKeySource: { type: 'string', enum: ['generated', 'uploaded'] },
+  BrowserSigningKeyStatus: {
+    type: 'string', enum: ['active', 'retiring', 'retired'],
+    description: '`retiring`: rotated, still published and signing until retires_at. `retired`: neither.',
+  },
+  BrowserSigningKey: {
+    type: 'object',
+    description: 'An organization\'s own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform\'s key. '
+      + 'Reads show the public key only; the private key is stored sealed and never returned.',
+    properties: {
+      id: { type: 'string', description: 'The key\'s JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.' },
+      name: { type: ['string', 'null'] },
+      public_key: ref('BrowserSigningKeyJwk'),
+      source: ref('BrowserSigningKeySource'),
+      signature_agent: {
+        type: 'string',
+        description: 'The Signature-Agent its signatures carry: Platinum\'s directory for the organization, or the directory URL given at create.',
+      },
+      directory_url: {
+        type: 'string',
+        description: 'Where Platinum serves this key\'s signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: '
+          + 'proxy your /.well-known/http-message-signatures-directory to it.',
+      },
+      status: ref('BrowserSigningKeyStatus'),
+      replaces: { type: ['string', 'null'], description: 'The key this one rotated.' },
+      replaced_by: { type: ['string', 'null'], description: 'The key that rotated this one.' },
+      retires_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -1598,6 +1639,28 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
     },
   },
+  'POST /v1/browsers/signing-keys': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      signature_agent: { type: 'string', maxLength: 2048, description: 'Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization.' },
+      private_key: {
+        description: 'Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. '
+          + 'Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
+  'POST /v1/browsers/signing-keys/{id}/rotate': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      overlap_seconds: { type: 'integer', minimum: 0, maximum: 2592000, default: 86400, description: 'How long the old key stays published and signing beside the new one.' },
+      private_key: {
+        description: 'The new key, as for create. Omitted: Platinum generates one.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
@@ -1927,6 +1990,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     };
   })(),
 };
+// web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
+(REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
+  oneOf: [
+    { type: 'boolean', description: 'true: sign under the platform\'s key. 400 web_bot_auth_unavailable when the installation has none.' },
+    {
+      type: 'object', title: 'BrowserWebBotAuthKey', additionalProperties: false,
+      properties: { key_id: { type: 'string', description: 'One of your organization\'s signing keys (GET /v1/browsers/signing-keys).' } },
+      required: ['key_id'],
+    },
+  ],
+  default: false,
+  description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. '
+    + 'true signs under the platform\'s key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization\'s own keys. '
+    + 'An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.',
+};
 
 /** Media-type exceptions to the default JSON overlay. Keeping these keyed in
  * the same live-route namespace makes generated clients honest without
@@ -1980,6 +2058,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
       required: ['id', 'status'],
+    },
+  },
+  'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
+  'GET /v1/browsers/signing-keys': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserSigningKey') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
+  'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'DELETE /v1/browsers/signing-keys/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
     },
   },
   'POST /v1/inference/chat/completions': {
@@ -2478,6 +2573,7 @@ const putFileMode = q('mode', 'string', false, {
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
