@@ -346,11 +346,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and org (whose store of the block volumes holds its chunks; a
+ * no room; no_limit = none) and org (whose store of the block volumes holds its chunks; a
  * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

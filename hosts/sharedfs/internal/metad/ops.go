@@ -679,7 +679,7 @@ func (c *txc) read() (any, error) {
 		q := c.tx.SnapGet(quotaKey(c.v.srv.cfg.Prefix, c.v.name))
 		// never below 0: a volume's xattrs written before they were counted
 		// take off bytes that were never put on when removed (xattr.go)
-		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: leInt(must(q))}}, nil
+		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: max(0, quotaOf(must(q)))}}, nil
 	}
 	return nil, fail(wire2.EINVAL, "op %s", r.Op)
 }
