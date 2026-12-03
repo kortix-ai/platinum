@@ -163,7 +163,14 @@ and is keyed by `(org, GitHub repository id)` like every entry above.
 
 The git mirror is fetched with a token the control plane mints for that one
 repository (`POST /internal/hosts/self/runner-cache/git-source`, contents:read),
-and only for a repository whose runner VMs ran on this host in the last day.
+and only for a repository whose runner VMs ran (or took a job of it) on this
+host in the last day. A repository-scoped runner reads its mirror at boot. An
+organization's runner takes any of the org's repositories' jobs, so it reads
+nothing until its job starts: the job-started hook names the job's repository
+(`?repo=<GITHUB_REPOSITORY_ID>`), and the cache serves it only once the
+binding's job (GitHub's webhook naming this runner) is of that repository,
+waiting up to `PT_RUNNER_CACHE_BINDING_WAIT_MS` for the webhook. Before its job
+an organization's runner gets no mirror at all (`repoOnly: false` in the binding).
 Which VMs use which cache is the control plane's `runners.caches` (every cache
 off by default; `runners/caches.ts`), sent to `run-job.sh` after the JIT config.
 A host can take one off with `PT_RUNNER_CACHE_{GIT,ACTIONS,RELEASES,ESLINT}=0`.

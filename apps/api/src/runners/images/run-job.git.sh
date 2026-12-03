@@ -5,12 +5,15 @@
 #
 #   . /opt/ci/run-job.git.sh
 #
-# Inputs: CI_GIT_MIRROR=1 (from the controller, after the JIT config on
-#   stdin), CI_CACHE_URL. The cache knows the VM, and so its repository, by
-#   the address the request comes from (docs/internal/runner-cache.md); the
-#   request names no repository and carries no credential. RUN_JOB_ROOT
-#   prefixes every absolute path (empty in a VM; the tests run this under a
-#   temporary root).
+# Inputs: CI_GIT_MIRROR (from the controller, after the JIT config on stdin),
+#   CI_CACHE_URL. The cache knows the VM by its address and the control plane
+#   which repository it may read (docs/internal/runner-cache.md); requests
+#   carry no credential. RUN_JOB_ROOT prefixes every absolute path (empty in
+#   a VM; the tests use a temporary root).
+#   =1    a repository-scoped runner: its mirror downloads at boot.
+#   =job  an organization's runner: nothing at boot; the job-started hook
+#         asks for GITHUB_REPOSITORY_ID's, served only once GitHub has said
+#         this runner's job is of that repository.
 #
 # What it does:
 #   1. an empty bare repository at /var/lib/ci/git/mirror.git, and a git
@@ -18,11 +21,12 @@
 #      and a reference-transaction hook) that the runner gets as
 #      GIT_TEMPLATE_DIR, so the repository actions/checkout creates borrows
 #      the mirror's objects and advertises its refs while it fetches;
-#   2. in the background, the repository's mirror from the cache: a
-#      manifest, then each pack. Packs land complete (rename, .pack before
-#      .idx) and the refs last, so git never sees a ref whose objects are
-#      missing;
-#   3. ACTIONS_RUNNER_HOOK_JOB_STARTED waits (bounded) for step 2 to finish.
+#   2. the mirror from the cache (at boot, or in the hook within
+#      CI_GIT_JOB_WAIT_S): a manifest, then each pack. Packs land complete
+#      (rename, .pack before .idx) and the refs last, so git never sees a
+#      ref whose objects are missing;
+#   3. ACTIONS_RUNNER_HOOK_JOB_STARTED waits (bounded) for step 2; without a
+#      mirror it strips the template, so the checkout is an ordinary one.
 #
 # Once a fetch has written a ref, the hook hardlinks the mirror's packs into
 # the new repository and removes the alternate (and itself), so the checkout
@@ -33,7 +37,9 @@
 
 ci_git_setup() {
   local root="${RUN_JOB_ROOT:-}"
-  [ "${CI_GIT_MIRROR:-}" = 1 ] && [ -n "${CI_CACHE_URL:-}" ] || return 0
+  local mode="${CI_GIT_MIRROR:-}"
+  [ "$mode" = 1 ] || [ "$mode" = job ] || return 0
+  [ -n "${CI_CACHE_URL:-}" ] || return 0
   command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || return 0
   local base="$root/var/lib/ci/git" envf="$root/home/runner/actions-runner/.env"
   local mirror="$base/mirror.git" tpl="$base/template" sys=""
@@ -94,15 +100,35 @@ exit 0
 HOOK
   chmod 0755 "$tpl/hooks/reference-transaction"
 
-  local wait="${CI_GIT_WAIT_S:-10}" prev
+  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" prev url="${CI_CACHE_URL%/}"
   [[ "$wait" =~ ^[0-9]{1,3}$ ]] || wait=10
+  [[ "$jobwait" =~ ^[0-9]{1,3}$ ]] || jobwait=30
+  declare -f ci_git_fetch > "$base/fetch.sh" || return 1
   # The hook it replaces in the runner's .env, chained after it.
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' "$envf" 2>/dev/null | tail -n 1)"
-  cat > "$base/job-started.sh" <<HOOK
+  if [ "$mode" = job ]; then
+    cat > "$base/job-started.sh" <<HOOK
+#!/bin/bash
+# Runner git warm cache: the job's repository's mirror, within ${jobwait}s.
+r="\${GITHUB_REPOSITORY_ID:-}"
+if [[ "\$r" =~ ^[1-9][0-9]{0,15}\$ ]] && [ ! -e '$base/done' ]; then
+  timeout $jobwait bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' '$url' \$r" </dev/null >>'$root/var/log/ci-git.log' 2>&1
+fi
+HOOK
+  else
+    cat > "$base/job-started.sh" <<HOOK
 #!/bin/bash
 # Runner git warm cache: give the mirror download up to ${wait}s to finish.
 for _ in \$(seq $((wait * 10))); do [ -e '$base/done' ] && break; sleep 0.1; done
-if [ -s '$base/done' ]; then echo "Git warm cache: \$(cat '$base/done')"; else echo "Git warm cache: not ready; checkout fetches from GitHub alone"; fi
+HOOK
+  fi
+  cat >> "$base/job-started.sh" <<HOOK
+if [ -s '$base/done' ]; then
+  echo "Git warm cache: \$(cat '$base/done')"
+else
+  echo "Git warm cache: not ready; checkout fetches from GitHub alone"
+  rm -f '$tpl/objects/info/alternates' '$tpl/hooks/reference-transaction'
+fi
 prev='$prev'
 if [ -n "\$prev" ] && [ -f "\$prev" ]; then exec bash "\$prev"; fi
 exit 0
@@ -116,26 +142,29 @@ HOOK
   { grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' "$envf" 2>/dev/null || true; } > "$envf.git" && mv -f "$envf.git" "$envf" || return 1
   printf '%s\n' "GIT_TEMPLATE_DIR=$tpl" "ACTIONS_RUNNER_HOOK_JOB_STARTED=$base/job-started.sh" >> "$envf"
 
+  [ "$mode" = 1 ] || return 0
   # A shell of its own (no set -e), in its own session where there is setsid,
   # so the job's process-group cleanup never takes it down.
   local sess=()
   command -v setsid >/dev/null 2>&1 && sess=(setsid)
-  ${sess[@]+"${sess[@]}"} bash -c "$(declare -f ci_git_fetch); ci_git_fetch \"\$@\"" _ "$root" "${CI_CACHE_URL%/}" \
+  ${sess[@]+"${sess[@]}"} bash -c ". '$base/fetch.sh'; ci_git_fetch \"\$@\"" _ "$root" "$url" \
     </dev/null >>"$root/var/log/ci-git.log" 2>&1 &
   echo $! > "$base/fetch.pid"
   return 0
 }
 
-# Background: the mirror from the cache. Writes "$base/done" (one summary
-# line, empty when there is no mirror) whatever happens.
+# The mirror from the cache (of repository $3 in job mode). Writes
+# "$base/done" (one summary line, empty when there is no mirror) whatever
+# happens, unless it is killed.
 ci_git_fetch() {
-  local root="$1" url="$2/git/v1"
+  local root="$1" url="$2/git/v1" repo="${3:-}"
   local base="$root/var/lib/ci/git"
   local mirror="$base/mirror.git" in="$base/incoming"
-  local t0 n=0 bytes=0 refs attempt ok=0 kind name size line
+  local t0 n=0 bytes=0 refs attempt ok=0 kind name size line own=0
+  [ -z "$root" ] && [ "$(id -u)" = 0 ] && own=1
   t0="$(date +%s.%N 2>/dev/null || date +%s)"
   for attempt in 1 2; do
-    if ! curl -fsS --max-time 30 -o "$in/manifest" "$url/manifest?wait=8"; then
+    if ! curl -fsS --max-time 30 -o "$in/manifest" "$url/manifest?wait=8${repo:+&repo=$repo}"; then
       echo "git mirror: no manifest (attempt $attempt)"; break
     fi
     [ "$(head -n 1 "$in/manifest")" = "runner-git-mirror 1" ] || { echo "git mirror: bad manifest"; break; }
@@ -144,7 +173,7 @@ ci_git_fetch() {
       [ "$kind" = pack ] || continue
       if ! [[ "$name" =~ ^pack-[0-9a-f]{40}([0-9a-f]{24})?\.(pack|idx)$ && "$size" =~ ^[0-9]+$ ]]; then ok=0; break; fi
       if [ -f "$mirror/objects/pack/$name" ] && [ "$(stat -c %s "$mirror/objects/pack/$name" 2>/dev/null || stat -f %z "$mirror/objects/pack/$name")" = "$size" ]; then continue; fi
-      if ! curl -fsS --max-time 600 -o "$in/$name" "$url/pack/$name" \
+      if ! curl -fsS --max-time 600 -o "$in/$name" "$url/pack/$name${repo:+?repo=$repo}" \
         || [ "$(stat -c %s "$in/$name" 2>/dev/null || stat -f %z "$in/$name")" != "$size" ]; then
         echo "git mirror: $name failed (attempt $attempt)"; ok=0; break
       fi
@@ -153,7 +182,7 @@ ci_git_fetch() {
     [ "$ok" = 1 ] && break
   done
   if [ "$ok" = 1 ]; then
-    [ -z "$root" ] && chown runner:runner "$in"/pack-* 2>/dev/null
+    [ "$own" = 1 ] && chown runner:runner "$in"/pack-* 2>/dev/null
     # Each .pack before its .idx: git only looks at a pack once its index is there.
     for name in "$in"/pack-*.pack "$in"/pack-*.idx; do
       [ -f "$name" ] && mv -f "$name" "$mirror/objects/pack/"
@@ -166,7 +195,7 @@ ci_git_fetch() {
       done < "$in/manifest" | LC_ALL=C sort -k2,2
     } > "$in/packed-refs"
     refs=$(($(wc -l < "$in/packed-refs") - 1))
-    [ -z "$root" ] && chown runner:runner "$in/packed-refs"
+    [ "$own" = 1 ] && chown runner:runner "$in/packed-refs"
     mv -f "$in/packed-refs" "$mirror/packed-refs"
     local secs
     secs="$(awk -v a="$t0" -v b="$(date +%s.%N 2>/dev/null || date +%s)" 'BEGIN { printf "%.1f", b - a }')"
@@ -178,7 +207,7 @@ ci_git_fetch() {
   rm -f "$in/manifest" "$in"/pack-* 2>/dev/null
   if [ -n "$line" ]; then printf '%s\n' "$line" > "$base/done.tmp"; else : > "$base/done.tmp"; fi
   mv -f "$base/done.tmp" "$base/done"
-  [ -z "$root" ] && chown runner:runner "$base/done" 2>/dev/null
+  [ "$own" = 1 ] && chown runner:runner "$base/done" 2>/dev/null
   return 0
 }
 

@@ -65,7 +65,7 @@ async function start(o: { up: string; sources?: Record<string, GitSource>; maxPa
   });
   const rc = createRunnerCache({
     store: { dir: join(dir, 'store') }, urlKey: 'k', verifier: hs256Verifier('s'), bindings, git, resultsUpstream: '',
-    clientAddress: (req) => req.headers.get('x-test-vm'),
+    clientAddress: (req) => req.headers.get('x-test-vm'), bindingWaitMs: 1000,
   });
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: rc.fetch });
   cleanups.push(() => { server.stop(true); rc.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -113,6 +113,39 @@ describe('/git/v1', () => {
     // The token reached git through its environment only.
     expect(Bun.spawnSync(['grep', '-r', 'ghs_never-on-disk', rc.dir]).exitCode).toBe(1);
     expect(existsSync(join(rc.dir, ORG, `${REPO}.git`))).toBe(true);
+  });
+
+  test("an organization's runner: nothing before its job, then only its job's repository, as the control plane recorded it", async () => {
+    const u = upstream();
+    const src = { fullName: 'acme/app', token: null };
+    const rc = await start({ up: u.url, sources: { [key({ orgId: ORG, repoId: REPO })]: src, [key({ orgId: ORG, repoId: OTHER_REPO })]: src } });
+    const ORG_VM = '10.42.0.13';
+    // Started for REPO's queued job; GitHub has not said which job it took.
+    const started = binding({ repoOnly: false, jobId: null, enriched: false, event: null });
+    rc.bindings.set(ORG_VM, started);
+    expect((await rc.get('/git/v1/manifest?wait=5', ORG_VM)).status).toBe(404);
+    expect((await rc.get(`/git/v1/manifest?wait=5&repo=${REPO}`, ORG_VM)).status).toBe(404);
+    expect((await rc.get('/git/v1/manifest?repo=acme%2Fapp', ORG_VM)).status).toBe(400);
+    expect((await rc.get('/git/v1/manifest?repo=0', ORG_VM)).status).toBe(400);
+    // The webhook lands while the job-started hook waits: the job is OTHER_REPO's.
+    setTimeout(() => rc.bindings.set(ORG_VM, { ...started, repoId: OTHER_REPO, jobId: 9, enriched: true, event: 'pull_request' }), 200);
+    const r = await rc.get(`/git/v1/manifest?wait=10&repo=${OTHER_REPO}`, ORG_VM);
+    expect(r.status).toBe(200);
+    const m = manifestOf(await r.text());
+    expect(m.refs['refs/heads/main']).toBe(u.first);
+    const pack = m.packs.find(p => p.endsWith('.pack'))!;
+    expect((await rc.get(`/git/v1/pack/${pack}?repo=${OTHER_REPO}`, ORG_VM)).status).toBe(200);
+    // The repository it was started for is not its job's: refused, and at once.
+    const t0 = Date.now();
+    expect((await rc.get(`/git/v1/manifest?wait=5&repo=${REPO}`, ORG_VM)).status).toBe(404);
+    expect(Date.now() - t0).toBeLessThan(800);
+    expect((await rc.get(`/git/v1/pack/${pack}?repo=${REPO}`, ORG_VM)).status).toBe(404);
+    // Once its job is known, the binding alone names the same repository.
+    expect(manifestOf(await (await rc.get('/git/v1/manifest', ORG_VM)).text()).refs['refs/heads/main']).toBe(u.first);
+    // A repository runner reads its own from boot, before any job.
+    const REPO_VM = '10.42.0.14';
+    rc.bindings.set(REPO_VM, binding({ repoOnly: true, jobId: null, enriched: false }));
+    expect((await rc.get('/git/v1/manifest?wait=10', REPO_VM)).status).toBe(200);
   });
 
   test('refresh: new commits land; a repack keeps the old packs downloadable', async () => {

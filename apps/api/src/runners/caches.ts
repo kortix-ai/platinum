@@ -15,13 +15,17 @@
 // takes over a name gets none of them.
 //
 // The rules:
-//   git      only for a VM whose runner takes this repository's jobs alone
-//            (repository scope: a personal account's repository, or one with
-//            a sticky disk). An organization's runner takes any of the org's
-//            queued jobs, and would check that job out against another
-//            repository's mirror. Then: a listed repository or owner; with
-//            autoMinJobs, a busy one (that many runner VMs that took a job in
-//            24 h); with neither a list nor auto mode, every repository.
+//   git      a listed repository or owner; with autoMinJobs, a busy one (that
+//            many runner VMs that took a job in 24 h); with neither a list
+//            nor auto mode, every repository. A VM whose runner takes one
+//            repository's jobs alone (repository scope: a personal account's
+//            repository, or one with a sticky disk) gets CI_GIT_MIRROR=1 and
+//            its mirror at boot. An organization's runner takes any of the
+//            org's queued jobs, so it gets CI_GIT_MIRROR=job: nothing at boot,
+//            and at job start the mirror of the job's repository, which the
+//            host's cache serves only once GitHub's webhook has told the
+//            control plane this runner took a job of that repository
+//            (cacheBinding.ts, apps/runner-cache server.ts).
 //   actions  every repository (the store holds public action tarballs only).
 //   releases every repository; `redirect` adds JavaScript actions' release
 //            downloads (release-redirect.cjs).
@@ -31,11 +35,11 @@
 //            repository's gets no lint results it is not opted in for.
 //   docker   the Docker Hub mirror the templates were built with, when set.
 
-import { and, eq, gt, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { K, RUNNER_CACHES_DEFAULT, cfgJson, validateRunnerCaches, type RunnerCacheMode, type RunnerCaches } from '../config';
-import { runnerInstallations, runnerRepos, runnerVms } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerVms } from './schema';
 import { repoReadToken } from './github';
 
 /** runners.caches, with every field present (an invalid stored value never reaches here: config.ts falls back to the default). */
@@ -119,6 +123,18 @@ export function eslintCacheMode(r: { repoId: number | null; ownerId: number | nu
 // ── the switches ───────────────────────────────────────────────────────────
 
 /**
+ * Whether any repository of the org may have a mirror: an organization's
+ * runner does not know its job's repository until the job starts, so it asks
+ * then (and the cache's answer for that repository is gitMirrorSource's).
+ */
+export function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches()): boolean {
+  if (!c.git.on) return false;
+  if (c.git.repos.length || c.git.owners.length) return true;
+  if (c.git.autoMinJobs > 0) return [...busy?.keys ?? []].some((k) => k.startsWith(`${orgId}/`));
+  return true;
+}
+
+/**
  * The CI_* lines run-job.sh reads after the JIT config, for one VM of
  * repository `r`. `repoOnly`: the VM's runner takes this repository's jobs
  * alone (its registration scope is the repository). Empty when every cache is off.
@@ -126,9 +142,9 @@ export function eslintCacheMode(r: { repoId: number | null; ownerId: number | nu
 export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise<Record<string, string>> {
   const c = runnerCaches();
   const out: Record<string, string> = {};
-  if (c.git.on && r.repoOnly) {
+  if (c.git.on) {
     if (c.git.autoMinJobs > 0) await refreshGitBusy();
-    if (gitMirrorMode(r, c)) out.CI_GIT_MIRROR = '1';
+    if (r.repoOnly ? gitMirrorMode(r, c) : orgMayMirror(r.orgId, c)) out.CI_GIT_MIRROR = r.repoOnly ? '1' : 'job';
   }
   if (c.actions.on) out.CI_ACTION_CACHE = '1';
   if (c.releases.on) {
@@ -170,10 +186,13 @@ export async function gitMirrorSource(hostId: string, orgId: string, repoId: num
   if (c.git.autoMinJobs > 0) await refreshGitBusy(now);
   const mode = gitMirrorMode({ orgId, repoId, ownerId: repo.ownerId }, c);
   if (!mode) return null;
+  // Started for the repository, or (an organization's runner) took a job of it.
   const [ran] = await db.select({ id: runnerVms.sandboxId }).from(runnerVms)
     .innerJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))
-    .where(and(eq(runnerVms.orgId, orgId), eq(runnerVms.repoId, repoId), eq(sandboxes.hostId, hostId),
-      eq(sandboxes.orgId, orgId), gt(runnerVms.createdAt, new Date(now - SOURCE_WINDOW_MS))))
+    .where(and(eq(runnerVms.orgId, orgId), eq(sandboxes.hostId, hostId),
+      eq(sandboxes.orgId, orgId), gt(runnerVms.createdAt, new Date(now - SOURCE_WINDOW_MS)),
+      or(eq(runnerVms.repoId, repoId), sql`EXISTS (SELECT 1 FROM ${runnerJobs} j WHERE j.org_id = ${runnerVms.orgId}
+        AND (j.id = ${runnerVms.jobId} OR j.runner_name = ${runnerVms.runnerName}) AND j.repo_id = ${repoId})`)))
     .limit(1);
   if (!ran) return null;
   try {

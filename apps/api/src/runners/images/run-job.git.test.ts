@@ -25,6 +25,14 @@ const sh = (cmd: string, cwd: string, env: Record<string, string> = {}) => {
   return r.stdout.toString().trim();
 };
 
+/** sh, without blocking this process: the hook talks to the stand-in cache served from here. */
+async function hook(base: string, cwd: string, env: Record<string, string>): Promise<string> {
+  const p = Bun.spawn(['bash', `${base}/job-started.sh`], { cwd, env: { ...process.env, ...env }, stdout: 'pipe', stderr: 'pipe' });
+  const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  if (code !== 0) throw new Error(`job-started.sh: ${err}`);
+  return out.trim();
+}
+
 /** A repository with two commits on main, repacked into one pack: what the cache would mirror. */
 function sourceRepo() {
   const src = tempDir('ci-git-src-');
@@ -39,12 +47,13 @@ function sourceRepo() {
 function fakeCache(repo: ReturnType<typeof sourceRepo>, o: { manifest?: string | null } = {}) {
   const lines = ['runner-git-mirror 1', ...repo.packs.map((f) => `pack ${f} ${statSync(join(repo.packDir, f)).size}`), `ref ${repo.head} refs/heads/main`, 'ref nothex refs/heads/bad'];
   const manifest = o.manifest === undefined ? lines.join('\n') + '\n' : o.manifest;
-  const seen: string[] = [];
+  const seen: string[] = [], queries: string[] = [];
   const s = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     fetch(r) {
       const p = new URL(r.url).pathname;
       seen.push(p);
+      queries.push(new URL(r.url).search);
       if (p === '/git/v1/manifest') return manifest === null ? new Response('no', { status: 404 }) : new Response(manifest);
       const m = /^\/git\/v1\/pack\/(pack-[0-9a-f]+\.(pack|idx))$/.exec(p);
       if (m && repo.packs.includes(m[1]!)) return new Response(Bun.file(join(repo.packDir, m[1]!)));
@@ -52,7 +61,7 @@ function fakeCache(repo: ReturnType<typeof sourceRepo>, o: { manifest?: string |
     },
   });
   cleanups.push(() => s.stop(true));
-  return { url: `http://127.0.0.1:${s.port}/`, seen };
+  return { url: `http://127.0.0.1:${s.port}/`, seen, queries };
 }
 
 /** Source the script under a temporary root; wait for the background download to write `done`. */
@@ -61,7 +70,8 @@ async function setup(env: Record<string, string>) {
   sh('mkdir -p home/runner/actions-runner && printf "KEEP=1\\nACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/prev.sh\\n" > home/runner/actions-runner/.env', root);
   const r = Bun.spawnSync(['bash', '-c', `. "${SCRIPT}"; echo "mirror=\${CI_GIT_MIRROR:-unset}"`], { env: { ...process.env, RUN_JOB_ROOT: root, ...env } });
   const base = join(root, 'var/lib/ci/git');
-  for (let i = 0; i < 200 && existsSync(base) && !existsSync(join(base, 'done')); i++) await Bun.sleep(25);
+  // An organization runner's mirror comes in the job-started hook, never at boot.
+  for (let i = 0; i < 200 && env.CI_GIT_MIRROR !== 'job' && existsSync(base) && !existsSync(join(base, 'done')); i++) await Bun.sleep(25);
   return { root, base, out: r.stdout.toString() + r.stderr.toString(), env: readFileSync(join(root, 'home/runner/actions-runner/.env'), 'utf8') };
 }
 
@@ -126,6 +136,61 @@ describe('run-job.git.sh', () => {
       expect(readFileSync(join(v.base, 'done'), 'utf8')).toBe('');
       expect(existsSync(join(v.base, 'mirror.git/packed-refs'))).toBe(false);
     }
+  });
+
+  test('organization runner (job): nothing at boot; the job-started hook gets the job repository\'s mirror', async () => {
+    const repo = sourceRepo();
+    const cache = fakeCache(repo);
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: cache.url });
+    // Nothing was asked for before the job: the VM holds no repository's objects.
+    expect(cache.seen).toEqual([]);
+    expect(existsSync(join(v.base, 'done'))).toBe(false);
+    const tpl = join(v.base, 'template');
+    expect(v.env).toContain(`GIT_TEMPLATE_DIR=${tpl}\n`);
+    expect(v.env).toContain(`ACTIONS_RUNNER_HOOK_JOB_STARTED=${v.base}/job-started.sh\n`);
+    // The hook, as the runner runs it: the job's repository id from its environment.
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toMatch(/^Git warm cache: 1 refs, 2 packs/);
+    expect(cache.seen[0]).toBe('/git/v1/manifest');
+    expect(cache.queries[0]).toBe('?wait=8&repo=4242');
+    expect(cache.queries.slice(1).every((q) => q === '?repo=4242')).toBe(true);
+    expect(cache.seen.length).toBe(1 + repo.packs.length);
+    // A second run of the hook (it never is, but) asks for nothing more.
+    await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' });
+    expect(cache.seen.length).toBe(1 + repo.packs.length);
+    // The checkout borrows the mirror and ends up self-contained, as with a repository runner.
+    const work = tempDir('ci-git-work-');
+    sh('git init -q .', work, { GIT_TEMPLATE_DIR: tpl });
+    sh(`git fetch -q "${repo.src}" main:refs/remotes/origin/main`, work, { GIT_TEMPLATE_DIR: tpl });
+    expect(existsSync(join(work, '.git/objects/info/alternates'))).toBe(false);
+    expect(readdirSync(join(work, '.git/objects/pack')).filter((f) => repo.packs.includes(f)).sort()).toEqual([...repo.packs].sort());
+    sh('git fsck --no-progress --connectivity-only', work);
+  });
+
+  test('organization runner (job): refused, or no repository id: an ordinary checkout, the template stripped', async () => {
+    const repo = sourceRepo();
+    for (const [env, asked] of [[{ GITHUB_REPOSITORY_ID: '4242' }, 1], [{ GITHUB_REPOSITORY_ID: 'acme/app' }, 0]] as const) {
+      const cache = fakeCache(repo, { manifest: null });
+      const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: cache.url });
+      const tpl = join(v.base, 'template');
+      expect(await hook(v.base, v.root, env)).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
+      expect(cache.seen.length).toBe(asked);
+      expect(existsSync(join(tpl, 'objects/info/alternates'))).toBe(false);
+      expect(existsSync(join(tpl, 'hooks/reference-transaction'))).toBe(false);
+      const work = tempDir('ci-git-work-');
+      sh('git init -q .', work, { GIT_TEMPLATE_DIR: tpl });
+      expect(existsSync(join(work, '.git/objects/info/alternates'))).toBe(false);
+      sh(`git fetch -q "${repo.src}" main:refs/remotes/origin/main`, work);
+    }
+  });
+
+  test('organization runner (job): a cache that stalls costs at most CI_GIT_JOB_WAIT_S', async () => {
+    const stall = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: async () => { await Bun.sleep(10_000); return new Response('late'); } });
+    cleanups.push(() => stall.stop(true));
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: `http://127.0.0.1:${stall.port}/`, CI_GIT_JOB_WAIT_S: '1' });
+    const t0 = Date.now();
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(existsSync(join(v.base, 'template/objects/info/alternates'))).toBe(false);
   });
 
   test('off, or no runner cache: nothing is set up and the runner env is untouched', async () => {

@@ -485,10 +485,50 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     new Response(`${msg}\n`, { status, headers: { 'content-type': 'text/plain', ...headers } });
   const tenantOf = (b: VmBinding): Tenant => ({ orgId: b.orgId, repoId: b.repoId });
 
+  /**
+   * The VM's binding once GitHub has said which job its runner took and that
+   * job is of repository `repo`: fresh answers, for up to waitMs while the
+   * webhook naming the runner is on its way. Null otherwise (no job yet, a
+   * job of another repository, or another VM at the address by now).
+   */
+  async function jobBinding(req: Request, server: Server<unknown>, b: VmBinding, repo: number, waitMs: number): Promise<VmBinding | null> {
+    const ok = (x: VmBinding | null): boolean =>
+      !!x && x.jobId != null && x.repoId === repo && x.sandboxId === b.sandboxId && x.orgId === b.orgId;
+    if (ok(b)) return b;
+    const ip = addressOf(req, server);
+    if (!ip) return null;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const fresh = await cfg.bindings.resolve(normalizeIp(ip), { fresh: true });
+      if (fresh && ok(fresh)) return fresh;
+      // A job is final (a runner takes one): another repository's stays so.
+      if (!fresh || fresh.sandboxId !== b.sandboxId || fresh.jobId != null || Date.now() >= deadline) return null;
+      await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
+    }
+  }
+
+  // Which repository's mirror a VM may read. A runner of one repository
+  // (repository scope) reads its own from boot. An organization's runner
+  // takes any of the org's repositories' jobs, so it reads one only once
+  // GitHub has said its job is of that repository: the request names it
+  // (`repo`, from the job's environment) and the control plane's record of
+  // the job must agree. Never on the VM's word alone.
   async function git(req: Request, server: Server<unknown>, url: URL): Promise<Response> {
     if (!cfg.git || (req.method !== 'GET' && req.method !== 'HEAD')) return plain(404, 'not found');
-    const b = await vmOf(req, server);
+    let b = await vmOf(req, server);
     if (typeof b === 'string') { metrics.inc('git_auth_denied_total'); return plain(403, b); }
+    const asked = url.searchParams.get('repo');
+    if (asked !== null) {
+      const repo = /^[1-9][0-9]{0,15}$/.test(asked) ? Number(asked) : NaN;
+      if (!Number.isSafeInteger(repo)) return plain(400, 'repo must be a GitHub repository id');
+      const bound = await jobBinding(req, server, b, repo, url.pathname === '/git/v1/manifest' ? o.bindingWaitMs : 0);
+      if (!bound) { metrics.inc('git_job_unbound_total'); return plain(404, "no job of that repository on this vm"); }
+      b = bound;
+    } else if (b.repoOnly === false && b.jobId == null) {
+      // An organization's runner before its job: whatever repository it was started for may not be the job's.
+      metrics.inc('git_job_unbound_total');
+      return plain(404, 'no job on this vm yet');
+    }
     try {
       if (url.pathname === '/git/v1/manifest') {
         const wait = Math.min(Math.max(0, Number(url.searchParams.get('wait')) || 0) * 1000, cfg.gitMaxWaitMs ?? 10_000);
