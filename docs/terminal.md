@@ -6,7 +6,7 @@ description: Open an interactive shell in a sandbox from the dashboard, the CLI 
 
 The terminal is an interactive login shell in a sandbox, carried over a WebSocket. Use it to work in a sandbox by hand. Use [exec](exec.md) for commands from code.
 
-Open it in the **Terminal** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). The sandbox must be `running`, else the connection gets `409 sandbox_not_running`.
+Open it in the **Terminal** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). The sandbox must be `running`.
 
 ## Quickstart
 
@@ -82,30 +82,6 @@ The shell opens at 80×24 and cannot be resized. It ends when the socket closes,
 
 Keystrokes and output count as activity for the idle timer. An open terminal with no traffic does not keep the sandbox running.
 
-### When the connection is refused
-
-A refusal comes before the upgrade, as an HTTP status:
-
-| Status | `code` | Cause |
-| --- | --- | --- |
-| `401` | | No key, or a key that is not valid |
-| `403` | | A key without `sandboxes:write`, or a key scoped to another sandbox |
-| `404` | `sandbox_not_found` | No such sandbox in your organization |
-| `409` | `sandbox_not_running` | The sandbox is not running. `state` says what it is |
-| `426` | `upgrade_required` | A plain HTTP request, without `Upgrade: websocket` |
-| `429` | `rate_limited` | The sandbox already has 32 long-held calls open, or the organization 256 |
-| `501` | `runtime_capability_unsupported` | The sandbox's runtime has no terminal |
-
-### When the socket closes
-
-| Close code | Meaning |
-| --- | --- |
-| `1000` | The shell exited |
-| `1008` | The sandbox changed owner or runtime after the upgrade |
-| `1011` | The sandbox could not be reached. The reason says why |
-| `1012` | The API is restarting. Reconnect |
-| `1013` | Too much input: 64 KiB before the shell started, or 8 MiB the shell did not read |
-
 ## Install SSH keys
 
 Install OpenSSH public keys by passing the full list. The keys go to `/root/.ssh/authorized_keys`.
@@ -136,7 +112,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/ssh-keys" \
 # {"ok":true,"count":1}
 ```
 
-Each call replaces the whole file, so send every key you want to keep. The sandbox must be running. A call takes 1 to 64 keys, each up to 16384 characters.
+Each call replaces the whole file, so send every key you want to keep. The sandbox must be running.
 
 The keys are useful only to an SSH server. Install and start `openssh-server` in your [template](templates.md), then expose port 22 as a [raw TCP port](networking.md#expose-a-raw-tcp-port). Before you make a template from a sandbox with keys in it, snapshot with `clear_ssh_keys: true` ([Snapshots](snapshots.md)).
 
@@ -150,3 +126,29 @@ The keys are useful only to an SSH server. Install and start `openssh-server` in
 | Input before the shell starts | 64 KiB |
 | Input the shell has not read | 8 MiB |
 | SSH keys per call | 64, each up to 16384 characters |
+
+## Errors
+
+### When the connection is refused
+
+A refusal comes before the upgrade, as an HTTP status:
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `401` | | No key, or a key that is not valid |
+| `403` | | A key without `sandboxes:write`, or a key scoped to another sandbox |
+| `404` | `sandbox_not_found` | No such sandbox in your organization |
+| `409` | `sandbox_not_running` | The sandbox is not running. `state` says what it is |
+| `426` | `upgrade_required` | A plain HTTP request, without `Upgrade: websocket` |
+| `429` | `rate_limited` | The sandbox already has 32 long-held calls open, or the organization 256 |
+| `501` | `runtime_capability_unsupported` | The sandbox's runtime has no terminal |
+
+### When the socket closes
+
+| Close code | Meaning |
+| --- | --- |
+| `1000` | The shell exited |
+| `1008` | The sandbox changed owner or runtime after the upgrade |
+| `1011` | The sandbox could not be reached. The reason says why |
+| `1012` | The API is restarting. Reconnect |
+| `1013` | Too much input: 64 KiB before the shell started, or 8 MiB the shell did not read |

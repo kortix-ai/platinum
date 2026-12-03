@@ -6,7 +6,7 @@ description: Read, write, search and watch files in a running sandbox over HTTP.
 
 The filesystem API reads, writes, searches and watches files in a sandbox. Use it to move code and data in and out without a shell or network setup.
 
-Browse files in the **Files** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). Every call needs a `running` sandbox, else it gets `409 sandbox_not_running`. All paths are absolute.
+Browse files in the **Files** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). Every call needs a `running` sandbox. All paths are absolute.
 
 ## Quickstart
 
@@ -70,9 +70,9 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
   -H "Authorization: Bearer $PT_TOKEN" -o app.py
 ```
 
-A write creates missing parent directories and replaces the whole file. There is no append. A new file gets mode `0644`, and an existing file keeps its mode. Over REST, `mode` sets octal bits on any write. A bad `mode` gets `400 invalid_mode`. The read sends the mode in the `x-pt-mode` header.
+A write creates missing parent directories and replaces the whole file. There is no append. A new file gets mode `0644`, and an existing file keeps its mode. Over REST, `mode` sets octal bits on any write.
 
-A missing file gets `404 path_not_found`. A file over 256 MiB gets `413 file_too_large`, with `size` and `max_bytes`. An upload over the limit gets `413 payload_too_large`, with the limit in `max_bytes`. Nothing is written then. Move larger files through a [volume](volumes.md), or download them from inside the sandbox with [exec](exec.md).
+Move files over 256 MiB through a [volume](volumes.md), or download them from inside the sandbox with [exec](exec.md).
 
 ### Read part of a file
 
@@ -114,7 +114,7 @@ curl -X PUT "$PT_API_URL/v1/sandboxes/$ID/files/atomic?path=/workspace/config.js
   -H "Authorization: Bearer $PT_TOKEN" --data-binary '{}'
 ```
 
-The new file does not inherit the old file's owner or mode, and a symlink at the path becomes a regular file. A template too old for it gets `409 atomic_write_unsupported`.
+The new file does not inherit the old file's owner or mode, and a symlink at the path becomes a regular file.
 
 ## List, stat, mkdir
 
@@ -144,7 +144,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files/stat?path=/workspace/app.py" -H "Author
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/mkdir?path=/workspace/data/sub" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`mode` is decimal permission bits: `420` is `0644`. `mtime` is Unix milliseconds. `stat` of a missing path gets `404 not_found`, and `exists` returns `false`. `mkdir` creates missing parents with mode `0755`.
+`mode` is decimal permission bits: `420` is `0644`. `mkdir` creates missing parents.
 
 ## Delete files
 
@@ -163,8 +163,6 @@ pt sandbox fs rm $ID /workspace/data -r
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/data&recurse=true" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-Without `recurse`, a directory with files in it gets `409 directory_not_empty`. A delete of `/` gets `400 root_delete_refused`.
 
 ## Search and replace
 
@@ -198,7 +196,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/replace" -H "Authorization: Bea
 | `grep` | An extended regular expression | One `file:line:content` line per match |
 | `replace` | An extended regular expression, run by `sed -E` on each file that matches `glob` (default `*`) | `{ ok, stdout, stderr }`, with no count of changes |
 
-`max` caps `find` and `grep` results: default 500, at most 5000. A `replace` that `sed` rejects gets `422 replace_failed` with the `sed` message, and those files stay as they were. The CLI searches `/workspace` when you omit `--path`.
+A `replace` that `sed` rejects leaves the files as they were. The CLI searches `/workspace` when you omit `--path`.
 
 ## Watch for changes
 
@@ -230,14 +228,14 @@ The watch polls for new modification times. It does not report a deleted file, a
 
 | Limit | Value |
 | --- | --- |
-| One download | 256 MiB, else `413 file_too_large` |
+| One download | 256 MiB |
 | One ranged read | 50 MiB (`limit`) |
-| One upload | The limit in `max_bytes` of `413 payload_too_large` |
-| `list`, `stat`, `find`, `grep` reply | 16 MiB, else `413 list_too_large` or `413 reply_too_large` |
+| One upload | Named in `max_bytes` when an upload passes it |
+| `list`, `stat`, `find`, `grep` reply | 16 MiB |
 | `find`, `grep` results | Default 500, at most 5000 (`max`) |
 | Search time | `find` 15 s, `grep` 30 s, `replace` 60 s |
 | `watch` | `interval_ms` 500 to 10000 (default 1000), `max_seconds` 5 to 3600 (default 300), path default `/workspace` |
-| Read calls per sandbox | 50 per second, bursts of 100, then `429 rate_limited` |
+| Read calls per sandbox | 50 per second, bursts of 100 |
 | Open watches | Count toward 32 long-held calls per sandbox and 256 per organization |
 
 File calls count as activity, so they reset the sandbox's idle timer.
@@ -247,7 +245,18 @@ File calls count as activity, so they reset the sandbox's idle timer.
 | Error | Cause |
 | --- | --- |
 | `400` | The path has a `..` segment or a NUL byte |
+| `400 invalid_mode` | `mode` is not valid octal bits |
+| `400 root_delete_refused` | A delete of `/` |
+| `404 path_not_found`, `404 not_found` | Nothing at that path. `exists` returns `false` instead |
 | `403 permission_denied` | The guest refused the operation |
 | `409 not_a_directory` | A part of the path is a file |
 | `409 not_a_file` | The path is a directory where a file is needed |
+| `409 directory_not_empty` | Delete a directory with files in it with `recurse` |
+| `409 atomic_write_unsupported` | The template is too old for `atomic` |
+| `409 sandbox_not_running` | The sandbox is not `running` |
+| `413 file_too_large` | The file is over 256 MiB. `size` and `max_bytes` say by how much |
+| `413 payload_too_large` | The upload is over the limit in `max_bytes`. Nothing is written |
+| `413 list_too_large`, `413 reply_too_large` | The reply is over 16 MiB |
+| `422 replace_failed` | `sed` rejected the expression. The message says why |
+| `429 rate_limited` | Over 50 read calls per second |
 | `507 disk_full` | The sandbox disk is full. Free space or [resize](sandboxes.md) the disk |

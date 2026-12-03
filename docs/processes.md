@@ -6,7 +6,7 @@ description: Start servers, builds and interactive programs that keep running af
 
 A managed process keeps running after the call that started it returns. Use it for servers, builds, watchers and REPLs. Use [`exec`](exec.md) for a command that finishes within one call.
 
-The sandbox must be `running`, else calls get `409 sandbox_not_running`. A sandbox whose template predates managed processes answers `409 managed_procs_unsupported`. Rebuild the template to fix it.
+The sandbox must be `running`.
 
 ## Quickstart
 
@@ -85,16 +85,14 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" \
 
 | Field | Default | Rule |
 | --- | --- | --- |
-| `cwd` | `/` | Must exist. A path with `..` gets `400` |
+| `cwd` | `/` | Must exist, with no `..` |
 | `env` | The sandbox's variables | Merged over them. A value you pass wins |
 | `pty`, `cols`, `rows` | `false`, 80, 24 | `cols` and `rows` 1 to 1000 |
 | `timeout_ms` | `0`: no deadline | Up to 86400000 (24 h). At the deadline the process group is killed and `timed_out` is `true` |
 
-A command that cannot start gets `400 process_start_failed`.
-
 ### Find a process again
 
-List every process by calling `list`, or get one by its handle. The list includes processes that exited in the last 10 minutes.
+List every process, or get one by its handle. The list includes processes that exited in the last 10 minutes.
 
 ```ts
 const all = await sbx.process.list();
@@ -112,7 +110,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKE
 # {"procs":[{"handle":"p_23f435d0f64b52fe","pid":212,"cmd":["python3","-m","http.server","8000"],"running":true,…}]}
 ```
 
-After 10 minutes an exited process is gone, and its handle gets `404 process_not_found`. Processes keep running across a stop when the start restores memory (`"restore": "memory"` on the start response). A start from disk alone ends them.
+Processes keep running across a stop when the start restores memory (`"restore": "memory"` on the start response). A start from disk alone ends them.
 
 ## Read and stream output
 
@@ -145,7 +143,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorizatio
 
 ## Wait for a process to exit
 
-Wait for the exit by calling `wait`. The wait happens on the server, without polling.
+Wait for the process to exit. The wait happens on the server, without polling.
 
 ```ts
 const done = await proc.wait({ timeoutMs: 60_000 });
@@ -190,17 +188,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stdin" \
   -d '{"data": "b\na\n", "close": true}'
 ```
 
-Text goes as UTF-8. Bytes go as base64 (`"encoding": "base64"` over REST). One write is at most 1 MiB, else `413 payload_too_large`. In a PTY, input goes to the terminal, so `\x03` is Ctrl-C.
-
-| Error | Cause |
-| --- | --- |
-| `409 process_not_running` | The process has exited |
-| `409 stdin_closed` | You closed `stdin` earlier |
-| `409 stdin_not_read` | The process does not read its input |
+Text goes as UTF-8. Bytes go as base64 (`"encoding": "base64"` over REST). In a PTY, input goes to the terminal, so `\x03` is Ctrl-C.
 
 ### Resize a PTY
 
-Resize the terminal by passing columns and rows. A process without a PTY gets `409 not_a_pty`.
+Resize the terminal by passing columns and rows.
 
 ```ts
 await proc.resize(120, 40); // { ok: true, cols: 120, rows: 40 }
@@ -238,7 +230,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/signal" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A signal is a number or a name such as `SIGTERM` or `TERM`. Pass `group: false` to signal only the process itself. `kill` keeps the record, so the logs and exit code stay readable. A second `kill` also succeeds.
+A signal is a number or a name such as `SIGTERM` or `TERM`. Pass `group: false` to signal only the process itself. `kill` keeps the record, so the logs and exit code stay readable.
 
 Deleting the sandbox ends all its processes.
 
@@ -246,12 +238,28 @@ Deleting the sandbox ends all its processes.
 
 | Limit | Value |
 | --- | --- |
-| Running processes per sandbox | 64, else `409 process_limit_reached` |
+| Running processes per sandbox | 64 |
 | Output kept per stream | 256 KiB |
 | One `logs` read | Default 64 KiB, max 4 MiB per stream |
 | Exited process kept | 10 minutes |
 | One REST wait (`wait_ms`) | 55000 ms |
 | One stream connection | 5 to 1800 s (`max_seconds`, default 1800) |
 | One `stdin` write | 1 MiB |
-| Calls per sandbox | 50 per second, bursts of 100, shared with `exec`. Then `429 rate_limited` |
-| Open waits, streams, watches and terminals | 32 per sandbox, 256 per organization. Then `429 rate_limited` |
+| Calls per sandbox | 50 per second, bursts of 100, shared with `exec` |
+| Open waits, streams, watches and terminals | 32 per sandbox, 256 per organization |
+
+## Errors
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | `process_start_failed` | The command could not start. |
+| `404` | `process_not_found` | No such process, or it exited more than 10 minutes ago. |
+| `409` | `sandbox_not_running` | The sandbox is not `running`. |
+| `409` | `managed_procs_unsupported` | The template predates managed processes. Rebuild it. |
+| `409` | `process_not_running` | The process has exited. |
+| `409` | `stdin_closed` | You closed `stdin` earlier. |
+| `409` | `stdin_not_read` | The process does not read its input. |
+| `409` | `not_a_pty` | The process has no PTY to resize. |
+| `409` | `process_limit_reached` | The sandbox runs 64 processes. |
+| `413` | `payload_too_large` | One `stdin` write is over 1 MiB. |
+| `429` | `rate_limited` | Over the call or open-connection limits. |

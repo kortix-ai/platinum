@@ -6,7 +6,7 @@ description: Run a command or a code snippet in a sandbox and get its output in 
 
 `exec` runs one command in a sandbox and returns its output and exit code. `run-code` does the same for a Python, Node or shell snippet.
 
-Both need a `running` sandbox. A call to a stopped sandbox gets `409 sandbox_not_running`, unless you ask it to [start the sandbox first](#start-a-stopped-sandbox-with-the-call).
+Both need a `running` sandbox, unless you ask the call to [start the sandbox first](#start-a-stopped-sandbox-with-the-call).
 
 ## Quickstart
 
@@ -86,19 +86,13 @@ Each call starts a new process in `/` as `root`. Nothing carries over between ca
 
 ### When the command times out
 
-The default deadline is 30 s, and `timeout_ms` must be at least 100. One call can wait about 85 s at most (the field accepts up to 300000). A larger value is lowered to what the call can still deliver, and the response then carries the applied `timeout_ms` and `timeout_ms_clamped: true`.
+The default deadline is 30 s, and one call waits about 85 s at most. A larger `timeout_ms` is lowered to what the call can deliver.
 
-```ts
-// { stdout: "", exit_code: 0, timeout_ms: 84897, timeout_ms_clamped: true }
-```
-
-At the deadline the command is stopped. The REST response is `200` with `"timed_out": true` and `"error": "timeout"` in `result`. The SDKs throw a `PlatinumError` with code `exec_failed`. The CLI exits `124`.
-
-A `504 exec_timeout` means the sandbox did not answer in time. The command can still be running, so check before you send it again.
+At the deadline the command is stopped and the result has `timed_out: true`. The SDKs throw a `PlatinumError` with code `exec_failed`.
 
 ### When the output is too large
 
-`stdout` and `stderr` together can be 16 MiB. Larger output fails the call with `413 output_too_large`, and `max_bytes` holds the limit. The command has already run, so sending the call again runs it again. Redirect large output to a file, then [download it](filesystem.md#read-and-write).
+Output over 16 MiB fails the call, but the command has already run, so sending the call again runs it again. Redirect large output to a file, then [download it](filesystem.md#read-and-write).
 
 ## Run a code snippet
 
@@ -123,7 +117,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
 # {"stdout":"4\n","stderr":"","exit_code":0,"duration_ms":41,"lang":"python"}
 ```
 
-Without `lang`, the snippet runs in the `language` the sandbox was created with, and in Python when there is none. `python` runs `python3 -c`, `node` runs `node -e`, and `bash` and `sh` run `bash -c`. The code can be 1 MiB.
+Without `lang`, the snippet runs in the `language` the sandbox was created with, and in Python when there is none.
 
 Each call starts a new interpreter, so variables do not carry over. The same deadline and output rules as `exec` apply.
 
@@ -160,7 +154,7 @@ The call still succeeds with exit code `127`, `code: "interpreter_not_found"`, a
 
 ## Start a stopped sandbox with the call
 
-Start a stopped or archived sandbox first by adding `?resume=true`. Without it, the call gets `409 sandbox_not_running`. The published SDKs do not send it yet.
+Start a stopped or archived sandbox first by adding `?resume=true`. The published SDKs do not send it yet.
 
 ```ts
 // published SDK: no `resume` option yet. Call POST /v1/sandboxes/:id/exec?resume=true.
@@ -179,14 +173,25 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 # {"result":{"ok":true,"stdout":"resumed\n","exit_code":0}}
 ```
 
-`?resume=true` also works on `run-code`, the [managed process](processes.md) calls and the [file](filesystem.md) calls. The start counts against the call's 85 s. A key without `sandboxes:write` gets `403 insufficient_scope`.
+`?resume=true` also works on `run-code`, the [managed process](processes.md) calls and the [file](filesystem.md) calls. The start counts against the call's 85 s. The key needs `sandboxes:write`.
 
 ## Limits
 
 | Limit | Value |
 | --- | --- |
 | `timeout_ms` | Default 30000. Accepted 100 to 300000, applied up to about 85 s |
-| Output per call | 16 MiB of `stdout` and `stderr` together, else `413 output_too_large` |
+| Output per call | 16 MiB of `stdout` and `stderr` together |
 | `run-code` code | 1 MiB |
-| Code sent to a `context` | 64 KiB, else `413 code_too_large` |
-| Calls per sandbox | 50 per second, bursts of 100, shared with managed processes. Then `429 rate_limited` with `Retry-After` |
+| Code sent to a `context` | 64 KiB |
+| Calls per sandbox | 50 per second, bursts of 100, shared with managed processes |
+
+## Errors
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `403` | `insufficient_scope` | `?resume=true` needs a key with `sandboxes:write`. |
+| `409` | `sandbox_not_running` | The sandbox is not `running`. Start it, or add `?resume=true`. |
+| `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
+| `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
+| `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
+| `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |
