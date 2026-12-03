@@ -219,14 +219,20 @@ def run(a, key, tag):
         st, v = lane.http("GET", f"/v1/sandboxes/{lane.sid}")
         lane.work_volume = ((v.get("work_disk") or {}).get("volume_id")) if isinstance(v, dict) else None
         res["sid"] = lane.sid
-        res["ptxp"] = install(lane, a.bin)
+        reuse = a.reuse_fixture and lane.x("grep -q FIXTURE-DONE /root/hk-fixture.log && test -x /usr/local/bin/ptxp", 30)[0] == 0
+        if reuse:
+            _, o, _ = lane.x("/usr/local/bin/ptxp --version", 30)
+            res["ptxp"], res["fixture_reused"] = o.strip(), True
+        else:
+            res["ptxp"] = install(lane, a.bin)
         # The fixture, while no agent of the new build runs.
         lane.x("for p in $(pgrep -x ptxp); do grep -qa agent /proc/$p/cmdline && kill $p; done; true", 30)
-        lane.put(FIXTURE.encode(), "/root/hk-fixture.sh")
-        lane.proc(f"FILL_PCT={FILL_PCT} BLOB_MB={a.blob_mb} CACHE_MB={a.cache_mb} bash /root/hk-fixture.sh", "hk-fixture-run")
-        if not lane.wait_file("/root/hk-fixture.log", "FIXTURE-DONE", 3600):
-            res["error"] = "fixture did not finish"
-            return res
+        if not reuse:
+            lane.put(FIXTURE.encode(), "/root/hk-fixture.sh")
+            lane.proc(f"FILL_PCT={FILL_PCT} BLOB_MB={a.blob_mb} CACHE_MB={a.cache_mb} bash /root/hk-fixture.sh", "hk-fixture-run")
+            if not lane.wait_file("/root/hk-fixture.log", "FIXTURE-DONE", 3600):
+                res["error"] = "fixture did not finish"
+                return res
         # No agent may clean before the snapshot of what must never change.
         lane.x("for p in $(pgrep -x ptxp); do grep -qa agent /proc/$p/cmdline && kill $p; done; true", 30)
         lane.put(SNAPSHOT.encode(), "/root/hk-snapshot.sh")
@@ -235,8 +241,9 @@ def run(a, key, tag):
         res["unsaved_items"] = len(before.splitlines())
         _, o, _ = lane.x("df -Pk /work | tail -1; ls -d /work/e2e/app-wt* | wc -l", 60)
         res["before"] = o.strip()
-        busy_procs(lane)
-        lane.proc("bash /root/hk-psi.sh", "hk-psi")
+        if not res.get("fixture_reused"):
+            busy_procs(lane)
+        lane.proc("bash /root/hk-psi.sh", "hk-psi-run")
         # Phase 1: the agent, by itself.
         s = stor.Sampler(lane)
         s.start()
@@ -321,6 +328,7 @@ def main():
     ap.add_argument("--box", help="an existing e2e-* box to use instead of a new one")
     ap.add_argument("--blob-mb", type=int, default=1200, help="fallocated build output per worktree (MB)")
     ap.add_argument("--cache-mb", type=int, default=1024)
+    ap.add_argument("--reuse-fixture", action="store_true", help="with --box: a fixture already built there is used as it is")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--allow-prod", action="store_true", help="the founder approved throwaway 16/64 boxes in the Kortix org")
