@@ -61,45 +61,45 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "25fe7548ebe0f5f7b75572a8126287ff9fd96053",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
       "result": "pass",
-      "detail": "OpenAPI codegen run 46938049283 on head 25fe7548ebe0, the commit before this file's change: conclusion success; jobs: codegen success (emit-openapi --check, generator tests, sdk-ts and sdk-py drift). This file's change edits 2 registry descriptions and regenerates both artifacts, so this run covers the earlier text",
-      "source": "gh run view 46938049283 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+      "detail": "OpenAPI codegen run 47161408292 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: codegen success (emit-openapi --check, generator tests, sdk-ts and sdk-py drift). The merge regenerates OpenAPI, sdk-ts and sdk-py with no change",
+      "source": "gh run view 47161408292 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
     },
     {
       "kind": "ci",
-      "commit": "25fe7548ebe0f5f7b75572a8126287ff9fd96053",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
       "result": "pass",
-      "detail": "DB Migrations run 46938048896 on head 25fe7548ebe0, the commit before this file's change: conclusion success; jobs: shadow-db, immutability, lint and drift, 4 of 4 success",
-      "source": "gh run view 46938048896 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+      "detail": "DB Migrations run 47161409618 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: shadow-db, immutability, lint and drift, 4 of 4 success. That run applied the migration as 0219; the merge renames it 0220 with the same SQL",
+      "source": "gh run view 47161409618 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
     },
     {
       "kind": "ci",
-      "commit": "25fe7548ebe0f5f7b75572a8126287ff9fd96053",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
       "result": "pass",
-      "detail": "Quality run 46938049078 on head 25fe7548ebe0, the commit before this file's change: conclusion success; jobs: 13 of 13 success, api-typecheck, api-coverage and route-coverage among them",
-      "source": "gh run view 46938049078 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+      "detail": "Quality run 47161408467 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: 7 success (api-typecheck, api-coverage and route-coverage among them), 2 skipped (nft-syntax, go-quality)",
+      "source": "gh run view 47161408467 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
     },
     {
       "kind": "ci",
-      "commit": "25fe7548ebe0f5f7b75572a8126287ff9fd96053",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
       "result": "pass",
-      "detail": "SDK CI run 46938049357 on head 25fe7548ebe0, the commit before this file's change: conclusion success; jobs: build and parity, 2 of 2 success",
-      "source": "gh run view 46938049357 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+      "detail": "SDK CI run 47161409257 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: build and parity, 2 of 2 success",
+      "source": "gh run view 47161409257 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
     }
   ],
   "not_measured": [
     {
       "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
-      "why": "on head 25fe7548ebe0 the lane status is failure: the new check passed, and 2 heavy/destructive checks failed that pass on the reference (proxy, concurrent_files_tree_hash). This file's head: not run when committed. The Tests gate refuses the merge until the status is success"
+      "why": "head 25fe7548ebe0: failure; the new check passed, 2 heavy checks failed that pass on the reference (proxy, concurrent_files_tree_hash). Head bedef32ea821: pending, queued on the load lane 2026-12-03 17:23Z to 21:49Z. This file's head: not run. The Tests gate refuses the merge until success"
     },
     {
       "what": "a Tests run whose gate job passed",
-      "why": "Tests run 46938048874 on head 25fe7548ebe0: 14 jobs success, 3 skipped (go, go-volimg, go-volfs-trixie), gate failure. Attempt 1: the dynamic test was queued. Attempt 2: the lane status above. This file's head: not run when committed"
+      "why": "Tests run 47161408746 on head bedef32ea821 and run 46938048874 on head 25fe7548ebe0: each 14 jobs success, 3 skipped (go, go-volimg, go-volfs-trixie), gate failure on the dynamic test (queued; then failure). This file's head: not run when committed"
     },
     {
       "what": "live-dev eval on Platinum Development",
-      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0219"
+      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0220"
     },
     {
       "what": "pre-prod gate on this commit",
@@ -118,11 +118,11 @@
       "why": "the int test reaches noop through its stand-in gateway, which answers the base's image and index. A scratch run of the gateway's Go code on a real ext4 image (pt-volfs, libext2fs 1.47.2, linux/arm64) saw 0 of 12 file calls return their base's image, equal bytes and a folder that exists among them"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0219 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
+  "rollback": "git revert of this PR. Migration 0220 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
   "links": [
     "docs/volumes.md",
     "verify/giga/checks_volume_attribution.py",
-    "apps/api/drizzle/migrations/0219_volume_commit_attribution.sql",
+    "apps/api/drizzle/migrations/0220_volume_commit_attribution.sql",
     "apps/api/src/vol/commitAttribution.int.test.ts"
   ]
 }
