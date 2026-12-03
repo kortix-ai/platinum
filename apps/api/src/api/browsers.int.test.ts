@@ -36,6 +36,7 @@ const moreTemplates: string[] = [];
 let cdpUp = true;
 let probes = 0;
 let listening = true;
+let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
@@ -104,6 +105,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A quick managed proxy's check that Chromium carries its switches (proxy.ts switchesInForceCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('*--disable-quic*')) {
+      guestCalls.push({ op: 'switch-check', sandboxId, argv: cmd });
+      return { ok: true, exit_code: switchesSeen ? 0 : 1, stdout: '' };
     }
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
@@ -286,6 +292,16 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
     expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
     expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'switch-check').length).toBe(1);
+    // A guest whose env never arrived (a restore's best-effort env write): Chromium runs without the
+    // switches, so they go in the old way, a launch file and a restart.
+    guestCalls.length = 0; switchesSeen = false;
+    const bare = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-bare', proxy: { type: 'managed', country: 'de' } });
+    expect(bare.status).toBe(201);
+    expect(guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))?.body).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(true);
+    switchesSeen = true;
+    await call(orgA, 'DELETE', `/v1/browsers/${bare.body.id}`);
     // A dead exit still fails the restored create, and nothing is left behind.
     proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-dead', proxy: { type: 'managed', country: 'de' } });
@@ -294,7 +310,7 @@ dbTest('a restored browser with a managed proxy is handed out without waiting fo
     await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'warm-dead'`;
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   } finally {
-    via = 'cold-boot'; cdpUp = true; listening = true;
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
     proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
     exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
   }

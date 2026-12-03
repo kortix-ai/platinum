@@ -13,10 +13,11 @@ residential proxy's own code.
 import base64
 import json
 import os
+import time
 
 import gutil as g
 from core import Fail, check
-from checks_browsers import browsers_on, failure_metric
+from checks_browsers import browsers_on, failure_metric, _chromium_pid_cmd
 
 # The helper's proxy: CONNECT only (Chromium tunnels every https request), Basic auth, one line per
 # tunnel in /tmp/px.log. Python's standard library only.
@@ -109,9 +110,10 @@ def _no_secret(where, body, secret):
         raise Fail(f"{where} carries the proxy password")
 
 
-# The browser's main Chromium process (no --type=, with the DevTools port): its command line.
-MAIN_CHROMIUM_CMDLINE = ("for d in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $d/cmdline 2>/dev/null); "
-                         "case \"$c\" in *--type=*) ;; */chromium*--remote-debugging-port*) echo \"$c\"; break;; esac; done")
+# Where the supervisor reads a launch file and logs a Chromium exit (apps/api/src/browsers/image.ts
+# LAUNCH_DIR, APP_LOG): a quick managed browser has neither, its switches came with the create's env.
+LAUNCH_FLAGS_FILE = "/var/lib/pt-browser-launch/flags"
+APP_LOG = "/var/log/pt-app.log"
 MANAGED_SWITCHES = ("--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic")
 
 
@@ -220,10 +222,25 @@ def _proxy(ctx):
             ctx.time("managed_proxy_create", ms)
             # Chromium carries the proxy's switches from its first start: they ride on the create's
             # env (image.ts LAUNCH_FLAGS_ENV), with no launch file and no restart.
-            out = ctx.exec(b["sandbox_id"], MAIN_CHROMIUM_CMDLINE, check_rc=False)[0]
+            sid = b["sandbox_id"]
+            out, end = "", time.monotonic() + 10
+            while not out and time.monotonic() < end:
+                pid = (ctx.exec(sid, _chromium_pid_cmd(), check_rc=False)[0].split() or [""])[0]
+                if pid.isdigit():
+                    out = ctx.exec(sid, f"tr '\\0' ' ' </proc/{pid}/cmdline", check_rc=False)[0]
+                if not out:
+                    time.sleep(0.5)
+            if not out:
+                raise Fail("a managed browser's main Chromium was not found within 10 s")
             for sw in MANAGED_SWITCHES:
                 if sw not in out:
                     raise Fail(f"a managed browser's Chromium runs without {sw}: {out[:200]!r}")
+            seen = ctx.exec(sid, f"test -e {LAUNCH_FLAGS_FILE} && echo file; grep -c 'Chromium exited' {APP_LOG} 2>/dev/null; true",
+                            check_rc=False)[0].split()
+            if "file" in seen:
+                raise Fail(f"a managed browser has a launch file ({LAUNCH_FLAGS_FILE}): its switches did not come with the create's env")
+            if seen and seen[-1].isdigit() and int(seen[-1]) > 0:
+                raise Fail(f"a managed browser's Chromium was restarted ({seen[-1]} exit lines in {APP_LOG})")
         finally:
             ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
     elif (code, b.get("code")) in ((400, "residential_proxy_unavailable"), (402, "residential_proxy_requires_payment")):

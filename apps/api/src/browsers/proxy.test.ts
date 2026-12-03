@@ -13,7 +13,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { applyProxy, checkProxy, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
+import { applyProxy, checkProxy, switchesInForceCmd, EXIT_CHECK_URL, fingerprintLaunch, forwarderConfig, GEO_LOOKUP_URL, LAUNCH_FP_FILE, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { fingerprintFor } from './fingerprint';
 import { BrowserError } from './service';
@@ -28,10 +28,12 @@ type Answer = { exit_code?: number; stdout?: string } | Error;
 let guestProbe: (url: string) => Answer = () => ({ exit_code: 0, stdout: '' });
 const probed: [string, string][] = [];
 const wroteFlags: string[] = [];
+let switchCheckExit = 0;   // what the guest's switch check answers (proxy.ts switchesInForceCmd)
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
   execInvm: async (_sid: string, cmd: string[]) => {
+    if ((cmd[2] ?? '').includes('*--disable-quic*')) return { ok: true, exit_code: switchCheckExit, stdout: '' };
     const m = /fwd\.js probe (\S+) '([^']+)'$/.exec(cmd[2] ?? '');
     if (!m) return { ok: true, exit_code: 0, stdout: '' };
     probed.push([m[1], m[2]]);
@@ -431,3 +433,38 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
     expect(locales.at(-1)).toBe('de-DE');
   } finally { proxy.kill(); chrome.stop(true); }
 }, 20_000);
+
+test('the switch check reads the main Chromium by comm: carries them, runs without them, or none started', () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { tmpdir } = require('node:os');
+  const proc = mkdtempSync(join(tmpdir(), 'fakeproc-'));
+  const pid = (n: number, comm: string, argv: string[]) => {
+    mkdirSync(join(proc, String(n)));
+    writeFileSync(join(proc, String(n), 'comm'), comm + '\n');
+    writeFileSync(join(proc, String(n), 'cmdline'), argv.join('\0') + '\0');
+  };
+  const run = () => Bun.spawnSync(['sh', '-c', switchesInForceCmd(0.2, proc)]).exitCode;
+  try {
+    expect(Bun.spawnSync(['sh', '-n', '-c', switchesInForceCmd()]).exitCode).toBe(0);
+    // No Chromium yet: 2 once the wait is over. A shell whose text names the switch is not Chromium.
+    pid(10, 'sh', ['sh', '-c', 'chromium --disable-quic']);
+    expect(run()).toBe(2);
+    // A renderer (--type=) is not the main process; the main one without the switch: 1.
+    pid(20, 'chromium', ['/usr/bin/chromium', '--type=renderer', '--disable-quic']);
+    pid(21, 'chromium', ['/usr/bin/chromium', '--remote-debugging-port=9222']);
+    expect(run()).toBe(1);
+    rmSync(join(proc, '21'), { recursive: true });
+    pid(22, 'chromium', ['/usr/bin/chromium', '--remote-debugging-port=9222', '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic']);
+    expect(run()).toBe(0);
+  } finally { rmSync(proc, { recursive: true, force: true }); }
+});
+
+test('a quick managed check falls back to the launch file and a restart when Chromium runs without the switches', async () => {
+  guestProbe = () => ({ exit_code: 0, stdout: JSON.stringify({ ok: true, status: 200, body: { ip: '198.51.100.31', country: 'US' } }) });
+  probed.length = 0; wroteFlags.length = 0; switchCheckExit = 1;
+  try {
+    await applyProxy('sbx_t', managed(), { geo: false, launch: false });
+    expect(wroteFlags).toEqual(['--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic']);
+  } finally { switchCheckExit = 0; }
+});

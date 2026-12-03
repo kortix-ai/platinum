@@ -3,7 +3,7 @@
   "feature": "managed-proxy-no-restart",
   "pr": 3943,
   "commit": "bd9cf3a0901d07767f9db11d40df00520e086dbb",
-  "claim": "A managed-proxy browser with the fingerprint on and a named country starts with its proxy switches and takes the restored path, with no Chromium restart.",
+  "claim": "A managed-proxy browser with the fingerprint on and a named country starts with its proxy switches, seen in the running Chromium, and takes the restored path with no restart.",
   "rollback": "Revert this commit on main. The previous recipe's templates are rebuilt by the keeper (#3940) or the next create, and managed creates restart Chromium again.",
   "metrics": [
     {
@@ -45,10 +45,10 @@
     {
       "id": "apps/api/src/browsers/proxy.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test src/browsers/proxy.test.ts (17 pass)",
+      "command": "cd apps/api && bun test src/browsers/proxy.test.ts (19 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With gh/main 877a4cd4b sources: 15 pass, 2 fail; applyProxy ignored launch false and wrote the flags, and the supervisor did not read PT_BROWSER_LAUNCH_FLAGS."
+      "without_change": "With gh/main 877a4cd4b sources: the launch-false, switch-check and fallback tests fail (applyProxy ignored launch false and wrote the flags; no switchesInForceCmd)."
     },
     {
       "id": "verify/giga/checks_browser_proxy.py::browsers.proxy",
@@ -56,7 +56,7 @@
       "command": "python3 verify/giga/giga.py run --check browsers.proxy on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On gh/main a managed browser's Chromium starts without the switches and gets them only after a restart; the new cmdline assertion reads the running process, and its detection was checked on a Dev guest (main Chromium found, no --type=)."
+      "without_change": "On gh/main a managed browser gets its switches from a launch file and a Chromium restart: the check's new assertions fail there (the launch file /var/lib/pt-browser-launch/flags exists, and the app log has a 'Chromium exited' line). The main-Chromium lookup uses checks_browsers._chromium_pid_cmd, polled for 10 s."
     }
   ],
   "eval": [

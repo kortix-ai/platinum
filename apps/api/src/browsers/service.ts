@@ -397,7 +397,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
-// of Chromium on it. Its refusal (a bad password, an unreachable proxy) fails the create
+// of Chromium on it (none for a quick managed proxy whose switches came with the env). Its refusal (a bad password, an unreachable proxy) fails the create
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
