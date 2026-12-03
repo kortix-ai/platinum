@@ -18,10 +18,28 @@ if ((await detect(page)).challenge || (await detect(page)).turnstile) {
 }
 ```
 
+## On a raw CDP connection
+
+`@platinum-dev/captcha-turnstile/cdp` runs the same Turnstile solver and a detector without Playwright.
+It runs no script in the page and asks for no cookies: it reads through the DOM and Target domains and
+clicks with `Input.dispatchMouseEvent`. `CDP_METHODS` lists every method it sends, which a restricted
+CDP connection must allow. The MCP server's `browser_captcha_detect` and `browser_captcha_solve` use it.
+
+```ts
+import { detectCdp, solveTurnstileCdp } from '@platinum-dev/captcha-turnstile/cdp';
+
+const tab = { send: (method, params, sessionId) => conn.send(method, params, sessionId), targetId, sessionId };
+await detectCdp(tab);                                // [{ kind, state, frame, box, text }]: turnstile, cloudflare_challenge,
+                                                     // recaptcha_v2/v3, hcaptcha, geetest_v3/v4
+await solveTurnstileCdp(tab, { timeoutMs: 45_000 }); // { ok, kind, token?, clicks, ms }, CDP input
+```
+
 ## What is in it
 
 | module | what |
 |---|---|
+| `core.ts` | the selectors, the widget's DOM snapshot reader and the solve loop (`solveTurnstileOn`) over a `TurnstileSurface`; no Playwright |
+| `cdp.ts` | the surface and a detector on a raw CDP connection (DOM, Target and Input domains only) |
 | `turnstile.ts` | finds the Turnstile iframe (any depth, through closed shadow roots, via the CDP frame tree), reads the checkbox box and the widget's visible state text with a shadow-piercing `DOM.getDocument` on the widget's own frame, clicks it, waits for the token or for the interstitial to be replaced by the site |
 | `input.ts` | `OsInput`: XTEST events through one `xdotool` process per gesture into the browser's X display, mapped from viewport CSS px to screen px. `CdpInput`: the same gestures through `Input.dispatchMouseEvent` |
 | `human.ts` | seeded pointer paths: Bezier with a bow, ease-in-out speed, Fitts's-law duration, tremor, overshoot and correction; slider drags with fast start, slow approach, overshoot pull-back and a dwell before release |

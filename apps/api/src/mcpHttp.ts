@@ -6,7 +6,7 @@
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
 import { discoveryApiUrl, HOSTED_API_URL, publicApiUrl } from './publicUrl';
-import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute } from '../../../packages/mcp/src/server.ts';
+import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute, type Permission } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
@@ -37,6 +37,26 @@ export function loopbackCdpRoute(cdpUrl: string, port = Number(process.env.PORT 
 // so the connections (and each caller's chosen tab) live here, keyed by the
 // caller's API URL + key, not in the per-request server.
 const hostedBrowserPool = new BrowserPool({ nearRoute: (url) => loopbackCdpRoute(url) });
+
+/**
+ * The tool groups a request may name with `?permissions=` (comma-separated). Without it the endpoint
+ * registers the server's default groups (read, exec, write). `solve` (browser_captcha_solve) is
+ * opt-in here as on stdio. `manage` is not offered on this endpoint.
+ */
+export const HOSTED_PERMISSIONS: readonly Permission[] = ['read', 'exec', 'write', 'solve'];
+
+/** The groups `?permissions=` asks for: undefined for the default, or why the value is refused. */
+export function hostedPermissions(url: URL): { permissions?: Permission[]; error?: string } {
+  const raw = url.searchParams.get('permissions');
+  if (raw === null) return {};
+  const parts = raw.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  const bad = parts.filter((p) => !(HOSTED_PERMISSIONS as readonly string[]).includes(p));
+  if (!parts.length || bad.length) {
+    return { error: `permissions=${JSON.stringify(raw.slice(0, 100))} is not valid on this endpoint: `
+      + `name one or more of ${HOSTED_PERMISSIONS.join(', ')}, comma-separated` };
+  }
+  return { permissions: [...new Set(parts)] as Permission[] };
+}
 
 const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
 
@@ -84,10 +104,14 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
     );
   }
 
-  const requestOrigin = new URL(request.url).origin;
+  const requestUrl = new URL(request.url);
+  const groups = hostedPermissions(requestUrl);
+  if (groups.error) return Response.json({ error: groups.error, code: 'invalid_permissions' }, { status: 400 });
+
+  const requestOrigin = requestUrl.origin;
   const apiUrl = publicApiUrl(process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : requestOrigin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
-  const server = buildServer(client, { browserPool: hostedBrowserPool });
+  const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions });
   const transport = newMcpTransport();
 
   await server.connect(transport);

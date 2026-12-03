@@ -619,6 +619,50 @@ While the fingerprint is on, `console.table` reaches your client as a `console.l
 while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
 `Name: message` text. The page sees no difference.
 
+## CAPTCHAs
+
+A site can still show a CAPTCHA. Detect it first. Then hand it to a person, or solve it where the site allows.
+
+### Detect a challenge
+
+The [MCP server](agents.md#drive-a-browser) tool `browser_captcha_detect` names each challenge on a tab. It finds Cloudflare Turnstile, the Cloudflare challenge page, reCAPTCHA, hCaptcha and GeeTest. Each one has a `kind`, a `state`, the origin of its frame, and its box on screen. The state is `unsolved`, `solved` or `unknown`. The tool clicks nothing and runs no script in the page. While a challenge is unsolved, the agent should stop clicking and typing on the page.
+
+```json
+{
+  "found": true,
+  "challenges": [
+    { "kind": "turnstile", "state": "unsolved", "frame": "https://challenges.cloudflare.com",
+      "box": { "x": 40, "y": 132, "width": 300, "height": 65 }, "text": "Verify you are human", "solvable": true }
+  ]
+}
+```
+
+### Hand it to a person
+
+A person can solve the challenge in the browser's live view. Open the dashboard, select **Browsers**, then the browser. The person uses their own mouse and keyboard there. Afterwards the agent calls `browser_captcha_detect` again to confirm the challenge is gone.
+
+### Solve it
+
+`browser_captcha_solve` tries to pass a Turnstile widget or the Cloudflare challenge page. It first waits a few seconds for a pass without a click. Then it clicks the checkbox with human-like mouse movement, up to three times. It returns `ok`, `kind`, `ms` and `clicks`. It never returns the token.
+
+```json
+{ "ok": true, "kind": "cloudflare_challenge", "ms": 6272, "clicks": 1 }
+```
+
+- Solving is off by default. Grant the `solve` group to turn it on: `pt mcp start --permissions read,exec,write,solve`.
+- On the hosted MCP endpoint, add `?permissions=read,exec,write,solve` to the `/mcp` URL.
+- Use a [headful browser](#headful-browsers). The Cloudflare challenge page refuses headless Chromium, however it clicks.
+- It does not solve reCAPTCHA, hCaptcha or GeeTest. Hand those to a person.
+- `timeout_s` sets how long it tries, from 5 to 55 seconds. The default is 45.
+
+### Web Bot Auth browsers never solve
+
+A browser created with `web_bot_auth: true` tells every site it is an automated agent. Solving a CAPTCHA there would evade the site's choice to challenge agents. So `browser_captcha_solve` refuses such a browser. Hand its challenges to a person instead. Keep identified agents and solving in separate browsers.
+
+### Site terms
+
+Some sites' terms forbid automated CAPTCHA solving. For example, Amazon's Conditions of Use forbid circumventing CAPTCHAs. You are responsible for solving only where a site allows it.
+
 ## Use a proxy
 
 Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. That is the `country` you pass, else the exit country a lookup through the proxy finds. With the [fingerprint](#fingerprint) on, a country outside its list presents as `US`. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
