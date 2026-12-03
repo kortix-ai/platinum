@@ -268,15 +268,22 @@ await client.browsers.delete(browser.id);
 
 | `client.browsers` | Returns |
 | --- | --- |
-| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | The browser with `cdp_url` and `cdp_url_expires_at` |
-| `list({ limit?, offset? })` | `{ rows, total, has_more }`. Rows carry no CDP URL |
+| `create({ name?, idle_timeout_minutes?, region?, profile_id?, fingerprint?, proxy?, headful?, cdp_access?, web_bot_auth?, max_duration_minutes?, on_expire?, metadata?, idempotencyKey? })` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
+| `list({ limit?, offset?, metadata? })` | `{ rows, total, has_more }`. Rows carry no CDP URL. `metadata` keeps the browsers [tagged](../browsers-manage.md#tag-browsers-and-profiles) with every pair |
 | `get(id)` | The browser |
 | `pause(id)` | The browser. Every CDP connection closes |
 | `resume(id)` | The browser with a fresh `cdp_url` |
-| `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL |
+| `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL and live link |
+| `liveUrl(id, { mode?, ttlSeconds? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }` / `{ id, revoked: true }` |
+| `handoff.start(id, { instructions?, timeoutSeconds?, block? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A control link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `delete(id)` | `{ id, status: "deleted" }`. The profile goes too |
+| `saveProfile(id, profileId)` | The saved profile. It holds the browser's cookies and localStorage |
+| `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | [Saved profiles](../browsers-profiles.md). Reads carry counts and origins, never values. `exportable: false` [seals](../browsers-profiles.md#seal-a-profile) a profile |
+| `profiles.update(id, { exportable?, metadata? })` | The profile, sealed (`exportable: false`, permanent) or with new metadata |
+| `profiles.upload(id, state)` / `profiles.download(id)` | The profile / its Playwright `storageState` JSON |
+| `signingKeys.create({ name?, signature_agent?, private_key? })` / `signingKeys.list()` / `signingKeys.get(id)` / `signingKeys.rotate(id, { overlap_seconds?, private_key? })` / `signingKeys.delete(id)` | Your organization's [Web Bot Auth keys](../browsers-identity.md#create-a-signing-key). Never the private key |
 
-`create` and `resume` wait until CDP is ready. Their deadline is 260 seconds, or `timeoutMs` when it is longer. The SDK has no method for saved profiles. Call `client.request` with the `/v1/browsers/profiles` routes in the [API reference](/docs/api). See [Browsers](../browsers.md).
+`create` and `resume` wait until CDP is ready. Their deadline is 260 seconds, or `timeoutMs` when it is longer. See [Browsers](../browsers.md).
 
 ## Build templates
 

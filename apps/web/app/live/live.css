@@ -1,0 +1,45 @@
+/* The embeddable live view (live-page.tsx). Self-contained and dark: it sits inside another
+   site's iframe, so it takes nothing from the dashboard's or the landing's styles. */
+.lv-root {
+  --lv-bg: #0d0d12; --lv-panel: #15151c; --lv-line: #26262f; --lv-text: #e4e4ea; --lv-dim: #8b8b98;
+  --lv-accent: #a78bfa; --lv-on: #34d399; --lv-warn: #fbbf24;
+  position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--lv-bg); color: var(--lv-text);
+  font: 13px/1.4 var(--font-inter, Inter, system-ui, sans-serif); overflow: hidden;
+}
+.lv-center { align-items: center; justify-content: center; padding: 16px; }
+.lv-msg { color: var(--lv-dim); text-align: center; }
+.lv-trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.lv-handoff { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; background: #1d1830; border-bottom: 1px solid #3b2f63; }
+.lv-handoff-quiet { color: var(--lv-dim); background: var(--lv-panel); border-bottom-color: var(--lv-line); }
+.lv-handoff-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 200px; }
+.lv-handoff-act { display: flex; gap: 8px; }
+
+.lv-tabs { display: flex; gap: 2px; padding: 6px 8px 0; overflow-x: auto; background: var(--lv-panel); scrollbar-width: none; }
+.lv-tab { position: relative; display: flex; align-items: center; gap: 6px; max-width: 200px; min-height: 30px; padding: 4px 10px;
+  border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--lv-dim); cursor: pointer; }
+.lv-tab:hover { color: var(--lv-text); }
+.lv-tab.on { background: var(--lv-bg); border-color: var(--lv-line); color: var(--lv-text); }
+.lv-agent-line { position: absolute; left: 8px; right: 8px; top: 0; height: 2px; background: var(--lv-accent); border-radius: 2px; }
+.lv-fav { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; border-radius: 4px; background: var(--lv-line); font-size: 10px; font-weight: 600; }
+
+.lv-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--lv-line); }
+.lv-url { flex: 1; color: var(--lv-dim); }
+.lv-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--lv-dim); }
+.lv-dot.on { background: var(--lv-on); }
+.lv-dot.wait { background: var(--lv-warn); }
+.lv-badge { padding: 3px 8px; border: 1px solid var(--lv-line); border-radius: 999px; color: var(--lv-dim); font-size: 12px; white-space: nowrap; }
+
+.lv-btn { min-height: 28px; padding: 4px 12px; border: 1px solid var(--lv-line); border-radius: 6px; background: var(--lv-panel); color: var(--lv-text); font: inherit; cursor: pointer; white-space: nowrap; }
+.lv-btn:hover:not(:disabled) { border-color: #3a3a46; }
+.lv-btn:disabled { opacity: 0.5; cursor: default; }
+.lv-btn:focus-visible, .lv-tab:focus-visible, .lv-canvas:focus-visible { outline: 1px solid var(--lv-accent); outline-offset: -1px; }
+.lv-seg.on { border-color: var(--lv-accent); color: var(--lv-accent); }
+.lv-btn-accent { background: var(--lv-accent); border-color: var(--lv-accent); color: #120f1d; font-weight: 600; }
+.lv-btn-quiet { background: transparent; }
+
+.lv-screen { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+.lv-screen.driving { box-shadow: inset 0 0 0 2px var(--lv-accent); }
+.lv-canvas { display: block; max-width: 100%; max-height: 100%; outline: none; }
+.lv-msg-over { position: absolute; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: rgba(13, 13, 18, 0.85); color: var(--lv-dim); }
+.lv-foot { min-height: 24px; padding: 4px 10px; color: var(--lv-dim); font-size: 12px; border-top: 1px solid var(--lv-line); }

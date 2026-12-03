@@ -118,6 +118,54 @@ class SandboxKeyMinted(SandboxKey):
     token: str
 
 
+class BrowserLiveMode(Enum):
+    """
+    view: watch. control: watch and send mouse, keys and text.
+    """
+    view = 'view'
+    control = 'control'
+
+
+class BrowserHandoffStatus(Enum):
+    active = 'active'
+    done = 'done'
+    failed = 'failed'
+    timeout = 'timeout'
+
+
+class BrowserHandoffBlock(Enum):
+    """
+    What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+    """
+    input = 'input'
+    all = 'all'
+
+
+class BrowserLiveUrl(BaseModel):
+    """
+    A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.
+    """
+    id: str = Field(..., description='lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.')
+    mode: BrowserLiveMode
+    url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
+    cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    expires_at: str
+
+
+class BrowserHandoff(BaseModel):
+    """
+    A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.
+    """
+    id: str = Field(..., description='hnd_<ulid>')
+    status: BrowserHandoffStatus
+    block: BrowserHandoffBlock
+    instructions: str | None
+    started_at: str
+    expires_at: str = Field(..., description='When an active handoff ends by itself, as timeout.')
+    ended_at: str | None
+    note: str | None = Field(..., description='What the person or the API said when it ended.')
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
@@ -249,6 +297,55 @@ class BrowserStorageState(BaseModel):
     """
     cookies: list[Cookie] | None = None
     origins: list[Origin] | None = None
+
+
+class Kty(Enum):
+    OKP = 'OKP'
+
+
+class Crv(Enum):
+    Ed25519 = 'Ed25519'
+
+
+class BrowserSigningKeyJwk(BaseModel):
+    """
+    A public key as a JWK, as the key directory lists it.
+    """
+    kty: Kty
+    crv: Crv
+    x: str = Field(..., description='base64url public key.')
+    kid: str = Field(..., description='Its thumbprint.')
+
+
+class BrowserSigningKeySource(Enum):
+    generated = 'generated'
+    uploaded = 'uploaded'
+
+
+class BrowserSigningKeyStatus(Enum):
+    """
+    `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+    """
+    active = 'active'
+    retiring = 'retiring'
+    retired = 'retired'
+
+
+class BrowserSigningKey(BaseModel):
+    """
+    An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned.
+    """
+    id: str = Field(..., description="The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.")
+    name: str | None
+    public_key: BrowserSigningKeyJwk
+    source: BrowserSigningKeySource
+    signature_agent: str = Field(..., description="The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create.")
+    directory_url: str = Field(..., description="Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it.")
+    status: BrowserSigningKeyStatus
+    replaces: str | None = Field(..., description='The key this one rotated.')
+    replaced_by: str | None = Field(..., description='The key that rotated this one.')
+    retires_at: AwareDatetime | None
+    created_at: AwareDatetime
 
 
 class Object(Enum):
@@ -1508,6 +1605,7 @@ class Browser(BaseModel):
     usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request.')
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')

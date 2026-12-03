@@ -199,15 +199,26 @@ pt vol log data                              # history, newest first
 
 ## Manage browsers
 
-`pt browser` manages headless browsers. `create`, `resume` and `cdp-url` print a CDP URL, which is a credential. See [Browsers](browsers.md).
+`pt browser` manages browsers. `create`, `resume` and `cdp-url` print a CDP URL, which is a credential. See [Browsers](browsers.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Creates a browser and prints its CDP URL. `--idle-timeout 0` never pauses it |
-| `pt browser list [--limit n] [--offset n]` / `pt browser get <id>` | Lists browsers / shows one |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…] [--metadata key=value]` | Creates a browser and prints its CDP URL. `--idle-timeout 0` never pauses it. `--browser-profile` starts it from a saved profile. Repeat `--metadata` for more tags |
+| `pt browser create [--headful] [--cdp-access restricted] [--max-duration minutes] [--on-expire pause\|delete]` | `--headful` runs a real Chromium window. `--cdp-access restricted` keeps cookies out of reach of CDP clients ([Restricted CDP](browsers.md#restricted-cdp)). `--max-duration` caps the run time, then pauses or deletes |
+| `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
+| `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
 | `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
-| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL |
+| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
+| `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, or its CDP URL with `--cdp` |
+| `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
+| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
 | `pt browser rm <id>` | Deletes the browser and its profile |
+| `pt browser save-profile <id> <profile-id>` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values |
+| `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manages saved profiles. `--sealed` makes a profile no key can download |
+| `pt browser profile seal <id>` | [Seals](browsers-profiles.md#seal-a-profile) a profile. Permanent |
+| `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
+| `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
+| `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
 
 ## Manage secrets
 

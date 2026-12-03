@@ -5,12 +5,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
+import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -32,7 +34,7 @@ const FingerprintBody = z.union([z.literal(false), z.object({
   platform: z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]).optional(),
 }).strict()]);
 
-const CreateBody = z.object({
+const CreateFields = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
@@ -47,11 +49,15 @@ const CreateBody = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
-  // Sign every request the browser sends (browsers/webBotAuth.ts).
+  // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
   // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
   metadata: MetadataBody.optional(),
 }).strict();
+
+// web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
+// (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
+const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
 
@@ -96,6 +102,7 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
+  .route('/signing-keys', browserSigningKeysRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -116,11 +123,13 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      // An org key is checked before anything is made: another org's or a retired one is refused here.
+      const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
@@ -149,7 +158,28 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const listBrowsers = (auth: AuthCtx, limit: number, offset: number) => listBrowsersMatching(auth, limit, offset, filter.match);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so this
+    // region's table is only part of the list. Merged exactly as GET
+    // /v1/sandboxes merges (regionFanout.ts): the same peers (multi-region orgs,
+    // or ?regions=all), one global offset applied after the merge, and a region
+    // that did not answer named, never passed off as an empty one. Loaded here,
+    // not at the top: regionFanout pulls in regions and config, and importing
+    // this route must keep needing only browsersEnabled from ../config (route
+    // tests mock it that narrowly).
+    const { mergeRows, regionalSandboxPages, sandboxListPeers } = await import('../regionFanout');
+    const peers = sandboxListPeers(c);
+    if (!peers.length) return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    const prefix = offset + limit;
+    if (prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
+    const [local, replies] = await Promise.all([listBrowsers(c.get('auth'), prefix, 0), regionalSandboxPages(c, peers, prefix)]);
+    const merged = mergeRows(local.rows, replies, { sortKey: 'created_at' });
+    const rows = merged.rows.slice(offset, offset + limit);
+    const total = local.total + replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
+    if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map((r) => r.region).join(','));
+    return c.json({
+      rows, total, has_more: offset + rows.length < total,
+      regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
+    });
   })
 
   // Operator path for the pinned global template (the headful one with
@@ -180,7 +210,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return withoutUsage(next);
   })
 
-  .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
+  // With the browser's handoff (browsers/live.ts): the active one, or the last to end.
+  .get('/:id', (c) => answer(c, async () => {
+    const v = await getBrowser(c.get('auth'), c.req.param('id'));
+    return { ...v, handoff: await handoffField(v) };
+  }))
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');

@@ -131,7 +131,11 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `profile_id` | none | A [saved profile](browsers-profiles.md) to start from, already signed in. |
 | `fingerprint` | on | The desktop the browser presents. See [Fingerprint and proxies](browsers-identity.md). |
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |
-| `web_bot_auth` | `false` | Sign every request the browser sends. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
+| `web_bot_auth` | `false` | Sign every request the browser sends. `true` signs under the platform's key, `{ key_id }` under one of your own. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
+| `cdp_access` | `full` | `restricted` keeps cookies and stored data out of reach of CDP clients. See [Restricted CDP](#restricted-cdp). |
+| `max_duration_minutes` | none | Pause the browser once it has run this long in one go, 1 to 10080. See [Manage browsers](browsers-manage.md#cap-how-long-a-browser-runs). |
+| `on_expire` | `pause` | `delete` deletes the browser at `max_duration_minutes` instead. |
+| `metadata` | none | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](browsers-manage.md#tag-browsers-and-profiles). |
 | `Idempotency-Key` header | none | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. |
 
 ## Connect to a browser
@@ -151,6 +155,41 @@ Reuse the first context to see the cookies and storage already in the profile. A
 
 > **Warning:** A CDP URL gives full control of the browser, its cookies and its signed-in sessions included. Keep it out of logs and source control.
 
+## Restricted CDP
+
+Create a browser with `cdp_access: "restricted"` before you give its CDP URL to an AI agent. The agent can still drive every page. It cannot read the browser's cookies or stored data through CDP.
+
+```ts
+const browser = await client.browsers.create({ profile_id: profile.id, cdp_access: "restricted" });
+// Give browser.cdp_url to the agent.
+```
+```python
+browser = client.browsers.create(profile_id=profile["id"], cdp_access="restricted")
+# Give browser["cdp_url"] to the agent.
+```
+```bash
+pt browser create --browser-profile bpf_01... --cdp-access restricted
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "bpf_01...", "cdp_access": "restricted"}'
+```
+
+The mode is set at create and cannot change. It applies to every CDP URL of the browser, the dashboard's live view included.
+
+A restricted browser refuses:
+
+- Reading cookies, such as `Network.getAllCookies`. Playwright's `context.cookies()` and `storageState()` fail.
+- The `Cookie`, `Set-Cookie` and `Authorization` headers, and request bodies, in network events.
+- Stored site data in bulk: `DOMStorage`, `IndexedDB` and `CacheStorage`.
+- The browser's own files, file uploads by path, and `file://` pages.
+- `localhost`, private addresses, Chromium's own pages and its DevTools port. Test a restricted browser against a public URL.
+
+A refused call answers a CDP error that names the method. The connection stays open. Playwright and Puppeteer drive pages as usual.
+
+Restricted CDP does not stop a page's own script. `document.cookie` still returns the cookies that are not httpOnly. And while the agent holds the URL, it acts as the signed-in user.
+
 ### When a browser runs out of memory
 
 A browser whose Chromium exits or stops answering restarts it. Open tabs are lost. The profile on disk is kept. While it restarts, its status is `unresponsive`. Reconnect when it is `running` again.
@@ -166,6 +205,8 @@ Watch a browser by opening it in the dashboard. You see the page live, and you c
 
 Use **Take control** to sign in by hand, then [save the login to a profile](browsers-profiles.md).
 
+To show the screen in your own app, or to hand the browser to a person, mint a [live link](browsers-manage.md#share-a-live-view).
+
 ## Limits
 
 | Limit | Value |
@@ -173,10 +214,14 @@ Use **Take control** to sign in by hand, then [save the login to a profile](brow
 | Size of a browser | 2 vCPU, 2048 MB memory, 10 GB disk |
 | Chromium per browser | One, with one profile. Create more browsers to work in parallel. |
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
+| Live link lifetime | 60 to 86400 seconds, default 3600 |
+| Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
 | Name | 1 to 64 characters |
 | Saved profile state | 4 MiB of JSON |
 | Page size for `list` | 1 to 200, default 50 |
+| Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |
+| Signing keys per organization | 20, retired keys included |
 
 A browser is a sandbox, so it counts against your organization's sandbox limits. Those depend on your [tier](billing.md#sandbox-limits).
 
@@ -188,8 +233,9 @@ A browser is a sandbox, so it counts against your organization's sandbox limits.
 | `idempotency_key_invalid` | 400 | Use a key of 8 to 255 characters. |
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `browser_init_failed` | 502 | The browser did not become ready. Create it again. A failed create leaves no browser behind. |
+| `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up in the new browser. Create it again. No browser is left behind. |
 | `browser_not_ready` | 503 | Chromium is restarting. Retry after the `Retry-After` seconds. |
-| `browser_template_unavailable` | 503 | Browsers are being set up. Retry after the `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | The browser image is still being built, or its build failed and is being retried. Retry after the `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 

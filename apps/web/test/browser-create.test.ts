@@ -168,8 +168,28 @@ test('the panel follows the API contract on main', () => {
   assert.deepEqual([...apiCountries].filter((c) => !(SUPPORTED_COUNTRIES as readonly string[]).includes(c)), [], 'every API country is offered by the panel');
 
   const api = read('../../api/src/api/browsers.ts');
-  const create = api.slice(api.indexOf('const CreateBody = z.object({'), api.indexOf('}).strict();', api.indexOf('const CreateBody')));
-  const createKeys = [...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
+  // CreateBody is `z.object({...}).strict()`, or built from one as `CreateFields.extend({...})`:
+  // its keys are then the base object's plus the ones the extend adds.
+  const objectSrc = (name: string) => {
+    const i = api.indexOf(`const ${name} = z.object({`);
+    return i < 0 ? '' : api.slice(i, api.indexOf('}).strict();', i));
+  };
+  const ext = /const CreateBody = (\w+)\.extend\(\{/.exec(api);
+  const create = objectSrc(ext ? ext[1] : 'CreateBody');
+  assert.ok(create, 'CreateBody, or the object it extends, is found in api/browsers.ts');
+  let extKeys: string[] = [];
+  if (ext) {
+    const open = ext.index + ext[0].length - 1;
+    let depth = 0, end = open;
+    for (let i = open; i < api.length; i++) {
+      if (api[i] === '{') depth++;
+      else if (api[i] === '}' && --depth === 0) { end = i; break; }
+    }
+    let inner = api.slice(open + 1, end), prev = '';
+    while (inner !== prev) { prev = inner; inner = inner.replace(/\([^()]*\)|\{[^{}]*\}|\[[^[\]]*\]/g, ''); }
+    extKeys = [...inner.matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
+  }
+  const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
   const panelKeys = Object.keys(body(FULL)).sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
   assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],

@@ -113,7 +113,7 @@ func lcreate(t *testing.T, c *Client, dir uint64, name, data string) (uint64, sy
 
 // names lists dir straight from metad (no cache).
 func names(t *testing.T, c *Client, dir uint64) []string {
-	all, _, errno := c.readdirPlus(dir)
+	all, _, _, errno := c.readdirPlus(dir)
 	if errno != 0 {
 		t.Fatalf("readdir: %v", errno)
 	}
@@ -442,7 +442,7 @@ func TestDeadlineWhileUnreachable(t *testing.T) {
 			_, e := a.call(wire2.Req{Op: wire2.OCreate, Parent: 1, Name: "x", NewIno: ino, Mode: 0o644})
 			return e
 		},
-		func() syscall.Errno { _, _, e := a.readdirPlus(1); return e },
+		func() syscall.Errno { _, _, _, e := a.readdirPlus(1); return e },
 	} {
 		t0 := time.Now()
 		errno := op()

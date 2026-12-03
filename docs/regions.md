@@ -82,7 +82,7 @@ A create that names a region also needs a template that is available there. See 
 
 Use the same API address, API key and dashboard for both regions. The create answers with the sandbox's `api_url`. The SDK handle sends later calls for that sandbox there. A raw HTTP or WebSocket client should do the same.
 
-An organization that uses both regions sees one combined sandbox list. It pages up to 10,000 sandboxes deep.
+An organization that uses both regions sees one combined sandbox list and one combined browser list. The sandbox list pages up to 10,000 sandboxes deep.
 
 ## Errors
 

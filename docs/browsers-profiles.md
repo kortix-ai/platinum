@@ -118,6 +118,35 @@ curl -X DELETE "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization:
 
 Deleting a profile does not change browsers already started from it.
 
+## Seal a profile
+
+A sealed profile keeps its state inside Platinum. Browsers still start from it, and saves and uploads still replace it. No API key can download its state, an admin key included.
+
+Seal a profile when you create it, or seal it later. Sealing is permanent.
+
+```ts
+const sealed = await client.browsers.profiles.create("user-123", { exportable: false });
+await client.browsers.profiles.update(profile.id, { exportable: false });
+```
+```python
+sealed = client.browsers.profiles.create("user-123", exportable=False)
+client.browsers.profiles.update(profile["id"], exportable=False)
+```
+```bash
+pt browser profile create user-123 --sealed
+pt browser profile seal bpf_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "user-123", "exportable": false}'
+curl -X PATCH "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"exportable": false}'
+```
+
+Reads show a sealed profile with `exportable: false`. A download fails, and the audit log records each refusal.
+
+Sealing stops downloads through the API only. Code that drives a browser started from the profile can still read its cookies over CDP, unless the browser uses [restricted CDP](browsers.md#restricted-cdp).
+
 ## Keep profiles safe
 
 A saved profile is a credential. Its session cookies can sign in without a password or a second factor.
@@ -125,6 +154,7 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 - Profiles are stored encrypted.
 - Every save, upload, and download is recorded in the [audit log](audit.md).
 - A `browsers:read` key sees profile metadata only. Reading the state needs `browsers:write`.
+- No key can download a [sealed profile](#seal-a-profile).
 - Keep downloaded state files out of source control.
 
 ## Errors
@@ -133,9 +163,11 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | --- | --- | --- |
 | `bad_request` | 400 | The uploaded state is not a valid `storageState`. |
 | `forbidden` | 403 | Downloading the state needs `browsers:write`. |
+| `profile_sealed` | 403 | The profile is sealed. No key can download its state. |
 | `not_found` | 404 | No such profile in your organization. A create with an unknown `profile_id` fails before any browser is made. |
 | `browser_not_running` | 409 | `save-profile` needs a `running` browser. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
+| `profile_sealed` | 409 | A sealed profile cannot be made exportable again. |
 | `payload_too_large` | 413 | The state is over 4 MiB. |
 | `browser_profile_load_failed` | 502 | The state could not be loaded into the new browser. No browser is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |

@@ -225,3 +225,11 @@ test('every dropdown group has its own icon, for its sidebar row and the eyebrow
   assert.match(page, /position && position\.of > 1 \? <span className="pt-docs-eyebrow-pos">· \{position\.at\} of \{position\.of\}/,
     'the eyebrow says where the page sits in its group, and nothing for a one-page group');
 });
+
+test('retired Docker and interpreter tutorials are absent, and Browsers is its own group', () => {
+  for (const page of ['docker', 'code-interpreter']) {
+    assert.ok(!PUBLISHED.includes(page), `${page} is retired`);
+    assert.ok(!SIDEBAR_PAGES.includes(page), `${page} must not appear in navigation`);
+  }
+  assert.equal(ALL.find((e) => e.path === 'browsers')?.section, 'Browsers');
+});

@@ -143,6 +143,42 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
     allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
   },
+  // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
+  // name them too, rather than renumbering every other model's.
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
+  BrowserLiveUrl: {
+    type: 'object',
+    description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
+      + 'not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or '
+      + 'network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.',
+    properties: {
+      id: { type: 'string', description: 'lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.' },
+      mode: ref('BrowserLiveMode'),
+      url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
+      cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['id', 'mode', 'url', 'cdp_url', 'expires_at'],
+  },
+  BrowserHandoff: {
+    type: 'object',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
+    properties: {
+      id: { type: 'string', description: 'hnd_<ulid>' },
+      status: ref('BrowserHandoffStatus'),
+      block: ref('BrowserHandoffBlock'),
+      instructions: { type: ['string', 'null'] },
+      started_at: { type: 'string' },
+      expires_at: { type: 'string', description: 'When an active handoff ends by itself, as timeout.' },
+      ended_at: { type: ['string', 'null'] },
+      note: { type: ['string', 'null'], description: 'What the person or the API said when it ended.' },
+    },
+    required: ['id', 'status', 'block', 'instructions', 'started_at', 'expires_at', 'ended_at', 'note'],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -171,6 +207,7 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       last_error: { type: ['string', 'null'] },
       proxy: {
@@ -296,6 +333,46 @@ export const COMPONENTS: Record<string, JSON> = {
         },
       },
     },
+  },
+  // Named, so each generated client names them once (an inline enum renumbers every later StatusN in the Python models).
+  BrowserSigningKeyJwk: {
+    type: 'object', description: 'A public key as a JWK, as the key directory lists it.',
+    properties: {
+      kty: { type: 'string', enum: ['OKP'] }, crv: { type: 'string', enum: ['Ed25519'] },
+      x: { type: 'string', description: 'base64url public key.' }, kid: { type: 'string', description: 'Its thumbprint.' },
+    },
+    required: ['kty', 'crv', 'x', 'kid'],
+  },
+  BrowserSigningKeySource: { type: 'string', enum: ['generated', 'uploaded'] },
+  BrowserSigningKeyStatus: {
+    type: 'string', enum: ['active', 'retiring', 'retired'],
+    description: '`retiring`: rotated, still published and signing until retires_at. `retired`: neither.',
+  },
+  BrowserSigningKey: {
+    type: 'object',
+    description: 'An organization\'s own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform\'s key. '
+      + 'Reads show the public key only; the private key is stored sealed and never returned.',
+    properties: {
+      id: { type: 'string', description: 'The key\'s JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.' },
+      name: { type: ['string', 'null'] },
+      public_key: ref('BrowserSigningKeyJwk'),
+      source: ref('BrowserSigningKeySource'),
+      signature_agent: {
+        type: 'string',
+        description: 'The Signature-Agent its signatures carry: Platinum\'s directory for the organization, or the directory URL given at create.',
+      },
+      directory_url: {
+        type: 'string',
+        description: 'Where Platinum serves this key\'s signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: '
+          + 'proxy your /.well-known/http-message-signatures-directory to it.',
+      },
+      status: ref('BrowserSigningKeyStatus'),
+      replaces: { type: ['string', 'null'], description: 'The key this one rotated.' },
+      replaced_by: { type: ['string', 'null'], description: 'The key that rotated this one.' },
+      retires_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -1591,11 +1668,55 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/live-url': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
+      timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
+      note: { type: 'string', maxLength: 500 },
+    },
+  },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
     properties: {
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
       rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
+  'POST /v1/browsers/signing-keys': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      signature_agent: { type: 'string', maxLength: 2048, description: 'Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization.' },
+      private_key: {
+        description: 'Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. '
+          + 'Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
+  'POST /v1/browsers/signing-keys/{id}/rotate': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      overlap_seconds: { type: 'integer', minimum: 0, maximum: 2592000, default: 86400, description: 'How long the old key stays published and signing beside the new one.' },
+      private_key: {
+        description: 'The new key, as for create. Omitted: Platinum generates one.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
     },
   },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
@@ -1927,6 +2048,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     };
   })(),
 };
+// web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
+(REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
+  oneOf: [
+    { type: 'boolean', description: 'true: sign under the platform\'s key. 400 web_bot_auth_unavailable when the installation has none.' },
+    {
+      type: 'object', title: 'BrowserWebBotAuthKey', additionalProperties: false,
+      properties: { key_id: { type: 'string', description: 'One of your organization\'s signing keys (GET /v1/browsers/signing-keys).' } },
+      required: ['key_id'],
+    },
+  ],
+  default: false,
+  description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. '
+    + 'true signs under the platform\'s key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization\'s own keys. '
+    + 'An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.',
+};
 
 /** Media-type exceptions to the default JSON overlay. Keeping these keyed in
  * the same live-route namespace makes generated clients honest without
@@ -1947,14 +2083,48 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
       required: ['rows', 'total', 'has_more'],
     },
   },
-  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'GET /v1/browsers/{id}': {
+    '200': {
+      allOf: [ref('Browser'), {
+        type: 'object',
+        properties: { handoff: { oneOf: [ref('BrowserHandoff'), { type: 'null' }], description: 'The active handoff, or the last one to end; null when none.' } },
+        required: ['handoff'],
+      }],
+    },
+  },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
+  'DELETE /v1/browsers/{id}/live-url/{link}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, revoked: { type: 'boolean', enum: [true] } }, required: ['id', 'revoked'] },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    '200': { allOf: [ref('BrowserLiveUrl'), { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] }] },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
@@ -1980,6 +2150,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
       required: ['id', 'status'],
+    },
+  },
+  'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
+  'GET /v1/browsers/signing-keys': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserSigningKey') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
+  'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'DELETE /v1/browsers/signing-keys/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
     },
   },
   'POST /v1/inference/chat/completions': {
@@ -2476,8 +2663,12 @@ const putFileMode = q('mode', 'string', false, {
 });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
