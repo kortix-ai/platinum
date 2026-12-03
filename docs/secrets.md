@@ -92,7 +92,7 @@ Inside the sandbox, `OPENAI_API_KEY` holds `pt_secret_` and 26 characters. It wo
 
 - The proxy replaces the placeholder in the secret's `headers`, on requests to the `allow` hosts. It never looks in a URL, a query string, or a body.
 - `Authorization: Basic` works too, so `git clone https://x-access-token:$GITHUB_TOKEN@github.com/org/repo.git` works.
-- Store the bare credential. A value that starts with `Bearer `, `Basic `, `token `, or `Bot ` is refused with `400 value_has_scheme`.
+- Store the bare credential, without `Bearer `, `Basic `, `token `, or `Bot ` in front.
 - A fork does not inherit attachments. Attach the secret to the fork before you start the processes that need it.
 
 The full rules are on [Secrets: rules and limits](secrets-reference.md#know-where-a-placeholder-is-replaced).
@@ -140,7 +140,7 @@ jq -n '{name: "search-api", value: ("Bearer " + env.SEARCH_API_KEY),
       --data-binary @-
 ```
 
-The response is `201` with the secret's metadata. No endpoint returns the value, at any scope.
+No endpoint returns the value, at any scope.
 
 | Field | Rule |
 |---|---|
@@ -210,9 +210,7 @@ curl -X PUT "$PT_API_URL/v1/sandboxes/$SBX/secrets" \
 curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/secrets/search-api"
 ```
 
-On a running sandbox, the host applies the change before the call returns. If the host refuses it, the call answers `503 policy_apply_failed` and attaches nothing.
-
-To attach one secret and get a binding id, use `client.secrets.bind({ sandbox_id, secret, alias })` (`POST /v1/secrets/bindings`, CLI `pt secret bind`). Remove it with `client.secrets.unbind(bindingId)` (`pt secret unbind`).
+On a running sandbox, the change applies before the call returns. If it cannot apply, nothing is attached.
 
 In placeholder mode, a running sandbox shows the variable to new commands and processes only. Processes that already run keep their old environment.
 
@@ -289,7 +287,7 @@ curl -X PATCH "$PT_API_URL/v1/secrets/$SECRET_ID" \
 
 > **Warning:** A new host on `allow` can read the value. A change to `allow`, `headers`, or `on_echo` needs `secrets:use` as well as `secrets:write`.
 
-If an attached sandbox cannot carry the new routing, the change is refused with `409` and nothing changes. A change to `name` or `description` only needs `secrets:write`.
+If an attached sandbox cannot carry the new routing, the change is refused and nothing changes. A change to `name` or `description` only needs `secrets:write`.
 
 ## Delete a secret
 
@@ -309,17 +307,9 @@ pt secret rm search-api
 curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/secrets/$SECRET_ID"
 ```
 
-## When an attach fails
+## Errors
 
-### When the host cannot carry the secret
-
-A sandbox create or attach answers `secrets_unsupported_host` when no host agent can carry the secret. It is `409` when the sandbox's own host is too old, and `503` when no host can take the sandbox.
-
-### When the environment variable is taken
-
-A placeholder-mode attach answers `409 env_name_conflict` when the sandbox already sets that variable. Pick another `env`, or remove the variable first. While the attachment exists, `PATCH /v1/sandboxes/:id/env` refuses to change it with `409 env_owned_by_secret`.
-
-Every error code, the scopes and roles, and the limits are on [Secrets: rules and limits](secrets-reference.md).
+Every error code, the scopes and roles, and the limits are on [Secrets: rules and limits](secrets-reference.md#errors).
 
 ## Billing
 

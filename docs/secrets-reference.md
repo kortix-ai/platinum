@@ -18,13 +18,13 @@ A secret carries one static header value, over HTTP/1.1 and TLS on port 443, to 
 | | HTTP/2, HTTP/3, QUIC, gRPC, certificate pinning, TLS on other ports |
 | | Plain HTTP on port 80. A request to an allowed host there gets `426`, and the proxy does not send it. |
 
-The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`, and `CURL_CA_BUNDLE` in a sandbox with a secret, so common TLS clients trust the proxy. A sandbox that sets one of these itself gets `409 secret_tls_env_conflict`.
+The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`, and `CURL_CA_BUNDLE` in a sandbox with a secret, so common TLS clients trust the proxy. A sandbox must not set them itself.
 
 ## Choose the allowed hosts
 
 The `allow` list is the security boundary. An attached sandbox can spend the credential against every host on it, as often as it likes.
 
-- **List exact hostnames.** A wildcard such as `*.example.com` is refused with `400 wildcard_allow_forbidden`.
+- **List exact hostnames.** A wildcard such as `*.example.com` is refused.
 - **List only hosts that use the credential.** A host that echoes the value back discloses it. An object store that the sandbox can write to and read from is the clearest case.
 - **Treat `on_echo` as a tripwire.** It catches a host that echoes the value by accident. Any encoding, such as base64 or hex, gets past it.
 
@@ -56,9 +56,9 @@ A placeholder the proxy does not replace goes out unchanged. It has no use outsi
 
 | Topic | Rule |
 |---|---|
-| Variable name | `env` (or `alias`). Default: the secret's name in upper snake case. `PATH`, `HOME`, `PT_*`, `LD_*`, the proxy variables, and the TLS trust variables are refused with `400 invalid_env_name`. |
+| Variable name | `env` (or `alias`). Default: the secret's name in upper snake case. `PATH`, `HOME`, `PT_*`, `LD_*`, the proxy variables, and the TLS trust variables are refused. |
 | When it appears | Attached at create: every process, boot services included. Attached later: new commands and processes only. |
-| Ownership | A sandbox that already sets the variable refuses the attach with `409 env_name_conflict`. While attached, `PATCH /v1/sandboxes/:id/env` refuses to change it with `409 env_owned_by_secret`. |
+| Ownership | A sandbox that already sets the variable refuses the attach. While attached, the sandbox's env updates cannot change it. |
 | Rotation | The placeholder stays the same. |
 | Forks and clones | Attachments are not copied. Attach the secret to the copy before you start the processes that need it. |
 
@@ -74,7 +74,7 @@ The placeholder is in the environment, so it can end up in snapshots and logs. I
 | Attach, detach, `set`, attach at create | `secrets:use`. The `/v1/sandboxes` routes also need `sandboxes:write`. | Owner or admin |
 | Read what a sandbox carries | `sandboxes:read`, or a key scoped to that sandbox | Any member |
 
-A missing role answers `403 owner_admin_only`. A missing scope answers `403 insufficient_scope`. A key that is not tied to a user cannot manage secrets unless the operator allows that key. OAuth apps never get the `secrets` scopes, not even under `*`. See [API keys & auth](api-keys.md#choose-the-access-a-key-gets).
+A key that is not tied to a user cannot manage secrets. OAuth apps never get the `secrets` scopes, not even under `*`. See [API keys & auth](api-keys.md#choose-the-access-a-key-gets).
 
 ## Limits
 

@@ -6,7 +6,7 @@ description: Publish a port in a sandbox as a signed HTTPS preview URL or a raw 
 
 Exposing a port publishes a server in a sandbox to the internet. An HTTP port gets an HTTPS preview URL, and any other TCP service gets a host and port.
 
-Manage ports in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). The sandbox must be `running`, else an expose gets `409 sandbox_not_running`. For traffic going out of a sandbox, see [Outbound traffic](egress.md).
+Manage ports in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). The sandbox must be `running` to expose a port. For traffic going out of a sandbox, see [Outbound traffic](egress.md).
 
 ## Quickstart
 
@@ -113,7 +113,7 @@ Open the `url` the API returns. Do not build it yourself: its host name depends 
 
 - A private port needs its token, as `?t=` or in the `x-pt-preview-token` header. The URL already carries it. A public port needs none.
 - WebSocket upgrades pass through. A message from the client may be 8 MiB, and one from your app 128 MiB.
-- Your app has 100 seconds to start its response. Past that the request gets `504` with `response-header-timeout`. A started response may also pause for 100 seconds at most. To keep a longer answer open, stream it.
+- Your app has 100 seconds to start its response. A started response may also pause for 100 seconds at most. To keep a longer answer open, stream it.
 - A request to a `stopped` or `archived` sandbox starts it, then goes through. The token is checked first, so a request without one never starts a sandbox. A sandbox with `auto_resume: false` is not started. See [Turn off wake on preview](sandboxes-lifecycle.md#turn-off-wake-on-preview).
 
 Traffic to an exposed port is not billed as egress. See [Billing](billing.md#network).
@@ -141,7 +141,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
 # {"port":25565,"url":"tcp://25565-….sbx-…:29517","public":true,"protocol":"tcp","host":"25565-….sbx-…","public_port":29517,…}
 ```
 
-> **Warning:** A TCP port is public. Anyone who finds the address can connect, so the service must check its own passwords or keys. `public: false` with `protocol: "tcp"` gets `400`.
+> **Warning:** A TCP port is public. Anyone who finds the address can connect, so the service must check its own passwords or keys.
 
 `public_port` is a random free port. Exposing the same port again keeps it. UDP is not supported. A new connection to a stopped sandbox starts it, unless `auto_resume` is `false`.
 
@@ -171,7 +171,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose/revoke" \
 # {"ok":true}
 ```
 
-A request with the revoked token then gets `404`. An organization can hold a limited number of live revocations, after which a revoke gets `409 revocation_limit`. Unexpose the port to cut off every token at once.
+Requests with the revoked token then fail. Unexpose the port to cut off every token at once.
 
 ### Unexpose a port
 
@@ -200,10 +200,24 @@ Unexposing a TCP port also closes its open connections.
 | Limit | Value |
 | --- | --- |
 | Ports in `expose` at create | 8 |
-| Exposed ports per sandbox | 64, else `409 exposure_limit` |
-| TCP ports | 8 per sandbox (`409 tcp_exposure_limit`), 32 per organization per region. `503 tcp_ports_exhausted` when the region has none free |
+| Exposed ports per sandbox | 64 |
+| TCP ports | 8 per sandbox, 32 per organization per region |
 | Token lifetime | Default 1 day, at most 1 year |
 | Response start, and silence in a response | 100 s each |
 | WebSocket messages | 8 MiB to your app, 128 MiB from it |
-| Open preview WebSockets | 1024 per sandbox, 256 per client address. Then `503` with `retry-after` |
+| Open preview WebSockets | 1024 per sandbox, 256 per client address |
 | TCP connections | 256 per port, 64 per client address |
+
+## Errors
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | | `public: false` with `protocol: "tcp"`. A TCP port is always public. |
+| `404` | | The preview token was revoked, or the port is not exposed. |
+| `409` | `sandbox_not_running` | Expose needs a `running` sandbox. |
+| `409` | `exposure_limit` | The sandbox has 64 exposed ports. |
+| `409` | `tcp_exposure_limit` | The sandbox has 8 TCP ports. |
+| `409` | `revocation_limit` | The organization holds its limit of live revocations. Unexpose the port instead. |
+| `503` | `tcp_ports_exhausted` | The region has no free TCP port. |
+| `503` | | Too many open preview WebSockets. Retry after `retry-after`. |
+| `504` | | Your app did not start its response within 100 seconds. |

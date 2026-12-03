@@ -6,7 +6,7 @@ description: Send a sandbox's web traffic out through a residential IP address i
 
 A residential proxy sends a sandbox's web traffic (ports 80 and 443) out through a home-network IP address. Use it when a site blocks or challenges datacenter addresses.
 
-Turn it on with **residential IP: off** in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). It is available once your organization has [bought credits](billing.md#add-credits). Until then, a request that turns it on gets `402 residential_proxy_requires_payment`.
+Turn it on with **residential IP: off** in the **Network** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). It is available once your organization has [bought credits](billing.md#add-credits).
 
 ## Quickstart
 
@@ -50,7 +50,7 @@ Every web request from the sandbox now leaves from a residential address in the 
 | Set with | `residentialProxy: true` | `residentialProxy: { country: "us" }` |
 | Exit address | From any country | From that country |
 
-`country` is a two-letter ISO 3166-1 code in lower case, such as `us` or `de`. Any other value gets `400 network_policy_invalid`.
+`country` is a two-letter ISO 3166-1 code in lower case, such as `us` or `de`.
 
 ## Turn it on for a running sandbox
 
@@ -121,14 +121,6 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 - UDP is dropped, except DNS. Browsers fall back from HTTP/3 to TCP.
 - When the proxy cannot carry a connection, the connection fails. It never falls back to the datacenter address.
 
-### When it is refused
-
-| Error | Cause |
-| --- | --- |
-| `402 residential_proxy_requires_payment` | The organization has not bought credits. Trial and promotional credit do not count |
-| `400 residential_proxy_unavailable` | The proxy is not available on this deployment |
-| `400 network_policy_invalid` | A bad `country`, or too many `bypass` hosts |
-
 If the organization runs out of credits or has its purchases refunded, new web connections fail within 5 minutes.
 
 ## Limits
@@ -137,6 +129,14 @@ If the organization runs out of credits or has its purchases refunded, new web c
 | --- | --- |
 | Ports carried | 80 and 443 |
 | `bypass` hosts | 64 in total, including the built-in list |
+
+## Errors
+
+| Error | Cause |
+| --- | --- |
+| `402 residential_proxy_requires_payment` | The organization has not bought credits. Trial and promotional credit do not count |
+| `400 residential_proxy_unavailable` | The proxy is not available on this deployment |
+| `400 network_policy_invalid` | A bad `country`, or too many `bypass` hosts |
 
 ## Billing
 

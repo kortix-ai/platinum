@@ -97,7 +97,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 # {"ok":true,"allow_internet_access":false,"allow_out":["8.8.8.8/32","api.example.com","*.github.com"],"deny_out":["0.0.0.0/0"],…,"pending":false}
 ```
 
-`allowOut` takes IPv4 addresses, IPv4 CIDR blocks, hostnames and `*.` wildcards. `denyOut` takes addresses only. A hostname in `allowOut` without `0.0.0.0/0` in `denyOut` gets `400 network_policy_invalid`. An address allow wins over an address deny.
+`allowOut` takes IPv4 addresses, IPv4 CIDR blocks, hostnames and `*.` wildcards. `denyOut` takes addresses only. A hostname in `allowOut` needs `0.0.0.0/0` in `denyOut`. An address allow wins over an address deny.
 
 ### How hostnames match
 
@@ -151,9 +151,9 @@ The policy survives a stop and a start, and a clone or fork starts with it. What
 | --- | --- |
 | `running` | Applied at once. `pending: false` |
 | `stopped`, `archived`, `failed-start` | Stored, `pending: true`. The next start applies it before the first packet |
-| Any state in between, such as `starting` or `stopping` | `409 sandbox_not_running` with `retryable: true`. Nothing is stored. Send it again |
+| Any state in between, such as `starting` or `stopping` | Refused, and nothing is stored. Send it again |
 
-When the host cannot enforce a policy, it refuses it whole. A change to a running sandbox then gets `500 network_apply_failed`, and the old policy stays.
+A policy that cannot be enforced is refused whole, and the old policy stays.
 
 ## See blocked connections
 
@@ -189,7 +189,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/network/blocked" -H "Authorization: Bearer $P
 | `firewall` | A packet to a refused address, at most 10 records a second per rule |
 | `dns` | A name lookup under an allow-list |
 
-Entries group by destination, port and protocol. A sandbox keeps 200, and `evicted` counts the oldest ones dropped. No path, header or body is recorded. The list lives on the host, so it empties when the sandbox restarts. A sandbox that is not running answers `live: false`. A host that does not answer in 5 s gives `504 blocked_read_timeout`.
+Entries group by destination, port and protocol. A sandbox keeps 200, and `evicted` counts the oldest ones dropped. No path, header or body is recorded. The list empties when the sandbox restarts.
 
 ### Recognise a blocked connection
 
@@ -222,7 +222,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 
 For a host with a rule, Platinum ends TLS with a certificate authority made for that sandbox alone, and the sandbox trusts it. It checks the real server's certificate on the way out. Hosts without a rule pass through untouched.
 
-A rule cannot set `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` or the `Proxy-` headers. Header values are readable with `GET /v1/sandboxes/:id/network`, so do not put a credential in one.
+A rule cannot set `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` or the `Proxy-` headers. Header values can be read back, so do not put a credential in one.
 
 ### Use a secret instead
 
@@ -276,3 +276,12 @@ Block all traffic with `{"mode": "deny", "cidrs": []}`.
 | Headers per host | 16. Name up to 64 characters, value up to 1024 |
 | Whole `network` object | 8 KiB |
 | Blocked-connection entries | 200 per sandbox |
+
+## Errors
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | `network_policy_invalid` | The policy is not valid, such as a hostname in `allowOut` without `0.0.0.0/0` in `denyOut`. |
+| `409` | `sandbox_not_running` | The sandbox is between states, such as `starting`. Nothing is stored. Send it again. |
+| `500` | `network_apply_failed` | The policy could not be enforced. The old policy stays. |
+| `504` | `blocked_read_timeout` | The blocked-connection list did not arrive within 5 s. |
