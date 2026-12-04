@@ -4118,6 +4118,7 @@ func (m *Mount) setEpochState(id int, state string) {
 func (m *Mount) noteFailure(err error) {
 	s := err.Error()
 	m.lastErr.Store(&s)
+	m.failedAt.Store(monoclock.Now())
 	m.stMu.Lock()
 	if m.st.UnflushedAt.IsZero() {
 		m.st.UnflushedAt = time.Now()

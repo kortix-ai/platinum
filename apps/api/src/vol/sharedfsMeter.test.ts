@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { billedBytes, billMoves, registerSharedfsOrg, sharedfsQuota } from './sharedfsMeter';
+import { billedBytes, billMoves, quotaItem, registerSharedfsOrg, sharedfsQuota } from './sharedfsMeter';
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -11,6 +11,19 @@ describe('sharedfs meter', () => {
     expect(sharedfsQuota({ maxBytes: 100 * GIB, sizeGb: 100, logicalBytes: 5 * GIB }, 2 * GIB)).toBe(7 * GIB);
     // an org past its budget: the volume holds what it has, no more
     expect(sharedfsQuota({ maxBytes: 100 * GIB, sizeGb: 100, logicalBytes: 5 * GIB }, -3 * GIB)).toBe(5 * GIB);
+  });
+
+  test('an empty volume of an org with no room left gets a quota of 0, never none', async () => {
+    const q = sharedfsQuota({ maxBytes: 100 * GIB, sizeGb: 100, logicalBytes: 0 }, -1);
+    expect(q).toBe(0);
+    expect(quotaItem(q)).toEqual({ max_bytes: 0 });
+    // no size and no budget: no quota, said as such
+    expect(sharedfsQuota({ maxBytes: 0, sizeGb: 0, logicalBytes: 0 }, null)).toBeNull();
+    expect(quotaItem(null)).toEqual({ no_limit: true });
+    const sent: any[] = [];
+    const batch = async (items: any[]) => { sent.push(...items); return { volumes: {}, errors: {} }; };
+    await registerSharedfsOrg('vol_z', 'org_1', 0, batch as any);
+    expect(sent).toEqual([{ id: 'vol_z', org: 'org_1', max_bytes: 0 }]);
   });
 
   test('the bill moves on a real change or hourly, not on every pass', () => {

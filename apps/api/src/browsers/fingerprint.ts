@@ -14,7 +14,8 @@
 //   - Overrides the CDP proxy sets on each target before it runs: the client hints that match the
 //     UA (brands, platform, versions), and the init script (stealthPatch.ts) for what no switch
 //     reaches: hardware, WebGL strings.
-//   - The CDP proxy hiding the client's own CDP use (Runtime.enable) from the page.
+//   - The CDP proxy answering a client's Runtime.enable itself, so no page can time the client's
+//     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
 
@@ -66,8 +67,9 @@ export type Fingerprint = {
   hardwareConcurrency: number;
   deviceMemory: number;
   webgl: { vendor: string; renderer: string };
-  /** navigator.connection.rtt (ms, a multiple of 25 like Chrome's) and downlink (Mbit/s). */
-  network: { rtt: number; downlink: number };
+  /** navigator.connection: the network's RTT (ms) and downlink (Mbit/s), the effective type of
+   *  that RTT, and what a page reads of them on each site (`sites`, siteFigures). */
+  network: { rtt: number; downlink: number; effectiveType: string; sites: [number, number][] };
   /** speechSynthesis.getVoices(): what Chrome on this platform lists with no speech service of
    *  the guest's own (its network voices, plus the OS's local ones). */
   voices: { name: string; lang: string; local: boolean; default?: boolean }[];
@@ -106,6 +108,22 @@ const MAX_WINDOW = { width: 1920, height: 1080 };
 
 const RTTS: readonly (readonly [number, number])[] = [[50, 40], [75, 20], [100, 25], [150, 15]];
 const DOWNLINKS: readonly (readonly [number, number])[] = [[10, 50], [5.65, 15], [8.75, 15], [3.4, 20]];
+/** Chromium's per-site noise on the RTT and downlink is 0.90 to 1.10 in 21 steps, picked by the
+ *  site's host plus a salt of the browser's own (network_state_notifier.cc GetRandomMultiplier). */
+const NET_SALTS: readonly (readonly [number, number])[] = Array.from({ length: 21 }, (_, i) => [i, 1] as const);
+
+/** navigator.connection's [rtt, downlink] as Chromium shows them (network_state_notifier.cc): the
+ *  network's times the site's multiplier, then the RTT in 50 ms steps to 3 s and the downlink in
+ *  50 kbit/s steps to 10 Mbit/s. Entry i is the site whose host hashes to i (guest/stealth.cjs
+ *  connection), at multiplier step i + salt; entry 21 is a context with no host (a worker,
+ *  about:blank), at 1. Drawn here, so the guest only picks. */
+export function siteFigures(rtt: number, downlink: number, salt: number): [number, number][] {
+  const shown = (m: number): [number, number] => [Math.min(Math.round(rtt * m / 50) * 50, 3000), Math.min(Math.round(downlink * m * 20) / 20, 10)];
+  return [...Array.from({ length: 21 }, (_, i) => shown(0.9 + ((i + salt) % 21) / 100)), shown(1)];
+}
+
+/** The effective type Chromium gives an RTT (net/nqe thresholds: 272 ms 3g, 1420 2g, 2010 slow-2g). */
+export const effectiveTypeOf = (rtt: number) => rtt < 272 ? '4g' : rtt < 1420 ? '3g' : rtt < 2010 ? '2g' : 'slow-2g';
 
 // Chrome's network voices (listed by Chrome on every desktop OS), then the OS's own local voices.
 const NETWORK_VOICES: { name: string; lang: string }[] = [
@@ -117,6 +135,8 @@ const NETWORK_VOICES: { name: string; lang: string }[] = [
   ['Google 普通话（中国大陆）', 'zh-CN'], ['Google 粤語（香港）', 'zh-HK'], ['Google 國語（臺灣）', 'zh-TW'],
 ].map(([name, lang]) => ({ name, lang }));
 const LOCAL_VOICES: Record<Platform, { name: string; lang: string }[]> = {
+  // None: Chrome on Linux reads the OS's voices (speech-dispatcher) only when started with
+  // --enable-speech-dispatcher (Chromium content/browser/speech/tts_linux.cc), which a desktop's is not.
   linux: [],
   windows: [['Microsoft David - English (United States)', 'en-US'], ['Microsoft Mark - English (United States)', 'en-US'],
     ['Microsoft Zira - English (United States)', 'en-US']].map(([name, lang]) => ({ name, lang })),
@@ -457,6 +477,7 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   const { brands, fullVersionList } = chromeBrands(major, fullVersion);
   const screen = pick('screen', SCREENS[platform]);
   const workArea = WORK_AREA[platform];
+  const rtt = pick('rtt', RTTS), downlink = pick('downlink', DOWNLINKS);
   return {
     v: FINGERPRINT_VERSION,
     platform,
@@ -479,7 +500,7 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
     hardwareConcurrency: pick('cores', CORES),
     deviceMemory: pick('memory', MEMORY),
     webgl: pick('gpu', GPUS[platform]),
-    network: { rtt: pick('rtt', RTTS), downlink: pick('downlink', DOWNLINKS) },
+    network: { rtt, downlink, effectiveType: effectiveTypeOf(rtt), sites: siteFigures(rtt, downlink, pick('netsalt', NET_SALTS)) },
     voices: voicesFor(platform, languages[0]),
   };
 }
@@ -498,6 +519,8 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     // Chromium's headless --screen-info: the screen and its work area's insets.
     PT_BROWSER_SCREEN: `{0,0 ${fp.screen.width}x${fp.screen.height} workAreaTop=${fp.workArea.top} workAreaBottom=${fp.workArea.bottom}}`,
     PT_BROWSER_WINDOW: `${fp.window.width},${fp.window.height}`,
+    // Where a maximized window sits: the left edge, below the work area's top (a taskbar or menu bar).
+    PT_BROWSER_WINDOW_POS: `0,${fp.workArea.top}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
   };
 }

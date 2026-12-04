@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
 - `pt browser signing-key create|list|get|rotate|rm` manage your organization's own Web Bot Auth keys: generated, or
   uploaded with `--private-key-file` (a PEM or JWK file, or `-` for stdin), never printed. `pt browser create --web-bot-auth`
   signs every request under the platform key, `--web-bot-auth-key <id>` under one of your keys.

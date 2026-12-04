@@ -234,9 +234,48 @@ export function isGuestLacksShare(code: unknown, error: unknown): boolean {
   return code === GUEST_LACKS_SHARE || (typeof error === 'string' && error.includes('unknown op: vol_share_mount'));
 }
 
-/** From a template's observed guest caps: false when they are known and lack GUEST_SHARE_CAP, null when unknown. */
-export function guestSharesFromCaps(caps: unknown): boolean | null {
-  return Array.isArray(caps) ? caps.includes(GUEST_SHARE_CAP) : null;
+/** The guest agent cap for agent_upgrade (invm-agent agent_info): a host can put its own agent in that guest. */
+export const GUEST_UPGRADE_CAP = 'upgrade';
+
+/**
+ * A host at this sharedfsV moves a guest whose agent lacks GUEST_SHARE_CAP
+ * onto its own agent before the share mount (host-agent vol_share.go
+ * volShareGuestMount), so such a guest mounts shared volumes there if its
+ * agent has GUEST_UPGRADE_CAP.
+ */
+export const SHAREDFS_V_MOVES_AGENT = 2;
+
+/**
+ * From a template's observed guest caps: false when they are known and the
+ * guest cannot mount a share, null when unknown. A guest without
+ * GUEST_SHARE_CAP still can when the hosts that would mount it move it onto
+ * their agent (fleetMovesAgents) and its agent takes that move.
+ */
+export function guestSharesFromCaps(caps: unknown, fleetMoves = false): boolean | null {
+  if (!Array.isArray(caps)) return null;
+  return caps.includes(GUEST_SHARE_CAP) || (fleetMoves && caps.includes(GUEST_UPGRADE_CAP));
+}
+
+/**
+ * Every live host that serves shared volumes (the only ones a shared mount is
+ * placed on) moves an old guest onto its agent (SHAREDFS_V_MOVES_AGENT), and
+ * at least one serves. While a host roll is part way, false.
+ */
+export async function fleetMovesAgents(ex: Tx = db): Promise<boolean> {
+  const [r] = await ex.execute(sql`
+    SELECT bool_and(v >= ${SHAREDFS_V_MOVES_AGENT}) AS moves FROM (
+      SELECT (metadata->>'sharedfsV')::int AS v FROM hosts
+       WHERE (metadata->>'sharedfsV') ~ '^[0-9]{1,9}$' AND (metadata->>'sharedfsV')::int >= 1
+         AND last_heartbeat > now() - interval '2 minutes') h
+  `) as Array<{ moves: boolean | null }>;
+  return r?.moves === true;
+}
+
+/** guestSharesFromCaps, asking the fleet only when the caps alone say no. */
+export async function templateGuestShares(caps: unknown, ex: Tx = db): Promise<boolean | null> {
+  const can = guestSharesFromCaps(caps);
+  if (can !== false) return can;
+  return guestSharesFromCaps(caps, await fleetMovesAgents(ex));
 }
 
 /**
@@ -254,7 +293,7 @@ export async function guestCanShare(sandboxId: string, templateId: string | null
   if (last && isGuestLacksShare(last.code, last.error_message)) return false;
   if (!templateId) return true;
   const [t] = await db.execute(sql`SELECT guest_caps FROM templates WHERE id = ${templateId}`) as Array<{ guest_caps: unknown }>;
-  return guestSharesFromCaps(t?.guest_caps) !== false;
+  return (await templateGuestShares(t?.guest_caps)) !== false;
 }
 
 
