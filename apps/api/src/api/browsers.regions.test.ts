@@ -73,7 +73,6 @@ mock.module('../browsers/profiles', () => ({
   putProfileState: async () => ({}), saveProfile: async () => ({}),
 }));
 mock.module('../browsers/proxy', () => ({ ProxyInput: z.object({ type: z.string() }).passthrough(), checkProxy: () => {} }));
-// Browser live/expiry imports use the context-free audit boundary as well.
 mock.module('../audit', () => ({ audit: async () => {}, auditRaw: async () => {} }));
 
 const { browsersRoute } = await import('./browsers');

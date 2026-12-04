@@ -339,6 +339,10 @@ const CAPTURE_READY = `${RUN_DIR}/warm`;
  *  PT_ENV_FILE after it has reseeded the guest's kernel random pool, so seeing it there is the
  *  captured guest's signal that it is a browser of its own now. The builder never has it. */
 const START_ENV = 'PT_BROWSER_START';
+/** Chromium switches a create knows before the browser starts (service.ts: a managed proxy's), read
+ *  at every Chromium start. A launch file written later ($L/flags, proxy.ts applyLaunch) replaces
+ *  them: it carries them too. Set only by the browser service, from constants. */
+export const LAUNCH_FLAGS_ENV = 'PT_BROWSER_LAUNCH_FLAGS';
 const PT_ENV_FILE = '/etc/pt-env';
 /** The FIFO a captured guest also waits on; any probe (cdpProbeCmd, proxyListeningCmd) writes
  *  to it, so a host that did not write the env (an older agent) still starts the browser on the
@@ -493,7 +497,7 @@ while :; do
     done) &
     fw=$!
   fi
-  x=; [ -f $L/flags ] && x=$(cat $L/flags)
+  x=$${LAUNCH_FLAGS_ENV}; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
 ${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) \${${CDP_ACCESS_ENV}:+about:blank} ${fingerprintFlags} $x &
   c=$!
