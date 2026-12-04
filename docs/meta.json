@@ -28,6 +28,7 @@
     "agents",
     "---Agent frameworks---",
     "sdk/adk",
+    "sdk/browser-use",
     "sdk/deepagents",
     "sdk/mastra",
     "sdk/openai-agents",

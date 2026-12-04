@@ -73,6 +73,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     label: 'Agent frameworks',
     items: [
       { href: '/docs/sdk/adk', title: 'Google ADK', desc: 'Shell, code, and file tools for an ADK agent.' },
+      { href: '/docs/sdk/browser-use', title: 'browser-use', desc: 'A browser-use agent on a Platinum browser.' },
       { href: '/docs/sdk/deepagents', title: 'LangChain Deep Agents', desc: 'A sandbox backend for deepagents.' },
       { href: '/docs/sdk/mastra', title: 'Mastra', desc: 'A sandbox provider for a Mastra workspace.' },
       { href: '/docs/sdk/openai-agents', title: 'OpenAI Agents SDK', desc: 'Sandbox agents in Platinum microVMs.' },

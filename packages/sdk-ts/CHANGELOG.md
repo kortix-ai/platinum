@@ -19,6 +19,9 @@
 - `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
+- `browsers.create({ max_duration_minutes: 60, on_expire: 'delete' })` caps how long a browser runs in one go: at
+  `expires_at` the server pauses it, or deletes it with `on_expire: 'delete'`. A browser carries `max_duration_minutes`,
+  `on_expire` and `expires_at`.
 - `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
   `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
