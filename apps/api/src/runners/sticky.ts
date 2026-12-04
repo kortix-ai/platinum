@@ -15,14 +15,17 @@
 //            starts from this disk), the VM shut the disk down cleanly (the image's
 //            run-job.sh writes CLEAN_STOP at the disk's root once the job's
 //            writes are flushed: a fork without a fresh one is a VM cut off
-//            mid-write), and no job that finished later was promoted
-//            already: the last writer wins, by job completion time, whole.
-//            Copies never merge, so a version is always exactly what one
-//            successful job left.
+//            mid-write), and the disk is still at the version the fork was
+//            made from (a compare-and-swap on the generation, under the disk
+//            row's lock): of jobs that forked the same version, the first one
+//            promoted wins, whole, and the others are discarded, so a copy of
+//            an older version (an overlapping push, a standby VM's old fork)
+//            never replaces a newer one. Copies never merge, so a version is
+//            always exactly what one successful job left.
 //   discard  anything else: a failed or cancelled job, a job of another
 //            repository, a pull request or other untrusted event, a job on
 //            another branch or of a repository whose default branch is not
-//            known, one older than the version.
+//            known, a copy of a version the disk has since moved past.
 //
 // The replaced version is discarded too. Every volume a disk owns is one
 // lease's, so the lease row is also how a volume is deleted: state
@@ -250,6 +253,18 @@ export function refusal(lease: { repo: string; repoId?: number | null }, job: Jo
 export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
   committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
 
+/**
+ * Why a copy forked from version `baseGeneration` may not replace the disk's
+ * current `generation`, or null when it may. Pure. A copy is a whole disk, so
+ * one of an older version would throw away everything the versions since added:
+ * of overlapping jobs that forked the same version, the first to be promoted
+ * wins and the rest are discarded (their work is in no version, which only
+ * costs a cache miss), and a VM that held its copy for a long time (a standby)
+ * never rolls the disk back.
+ */
+export const movedOn = (baseGeneration: number, generation: number) =>
+  baseGeneration === generation ? null : `the disk moved on: this copy is of generation ${baseGeneration}, the disk is at ${generation}`;
+
 /** Why the fork may not be promoted for want of a clean stop, or null when its VM stopped cleanly. Unreadable counts as not clean. */
 async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
   if (!lease.volumeId) return 'the copy is gone';
@@ -270,10 +285,14 @@ async function promote(orgId: string, leaseId: string, diskId: string, finishedA
     const [disk] = await tx.select().from(runnerStickyDisks)
       .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
     if (!disk) return 'the disk was deleted';
-    if (!newerThan(finishedAt, disk.committedAt)) return 'a job that finished later was kept';
     const [lease] = await tx.select().from(runnerStickyLeases)
       .where(and(eq(runnerStickyLeases.id, leaseId), eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased'))).limit(1).for('update');
     if (!lease?.volumeId) return 'the copy is gone';
+    // Compare-and-swap on the generation, under the disk row's lock: only a
+    // copy of the current version may become the next one.
+    const moved = movedOn(lease.baseGeneration, disk.generation);
+    if (moved) return moved;
+    if (!newerThan(finishedAt, disk.committedAt)) return 'a job that finished later was kept';
     const t = now();
     await tx.update(runnerStickyLeases).set({ state: 'discarding', reason: `replaced by ${leaseId}`, updatedAt: t })
       .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')));

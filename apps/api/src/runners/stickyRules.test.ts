@@ -1,9 +1,10 @@
 // The pure rules of sticky disks and debug holds: which finished job's copy
-// may become a disk's version, last-writer-wins by completion time, and how
+// may become a disk's version, only a copy of the current version, never one
+// that finished before it, and how
 // long a failed job's VM is held.
 
 import { expect, test } from 'bun:test';
-import { leaseVolumeName, newerThan, refusal } from './sticky';
+import { leaseVolumeName, movedOn, newerThan, refusal } from './sticky';
 import { MAX_HOLD_MINUTES, held, holdUntil } from './debugShell';
 
 const job = (o: Partial<Parameters<typeof refusal>[1] & object> = {}) =>
@@ -44,6 +45,15 @@ test('a copy replaces the version only if its job finished no earlier', () => {
   expect(newerThan(new Date(5), new Date(5))).toBe(true);
   expect(newerThan(new Date(4), new Date(5))).toBe(false);
   expect(newerThan(null, new Date(5))).toBe(false);
+});
+
+test('a copy replaces the version only if it is a copy of that version (compare-and-swap on the generation)', () => {
+  expect(movedOn(0, 0)).toBeNull();
+  expect(movedOn(4, 4)).toBeNull();
+  expect(movedOn(3, 4)).toBe('the disk moved on: this copy is of generation 3, the disk is at 4');
+  expect(movedOn(1, 9)).toBe('the disk moved on: this copy is of generation 1, the disk is at 9');
+  // Never ahead in practice (a copy is of a version that existed); refused all the same.
+  expect(movedOn(5, 4)).toBe('the disk moved on: this copy is of generation 5, the disk is at 4');
 });
 
 test('a lease\'s volume name is a valid volume name, known before the fork exists', () => {
