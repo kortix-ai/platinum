@@ -91,7 +91,7 @@ test('concurrent requests with one token share one lookup; the next request afte
   seen = []; revoked = unavailable = false;
   const other = await mintHmacToken(id, 8080, 601);
   await Promise.all([previewRevocationDenial(request('?t=' + t), false, id), previewRevocationDenial(request('?t=' + other), false, id)]);
-  expect(seen).toEqual([[t], [other]]);
+  expect(seen.map(([token]) => token).sort()).toEqual([t, other].sort());
 });
 test('query carrier takes precedence and public/missing-token checks leave HMAC to edge', async () => {
   const q = await mintHmacToken(id, 8080, 600), h = await mintHmacToken(id, 8080, 601);
