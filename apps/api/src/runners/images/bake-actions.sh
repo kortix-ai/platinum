@@ -4,13 +4,19 @@
 #   bake-actions.sh DIR owner/repo@<40-hex commit>...
 # Seeds are commits, never tags, so one recipe always bakes the same bytes.
 # The archives are an optimisation: a seed that does not download is a
-# warning, and the build goes on (exit 0) even when none did.
+# warning, and the build goes on (exit 0) even when none did. All downloads
+# share one time budget (CI_BAKE_BUDGET_S, default 300 s), so GitHub dropping
+# packets costs the build minutes, not the host's 45-min build ceiling; the
+# seeds left when it is spent are skipped.
 set -uo pipefail
 # Byte ranges in the patterns below ([0-9a-f] must not take A-F).
 export LC_ALL=C
 dir="${1:?usage: bake-actions.sh DIR owner/repo@sha...}"
 shift
 codeload="${CI_BAKE_CODELOAD:-https://codeload.github.com}"
+budget="${CI_BAKE_BUDGET_S:-300}"
+[[ "$budget" =~ ^[1-9][0-9]{0,4}$ ]] || budget=300
+deadline=$((SECONDS + budget))
 mkdir -p "$dir" || exit 1
 tmp="$(mktemp -d)" || exit 1
 trap 'rm -rf "$tmp"' EXIT
@@ -23,8 +29,14 @@ for seed in "$@"; do
   rel="${repo/\//_}/$sha.tar.gz"
   # Already there (a seed listed twice, or a rerun): it counts as stored.
   if [ -f "$dir/$rel" ]; then n=$((n + 1)); echo "bake-actions: $seed (already stored)"; continue; fi
+  left=$((deadline - SECONDS))
+  if [ "$left" -le 0 ]; then
+    echo "bake-actions: warn: $seed skipped: the ${budget}s download budget is spent"; failed=$((failed + 1)); continue
+  fi
+  [ "$left" -gt 120 ] && left=120
+  # Each try and the retries together stay within what is left of the budget.
   # wc pads its count on BSD/macOS, so the counts go through $(( )).
-  if curl -fsSL --retry 3 --max-time 120 -o "$tmp/a.tar.gz" "$codeload/$repo/tar.gz/$sha" \
+  if curl -fsSL --connect-timeout 10 --retry 3 --max-time "$left" --retry-max-time "$left" -o "$tmp/a.tar.gz" "$codeload/$repo/tar.gz/$sha" \
     && gzip -t "$tmp/a.tar.gz" 2>/dev/null \
     && tops="$(tar -tzf "$tmp/a.tar.gz" 2>/dev/null | cut -d/ -f1 | sort -u | wc -l)" \
     && [ "$((tops))" -eq 1 ]; then

@@ -111,6 +111,30 @@ test('no seed downloads at all: logged, skipped, and the build goes on', async (
   expect(r.log).toContain('2 seed(s) skipped');
 });
 
+// Review finding, the blackholed case: when GitHub drops packets instead of
+// refusing, each seed waited up to 4 x 120 s (curl --retry 3 --max-time 120),
+// so 17 seeds ran far past the host's 45-min build ceiling and the build was
+// killed anyway. All downloads now share one budget; the rest are skipped.
+test('a codeload that never answers: the download budget bounds the bake, and the build goes on', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'ci-bake-hang-'));
+  cleanups.push(() => rmSync(d, { recursive: true, force: true }));
+  const s = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+  cleanups.push(() => s.stop(true));
+  const out = join(d, 'out');
+  const t0 = Date.now();
+  const p = Bun.spawn(['bash', SCRIPT, out, `actions/checkout@${SHA1}`, `actions/setup-node@${SHA2}`, `oven-sh/setup-bun@${SHA3}`], {
+    env: { ...process.env, CI_BAKE_CODELOAD: `http://127.0.0.1:${s.port}`, CI_BAKE_BUDGET_S: '2' },
+    stdout: 'pipe', stderr: 'pipe',
+  });
+  const code = await p.exited;
+  const log = await new Response(p.stdout).text();
+  expect(code).toBe(0);
+  expect(Date.now() - t0).toBeLessThan(15_000);
+  expect(log).toContain(`warn: oven-sh/setup-bun@${SHA3} skipped: the 2s download budget is spent`);
+  expect(log).toContain('bake-actions: 0 archive(s), 0 KiB');
+  expect(log).toContain('3 seed(s) skipped');
+}, 60_000);
+
 // Review finding: a tag seed made the same recipe bake whatever the tag
 // pointed at on build day. Only commits are taken, and nothing is resolved.
 test('a tag or branch seed is refused, never resolved', async () => {
