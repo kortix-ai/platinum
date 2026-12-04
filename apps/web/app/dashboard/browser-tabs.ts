@@ -17,6 +17,13 @@ export type Entry = { kind: Kind; text: string; host: string; at: number | null 
  *  live scopes refuse a session on one), with the address bar ready (BrowserView.tsx NewTabSurface). */
 export const isNewTabPage = (u: string | null | undefined): boolean => /^chrome:\/\/(newtab|new-tab-page)\/?$/i.test(u || '');
 
+/** A tab with nothing on it, shown as an empty New Tab with the address bar ready: Chromium's New Tab page
+ *  (older browsers' first tab), or a blank page with no title (a new tab, and since #3968 a browser's first
+ *  page, start on a committed about:blank). A blank page with a title has content (Playwright's setContent
+ *  keeps the URL at about:blank): it is shown as the page it is. */
+export const isEmptyTab = (t: { url?: string; title?: string } | null | undefined): boolean =>
+  !!t && (isNewTabPage(t.url) || (t.url === 'about:blank' && (!t.title || t.title === 'about:blank')));
+
 /** A tab of the browser's: a page, but none of Chromium's own pages other than the New Tab page. */
 export const isPage = (t: TargetInfo | null | undefined): t is TargetInfo =>
   !!t && t.type === 'page' && (isNewTabPage(t.url) || !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || ''));

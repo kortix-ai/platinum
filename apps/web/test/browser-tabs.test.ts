@@ -2,7 +2,7 @@
 // the agent is on, the activity lines, and the labels the view shows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel, type Tab } from '../app/dashboard/browser-tabs';
+import { addKnown, agentOf, ago, applyEvent, hostOf, isEmptyTab, seedEntries, tabName, urlLabel, type Tab } from '../app/dashboard/browser-tabs';
 
 const page = (targetId: string, url: string, title = '', attached = false) => ({ targetId, type: 'page', url, title, attached });
 
@@ -94,4 +94,13 @@ test('a tab the person opened is never the agent\'s, however new its activity', 
   ]);
   assert.equal(agentOf(tabs.values())!.id, 'a');
   assert.equal(agentOf([tabs.get('p')!]), null);
+});
+
+test('an empty tab, shown as an empty New Tab: an untitled blank page (a new tab, a browser\'s first page since #3968) or Chromium\'s New Tab page', () => {
+  for (const t of [{ url: 'about:blank' }, { url: 'about:blank', title: '' }, { url: 'about:blank', title: 'about:blank' },
+    { url: 'chrome://newtab/', title: 'New Tab' }, { url: 'chrome://new-tab-page/' }]) assert.equal(isEmptyTab(t), true, JSON.stringify(t));
+  // A blank page with a title has content (Playwright's setContent keeps about:blank): shown as the page it is.
+  for (const t of [{ url: 'about:blank', title: 'Checkout' }, { url: 'https://a.example/' }, { url: 'chrome://settings/' }, { url: '' }, null]) {
+    assert.equal(isEmptyTab(t), false, JSON.stringify(t));
+  }
 });

@@ -22,7 +22,7 @@ import {
   Activity, DRIVE_REFUSED, Fav, LiveCanvas, OpenPage, Svg, badgeClass, blankTab, errText, h, label, topToast, useBrowserLive,
 } from './browser-parts';
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
-import { isNewTabPage, tabName } from './browser-tabs';
+import { isEmptyTab, isNewTabPage, tabName } from './browser-tabs';
 import {
   activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, timeLeft, uaSummary, uptime,
@@ -120,9 +120,11 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   // a placeholder says so, instead of a blank or a stale frame.
   const hidden = cur && (phase === 'live' || phase === 'connecting') ? hiddenTab(cur.url, live.mode) : null;
   const notShown = !!hidden;
-  // The shown tab is Chromium's New Tab page (a headful browser's first tab): an empty New Tab, live, with
-  // the address bar focused; what is typed there opens in a tab of its own (live-session.ts navigate).
-  const ntp = !!cur && phase === 'live' && isNewTabPage(cur.url);
+  // The shown tab is empty (browser-tabs.ts isEmptyTab): an untitled blank page (a new tab, and since #3968 a
+  // browser's first page) or Chromium's New Tab page (older browsers' first tab). It is an empty New Tab, live,
+  // with the address bar focused. An address typed there goes in that tab; from Chromium's New Tab page, which
+  // no live link acts in, it opens in a tab of its own (live-session.ts navigate).
+  const ntp = !!cur && phase === 'live' && isEmptyTab(cur);
 
   // In a tab of its own (Open, Launch & open), the tab's title names the browser.
   useEffect(() => {
@@ -451,7 +453,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
               onKeyDown: key('keyDown'), onKeyUp: key('keyUp'), onPaste: paste,
               onBlur: () => { flushMove(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
-          ntp ? h(NewTabSurface, { onFocus: () => addrRef.current?.focus() })
+          ntp ? h(NewTabSurface, { own: isNewTabPage(cur.url), onFocus: () => addrRef.current?.focus() })
             : hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
 
         // ── status bar ──
@@ -626,15 +628,17 @@ function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onE
       h(Svg, { n: 'hand', s: 13 }), 'Take control'));
 }
 
-// Chromium's New Tab page (browser-tabs.ts isNewTabPage): never shown (a live link takes no command on
-// Chromium's own pages), so it is an empty New Tab here, as Chrome's is before you type. The address bar
-// is focused; what is typed there opens in a tab of its own, and the New Tab stays for whoever opened it.
-function NewTabSurface({ onFocus }) {
+// An empty tab (browser-tabs.ts isEmptyTab), as Chrome's new tab is before you type: an untitled blank page,
+// or Chromium's New Tab page (never shown: a live link takes no command on Chromium's own pages). The address
+// bar is focused. What is typed there goes in the tab; from Chromium's New Tab page (`own`), it opens in a tab
+// of its own, and the New Tab stays for whoever opened it.
+function NewTabSurface({ own, onFocus }) {
   return h('div', { className: 'bv-overlay bv-ntp', onMouseDown: (e) => { e.preventDefault(); onFocus(); } },
     h('div', { className: 'bv-card bv-ntp-card', role: 'status' },
       h('div', { className: 'bv-card-icon' }, h(Svg, { n: 'globe', s: 18 })),
       h('div', { className: 'bv-card-title' }, 'New Tab'),
-      h('div', { className: 'bv-card-sub' }, 'Search or type a URL in the address bar above. The page opens in a tab of its own.')));
+      h('div', { className: 'bv-card-sub' }, own ? 'Search or type a URL in the address bar above. The page opens in a tab of its own.'
+        : 'Search or type a URL in the address bar above.')));
 }
 
 // The shown tab is where the live view does not show (browser-view.ts hiddenTab): say where, and why.

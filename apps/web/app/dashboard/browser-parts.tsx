@@ -14,7 +14,7 @@ import {
 } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { normalizeAddress } from './live-session';
-import { ago, hostOf, isNewTabPage } from './browser-tabs';
+import { ago, hostOf, isEmptyTab } from './browser-tabs';
 import { addressTarget, hueOf } from './browser-view';
 import { useLiveView } from './use-live';
 
@@ -108,13 +108,10 @@ export const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? '
 
 /** Running and connected, but no page to show: no tab is open, or only Chromium's own pages. */
 export const noPage = (live, browser) => browser.status === 'running' && live.state === 'empty';
-/** The shown tab is blank (a white page that says nothing) or Chromium's New Tab page (never shown), so the
- *  view asks where to go. */
-export const blankTab = (live, browser) => {
-  if (browser.status !== 'running' || live.state !== 'live' || live.switching) return false;
-  const url = live.tabs.find((t) => t.id === live.watched)?.url;
-  return url === 'about:blank' || isNewTabPage(url);
-};
+/** The shown tab is an empty New Tab (browser-tabs.ts isEmptyTab: an untitled blank page, or Chromium's New
+ *  Tab page, never shown), so the view asks where to go. */
+export const blankTab = (live, browser) => browser.status === 'running' && live.state === 'live' && !live.switching
+  && isEmptyTab(live.tabs.find((t) => t.id === live.watched));
 
 // No page to show, or a blank one: an address field that opens the page here. An address goes to the
 // blank tab, or a new tab when none is open; nothing typed opens a blank tab. With `search`, words
@@ -136,8 +133,7 @@ export function OpenPage({ live, blank, autoFocus, onOpened, search }) {
     if (ok) { setText(''); onOpened?.(); } else setErr(FAILED);
   };
   return h('form', { className: 'brw-open', onSubmit: go, onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation(), onKeyDown: (e) => e.stopPropagation() },
-    h('div', { className: 'brw-open-title' }, !blank ? 'No page is open'
-      : isNewTabPage(live.tabs.find((t) => t.id === live.watched)?.url) ? 'New Tab' : 'Blank page'),
+    h('div', { className: 'brw-open-title' }, blank ? 'New Tab' : 'No page is open'),
     h('div', { className: 'brw-open-sub' }, blank ? 'Go to an address to start.' : 'Open one to watch it and use it here.'),
     h('div', { className: 'brw-open-row' },
       h('input', { className: 'brw-open-input', value: text, autoFocus, disabled: busy, spellCheck: false, autoComplete: 'off',
