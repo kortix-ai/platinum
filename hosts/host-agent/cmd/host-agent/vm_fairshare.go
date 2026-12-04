@@ -244,12 +244,16 @@ func fairShareAttachTap(tap, mac string) error {
 	if err != nil {
 		return err
 	}
+	// fairMu is held across tc so a concurrent detach of an older TAP with the
+	// same id (an address released before its TAP's teardown finished) either
+	// runs first or sees this TAP in fairTaps; it can never delete the classes
+	// between this batch and the bookkeeping below.
+	fairMu.Lock()
+	defer fairMu.Unlock()
 	if out, err := tcRun(fairTapCmds(c, tap, mac, id)); err != nil {
 		return fmt.Errorf("fair-share: attach %s: %w: %s", tap, err, strings.TrimSpace(string(out)))
 	}
-	fairMu.Lock()
 	fairTaps[tap] = id
-	fairMu.Unlock()
 	return nil
 }
 
@@ -257,19 +261,19 @@ func fairShareAttachTap(tap, mac string) error {
 // holds the same id (a guest address reused before the old TAP's teardown).
 func fairShareDetachTap(tap string) {
 	fairMu.Lock()
+	defer fairMu.Unlock()
 	id, ok := fairTaps[tap]
 	delete(fairTaps, tap)
-	shared := false
-	for _, other := range fairTaps {
-		if other == id {
-			shared = true
-			break
-		}
-	}
-	fairMu.Unlock()
-	if !ok || shared || fairActive.Load() == nil {
+	if !ok || fairActive.Load() == nil {
 		return
 	}
+	for _, other := range fairTaps {
+		if other == id {
+			return
+		}
+	}
+	// Under fairMu, like attach, so a new TAP on this id cannot attach between
+	// the check above and the delete.
 	tcRun(fairUntapCmds(id)) // best effort: a leaked class carries no traffic
 }
 

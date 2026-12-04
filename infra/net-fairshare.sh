@@ -12,7 +12,8 @@
 #       to the guest MAC the bridge learned on TAP
 #   net-fairshare.sh attach-all               every pt-tap* on pt-br0
 #   net-fairshare.sh status                   classes with rates and counters
-#   net-fairshare.sh teardown                 remove everything this installed
+#   net-fairshare.sh teardown                 remove everything this installed;
+#       refuses while a live TAP is still shaped unless FORCE=1 (see below)
 #
 # Only guest traffic enters these qdiscs: the uplink, tailscale0, SSH and
 # loopback are never touched, so the host keeps (100 - GUEST_PCT) % of the
@@ -107,10 +108,15 @@ case "${1:-}" in
     echo "== guest RX ($BR)"; tc -s class show dev "$BR" 2>/dev/null | grep -E '^class|Sent|rate [0-9]' || true
     ;;
   teardown)
-    for t in $(taps); do tc filter show dev "$t" ingress 2>/dev/null | grep -q "$IFB" && tc qdisc del dev "$t" clsact || true; done
+    live=$(for t in $(taps); do tc filter show dev "$t" ingress 2>/dev/null | grep -q "$IFB" && echo "$t"; done || true)
+    # A guest the host-agent booted with sharing on has CH's NIC bucket at the
+    # guest budget: dropping its redirect would lift its TX above PT_VM_NET_MBPS.
+    [ -z "$live" ] || [ "${FORCE:-0}" = 1 ] || die "TAPs still shaped: $(echo $live). Tear down at a drain, or FORCE=1 if every one of them booted with sharing off (CH still caps them)"
+    # Only this tool's filter (pref 1); the TAP's clsact and any other filter stay.
+    for t in $live; do tc filter del dev "$t" ingress pref 1 || true; done
     tc qdisc show dev "$BR" root | grep -q 'htb 2:' && tc qdisc del dev "$BR" root || true
     ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" || true
     rm -f "$CONF"; echo "removed"
     ;;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,5 +231,51 @@ func TestPrepareTapNetworkShapesBeforeJoin(t *testing.T) {
 	linkErr, _ := prepareTapNetwork("sbx_t", "pt-tap-6", "02:42:00:00:01:06", "10.42.1.6", &egresspolicy.Wire{}, false)
 	if linkErr == nil || f.count("joinBridge") != 0 || f.count("teardown") != 1 {
 		t.Errorf("shape failure: linkErr=%v join=%d teardown=%d", linkErr, f.count("joinBridge"), f.count("teardown"))
+	}
+}
+
+// A detach of an older TAP racing an attach of a new TAP on the same id (its
+// address released before the old teardown finished) must never delete the
+// classes the new TAP was just given.
+func TestFairShareDetachRacingAttachKeepsClasses(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	fakeTC(t, nil)
+	fairActive.Store(fairShareFromEnv())
+	if err := fairShareAttachTap("pt-tap-old", "02:42:00:00:0a:0b"); err != nil {
+		t.Fatal(err)
+	}
+	inAttach, release := make(chan struct{}), make(chan struct{})
+	var untaps int
+	var mu sync.Mutex
+	tcRun = func(lines []string) ([]byte, error) {
+		if strings.Contains(lines[0], "class replace") {
+			close(inAttach)
+			<-release
+		} else if strings.HasPrefix(lines[0], "filter del") {
+			mu.Lock()
+			untaps++
+			mu.Unlock()
+		}
+		return nil, nil
+	}
+	attached := make(chan error, 1)
+	go func() { attached <- fairShareAttachTap("pt-tap-new", "02:42:00:00:0a:0b") }()
+	<-inAttach
+	detached := make(chan struct{})
+	go func() { fairShareDetachTap("pt-tap-old"); close(detached) }()
+	select {
+	case <-detached:
+		t.Fatal("detach finished while the attach on the same id was mid-batch")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-attached; err != nil {
+		t.Fatal(err)
+	}
+	<-detached
+	mu.Lock()
+	defer mu.Unlock()
+	if untaps != 0 {
+		t.Errorf("detach of the old TAP deleted the classes the new TAP holds (%d untap batches)", untaps)
 	}
 }
