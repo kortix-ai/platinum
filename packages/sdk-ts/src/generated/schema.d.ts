@@ -3962,7 +3962,7 @@ export interface operations {
                     auto_resume?: boolean;
                     /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
                     max_cost_usd?: number | null;
-                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). */
+                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged. */
                     ttl_seconds?: number;
                 };
             };

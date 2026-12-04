@@ -6235,7 +6235,7 @@
                     "type": "integer",
                     "minimum": 60,
                     "maximum": 86400,
-                    "description": "A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten)."
+                    "description": "A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged."
                   }
                 }
               }

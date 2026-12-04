@@ -1,20 +1,22 @@
-// Runners as compute: the `runner` shorthand on POST /v1/sandboxes, and the
-// create's `ttl_seconds`. Both wrap the sandbox create (api/sandboxes.ts POST /)
-// rather than live inside it: the create itself is unchanged, so every rule it
+// Runners as compute: the `runner` shorthand on POST /v1/sandboxes. It wraps
+// the sandbox create (api/sandboxes.ts POST /) rather than live inside it: the
+// create itself is unchanged, so every rule it
 // applies (scopes, the credit gate, quotas, org caps, placement, metering,
 // audit) applies to a runner VM exactly as to any sandbox.
 //
 //   before   the body is read once (capped as the create caps it), the caller's
-//            reserved `metadata.runner` is dropped, ttl_seconds is checked, and
-//            a body with `runner` is expanded into an ordinary create: the
+//            reserved `metadata.runner` is dropped, and a body with `runner`
+//            is expanded into an ordinary create: the
 //            promoted runner template for its image, its size's cpu/ram/disk
 //            (labels.ts sizeFor), runners.host_pool with fallback to the
 //            general fleet, no auto stop/archive/backups, the mining-pool
-//            deny_out (image.ts runnerNetwork), metadata {runner: "api"}, and a
-//            copy of each named cache mounted at its path (apiCaches.ts).
-//   after    on a created sandbox: the caches' copies are bound to it, its
-//            expires_at is stamped, and the response gains expires_at (and
-//            `runner`). On any refusal the copies are discarded.
+//            deny_out (image.ts runnerNetwork), metadata {runner: "api"}, its
+//            ttl_seconds (the create's INSERT writes expires_at, in the create
+//            transaction), and a copy of each named cache mounted at its path
+//            (apiCaches.ts).
+//   after    on a created sandbox: the caches' copies are bound to it, the
+//            caps are counted again, and the response gains `runner`. On any
+//            refusal the copies are discarded.
 //   replay   a retry with an Idempotency-Key that already made a live
 //            sandbox skips the plan, so no cap or copy stands between the
 //            caller and its own sandbox: the create answers the replay (or
@@ -42,7 +44,7 @@ import { scopedSandboxIds } from '../sandboxScope';
 import { servedHere } from '../crossRegionProxy';
 import { normalizeToPublicRegion } from '../regions';
 import { parseSandboxVolumes } from '../vol/mounts';
-import { expiresAtFor, expiresAtJson, stampExpiry, ttlRefusal, TTL_MAX_S } from '../sandboxTtl';
+import { ttlRefusal, TTL_MAX_S, TTL_MIN_S } from '../sandboxTtl';
 import { DENY_OUT_MAX, readyRunnerTemplates, runnerNetwork } from './image';
 import { cidrCoversIpv4 } from './cidr';
 import { sizeFor, type Vcpu } from './labels';
@@ -64,8 +66,6 @@ export const RUNNER_DEFAULT_IMAGE = 'ubuntu-2404';
 export const RUNNER_TTL_DEFAULT_S = 3600;
 /** The create's own body cap (api/sandboxes.ts SPAWN_BODY_MAX). */
 const CREATE_BODY_MAX = 1024 * 1024;
-/** Attempts at stamping expires_at before the create fails closed. */
-const STAMP_ATTEMPTS = 3;
 
 /** Fields the shorthand fills: a body with `runner` may not also set them. */
 const FILLED = [
@@ -195,7 +195,7 @@ export async function planRunner(
   }
   const ttlSeconds = r.ttl_seconds ?? (json.ttl_seconds as number | undefined) ?? RUNNER_TTL_DEFAULT_S;
   const ttlBad = ttlRefusal(ttlSeconds);
-  if (ttlBad) return refuse(400, 'invalid_ttl', `runner ${ttlBad}`);
+  if (ttlBad) return refuse(400, 'invalid_ttl', `runner ${ttlBad}`, { min: TTL_MIN_S, max: TTL_MAX_S });
 
   // Caches: unique tags, and paths the volume layer takes beside the caller's own mounts.
   const tags = new Set<string>();
@@ -331,12 +331,11 @@ export async function replayIsLive(auth: AuthCtx, key: string): Promise<boolean>
 }
 
 /**
- * Delete a sandbox this wrapper cannot vouch for (its lifetime could not be
- * stamped, or it put its org over a runner cap). True only when the delete
- * route said it is gone (2xx or 404): the caller is told which, never "deleted"
- * on a refusal.
+ * Delete a sandbox this wrapper cannot vouch for (it put its org over a runner
+ * cap). True only when the delete route said it is gone (2xx or 404): the
+ * caller is told which, never "deleted" on a refusal.
  */
-async function failClosed(auth: AuthCtx, id: string, why = 'its lifetime failed to stamp'): Promise<boolean> {
+async function failClosed(auth: AuthCtx, id: string, why: string): Promise<boolean> {
   try {
     const r = await __finishTest.dispatch(auth, 'DELETE', `/${id}`);
     if (r.status < 300 || r.status === 404) return true;
@@ -348,9 +347,9 @@ async function failClosed(auth: AuthCtx, id: string, why = 'its lifetime failed 
 }
 
 /**
- * POST /v1/sandboxes around the create itself (`inner`). Bodies with neither
- * `runner` nor `ttl_seconds` pass through untouched, but for the reserved
- * metadata key.
+ * POST /v1/sandboxes around the create itself (`inner`). A body without
+ * `runner` passes through untouched, but for the reserved metadata key (its
+ * ttl_seconds is the create's own: api/sandboxes.ts writes it in the INSERT).
  */
 export async function withRunnerCreate(c: any, inner: () => Promise<Response>): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
@@ -364,38 +363,30 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   const body = json as Record<string, unknown>;
   const dropped = dropReservedMeta(body);
   const hasRunner = body.runner !== undefined && body.runner !== null;
-  if (!hasRunner && body.ttl_seconds === undefined) {
-    if (dropped) reseed(c, body);
-    return inner();
-  }
   // A create for a region another control plane serves is forwarded as sent
-  // (regionalCreate.ts): that region's create runs this wrapper on it, makes the
-  // copies there and stamps its own row.
+  // (regionalCreate.ts): that region's create runs this wrapper on it and makes
+  // the copies there.
   const asked = typeof body.region === 'string' ? normalizeToPublicRegion(body.region) : null;
-  if (asked && !servedHere(asked)) {
+  if (!hasRunner || (asked && !servedHere(asked))) {
     if (dropped) reseed(c, body);
     return inner();
   }
-  const ttlBad = ttlRefusal(body.ttl_seconds);
-  if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', max: TTL_MAX_S }, 400);
 
-  const t0 = Date.now();
   const peers = () => planDeps.peers(c, auth.orgId);
   // A retry of a runner create whose sandbox is live: its own VM may hold the
   // last slot, so the caps (and a second set of copies) never come before the
   // replay. The create answers it; a key whose sandbox went meanwhile is
   // refused there, never created from the unexpanded body (replayOnly).
   const idemKey = c.req.header('idempotency-key')?.trim() || null;
-  const replay = hasRunner && !!idemKey && !idemKeyInvalid(idemKey) && await replayIsLive(auth, idemKey);
+  const keyed = !!idemKey && !idemKeyInvalid(idemKey);
+  const replay = keyed && await replayIsLive(auth, idemKey!);
   let plan: RunnerPlan | null = null;
-  if (replay) {
-    c.set('runnerCreate', { hashBody: original, pool: null, replayOnly: true } satisfies RunnerCreateCtx);
-  } else if (hasRunner) {
+  if (!replay) {
     const p = await planRunner(auth, body, planDeps, peers);
-    if ('status' in p) return c.json(p.body, p.status);
+    if ('status' in p) return c.json(p.body, p.status as any);
     plan = p;
-    c.set('runnerCreate', { hashBody: original, pool: p.pool } satisfies RunnerCreateCtx);
   }
+  c.set('runnerCreate', (plan ? { hashBody: original, pool: plan.pool } : { hashBody: original, pool: null, replayOnly: true }) satisfies RunnerCreateCtx);
   reseed(c, plan ? plan.body : body);
   // Volumes the shorthand made for this VM: the caller's mount scope is not asked for them (asCaller's grants).
   if (plan?.copies.length) c.set('volumeGrants', [...(c.get('volumeGrants') ?? []), ...plan.copies.map((x) => x.forkVolumeId)]);
@@ -415,36 +406,14 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
     return res;
   }
   // A replay's shape is its request's: the same key with another body was answered 422 above.
-  const spec = plan?.spec ?? (replay ? replaySpec(body) : null);
-  const ttlSeconds = spec ? spec.ttlSeconds : body.ttl_seconds as number;
+  const spec = plan?.spec ?? replaySpec(body);
   let caches: CacheCopy[] = plan?.copies ?? [];
-  let expiresAt: Date | null = null;
   if (out.replayed) {
     // A retry of a create that already made its sandbox: these copies were for nothing.
     await dropCaches(auth.orgId, leaseIds, 'the create was an idempotent replay').catch(() => {});
     caches = spec ? await cachesOf(auth.orgId, id) : [];
   } else {
     await bindCaches(auth.orgId, leaseIds, id).catch((e: any) => console.warn(`[runners] ${id}: binding cache copies failed: ${e?.message ?? e}`));
-  }
-  let stamped = false;
-  for (let i = 0; i < STAMP_ATTEMPTS; i++) {
-    try { expiresAt = await stampExpiry(auth.orgId, id, expiresAtFor(ttlSeconds, t0)); stamped = true; break; }
-    catch (e: any) {
-      console.warn(`[ttl] ${id}: stamping expires_at failed (attempt ${i + 1}): ${e?.message ?? e}`);
-      if (i + 1 < STAMP_ATTEMPTS) await Bun.sleep(200 * (i + 1));
-    }
-  }
-  // No row here (a create another region answered, or one already deleted): its own answer stands.
-  if (stamped && !expiresAt && typeof out.expires_at === 'string') expiresAt = new Date(out.expires_at);
-  if (!stamped && !out.replayed) {
-    // A sandbox that asked for a lifetime never outlives it: one whose stamp did not land is removed.
-    const deleted = await failClosed(auth, id);
-    return c.json({
-      error: deleted
-        ? 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry'
-        : 'the sandbox was created but its lifetime could not be recorded, and deleting it failed: delete it (DELETE /v1/sandboxes/{id}), then retry',
-      code: 'ttl_unavailable', sandbox_id: id, deleted,
-    }, 503);
   }
   if (plan && !out.replayed) {
     let over: Refusal | null = null;
@@ -458,7 +427,8 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
       }, over.status as any);
     }
   }
-  const exp = expiresAtJson(expiresAt);
+  // The lifetime is the create's answer (written by its INSERT; a replay answers it as it is now).
+  const exp = typeof out.expires_at === 'string' ? out.expires_at as string : null;
   const augmented = {
     ...out, expires_at: exp,
     ...(spec ? { runner: { size: spec.size, image: spec.image, expires_at: exp, caches: caches.map(cacheJson) } } : {}),

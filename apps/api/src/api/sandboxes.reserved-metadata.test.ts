@@ -78,5 +78,6 @@ test('wiring: the create applies the marker right after the caller\'s metadata i
   const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
   expect(src).toMatch(/const raw = CreateBody\.parse\(createJson\);\s*(\/\/[^\n]*\n\s*)*const serviceMeta = serviceMetadataOf\(c\);\s*if \(serviceMeta\) raw\.metadata = \{ \.\.\.raw\.metadata, \.\.\.serviceMeta \};/);
   const dispatch = readFileSync(new URL('../compat/core/dispatch.ts', import.meta.url), 'utf8');
-  expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{ __auth: auth, \.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\) \}\)/);
+  // Other in-process bindings may follow (the expiry sweep's __deleteIfExpiresAt).
+  expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{\s*__auth: auth,\s*\.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\),?\s/);
 });
