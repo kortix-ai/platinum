@@ -57,7 +57,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
-import { runnerFinish, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
+import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { TTL_MAX_S, TTL_MIN_S, expiresAtFor, expiresAtJson, expiresAtSql, ttlRefusal, ttlSecondsSchema } from '../sandboxTtl';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
@@ -1245,7 +1245,8 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
 const BLOCKED_READ_WAIT_MS = 5_000;
 
 type NetworkApplyResult =
-  | { ok: true; wire: NetworkPolicy; warning?: string; pending: boolean }
+  /** `owned`: the tenant policy as stored (a runner's carries its mandatory deny entries too). */
+  | { ok: true; wire: NetworkPolicy; owned: NetworkPolicy; warning?: string; pending: boolean }
   | { ok: false; response: Response };
 
 /** 409 for a sandbox whose state is moving: no stored policy can be promised to
@@ -1325,6 +1326,15 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     }
     const storeOnly = (POLICY_STORE_STATES as readonly string[]).includes(sbx.state);
     if (sbx.state !== 'running' && !storeOnly) return { ok: false, response: policyStateBusy(c, sbx.state) };
+    // A runner VM made with `runner` keeps its mining-pool deny entries through
+    // every replace (runners/apiRunner.ts runnerPolicy): they are stored and
+    // pushed with the caller's own, and a policy that would drop or override
+    // them is refused before anything is written.
+    if (isApiRunner(sbx.metadata)) {
+      const kept = runnerPolicy(policy);
+      if ('status' in kept) return { ok: false, response: c.json(kept.body, kept.status as any) };
+      policy = kept;
+    }
 
     // Merge CP-owned transforms onto the requested tenant base before applying
     // it. Refuse rather than clamp on the cap: a policy over a
@@ -1370,7 +1380,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
         if (!now || now.deletedAt) return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
         return { ok: false, response: policyStateBusy(c, now.state) };
       }
-      return { ok: true, wire, pending: true };
+      return { ok: true, wire, owned: policy, pending: true };
     }
     // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
     // connection, so a command inserted inside this transaction stays invisible
@@ -1413,7 +1423,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     await tx.update(sandboxes)
       .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
       .where(eq(sandboxes.id, id));
-    return { ok: true, wire, warning, pending: false };
+    return { ok: true, wire, owned: policy, warning, pending: false };
   }).catch((e: any) => {
     if (e instanceof PolicyLockBusyError) {
       return { ok: false as const, response: c.json({ error: e.message, code: 'policy_apply_busy' }, 409) };
@@ -12589,7 +12599,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A stored-only apply (stopped / archived / failed-start) answers the same
     // view with `applied_at: null, pending: true`: the next boot applies it.
     return c.json({
-      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), policy),
+      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), res.owned),
       pending: res.pending,
       ...(res.warning ? { warning: res.warning } : {}),
     });

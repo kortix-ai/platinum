@@ -65,8 +65,10 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply, counted across every region it may use '
       + '(live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, '
       + 'retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room '
-      + 'left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. A retry with '
-      + 'the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap.',
+      + 'left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds '
+      + 'after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry '
+      + 'with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at '
+      + 'a cap while its first try committed.',
     properties: {
       size: { type: 'string', enum: ['2vcpu', '4vcpu', '8vcpu', '16vcpu', '32vcpu'], description: '4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan\'s) is refused.' },
       image: { type: 'string', enum: ['ubuntu-2404', 'ubuntu-2204'], default: 'ubuntu-2404' },

@@ -105,37 +105,64 @@ const refuse = (status: number, code: string, error: string, extra: Record<strin
 export const vcpuOf = (size: RunnerSize): Vcpu => Number(size.replace('vcpu', '')) as Vcpu;
 
 /**
- * The runner's network policy: the mining-pool deny list (image.ts
- * runnerNetwork) on top of the caller's. The mandatory entries come first and
- * are never dropped: a caller deny list that leaves no room for them is
- * refused, never cut, and so is an allow entry that covers one of them (the
- * host accepts allow before deny, egresspolicy/policy.go). The caller's list
- * may be deny_out or denyOut (api/network.ts normalizeNetwork reads either);
- * the answer always says deny_out. A policy that is not an object, or a deny
- * list that is not an array, is left as it is for the create to refuse.
+ * The mining-pool entries (image.ts runnerNetwork) merged into a runner's own
+ * deny list, or why they cannot be. They come first and are never dropped: a
+ * caller deny list that leaves no room for them is refused, never cut, and so
+ * is an allow entry that covers one of them (the host accepts allow before
+ * deny, egresspolicy/policy.go). `allowField` names the caller's field in a refusal.
+ */
+function mergeMandatory(pool: string[], theirs: unknown[], allow: unknown, allowField: string): { deny: unknown[] } | Refusal {
+  const own = theirs.filter((e) => typeof e !== 'string' || !pool.includes(asCidr(e)));
+  if (pool.length + own.length > DENY_OUT_MAX) {
+    return refuse(400, 'runner_network_full',
+      `a runner's network policy denies ${pool.length} mining-pool addresses, so at most ${DENY_OUT_MAX - pool.length} deny entries of your own fit (you sent ${own.length})`,
+      { max: DENY_OUT_MAX - pool.length, mandatory: pool.length });
+  }
+  if (Array.isArray(allow)) {
+    for (const a of allow) {
+      const hit = typeof a === 'string' ? pool.find((d) => cidrCoversIpv4(a, d)) : undefined;
+      if (hit) return refuse(400, 'runner_network_conflict', `${allowField} ${JSON.stringify(a)} would let a runner reach a mining pool's address (${hit}), which a runner never may`);
+    }
+  }
+  return { deny: [...pool, ...own] };
+}
+
+/**
+ * The runner's network policy at create: the mining-pool deny list on top of
+ * the caller's (mergeMandatory). The caller's list may be deny_out or denyOut
+ * (api/network.ts normalizeNetwork reads either); the answer always says
+ * deny_out. A policy that is not an object, or a deny list that is not an
+ * array, is left as it is for the create to refuse.
  */
 export function withRunnerDeny(network: unknown): { network: unknown } | Refusal {
-  const deny = runnerNetwork().network?.deny_out ?? [];
-  if (network === undefined || network === null) return { network: deny.length ? { deny_out: deny } : undefined };
-  if (typeof network !== 'object' || Array.isArray(network) || !deny.length) return { network };
+  const pool = runnerNetwork().network?.deny_out ?? [];
+  if (network === undefined || network === null) return { network: pool.length ? { deny_out: pool } : undefined };
+  if (typeof network !== 'object' || Array.isArray(network) || !pool.length) return { network };
   const { denyOut, ...n } = network as Record<string, unknown>;
   const theirs = n.deny_out !== undefined ? n.deny_out : denyOut;
   if (theirs !== undefined && !Array.isArray(theirs)) return { network };
-  const own = ((theirs as unknown[] | undefined) ?? []).filter((e) => typeof e !== 'string' || !deny.includes(asCidr(e)));
-  if (deny.length + own.length > DENY_OUT_MAX) {
-    return refuse(400, 'runner_network_full',
-      `a runner's network policy denies ${deny.length} mining-pool addresses, so at most ${DENY_OUT_MAX - deny.length} deny_out entries of your own fit (you sent ${own.length})`,
-      { max: DENY_OUT_MAX - deny.length, mandatory: deny.length });
-  }
-  const allow = n.allow_out !== undefined ? n.allow_out : n.allowOut;
-  if (Array.isArray(allow)) {
-    for (const a of allow) {
-      const hit = typeof a === 'string' ? deny.find((d) => cidrCoversIpv4(a, d)) : undefined;
-      if (hit) return refuse(400, 'runner_network_conflict', `allow_out ${JSON.stringify(a)} would let a runner reach a mining pool's address (${hit}), which a runner never may`);
-    }
-  }
-  return { network: { ...n, deny_out: [...deny, ...own] } };
+  const m = mergeMandatory(pool, (theirs as unknown[] | undefined) ?? [], n.allow_out !== undefined ? n.allow_out : n.allowOut, 'allow_out');
+  if ('status' in m) return m;
+  return { network: { ...n, deny_out: m.deny } };
 }
+
+/**
+ * A runner's network policy after create (api/sandboxes.ts applyNetworkPolicy,
+ * behind POST /:id/network and /:id/egress-policy), as normalized: the same
+ * mandatory entries as at create (mergeMandatory). Both routes replace the
+ * whole policy, so without this a `{}` took the pool entries off a runner.
+ */
+export function runnerPolicy<P extends { allow: string[]; deny: string[] }>(policy: P): P | Refusal {
+  const pool = runnerNetwork().network?.deny_out ?? [];
+  if (!pool.length) return policy;
+  const m = mergeMandatory(pool, policy.deny, policy.allow, 'allow');
+  if ('status' in m) return m;
+  return { ...policy, deny: m.deny as string[] };
+}
+
+/** Whether a sandbox row is a runner VM made with `runner` (its reserved metadata key). */
+export const isApiRunner = (metadata: unknown): boolean =>
+  !!metadata && typeof metadata === 'object' && (metadata as Record<string, unknown>)[RUNNER_META_KEY] === RUNNER_META_API;
 
 /** A bare IPv4 address as the /32 the create stores it as; anything else as written. */
 const asCidr = (e: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(e.trim()) ? `${e.trim()}/32` : e.trim());
@@ -144,6 +171,9 @@ const asCidr = (e: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(e.trim()) ? `${e.trim
 const unverified = (regions: string[]): Refusal => refuse(503, 'runner_limit_unverified',
   `this organization's runners in ${regions.join(', ')} could not be counted against its runner limits; retry shortly`,
   { regions, retry_after: 5 });
+
+/** The refusals that come from counting the org's runners: a retry whose own sandbox is now counted gets its replay instead. */
+const CAP_CODES = new Set(['runner_limit', 'runner_limit_reached', 'runner_limit_unverified']);
 
 export type RunnerPlan = {
   body: Record<string, unknown>;
@@ -379,12 +409,19 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   // refused there, never created from the unexpanded body (replayOnly).
   const idemKey = c.req.header('idempotency-key')?.trim() || null;
   const keyed = !!idemKey && !idemKeyInvalid(idemKey);
-  const replay = keyed && await replayIsLive(auth, idemKey!);
+  let replay = keyed && await replayIsLive(auth, idemKey!);
   let plan: RunnerPlan | null = null;
   if (!replay) {
     const p = await planRunner(auth, body, planDeps, peers);
-    if ('status' in p) return c.json(p.body, p.status as any);
-    plan = p;
+    if ('status' in p) {
+      // A cap refusal for a key whose sandbox went live meanwhile (the first
+      // try of this create committed while this one counted): its replay,
+      // not a cap. Nothing was made: planRunner leases copies after the caps.
+      if (!(keyed && CAP_CODES.has(String(p.body.code)) && await replayIsLive(auth, idemKey!))) return c.json(p.body, p.status as any);
+      replay = true;
+    } else {
+      plan = p;
+    }
   }
   c.set('runnerCreate', (plan ? { hashBody: original, pool: plan.pool } : { hashBody: original, pool: null, replayOnly: true }) satisfies RunnerCreateCtx);
   reseed(c, plan ? plan.body : body);

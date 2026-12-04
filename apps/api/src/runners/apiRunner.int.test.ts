@@ -250,6 +250,118 @@ dbTest('an idempotent retry of a runner create gets its sandbox back, even when 
   }
 });
 
+dbTest('a retry refused at the cap while its own first try committed meanwhile gets that sandbox back, not a 429', async () => {
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], apiRunnerMax: 1 } }, 'apiRunner.int.test');
+  await loadConfig();
+  const key = `idem-race-${Date.now()}`;
+  const body = { runner: { size: '2vcpu', ttl_seconds: 900 } };
+  const send = () => app.request('/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify(body),
+  });
+  // The retry's count runs while the first try commits: the first try lands
+  // inside the retry's admission, and the retry's count includes its sandbox.
+  let first: Response | null = null;
+  planDeps.peers = async () => {
+    if (first) return { counts: { api: 0, all: 0 }, unavailable: [] };   // the first try's own admission
+    first = new Response();
+    first = await send();
+    return { counts: { api: 1, all: 1 }, unavailable: [] };
+  };
+  try {
+    const retry = await send();
+    const r = await retry.json() as any;
+    expect(first!.status, await first!.clone().text()).toBe(201);
+    const a = await first!.json() as any;
+    expect([retry.status, r.code, r.id, r.replayed]).toEqual([200, undefined, a.id, true]);
+    expect(r.runner?.size).toBe('2vcpu');
+    expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org} AND deleted_at IS NULL AND metadata->>'runner'='api'`)[0]!.n).toBe(1);
+  } finally {
+    planDeps.peers = realDeps.peers;
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
+dbTest('a runner create writes its lifetime in the INSERT, in the create transaction', async () => {
+  const probe = `runner_ttl_probe_${process.pid}`;
+  await pg.unsafe(`CREATE TABLE ${probe} (id text, expires_at timestamptz)`);
+  await pg.unsafe(`CREATE FUNCTION ${probe}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO ${probe} VALUES (NEW.id, NEW.expires_at); RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${probe}_trg AFTER INSERT ON sandboxes FOR EACH ROW EXECUTE FUNCTION ${probe}_fn()`);
+  try {
+    for (const [runner, ttl] of [[{ size: '2vcpu' }, RUNNER_TTL_DEFAULT_S], [{ size: '2vcpu', ttl_seconds: 600 }, 600]] as const) {
+      const r = await call('POST', '', { runner });
+      expect(r.status, await r.clone().text()).toBe(201);
+      const b = await r.json() as any;
+      const [born] = await pg.unsafe(`SELECT expires_at FROM ${probe} WHERE id = $1`, [b.id]);
+      // Born with its lifetime: no statement after the create's commit adds it.
+      expect(born?.expires_at ?? null).not.toBeNull();
+      expect(new Date(born!.expires_at).toISOString()).toBe(b.expires_at);
+      expect(b.runner.expires_at).toBe(b.expires_at);
+      expect(near(b.expires_at, ttl * 1000)).toBe(true);
+    }
+  } finally {
+    await pg.unsafe(`DROP TRIGGER IF EXISTS ${probe}_trg ON sandboxes`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS ${probe}_fn()`);
+    await pg.unsafe(`DROP TABLE IF EXISTS ${probe}`);
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
+dbTest('after create, the network routes cannot take the mining-pool deny entries off a runner', async () => {
+  resetBlocklist();
+  setResolver(async () => ['192.0.2.10', '192.0.2.11']);
+  await resolvePools(parseBlocklist('pool-a.example\n'));
+  const pools = ['192.0.2.10/32', '192.0.2.11/32'];
+  try {
+    const made = await call('POST', '', { runner: { size: '2vcpu' } });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { id } = await made.json() as any;
+    // Stopped: the routes store the policy for the next boot (no host round trip).
+    await pg`UPDATE sandboxes SET state='stopped' WHERE id=${id}`;
+    const stored = async () => (await pg`SELECT metadata FROM sandboxes WHERE id=${id}`)[0]!.metadata.network;
+    expect((await stored()).deny).toEqual(pools);
+
+    // A replace with {} (clear everything) keeps the pool entries; the caller's own go after them.
+    for (const [path, body, own] of [
+      [`/${id}/network`, {}, []],
+      [`/${id}/network`, { deny_out: ['10.1.0.0/16'] }, ['10.1.0.0/16']],
+      [`/${id}/egress-policy`, { mode: 'allow', cidrs: ['10.2.0.0/16'] }, ['10.2.0.0/16']],
+    ] as const) {
+      const r = await call('POST', path, body);
+      expect([path, r.status], await r.clone().text()).toEqual([path, 200]);
+      expect((await stored()).deny).toEqual([...pools, ...own]);
+    }
+    // An allow that reaches a pool address, through either route: refused, and the stored policy stays.
+    const before = await stored();
+    for (const [path, body] of [
+      [`/${id}/network`, { allow_out: ['192.0.2.0/24'], deny_out: ['0.0.0.0/0'] }],
+      [`/${id}/egress-policy`, { mode: 'deny', cidrs: ['0.0.0.0/1', '128.0.0.0/1'] }],
+    ] as const) {
+      const r = await call('POST', path, body);
+      expect([path, r.status, (await r.json() as any).code]).toEqual([path, 400, 'runner_network_conflict']);
+    }
+    expect(await stored()).toEqual(before);
+    // A deny list with no room left for the pool entries: refused, never cut.
+    const full = Array.from({ length: DENY_OUT_MAX }, (_, i) => `10.9.${i}.0/24`);
+    const r = await call('POST', `/${id}/network`, { deny_out: full });
+    expect([r.status, (await r.json() as any).code]).toEqual([400, 'runner_network_full']);
+    expect(await stored()).toEqual(before);
+
+    // A sandbox that is not a runner is not touched: {} clears it.
+    const plain = await makeSandbox(pg, { orgId: org, templateId: userTpl, hostId: host });
+    await pg`UPDATE sandboxes SET state='stopped' WHERE id=${plain}`;
+    expect((await call('POST', `/${plain}/network`, {})).status).toBe(200);
+    expect((await pg`SELECT metadata FROM sandboxes WHERE id=${plain}`)[0]!.metadata.network.deny).toEqual([]);
+  } finally {
+    resetBlocklist();
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
 dbTest('the runner caps count the org\'s runners in its other regions, and refuse when one cannot be counted', async () => {
   await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
   const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
