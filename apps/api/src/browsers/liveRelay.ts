@@ -960,21 +960,22 @@ const isMove = (m: any) => m?.method === 'Input.dispatchMouseEvent' && m.params?
   && (m.params.button ?? 'none') === 'none' && !m.params.buttons;
 
 /**
- * A handoff's first moments: a control link's input waits here until the handoff's input opens
- * (inputOpen; the invariant at the top), by when every control-plane process has read the
+ * A handoff's first moments: a control link's input, and a drive link's (the dashboard's viewer), waits
+ * here until the handoff's input opens (inputOpen; the invariant at the top), by when every control-plane process has read the
  * handoff or holds every agent it has (fenced); before it, an agent connected through another
  * process could still see what the person types, as frames, console messages and Network events.
  * It then goes on in the order it came, each judged by the scope as it goes. Once one is held,
  * every command after it waits behind it (a detach must not overtake the keys before it), but the
  * screencast's frame acks: watching goes on. A mouse move with no button down right after another
  * takes its place (the one replaced is answered as done), so a moving pointer cannot fill the queue;
- * a drag keeps every point. Held for
+ * a drag keeps every point. A drive link's own calls (open, close or move a tab) are not hands: they
+ * wait only behind held input. Held for
  * one handoff: if that one ends first, what waited for it is refused, never sent. True when `m` was
  * held (or refused: too much held).
  */
 function holdInput(ws: Ws, live: LiveState, t: string, m: any): boolean {
   if (!live.input.length) {
-    if (live.link.m !== 'control' || typeof m?.method !== 'string' || !HANDS.has(m.method)) return false;
+    if ((live.link.m !== 'control' && live.link.m !== 'drive') || typeof m?.method !== 'string' || !HANDS.has(m.method)) return false;
     const gate = activeGate(live.link.s);
     if (!gate || inputOpen(gate)) return false;
     live.inputFor = gate.id;

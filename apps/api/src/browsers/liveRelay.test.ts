@@ -437,7 +437,9 @@ test('a drive link opens and moves web pages, steps only to history it was shown
   await tagCdpSocket(ws.data, link({ m: 'drive' }));
   const client = openLive(ws, s);
   client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
-  _test.gates.set('sbx_A', handoff());
+  // A handoff every process has read (its input open): a drive link acts through it, as the agent cannot.
+  // Before input_at its input waits, as a control link's does (the next test of a handoff's first seconds).
+  _test.gates.set('sbx_A', settled());
   cdpMessage(ws, msg({ id: 1, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
   cdpMessage(ws, msg({ id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } }));
   cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'file:///etc/passwd' }, sessionId: 'S' }));
@@ -615,6 +617,25 @@ test('a control link\'s input waits for the handoff\'s input_at, then goes on in
   // Past input_at, input goes straight on.
   cdpMessage(ws, msg({ id: 5, method: 'Input.insertText', params: { text: 'd' }, sessionId: 'S' }));
   expect(guestMethods(s).at(-1)).toEqual([5, 'Input.insertText']);
+});
+
+test('a drive link\'s input (the dashboard\'s viewer) waits for input_at as a control link\'s does; its tab calls wait only behind held input', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 150).toISOString() }));
+  attached(openLive(ws, s));
+  // Opening a tab is not input: it goes at once while nothing is held.
+  cdpMessage(ws, msg({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget']]);
+  // The person's keys wait, and the address bar's navigation after them waits behind them, in order.
+  cdpMessage(ws, msg({ id: 2, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget']]);
+  await Bun.sleep(200);
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget'], [2, 'Input.dispatchKeyEvent'], [3, 'Page.navigate']]);
+  // Past input_at, input goes straight on.
+  cdpMessage(ws, msg({ id: 4, method: 'Input.insertText', params: { text: 'd' }, sessionId: 'S' }));
+  expect(guestMethods(s).at(-1)).toEqual([4, 'Input.insertText']);
 });
 
 test('held input is judged as it goes: a tab that moved to chrome://newtab meanwhile refuses it', async () => {
