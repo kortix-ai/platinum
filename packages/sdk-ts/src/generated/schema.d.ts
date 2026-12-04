@@ -548,6 +548,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/runners/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1RunnersLive"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes": {
         parameters: {
             query?: never;
@@ -1816,7 +1832,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply (live runners: 429 runner_limit). */
+        /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap. */
         RunnerSpec: {
             /**
              * @description 4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
@@ -1841,7 +1857,7 @@ export interface components {
             tag: string;
             /** @description Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts). */
             path: string;
-            /** @description Accepted; the cache volume grows on demand within the organization's volume limits. */
+            /** @description The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs. */
             size_gb?: number;
         };
         RunnerCache: {
@@ -1879,6 +1895,29 @@ export interface components {
             error?: string;
             /** @description delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it. */
             code?: string;
+        };
+        /** @description The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer. */
+        RunnerLive: {
+            /** @description The region that answered. */
+            region: string | null;
+            /** @description Live runner VMs made through POST /v1/sandboxes with `runner`. */
+            api_runners: number;
+            /** @description Those plus the organization's live GitHub runner VMs. */
+            runners: number;
+            limits: components["schemas"]["RunnerLimits"];
+            regions?: components["schemas"]["RunnerLiveRegions"];
+        };
+        RunnerLimits: {
+            /** @description The most API runner VMs live at once (429 runner_limit_reached past it). */
+            api_runners: number;
+            /** @description The most vCPUs one API runner VM may have (403 runner_size_over_cap). */
+            api_runner_vcpus: number;
+            /** @description The most runner VMs of every kind live at once (429 runner_limit). */
+            runners: number;
+        };
+        /** @description With ?regions=all: the regions that did not answer (their runners are not in the counts). */
+        RunnerLiveRegions: {
+            unavailable: string[];
         };
         RunnerCacheEntry: {
             tag?: string;
@@ -5757,6 +5796,35 @@ export interface operations {
                     "application/json": {
                         caches: components["schemas"]["RunnerCacheEntry"][];
                     };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1RunnersLive: {
+        parameters: {
+            query?: {
+                regions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerLive"];
                 };
             };
             /** @description Unauthorized */

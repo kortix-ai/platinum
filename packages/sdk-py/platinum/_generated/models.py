@@ -32,7 +32,7 @@ class RunnerCacheRequest(BaseModel):
     )
     tag: constr(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') = Field(..., description='The cache, per organization. Made on first use (empty).')
     path: str = Field(..., description='Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).')
-    size_gb: conint(ge=1, le=1000) | None = Field(None, description="Accepted; the cache volume grows on demand within the organization's volume limits.")
+    size_gb: conint(ge=1, le=1000) | None = Field(None, description="The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs.")
 
 
 class RunnerCache(BaseModel):
@@ -73,6 +73,19 @@ class RunnerFinished(BaseModel):
     caches: list[Cache]
     error: str | None = None
     code: str | None = Field(None, description='delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.')
+
+
+class RunnerLimits(BaseModel):
+    api_runners: int = Field(..., description='The most API runner VMs live at once (429 runner_limit_reached past it).')
+    api_runner_vcpus: int = Field(..., description='The most vCPUs one API runner VM may have (403 runner_size_over_cap).')
+    runners: int = Field(..., description='The most runner VMs of every kind live at once (429 runner_limit).')
+
+
+class RunnerLiveRegions(BaseModel):
+    """
+    With ?regions=all: the regions that did not answer (their runners are not in the counts).
+    """
+    unavailable: list[str]
 
 
 class RunnerCacheEntry(BaseModel):
@@ -1700,7 +1713,7 @@ class OidcTrust(BaseModel):
 
 class RunnerSpec(BaseModel):
     """
-    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply (live runners: 429 runner_limit).
+    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -1709,6 +1722,17 @@ class RunnerSpec(BaseModel):
     image: Image | None = 'ubuntu-2404'
     caches: list[RunnerCacheRequest] | None = Field(None, description="Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches' next versions (last finish wins); anything else discards them.", max_length=8)
     ttl_seconds: conint(ge=60, le=86400) | None = Field(3600, description='Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.')
+
+
+class RunnerLive(BaseModel):
+    """
+    The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.
+    """
+    region: str | None = Field(..., description='The region that answered.')
+    api_runners: int = Field(..., description='Live runner VMs made through POST /v1/sandboxes with `runner`.')
+    runners: int = Field(..., description="Those plus the organization's live GitHub runner VMs.")
+    limits: RunnerLimits
+    regions: RunnerLiveRegions | None = None
 
 
 class Browser(BaseModel):

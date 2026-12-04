@@ -15,6 +15,12 @@
 //   after    on a created sandbox: the caches' copies are bound to it, its
 //            expires_at is stamped, and the response gains expires_at (and
 //            `runner`). On any refusal the copies are discarded.
+//   replay   a retry with an Idempotency-Key that already made a live
+//            sandbox skips the plan, so no cap or copy stands between the
+//            caller and its own sandbox: the create answers the replay (or
+//            422 for a different body under the same key).
+//
+// The runner caps are the org's, across its regions (runnerPeers.ts).
 //
 // metadata.runner is reserved: only this wrapper writes it, so the guards that
 // key on runner = "api" (abuse, the free allowance) cannot be claimed or
@@ -27,7 +33,10 @@ import { sandboxes } from '../db/schema';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { apiRunnerCaps, orgMaxRunners, orgVolumesEnabled, runnersOn, volumesAvailable, VOLUMES_UNAVAILABLE_MESSAGE } from '../config';
-import { apiRunnerAdmission, apiRunnerPool, liveApiRunners } from './apiRunners';
+import { apiRunnerAdmission, apiRunnerPool, regionRunnerCounts } from './apiRunners';
+import { NO_PEERS, peerRunnerCounts, type PeerCounts } from './runnerPeers';
+import { idemActorKey, idemKeyInvalid } from '../idempotency';
+import { sandboxIdempotencyKeys } from '../db/schema';
 import { readTextCapped } from '../jsonBodyCap';
 import { scopedSandboxIds } from '../sandboxScope';
 import { servedHere } from '../crossRegionProxy';
@@ -35,8 +44,9 @@ import { normalizeToPublicRegion } from '../regions';
 import { parseSandboxVolumes } from '../vol/mounts';
 import { expiresAtFor, expiresAtJson, stampExpiry, ttlRefusal, TTL_MAX_S } from '../sandboxTtl';
 import { DENY_OUT_MAX, readyRunnerTemplates, runnerNetwork } from './image';
+import { cidrCoversIpv4 } from './cidr';
 import { sizeFor, type Vcpu } from './labels';
-import { LIVE_STATES, ORG_MAX_RUNNERS } from './vm';
+import { ORG_MAX_RUNNERS } from './vm';
 import {
   CACHE_TAG_RE, CacheError, MAX_CACHES_PER_RUNNER, bindCaches, cacheJson, cachesOf, cleanStopScript, copyGroupName, dropCaches, leaseCaches,
   markFinished, openCopiesOf, type CacheCopy,
@@ -81,6 +91,11 @@ export type RunnerCreateCtx = {
   hashBody: unknown;
   /** The pool the shorthand chose: the create places there without the org's per-pool grant. */
   pool: string | null;
+  /**
+   * The wrapper found this request's Idempotency-Key on a live sandbox and did
+   * not plan it: the create may only answer the replay (or 422), never create.
+   */
+  replayOnly?: true;
 };
 
 export type Refusal = { status: number; body: Record<string, unknown> };
@@ -89,33 +104,46 @@ const refuse = (status: number, code: string, error: string, extra: Record<strin
 /** The size's vCPUs. */
 export const vcpuOf = (size: RunnerSize): Vcpu => Number(size.replace('vcpu', '')) as Vcpu;
 
-/** Live runner VMs of the org: its API runners and its GitHub runner VMs, counted together against orgMaxRunners. */
-export async function liveRunners(orgId: string): Promise<number> {
-  const rows = await db.execute(sql`
-    SELECT (SELECT count(*) FROM sandboxes
-             WHERE org_id = ${orgId} AND deleted_at IS NULL AND state NOT IN ('deleted', 'failed-start')
-               AND metadata ->> ${RUNNER_META_KEY} = ${RUNNER_META_API})::int
-         + (SELECT count(*) FROM runner_vms WHERE org_id = ${orgId}
-             AND state IN (${sql.join(LIVE_STATES.map((s) => sql`${s}`), sql`, `)}))::int AS n`) as unknown as Array<{ n: number }>;
-  return Number(rows[0]?.n ?? 0);
+/**
+ * The runner's network policy: the mining-pool deny list (image.ts
+ * runnerNetwork) on top of the caller's. The mandatory entries come first and
+ * are never dropped: a caller deny list that leaves no room for them is
+ * refused, never cut, and so is an allow entry that covers one of them (the
+ * host accepts allow before deny, egresspolicy/policy.go). The caller's list
+ * may be deny_out or denyOut (api/network.ts normalizeNetwork reads either);
+ * the answer always says deny_out. A policy that is not an object, or a deny
+ * list that is not an array, is left as it is for the create to refuse.
+ */
+export function withRunnerDeny(network: unknown): { network: unknown } | Refusal {
+  const deny = runnerNetwork().network?.deny_out ?? [];
+  if (network === undefined || network === null) return { network: deny.length ? { deny_out: deny } : undefined };
+  if (typeof network !== 'object' || Array.isArray(network) || !deny.length) return { network };
+  const { denyOut, ...n } = network as Record<string, unknown>;
+  const theirs = n.deny_out !== undefined ? n.deny_out : denyOut;
+  if (theirs !== undefined && !Array.isArray(theirs)) return { network };
+  const own = ((theirs as unknown[] | undefined) ?? []).filter((e) => typeof e !== 'string' || !deny.includes(asCidr(e)));
+  if (deny.length + own.length > DENY_OUT_MAX) {
+    return refuse(400, 'runner_network_full',
+      `a runner's network policy denies ${deny.length} mining-pool addresses, so at most ${DENY_OUT_MAX - deny.length} deny_out entries of your own fit (you sent ${own.length})`,
+      { max: DENY_OUT_MAX - deny.length, mandatory: deny.length });
+  }
+  const allow = n.allow_out !== undefined ? n.allow_out : n.allowOut;
+  if (Array.isArray(allow)) {
+    for (const a of allow) {
+      const hit = typeof a === 'string' ? deny.find((d) => cidrCoversIpv4(a, d)) : undefined;
+      if (hit) return refuse(400, 'runner_network_conflict', `allow_out ${JSON.stringify(a)} would let a runner reach a mining pool's address (${hit}), which a runner never may`);
+    }
+  }
+  return { network: { ...n, deny_out: [...deny, ...own] } };
 }
 
-/**
- * The mining-pool deny list on top of the caller's network policy: appended to
- * its deny_out (the caller's entries first, at most DENY_OUT_MAX in all), or
- * the runner's own policy when the caller sent none. A policy this cannot
- * read is left as it is for the create to judge.
- */
-export function withRunnerDeny(network: unknown): unknown {
-  const deny = runnerNetwork().network?.deny_out ?? [];
-  if (network === undefined || network === null) return deny.length ? { deny_out: deny } : undefined;
-  if (typeof network !== 'object' || Array.isArray(network)) return network;
-  const n = network as Record<string, unknown>;
-  if (n.deny_out !== undefined && !Array.isArray(n.deny_out)) return network;
-  const mine = (n.deny_out as unknown[] | undefined) ?? [];
-  const merged = [...mine, ...deny.filter((d) => !mine.includes(d))].slice(0, Math.max(DENY_OUT_MAX, mine.length));
-  return { ...n, deny_out: merged };
-}
+/** A bare IPv4 address as the /32 the create stores it as; anything else as written. */
+const asCidr = (e: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(e.trim()) ? `${e.trim()}/32` : e.trim());
+
+/** The refusal when another region's runners could not be counted: the cap is not applied as if they were none. */
+const unverified = (regions: string[]): Refusal => refuse(503, 'runner_limit_unverified',
+  `this organization's runners in ${regions.join(', ')} could not be counted against its runner limits; retry shortly`,
+  { regions, retry_after: 5 });
 
 export type RunnerPlan = {
   body: Record<string, unknown>;
@@ -127,11 +155,14 @@ export type RunnerPlan = {
 /** What planRunner asks of the world: the copy maker and the volume gates (tests replace them). */
 export type PlanDeps = {
   lease: typeof leaseCaches;
+  /** The org's runners in its other regions, asked with this request's credential (runnerPeers.ts). */
+  peers: (c: any, orgId: string) => Promise<PeerCounts>;
   /** null when volumes (so caches) can be used by the org, else the refusal. */
   volumesRefusal: (orgId: string) => Refusal | null;
 };
 export const planDeps: PlanDeps = {
   lease: leaseCaches,
+  peers: peerRunnerCounts,
   volumesRefusal: (orgId) => {
     if (!volumesAvailable()) return refuse(503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
     if (!orgVolumesEnabled(orgId)) return refuse(404, 'not_found', 'volumes are not enabled for this organization, so runner caches are not either');
@@ -144,7 +175,11 @@ export const planDeps: PlanDeps = {
  * Validates everything before the first copy is made, so a refused create
  * leaves nothing behind.
  */
-export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, deps: PlanDeps = planDeps): Promise<RunnerPlan | Refusal> {
+export async function planRunner(
+  auth: AuthCtx, json: Record<string, unknown>, deps: Pick<PlanDeps, 'lease' | 'volumesRefusal'> = planDeps,
+  /** The org's runners in its other regions; none by default. */
+  peers: () => Promise<PeerCounts> = async () => NO_PEERS,
+): Promise<RunnerPlan | Refusal> {
   if (!runnersOn()) return refuse(404, 'runners_disabled', 'runners are not enabled on this deployment');
   const parsed = RunnerSpec.safeParse(json.runner);
   if (!parsed.success) {
@@ -192,7 +227,10 @@ export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, d
   const templateId = (await readyRunnerTemplates()).get(imageKey);
   if (!templateId) return refuse(503, 'runner_image_unavailable', `no ${r.image} runner template is ready on this deployment`, { retry_after: 60 });
 
-  const live = await liveRunners(auth.orgId);
+  // The org's runners in every region it may use: this one's rows, and what its others answer.
+  const [here, there] = await Promise.all([regionRunnerCounts(auth.orgId), peers()]);
+  if (there.unavailable.length) return unverified(there.unavailable);
+  const live = here.all + there.counts.all;
   const max = orgMaxRunners(auth.orgId, ORG_MAX_RUNNERS);
   if (live >= max) {
     return refuse(429, 'runner_limit', `this organization has ${live} live runner VMs, its limit is ${max}: finish or delete one first`, { limit: max, live });
@@ -200,7 +238,7 @@ export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, d
 
   const vcpu = vcpuOf(r.size);
   // The self-serve runner caps (apiRunners.ts): live API runners and vCPUs per VM, raised per org or tier.
-  const capped = await apiRunnerAdmission(auth.orgId, vcpu, auth.role === 'admin');
+  const capped = await apiRunnerAdmission(auth.orgId, vcpu, auth.role === 'admin', there.counts.api);
   if (capped) return refuse(capped.status, capped.code, capped.error, { cap: capped.cap });
   const size = sizeFor(vcpu);
   // runners.host_pool for a paying org, the general fleet for a restricted one (apiRunners.ts apiRunnerPool).
@@ -214,7 +252,9 @@ export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, d
   }
   const { runner: _r, ttl_seconds: _t, ...rest } = json;
   const userMeta = json.metadata && typeof json.metadata === 'object' && !Array.isArray(json.metadata) ? json.metadata as Record<string, unknown> : {};
-  const network = withRunnerDeny(json.network);
+  const net = withRunnerDeny(json.network);
+  if ('status' in net) return net;
+  const network = net.network;
   const body: Record<string, unknown> = {
     ...rest,
     template: templateId,
@@ -231,6 +271,13 @@ export async function planRunner(auth: AuthCtx, json: Record<string, unknown>, d
   return { body, spec: { size: r.size, image: r.image, ttlSeconds }, copies, pool };
 }
 
+/** A replayed runner create's size, image and lifetime, read from its request (its plan was made by the first call). */
+function replaySpec(json: Record<string, unknown>): RunnerPlan['spec'] | null {
+  const r = RunnerSpec.safeParse(json.runner);
+  if (!r.success) return null;
+  return { size: r.data.size, image: r.data.image, ttlSeconds: r.data.ttl_seconds ?? (json.ttl_seconds as number | undefined) ?? RUNNER_TTL_DEFAULT_S };
+}
+
 /** The caller's metadata without the reserved runner key. Mutates and returns whether it dropped one. */
 function dropReservedMeta(json: Record<string, unknown>): boolean {
   const m = json.metadata;
@@ -245,25 +292,42 @@ const reseed = (c: any, json: unknown) => { (c.req as any).bodyCache = { text: P
 /**
  * The caps planRunner checked, asked again once the new VM's row exists. The
  * admission count is read, not reserved, so creates racing for the last slot
- * all pass it; counted again here, with every committed create in, a VM that
- * finds its org over a cap is deleted and its create refused. Every racer that
- * keeps its VM saw the org within its caps after its own row committed, so the
- * last of them saw every survivor: the caps hold. (Racers may all refuse each
- * other; a retry then gets in.)
+ * all pass it; counted again here, with every committed create in (this
+ * region's rows and the other regions' answers), a VM that finds its org over
+ * a cap is deleted and its create refused. Every racer that keeps its VM saw
+ * the org within its caps after its own row committed, so the last of them saw
+ * every survivor: the caps hold. (Racers may all refuse each other; a retry
+ * then gets in.) Another region that does not answer here leaves the create
+ * standing: admission already counted it moments before.
  */
-export async function overCapAfterCreate(auth: AuthCtx): Promise<Refusal | null> {
+export async function overCapAfterCreate(auth: AuthCtx, peers: () => Promise<PeerCounts> = async () => NO_PEERS): Promise<Refusal | null> {
+  const [here, there] = await Promise.all([regionRunnerCounts(auth.orgId), peers()]);
+  if (there.unavailable.length) console.warn(`[runners] ${auth.orgId}: the cap recheck could not count ${there.unavailable.join(', ')}; the create stands`);
   const max = orgMaxRunners(auth.orgId, ORG_MAX_RUNNERS);
-  const live = await liveRunners(auth.orgId);
+  const live = here.all + there.counts.all;
   if (live > max) {
     return refuse(429, 'runner_limit', `this organization has ${live - 1} live runner VMs, its limit is ${max}: finish or delete one first`, { limit: max, live: live - 1 });
   }
   if (auth.role === 'admin') return null;
   const cap = apiRunnerCaps(auth.orgId).maxConcurrent;
-  const api = await liveApiRunners(auth.orgId);
+  const api = here.api + there.counts.api;
   if (api > cap) {
     return refuse(429, 'runner_limit_reached', `this organization has ${api - 1} live runners, its limit is ${cap}; finish or delete one, or ask support to raise it`, { cap });
   }
   return null;
+}
+
+/**
+ * Whether this caller's Idempotency-Key already names a live sandbox, so the
+ * create will answer it as a replay (api/sandboxes.ts, the replay lookup). The
+ * key is the caller's own (sandbox_idempotency_keys: org, actor, key).
+ */
+export async function replayIsLive(auth: AuthCtx, key: string): Promise<boolean> {
+  const [hit] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxIdempotencyKeys)
+    .innerJoin(sandboxes, eq(sandboxes.id, sandboxIdempotencyKeys.sandboxId))
+    .where(and(eq(sandboxIdempotencyKeys.orgId, auth.orgId), eq(sandboxIdempotencyKeys.actorKey, idemActorKey(auth)), eq(sandboxIdempotencyKeys.key, key)))
+    .limit(1);
+  return !!hit && !hit.deletedAt && !['failed-start', 'deleted', 'lost'].includes(hit.state);
 }
 
 /** Delete a sandbox this wrapper cannot vouch for (its lifetime could not be stamped, or it put its org over a runner cap). Best effort. */
@@ -309,9 +373,18 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', max: TTL_MAX_S }, 400);
 
   const t0 = Date.now();
+  const peers = () => planDeps.peers(c, auth.orgId);
+  // A retry of a runner create whose sandbox is live: its own VM may hold the
+  // last slot, so the caps (and a second set of copies) never come before the
+  // replay. The create answers it; a key whose sandbox went meanwhile is
+  // refused there, never created from the unexpanded body (replayOnly).
+  const idemKey = c.req.header('idempotency-key')?.trim() || null;
+  const replay = hasRunner && !!idemKey && !idemKeyInvalid(idemKey) && await replayIsLive(auth, idemKey);
   let plan: RunnerPlan | null = null;
-  if (hasRunner) {
-    const p = await planRunner(auth, body);
+  if (replay) {
+    c.set('runnerCreate', { hashBody: original, pool: null, replayOnly: true } satisfies RunnerCreateCtx);
+  } else if (hasRunner) {
+    const p = await planRunner(auth, body, planDeps, peers);
     if ('status' in p) return c.json(p.body, p.status);
     plan = p;
     c.set('runnerCreate', { hashBody: original, pool: p.pool } satisfies RunnerCreateCtx);
@@ -334,13 +407,15 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
     await dropCaches(auth.orgId, leaseIds, `the create answered ${res.status}`).catch(() => {});
     return res;
   }
-  const ttlSeconds = plan ? plan.spec.ttlSeconds : body.ttl_seconds as number;
+  // A replay's shape is its request's: the same key with another body was answered 422 above.
+  const spec = plan?.spec ?? (replay ? replaySpec(body) : null);
+  const ttlSeconds = spec ? spec.ttlSeconds : body.ttl_seconds as number;
   let caches: CacheCopy[] = plan?.copies ?? [];
   let expiresAt: Date | null = null;
   if (out.replayed) {
     // A retry of a create that already made its sandbox: these copies were for nothing.
     await dropCaches(auth.orgId, leaseIds, 'the create was an idempotent replay').catch(() => {});
-    caches = plan ? await cachesOf(auth.orgId, id) : [];
+    caches = spec ? await cachesOf(auth.orgId, id) : [];
   } else {
     await bindCaches(auth.orgId, leaseIds, id).catch((e: any) => console.warn(`[runners] ${id}: binding cache copies failed: ${e?.message ?? e}`));
   }
@@ -361,7 +436,7 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   }
   if (plan && !out.replayed) {
     let over: Refusal | null = null;
-    try { over = await overCapAfterCreate(auth); }
+    try { over = await overCapAfterCreate(auth, peers); }
     catch (e: any) { console.warn(`[runners] ${id}: the cap recheck failed, the create stands: ${e?.message ?? e}`); }
     if (over) {
       await failClosed(auth, id, 'it put its org over a runner cap');
@@ -371,7 +446,7 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   const exp = expiresAtJson(expiresAt);
   const augmented = {
     ...out, expires_at: exp,
-    ...(plan ? { runner: { size: plan.spec.size, image: plan.spec.image, expires_at: exp, caches: caches.map(cacheJson) } } : {}),
+    ...(spec ? { runner: { size: spec.size, image: spec.image, expires_at: exp, caches: caches.map(cacheJson) } } : {}),
   };
   const headers = new Headers(res.headers);
   headers.delete('content-length');

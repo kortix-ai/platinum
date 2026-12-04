@@ -37,7 +37,7 @@ import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
-import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
@@ -4248,7 +4248,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
-    const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
+    const actorKey = idemActorKey(auth);
     // Reject an oversized body before parsing it, so a single 100 MiB JSON
     // payload can never be turned into a JS object for the GC to walk. The
     // global Bun cap is the outer safety net; this is the inner one.
@@ -4507,6 +4507,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Corpse. Do NOT delete the key here (pre-tx is racy) — the in-tx path
         // under the advisory lock deletes it and proceeds to a genuine create.
       }
+    }
+    // A runner create the wrapper passed as a replay was not expanded or
+    // capped (runners/apiRunner.ts replayOnly): if its sandbox went between
+    // the two lookups, it never becomes a create here. The retry plans afresh.
+    if (c.get('runnerCreate')?.replayOnly) {
+      return c.json({ error: 'the sandbox this Idempotency-Key created is gone; retry to create a new one', code: 'idempotency_replay_gone' }, 409);
     }
     // Replay missed (or pointed at a corpse) → this is a genuine create, so the
     // operator kill-switch applies after all.
