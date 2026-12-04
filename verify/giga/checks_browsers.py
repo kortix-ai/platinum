@@ -572,9 +572,25 @@ def _survive(ctx):
 
 
 # In the guest: open tabs once, stamp a JS global in each, then (with "check") report which of
-# those tabs still exist and still hold their stamp. Raw DevTools on :9222.
+# those tabs still exist and still hold their stamp. Raw DevTools on :9222, which a browser
+# restored from the template image does not answer when its create does: the create hands it out
+# once the CDP proxy listens ("without waiting for Chromium"), and the proxy holds its own clients
+# until Chromium is up, but nothing holds a client of :9222 itself. The lane's first run opened
+# tabs before Chromium listened ("TypeError: fetch failed", 2026-12-04), so both modes first wait
+# for /json/version, up to TABS_DEVTOOLS_WAIT_S; a resume that cold-booted is waited for the same
+# way, and then reports the tabs it lost instead of a fetch error.
+TABS_DEVTOOLS_WAIT_S = 45
 _TABS_JS = r"""
 const [mode, want] = process.argv.slice(2);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const devtoolsUp = async () => {
+  const end = Date.now() + __WAIT_S__ * 1000;
+  for (;;) {
+    try { if ((await fetch('http://127.0.0.1:9222/json/version')).ok) return; } catch {}
+    if (Date.now() > end) throw new Error('Chromium DevTools (127.0.0.1:9222) did not answer within __WAIT_S__ s');
+    await sleep(250);
+  }
+};
 const list = async () => (await (await fetch('http://127.0.0.1:9222/json/list')).json()).filter((t) => t.type === 'page');
 const ev = (url, expression) => new Promise((res) => {
   const ws = new WebSocket(url); const done = (v) => { try { ws.close(); } catch {} res(v); };
@@ -583,6 +599,7 @@ const ev = (url, expression) => new Promise((res) => {
   ws.onerror = () => done(null); setTimeout(() => done(null), 8000);
 });
 (async () => {
+  await devtoolsUp();
   if (mode === 'open') {
     for (let i = 0; i < 3; i++) await fetch('http://127.0.0.1:9222/json/new?about:blank', { method: 'PUT' });
     const tabs = await list();
@@ -595,7 +612,9 @@ const ev = (url, expression) => new Promise((res) => {
   }
   process.exit(0);
 })().catch((e) => { console.log(JSON.stringify({ error: String(e) })); process.exit(0); });
-"""
+""".replace("__WAIT_S__", str(TABS_DEVTOOLS_WAIT_S))
+# The guest exec's own budget: the DevTools wait plus the tab work.
+TABS_EXEC_MS = (TABS_DEVTOOLS_WAIT_S + 45) * 1000
 FORK_FLAG = "flags.fork_stop_keeps_memory"
 
 
@@ -662,7 +681,7 @@ def browsers_pause_keeps_tabs(ctx):
             bid, sid, _ = _create_running(ctx)
             try:
                 put = "echo " + base64.b64encode(_TABS_JS.encode()).decode() + " | base64 -d > /tmp/giga-tabs.js"
-                out, _, _ = ctx.exec(sid, f"{put} && node /tmp/giga-tabs.js open", timeout_ms=60000)
+                out, _, _ = ctx.exec(sid, f"{put} && node /tmp/giga-tabs.js open", timeout_ms=TABS_EXEC_MS)
                 tabs = json.loads(out.strip().splitlines()[-1])
                 if not isinstance(tabs, list) or len(tabs) < 3:
                     raise Fail(f"opening tabs in the guest: {out[-200:]!r}")
@@ -680,7 +699,7 @@ def browsers_pause_keeps_tabs(ctx):
                     ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
                     if code != 200 or (b or {}).get("status") != "running":
                         raise Fail(f"resume {n} -> {code}: {str((b or {}).get('code') or b)[:160]}")
-                    out, _, _ = ctx.exec(sid, "node /tmp/giga-tabs.js check", timeout_ms=60000, check_rc=False)
+                    out, _, _ = ctx.exec(sid, "node /tmp/giga-tabs.js check", timeout_ms=TABS_EXEC_MS, check_rc=False)
                     try:
                         kept = json.loads(out.strip().splitlines()[-1])
                     except (ValueError, IndexError):
