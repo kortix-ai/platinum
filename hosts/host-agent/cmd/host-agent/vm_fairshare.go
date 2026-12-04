@@ -40,12 +40,26 @@ package main
 //   - CH's NIC bucket is raised to the guest budget, so CH no longer caps a
 //     download at PT_VM_NET_MBPS; TX is held by the TX class above.
 //
+// Floors are admitted, not promised blindly: the floors of all guests plus the
+// default class never add up to more than the guest budget, in either
+// direction. Once budget/floor - 1 guests are attached, every floor is lowered
+// to an equal share of the budget (and that is logged), and raised back as
+// guests leave. A guest that would get less than 1 Mb/s is refused, and so is
+// its boot.
+//
 // Failure is closed: if the host qdiscs cannot be installed at start the
 // feature stays off (CH keeps PT_VM_NET_MBPS); if a TAP cannot be attached the
 // TAP fails and so does that boot, rather than run with only CH's larger
-// bucket. Turning it off (unset the flag, restart the agent) removes the host
-// qdiscs once no running guest is attached; until then they stay, so attached
-// guests keep their TX ceiling.
+// bucket, and whatever part of the attach did apply is undone. Turning it off
+// (unset the flag, restart the agent) removes the host qdiscs only when it is
+// certain no link still redirects into the IFB; if the links cannot be listed
+// or one's filters cannot be read, everything stays.
+//
+// What this does not do: download (guest RX) shaping happens on pt-br0, after
+// the traffic has already crossed the uplink. It decides how guests share what
+// arrives, and it slows TCP senders by dropping, but it cannot stop a sender
+// from filling the uplink's receive side, so it gives the host no guaranteed
+// ingress headroom on the physical link.
 
 import (
 	"fmt"
@@ -210,16 +224,48 @@ func fairHostCmds(c *fairShareCfg, haveTx, haveRx bool) []string {
 // TAP's ingress redirect, in that order (fairAttach drops the last two for a
 // TAP that already redirects). Every line is a replace, but the last is not
 // idempotent: a matchall filter that exists cannot be replaced (EEXIST).
-func fairTapCmds(c *fairShareCfg, tap, mac string, id uint16) []string {
+func fairTapCmds(c *fairShareCfg, tap, mac string, id uint16, floor uint64) []string {
 	return []string{
-		fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%x htb %s", fairTxDev, fairTxMajor, fairRootMinor, fairTxMajor, id, htbRates(c.FloorMbps, c.TxMbps)),
+		fairTxClassCmd(c, id, floor),
 		fmt.Sprintf("qdisc replace dev %s parent %d:%x fq_codel", fairTxDev, fairTxMajor, id),
-		fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%x htb %s", bridgeName, fairRxMajor, fairRootMinor, fairRxMajor, id, htbRates(c.FloorMbps, c.GuestMbps)),
+		fairRxClassCmd(c, id, floor),
 		fmt.Sprintf("qdisc replace dev %s parent %d:%x fq_codel", bridgeName, fairRxMajor, id),
 		fmt.Sprintf("filter replace dev %s parent %d: protocol all pref %d handle 0x%x flower dst_mac %s classid %d:%x", bridgeName, fairRxMajor, fairRxFilterPref, id, strings.ToLower(mac), fairRxMajor, id),
 		fmt.Sprintf("qdisc replace dev %s clsact", tap),
 		fmt.Sprintf("filter replace dev %s ingress pref 1 handle 1 matchall action skbedit priority %d:%x pipe action mirred egress redirect dev %s", tap, fairTxMajor, id, fairTxDev),
 	}
+}
+
+func fairTxClassCmd(c *fairShareCfg, id uint16, floor uint64) string {
+	return fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%x htb %s", fairTxDev, fairTxMajor, fairRootMinor, fairTxMajor, id, htbRates(floor, c.TxMbps))
+}
+
+func fairRxClassCmd(c *fairShareCfg, id uint16, floor uint64) string {
+	return fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%x htb %s", bridgeName, fairRxMajor, fairRootMinor, fairRxMajor, id, htbRates(floor, c.GuestMbps))
+}
+
+// fairFloorFor is the floor each of n guests gets: the configured floor, or
+// less once n guests plus the default class would need more than the budget
+// (each then gets an equal share of it). 0 = n guests cannot each get 1 Mb/s.
+func fairFloorFor(c *fairShareCfg, n int) uint64 {
+	if share := c.GuestMbps / uint64(n+1); share < c.FloorMbps {
+		return share
+	}
+	return c.FloorMbps
+}
+
+// fairRescaleCmds re-sets both default classes and every guest class in ids
+// to floor; ceilings are unchanged (the TX default class's ceiling is its
+// floor, as fairHostCmds sets it).
+func fairRescaleCmds(c *fairShareCfg, ids []uint16, floor uint64) []string {
+	cmds := []string{
+		fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%d htb %s", fairTxDev, fairTxMajor, fairRootMinor, fairTxMajor, fairDefaultMinor, htbRates(floor, floor)),
+		fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%d htb %s", bridgeName, fairRxMajor, fairRootMinor, fairRxMajor, fairDefaultMinor, htbRates(floor, c.GuestMbps)),
+	}
+	for _, id := range ids {
+		cmds = append(cmds, fairTxClassCmd(c, id, floor), fairRxClassCmd(c, id, floor))
+	}
+	return cmds
 }
 
 // fairUntapCmds drops a guest's RX filter and both classes (their fq_codel
@@ -240,16 +286,62 @@ var tcRun = func(lines []string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
+// tcRunAll is tcRun that carries on past a failed line (tc -force): for
+// undoing, where one missing object must not leave the rest behind. A var for
+// tests.
+var tcRunAll = func(lines []string) ([]byte, error) {
+	cmd := exec.Command("tc", "-force", "-batch", "-")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	return cmd.CombinedOutput()
+}
+
 // tcShow returns `tc <args>` output ("" on error). A var for tests.
 var tcShow = func(args ...string) string {
-	out, _ := exec.Command("tc", args...).CombinedOutput()
-	return string(out)
+	out, _ := tcShowErr(args...)
+	return out
+}
+
+// tcShowErr is tcShow with its error, for a caller that must not read a
+// failure as "nothing there". A var for tests.
+var tcShowErr = func(args ...string) (string, error) {
+	out, err := exec.Command("tc", args...).CombinedOutput()
+	return string(out), err
 }
 
 var (
 	fairMu   sync.Mutex
 	fairTaps = map[string]uint16{} // TAP -> class id, for teardown
+	// fairFloorSet is the floor every tracked class and both default classes
+	// were last set to; 0 = not known (a failed batch), so the next attach or
+	// detach re-sets them all.
+	fairFloorSet uint64
+	// fairStartupGuests is how many recovered guests fairShareStartup is about
+	// to attach: their floors are sized for all of them from the first attach,
+	// instead of re-set once per guest.
+	fairStartupGuests int
 )
+
+// fairLiveIDsLocked returns the distinct class ids of tracked TAPs other than
+// skip whose link still exists, and drops entries whose link is gone (the
+// orphan-TAP reaper deletes links without teardownTAP). fairMu held.
+func fairLiveIDsLocked(skip string) []uint16 {
+	seen := map[uint16]bool{}
+	var ids []uint16
+	for tap, id := range fairTaps {
+		if tap == skip {
+			continue
+		}
+		if !fairLinkExists(tap) {
+			delete(fairTaps, tap)
+			continue
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 // fairShareAttachTap shapes a new TAP. A no-op while sharing is off.
 func fairShareAttachTap(tap, mac string) error { return fairAttach(tap, mac, false) }
@@ -276,16 +368,58 @@ func fairAttach(tap, mac string, recovered bool) error {
 	if err != nil {
 		return err
 	}
-	cmds := fairTapCmds(c, tap, mac, id)
-	if recovered && fairTapRedirects(tap) {
-		cmds = cmds[:len(cmds)-2] // the TAP's clsact and redirect are there
-	}
+	keepRedirect := recovered && fairTapRedirects(tap)
 	fairMu.Lock()
 	defer fairMu.Unlock()
-	if out, err := tcRun(cmds); err != nil {
+	// Admission. This guest's id joins the others' (a reused id adds none),
+	// and every floor is sized so all of them plus the default class fit the
+	// budget.
+	others := fairLiveIDsLocked(tap)
+	held := false
+	for _, o := range others {
+		held = held || o == id
+	}
+	n := len(others)
+	if !held {
+		n++
+	}
+	if fairStartupGuests > n {
+		n = fairStartupGuests
+	}
+	floor := fairFloorFor(c, n)
+	if floor == 0 {
+		return fmt.Errorf("fair-share: attach %s refused: %d guests cannot each get 1 Mb/s of the %d Mb/s guest budget", tap, n, c.GuestMbps)
+	}
+	var cmds []string
+	if floor != fairFloorSet {
+		// The others are lowered first, so the floors never add up past the
+		// budget, not even between two lines of this batch.
+		cmds = fairRescaleCmds(c, others, floor)
+		if floor < c.FloorMbps {
+			log.Printf("[host-agent] fair-share: %d guests: floor lowered from %d to %d Mb/s each so all floors fit the %d Mb/s guest budget",
+				n, c.FloorMbps, floor, c.GuestMbps)
+		}
+	}
+	tapCmds := fairTapCmds(c, tap, mac, id, floor)
+	if keepRedirect {
+		tapCmds = tapCmds[:len(tapCmds)-2] // the TAP's clsact and redirect are there
+	}
+	if out, err := tcRun(append(cmds, tapCmds...)); err != nil {
+		fairFloorSet = 0 // the batch stopped part way: re-set every floor next time
+		// Undo what did apply: this guest's classes and RX filter, unless a
+		// live TAP holds the same id (they are its classes too). A fresh
+		// TAP's clsact and filter go with the TAP, which the caller deletes.
+		// A recovered TAP that keeps its redirect then lands in the default
+		// TX class, held to the floor, until its next boot.
+		if !held {
+			if uout, uerr := tcRunAll(fairUntapCmds(id)); uerr != nil {
+				log.Printf("[host-agent] fair-share: undo %s (class %x): %v: %s", tap, id, uerr, strings.TrimSpace(string(uout)))
+			}
+		}
 		return fmt.Errorf("fair-share: attach %s: %w: %s", tap, err, strings.TrimSpace(string(out)))
 	}
 	fairTaps[tap] = id
+	fairFloorSet = floor
 	return nil
 }
 
@@ -298,22 +432,31 @@ func fairShareDetachTap(tap string) {
 	defer fairMu.Unlock()
 	id, ok := fairTaps[tap]
 	delete(fairTaps, tap)
-	if !ok || fairActive.Load() == nil {
+	c := fairActive.Load()
+	if !ok || c == nil {
 		return
 	}
-	for other, oid := range fairTaps {
-		if oid != id {
-			continue
+	others := fairLiveIDsLocked("")
+	for _, oid := range others {
+		if oid == id {
+			return // a live TAP holds the same id
 		}
-		if !fairLinkExists(other) { // reaped without teardownTAP
-			delete(fairTaps, other)
-			continue
-		}
-		return
 	}
 	// Under fairMu, like attach, so a new TAP on this id cannot attach between
-	// the check above and the delete.
-	tcRun(fairUntapCmds(id)) // best effort: a leaked class carries no traffic
+	// the check above and the delete. Every line is tried, so a filter that is
+	// already gone does not keep the classes. Best effort: a leaked class
+	// carries no traffic.
+	tcRunAll(fairUntapCmds(id))
+	// One guest fewer: the others' floors rise back, after the delete, so they
+	// never add up past the budget.
+	if floor := fairFloorFor(c, len(others)); floor > 0 && floor != fairFloorSet {
+		if out, err := tcRun(fairRescaleCmds(c, others, floor)); err != nil {
+			fairFloorSet = 0
+			log.Printf("[host-agent] fair-share: re-set floors to %d Mb/s: %v: %s", floor, err, strings.TrimSpace(string(out)))
+			return
+		}
+		fairFloorSet = floor
+	}
 }
 
 // fairLinkExists is linkExists, a var for tests.
@@ -332,6 +475,9 @@ func fairShareStartup() {
 		log.Printf("[host-agent] WARN fair-share: %v: sharing stays OFF, guests keep %s", err, envVMNetMbps)
 		return
 	}
+	fairMu.Lock()
+	fairFloorSet = 0 // classes an earlier run left may carry another floor
+	fairMu.Unlock()
 	fairActive.Store(c)
 	log.Printf("[host-agent] fair-share ON: link %d Mb/s, guests %d Mb/s together each way, floor %d Mb/s, TX ceiling %d Mb/s per guest; CH NIC bucket %d Mb/s",
 		c.LinkMbps, c.GuestMbps, c.FloorMbps, c.TxMbps, c.GuestMbps)
@@ -344,14 +490,25 @@ func fairShareStartup() {
 		}
 	}
 	vmsMu.Unlock()
+	var up []tm
 	for _, t := range live {
-		if !linkExists(t.tap) {
-			continue
+		if linkExists(t.tap) {
+			up = append(up, t)
 		}
+	}
+	// Size the floors for every recovered guest from the first attach, rather
+	// than re-set all of them once per guest.
+	fairMu.Lock()
+	fairStartupGuests = len(up)
+	fairMu.Unlock()
+	for _, t := range up {
 		if err := fairAttach(t.tap, t.mac, true); err != nil {
 			log.Printf("[host-agent] WARN fair-share: recovered %s: %v", t.tap, err)
 		}
 	}
+	fairMu.Lock()
+	fairStartupGuests = 0
+	fairMu.Unlock()
 }
 
 func fairShareInstallHost(c *fairShareCfg) error {
@@ -374,31 +531,70 @@ func fairShareInstallHost(c *fairShareCfg) error {
 	return nil
 }
 
-// fairShareOffCleanup removes what an earlier ON run left, once no TAP still
-// redirects into the IFB. While one does, everything stays: removing the IFB
-// would black-hole that guest's TX, and removing only its filter would lift
-// its TX ceiling.
+// fairShareOffCleanup removes what an earlier ON run left, only when it is
+// certain no link still redirects into the IFB. Otherwise everything stays:
+// removing the IFB would black-hole that guest's TX, and removing only its
+// filter would lift its TX ceiling.
 func fairShareOffCleanup() {
-	if !linkExists(fairTxDev) {
+	if !fairLinkExists(fairTxDev) {
 		return
 	}
-	ents, _ := os.ReadDir(netClassDir)
-	for _, e := range ents {
-		n := e.Name()
-		// Every guest TAP: boots and resumes (pt-tap-), clone restores
-		// (pt-clo-) and forks (pt-fork-). Missing one would delete the IFB
-		// under a guest still redirecting into it and black-hole its TX.
-		if !strings.HasPrefix(n, "pt-tap-") && !strings.HasPrefix(n, "pt-clo-") && !strings.HasPrefix(n, "pt-fork-") {
+	if why := fairIFBInUse(); why != "" {
+		log.Printf("[host-agent] fair-share is OFF but %s: leaving the host qdiscs (the next agent start checks again)", why)
+		return
+	}
+	fairRemoveHost()
+	log.Printf("[host-agent] fair-share OFF: removed the host qdiscs an earlier run left")
+}
+
+// fairIFBInUse returns "" only when every link was listed and read and none
+// redirects into the IFB; otherwise, why the IFB must stay. Every link is
+// read, not only the guest TAP prefixes, so a TAP kind added later cannot be
+// missed (reading a link's filters changes nothing on it). A read that fails
+// counts as in use, unless the link has gone meanwhile.
+func fairIFBInUse() string {
+	links, err := fairListLinks()
+	if err != nil {
+		return fmt.Sprintf("the links cannot be listed (%v)", err)
+	}
+	if len(links) == 0 {
+		return "the link list is empty" // never true on a live host (lo)
+	}
+	for _, n := range links {
+		if n == fairTxDev {
 			continue
 		}
-		if strings.Contains(tcShow("filter", "show", "dev", n, "ingress"), fairTxDev) {
-			log.Printf("[host-agent] fair-share is OFF but %s still redirects to %s: leaving the host qdiscs until it is gone (next agent start)", n, fairTxDev)
-			return
+		out, err := tcShowErr("filter", "show", "dev", n, "ingress")
+		if err != nil {
+			if !fairLinkExists(n) {
+				continue // gone between the listing and the read
+			}
+			return fmt.Sprintf("%s's ingress filters cannot be read (%v: %s)", n, err, strings.TrimSpace(out))
+		}
+		if strings.Contains(out, fairTxDev) {
+			return fmt.Sprintf("%s still redirects to %s", n, fairTxDev)
 		}
 	}
+	return ""
+}
+
+// fairListLinks lists every network interface. A var for tests.
+var fairListLinks = func() ([]string, error) {
+	ents, err := os.ReadDir(netClassDir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	return names, nil
+}
+
+// fairRemoveHost deletes the RX root and the IFB. A var for tests.
+var fairRemoveHost = func() {
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), fmt.Sprintf("htb %d:", fairRxMajor)) {
 		exec.Command("tc", "qdisc", "del", "dev", bridgeName, "root").Run()
 	}
 	exec.Command("ip", "link", "del", fairTxDev).Run()
-	log.Printf("[host-agent] fair-share OFF: removed the host qdiscs an earlier run left")
 }

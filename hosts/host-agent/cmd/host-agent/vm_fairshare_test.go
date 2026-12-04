@@ -23,7 +23,8 @@ func setFairEnv(t *testing.T, link, pct, floor, tx, old string) {
 func fakeTC(t *testing.T, fail error) *[][]string {
 	t.Helper()
 	var calls [][]string
-	oldRun, oldActive, oldExists := tcRun, fairActive.Load(), fairLinkExists
+	oldRun, oldRunAll, oldActive, oldExists := tcRun, tcRunAll, fairActive.Load(), fairLinkExists
+	oldShow, oldList, oldRemove := tcShowErr, fairListLinks, fairRemoveHost
 	fairLinkExists = func(string) bool { return true } // the fake TAPs are "live"
 	tcRun = func(lines []string) ([]byte, error) {
 		calls = append(calls, lines)
@@ -32,16 +33,21 @@ func fakeTC(t *testing.T, fail error) *[][]string {
 		}
 		return nil, nil
 	}
+	tcRunAll = func(lines []string) ([]byte, error) { calls = append(calls, lines); return nil, nil }
+	tcShowErr = func(...string) (string, error) { return "", errors.New("no tc in tests") }
+	fairListLinks = func() ([]string, error) { return nil, errors.New("no links in tests") }
+	fairRemoveHost = func() { t.Error("fairRemoveHost called without a fake") }
 	fairMu.Lock()
-	oldTaps := fairTaps
-	fairTaps = map[string]uint16{}
+	oldTaps, oldFloor, oldStartup := fairTaps, fairFloorSet, fairStartupGuests
+	fairTaps, fairFloorSet, fairStartupGuests = map[string]uint16{}, 0, 0
 	fairMu.Unlock()
 	t.Cleanup(func() {
-		tcRun = oldRun
+		tcRun, tcRunAll = oldRun, oldRunAll
+		tcShowErr, fairListLinks, fairRemoveHost = oldShow, oldList, oldRemove
 		fairLinkExists = oldExists
 		fairActive.Store(oldActive)
 		fairMu.Lock()
-		fairTaps = oldTaps
+		fairTaps, fairFloorSet, fairStartupGuests = oldTaps, oldFloor, oldStartup
 		fairMu.Unlock()
 	})
 	return &calls
@@ -209,7 +215,7 @@ func TestFairHostCmdsKeepExistingRoots(t *testing.T) {
 	if strings.Contains(again, "root handle") {
 		t.Errorf("restart replaced a root (wipes every guest's class):\n%s", again)
 	}
-	for _, l := range append(fairHostCmds(c, false, false), fairTapCmds(c, "pt-tap-1", "02:42:00:00:01:02", 0x102)...) {
+	for _, l := range append(fairHostCmds(c, false, false), fairTapCmds(c, "pt-tap-1", "02:42:00:00:01:02", 0x102, c.FloorMbps)...) {
 		for _, never := range []string{"tailscale0", " lo ", "enp", "dport 22"} {
 			if strings.Contains(l, never) {
 				t.Errorf("touches %q: %s", never, l)
@@ -254,6 +260,14 @@ func TestFairShareDetachRacingAttachKeepsClasses(t *testing.T) {
 			close(inAttach)
 			<-release
 		} else if strings.HasPrefix(lines[0], "filter del") {
+			mu.Lock()
+			untaps++
+			mu.Unlock()
+		}
+		return nil, nil
+	}
+	tcRunAll = func(lines []string) ([]byte, error) { // detach undoes through here
+		if strings.HasPrefix(lines[0], "filter del") {
 			mu.Lock()
 			untaps++
 			mu.Unlock()
@@ -368,15 +382,5 @@ func TestFairDetachIgnoresGoneLinks(t *testing.T) {
 	fairMu.Unlock()
 	if left != 0 {
 		t.Errorf("%d stale entries left", left)
-	}
-}
-
-// fairShareOffCleanup must see every guest TAP kind, not only pt-tap-.
-func TestFairOffCleanupSeesEveryGuestTapKind(t *testing.T) {
-	body := funcBody(t, srcOf(t, "vm_fairshare.go"), "func fairShareOffCleanup(")
-	for _, p := range []string{`"pt-tap-"`, `"pt-clo-"`, `"pt-fork-"`} {
-		if !strings.Contains(body, p) {
-			t.Errorf("fairShareOffCleanup does not check %s TAPs", p)
-		}
 	}
 }
