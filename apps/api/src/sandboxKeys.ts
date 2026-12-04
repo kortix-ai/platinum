@@ -101,7 +101,11 @@ export async function revokeKeyChainWhere(tx: any, orgId: string, seed: SQL): Pr
     WITH RECURSIVE chain(id, depth) AS (
       SELECT k.id, 1 FROM ${apiKeys} k
        WHERE k.org_id = ${orgId} AND k.parent_key_id IS NOT NULL
-         AND EXISTS (SELECT 1 FROM ${apiKeys} p WHERE p.id = k.parent_key_id AND p.org_id = ${orgId} AND (${seed}))
+         -- A scalar subquery, not EXISTS: Postgres never flattens it into a join, so it
+         -- stays one primary-key probe per delegated key. As EXISTS, with stale statistics
+         -- on a freshly filled table, the planner drove a nested loop from the seeds
+         -- (66,000 seeds x every key of the org: minutes).
+         AND COALESCE((SELECT (${seed}) FROM ${apiKeys} p WHERE p.id = k.parent_key_id AND p.org_id = ${orgId}), false)
       UNION ALL
       SELECT k.id, c.depth + 1 FROM ${apiKeys} k JOIN chain c ON k.parent_key_id = c.id
        WHERE k.org_id = ${orgId} AND c.depth < ${REVOKE_CHAIN_MAX}
