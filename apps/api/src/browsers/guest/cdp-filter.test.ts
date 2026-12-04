@@ -693,3 +693,30 @@ test('a drop may carry web URLs only: no file:// or DevTools-port link to naviga
   expect(drag([{ mimeType: 'text/uri-list', data: '# comment\r\nhttps://a.example/x' }]).forward).toBeDefined();
   expect(drag([{ mimeType: 'text/plain', data: 'file:///etc/passwd' }, { mimeType: 'text/html', data: '<a href="x">x</a>' }]).forward).toBeDefined();
 });
+
+// ── #3924 review round 3: no decision on a frame's text ─────────────────────
+
+test('relay: Chromium messages are judged parsed, so an escaped method or key is the same message', async () => {
+  const r = await rig();
+  // A cookie event whose method's dot is an escape: still cut.
+  r.chromium.write(wsFrame(1, '{"method":"Network\\u002erequestWillBeSentExtraInfo","params":{"requestId":"1","headers":{"Cookie":"' + SECRET + '"}}}'));
+  // A session moved to file://, its event spelled with escapes: the session is closed from then on.
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'E', targetInfo: { targetId: 'TE', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } })));
+  r.chromium.write(wsFrame(1, '{"method":"Target\\u002etargetInfoChanged","params":{"targetInfo":{"targetId":"TE","type":"page","url":"file:///etc/passwd"}}}'));
+  await until(() => r.framesAtClient().length >= 3);
+  expect(r.atClient.all().toString()).not.toContain(SECRET);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'E' }), { mask: true }));
+  // A history answer with an escaped key is read like the plain one.
+  r.chromium.write(wsFrame(1, JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'H', targetInfo: { targetId: 'TH', type: 'page', url: 'https://a.example/' }, waitingForDebugger: false } })));
+  await until(() => r.framesAtClient().length >= 5);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 2, method: 'Page.getNavigationHistory', sessionId: 'H' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 1);
+  r.chromium.write(wsFrame(1, '{"id":2,"sessionId":"H","result":{"currentIndex":0,"entri\\u0065s":[{"id":8,"url":"https://a.example/"}]}}'));
+  await until(() => r.framesAtClient().length >= 6);
+  r.client.write(wsFrame(1, JSON.stringify({ id: 3, method: 'Page.navigateToHistoryEntry', params: { entryId: 8 }, sessionId: 'H' }), { mask: true }));
+  await until(() => r.framesAtChromium().length >= 2);
+  await Bun.sleep(50);
+  const toClient = r.framesAtClient().map((f) => JSON.parse(f.payload.toString()));
+  expect(toClient.find((m) => m.id === 1)?.error?.message).toContain('file:///etc/passwd, which is not a web page');
+  expect(r.framesAtChromium().map((f) => JSON.parse(f.payload.toString()).id)).toEqual([2, 3]);
+});

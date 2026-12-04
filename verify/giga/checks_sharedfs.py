@@ -476,3 +476,81 @@ def put_past_request_cap_reads_back(ctx):
             raise Fail(f"shared GET -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
     finally:
         vols.cleanup()
+
+
+XTREE = """import os
+r='{m}/xt'
+for d in range(4):
+  os.makedirs(f'{{r}}/d{{d}}',exist_ok=True)
+  for i in range(100):
+    open(f'{{r}}/d{{d}}/f{{i}}','w').write(str(i))
+os.setxattr(f'{{r}}/d2/f7','user.k',b'v')
+print(400)"""
+XLIST = """import os,json,time
+t=time.time();n=0;tagged={{}}
+for dp,ds,fs in os.walk('{m}/xt'):
+  for f in fs:
+    p=os.path.join(dp,f);os.lstat(p);n+=1
+    ks=os.listxattr(p)
+    if ks: tagged[p[len('{m}/xt/'):]]={{k:os.getxattr(p,k).decode() for k in ks}}
+print(json.dumps({{'n':n,'ms':round((time.time()-t)*1000,1),'tagged':tagged}}))"""
+XWAIT = """import os,sys,time
+p,want,t='{m}/xt/d0/f3',sys.argv[1],time.time()
+while time.time()-t<10:
+  if ','.join(sorted(os.listxattr(p)))==want: print(round((time.time()-t)*1000,1));sys.exit(0)
+  time.sleep(0.01)
+print(-1)"""
+XRM = """import shutil,time
+t=time.time();shutil.rmtree('{m}/xt');print(round(time.time()-t,3))"""
+XGONE = """import os,time
+t=time.time()
+while time.time()-t<10:
+  if not os.path.exists('{m}/xt'): print(round((time.time()-t)*1000,1));break
+  time.sleep(0.01)
+else: print(-1)"""
+
+
+@check("volume.shared.xattrs_listing_and_cross_host_rm", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def xattrs_listing_and_cross_host_rm(ctx):
+    """`ls -l` and `rm -rf` across hosts. A sandbox on one host writes 400 files in 4 folders and sets
+    one xattr. A sandbox on another host walks the tree listing every file's xattrs: it must see 400
+    files and exactly that one xattr. An xattr the writer then sets on a file the reader already
+    listed as having none must show on the reader within 10 s, and its removal too. The reader then
+    removes the writer's tree, and the writer must see it gone within 10 s. Metrics:
+    shared_ls_xattrs_400_ms, shared_cross_host_rm_files_per_s."""
+    import json as _json
+
+    def body(vols):
+        v, sbs = _spread(ctx, vols, "xattr")
+        (w, hw), (r, hr) = sbs[0], next(sh for sh in sbs if sh[1] != sbs[0][1])
+        _num(ctx, w, XTREE.format(m=MNT))
+        end = time.time() + 10
+        while True:  # the writer's tree reaches the other host within ms; give it 10 s
+            out, _, _ = ctx.exec(r, _py(XLIST.format(m=MNT)), timeout_ms=300000)
+            try:
+                res = _json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise Fail(f"xattr walk on {hr}: {out[:160]!r}")
+            if res["n"] == 400 or time.time() > end:
+                break
+            time.sleep(1)
+        if res["n"] != 400 or res["tagged"] != {"d2/f7": {"user.k": "v"}}:
+            raise Fail(f"walk on {hr} of the tree written on {hw}: {res['n']} files, xattrs {str(res['tagged'])[:160]} "
+                       f"(want 400 files, only d2/f7 user.k=v)")
+        ctx.metric("shared_ls_xattrs_400_ms", res["ms"])
+        ctx.exec(r, f"cat > /tmp/xwait.py <<'PYEOF'\n{XWAIT.format(m=MNT)}\nPYEOF")
+        for label, op, want in (("set", "os.setxattr('{m}/xt/d0/f3','user.new',b'1')", "user.new"),
+                                ("remove", "os.removexattr('{m}/xt/d0/f3','user.new')", "")):
+            ctx.exec(w, _py("import os\n" + op.format(m=MNT)))
+            out, _, _ = ctx.exec(r, f"python3 /tmp/xwait.py '{want}'", timeout_ms=30000)
+            try:
+                ms = float(out.strip().split()[-1])
+            except (ValueError, IndexError):
+                raise Fail(f"xattr wait on {hr}: {out[:160]!r}")
+            if ms < 0:
+                raise Fail(f"an xattr {label} on {hw} did not show on {hr} in 10 s")
+        secs = _num(ctx, r, XRM.format(m=MNT), timeout_ms=300000)
+        ctx.metric("shared_cross_host_rm_files_per_s", round(400 / max(secs, 0.001)))
+        if _num(ctx, w, XGONE.format(m=MNT), timeout_ms=30000) < 0:
+            raise Fail(f"the tree {hr} removed is still there on {hw} after 10 s")
+    _run(ctx, body)

@@ -246,6 +246,9 @@ export function serializeSfsCommit(vol: { id: string }, g: Group, parent: string
     id: g.stamp, volume_id: vol.id, seq: null, on_head: true, kind,
     parent_id: parent, base_id: null, merged_from: [],
     author: { kind: AUTHOR[kind] ?? 'api_key', id: null, mount_id: null },
+    // A shared volume's version is a snapshot of its file system, with no
+    // commit record to hold them: its writes refuse both (422).
+    on_behalf_of: null, message: null,
     created_at: groupTime(g),
     logical_bytes: Number(withStats?.bytes ?? extra.size?.bytes ?? 0), file_count: Number(withStats?.files ?? extra.size?.files ?? 0),
     overwritten_count: 0, tags: g.snaps.filter(isTag).map(tagName).sort(),

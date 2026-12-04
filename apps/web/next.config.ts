@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
-import { SECURITY_HEADERS } from "./lib/security-headers";
+import { LIVE_HEADERS, SECURITY_HEADERS } from "./lib/security-headers";
 import { apiRewrites } from "./lib/api-proxy";
 import { BLOG_MD_REWRITE } from "./lib/blog-routes";
 
@@ -43,6 +43,12 @@ const nextConfig: NextConfig = {
       source: "/:path*",
       headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY_HEADER }],
     }, {
+      // The live view (app/live) is made to sit in another site's iframe. Its link rides in the
+      // URL fragment and is the only access, so whoever can frame the page already holds the
+      // link: framing it gives nothing away. The later rule wins for the keys both set.
+      source: "/live",
+      headers: [...LIVE_HEADERS],
+    }, {
       source: "/",
       headers: [
         { key: "Link", value: AGENT_LINK_HEADER },
@@ -56,6 +62,8 @@ const nextConfig: NextConfig = {
 
   async redirects() {
     return [
+      { source: "/docs/docker", destination: "/docs/processes", permanent: true },
+      { source: "/docs/code-interpreter", destination: "/docs/exec", permanent: true },
       // The brand and design system live on one page (app/design-system). /brand was the logo page from
       // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
       { source: "/brand", destination: "/design-system", permanent: true },

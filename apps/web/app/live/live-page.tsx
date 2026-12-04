@@ -1,0 +1,194 @@
+'use client';
+// The embeddable live view (page.tsx): the shared live session (app/dashboard/use-live.ts), a
+// tab strip, follow-agent, and, on a control link, the person's mouse and keyboard. A view link
+// shows "View only" and sends no input; the control plane refuses input on it anyway, so the
+// page is never the boundary. On a handoff's own link, the instructions and the Done button.
+//
+// The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
+// handoff_ended (with status). They carry no link and no page content.
+
+import { useEffect, useRef, useState } from 'react';
+import { useLiveView } from '../dashboard/use-live';
+import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
+import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
+
+/** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
+const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
+
+type Info = {
+  mode: 'view' | 'control'; expires_at: string; own_handoff: boolean;
+  handoff: { id: string; instructions: string | null; expires_at: string } | null;
+};
+
+const tell = (event: string, extra: object = {}) => {
+  if (typeof window === 'undefined' || window.parent === window) return;
+  try { window.parent.postMessage({ type: 'platinum.live', event, ...extra }, '*'); } catch { /* no parent */ }
+};
+
+function Fav({ url }: { url: string }) {
+  const host = /^https?:/i.test(url || '') ? hostOf(url) : '';
+  return <span className="lv-fav" aria-hidden>{(host.replace(/^www\./, '')[0] || '•').toUpperCase()}</span>;
+}
+
+export default function LivePage() {
+  const [link, setLink] = useState<string | null | undefined>(undefined);   // undefined: not read yet
+  useEffect(() => {
+    const read = () => setLink(linkFromFragment(window.location.hash, HOSTS));
+    read();
+    window.addEventListener('hashchange', read);
+    return () => window.removeEventListener('hashchange', read);
+  }, []);
+  if (link === undefined) return <main className="lv-root" />;
+  if (!link) {
+    return (
+      <main className="lv-root lv-center">
+        <p className="lv-msg">This live link is not valid. Ask for a new one.</p>
+      </main>
+    );
+  }
+  return <Viewer url={link} />;
+}
+
+function Viewer({ url }: { url: string }) {
+  const [info, setInfo] = useState<Info | null>(null);
+  const [ended, setEnded] = useState<string | null>(null);   // the handoff's end, as the page saw it
+  const [interact, setInteract] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const interactRef = useRef(false);
+  interactRef.current = interact;
+  const cvRef = useRef<HTMLCanvasElement | null>(null);
+
+  const live = useLiveView({
+    key: url,
+    active: true,
+    mint: async () => ({ url }),
+    // What this link is, and the handoff if any, asked once the socket opens.
+    onOpen: (call) => { void call('Platinum.getLiveInfo').then((m: any) => { if (m?.result) setInfo(m.result); }); },
+    onPlatinum: (method, p) => {
+      if (method === 'Platinum.handoffEnded') {
+        setEnded(p?.status ?? 'done');
+        setInteract(false);
+        tell('handoff_ended', { status: p?.status ?? 'done' });
+        setInfo((i) => (i ? { ...i, handoff: null } : i));
+      }
+      if (method === 'Platinum.handoffStarted') setInfo((i) => (i ? { ...i, handoff: p } : i));
+    },
+  });
+  const control = info?.mode === 'control';
+  const isLive = live.state === 'live';
+
+  useEffect(() => {
+    if (live.state === 'live') tell('connected');
+    if (live.state === 'closed') { tell('disconnected'); setInteract(false); }
+  }, [live.state]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Headless Chromium takes input in its front tab only: taking control brings the watched tab forward.
+  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Every frame goes to this canvas; a newly mounted one starts on the newest frame.
+  useEffect(() => {
+    const el = cvRef.current, src = live.last.current;
+    if (!el) return;
+    if (src && src.width > 1) { el.width = src.width; el.height = src.height; el.getContext('2d')?.drawImage(src, 0, 0); }
+    live.canvases.current.add(el);
+    return () => { live.canvases.current.delete(el); };
+  }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Wheel must be non-passive so the embedding page does not scroll.
+  useEffect(() => {
+    const cv = cvRef.current;
+    if (!cv) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!interactRef.current) return;
+      e.preventDefault();
+      live.cmd('Input.dispatchMouseEvent', wheelParams(e, cv.getBoundingClientRect(), live.sess.current));
+    };
+    cv.addEventListener('wheel', onWheel, { passive: false });
+    return () => cv.removeEventListener('wheel', onWheel);
+  }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  const mouse = (type: 'mousePressed' | 'mouseReleased' | 'mouseMoved') => (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!interactRef.current) return;
+    if (type !== 'mouseMoved') e.currentTarget.focus();
+    live.cmd('Input.dispatchMouseEvent', mouseParams(type, e, e.currentTarget.getBoundingClientRect(), live.sess.current));
+  };
+  const key = (type: 'keyDown' | 'keyUp') => (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (e.key === 'Escape' && interactRef.current) { setInteract(false); return; }
+    const params = interactRef.current && keyParams(type, e);
+    if (!params) return;
+    e.preventDefault();
+    live.cmd('Input.dispatchKeyEvent', params);
+  };
+  const paste = (e: React.ClipboardEvent<HTMLCanvasElement>) => {
+    if (!interactRef.current) return;
+    const text = e.clipboardData.getData('text/plain');
+    if (text) { e.preventDefault(); live.cmd('Input.insertText', { text }); }
+  };
+  const complete = async (result: 'done' | 'failed') => {
+    setBusy(true);
+    const m: any = await live.call('Platinum.completeHandoff', { result });
+    setBusy(false);
+    if (m?.result) setEnded(m.result.status);
+  };
+
+  const cur = live.tabs.find((t) => t.id === live.watched);
+  const handoff = info?.handoff;
+  const msg = live.state === 'closed' ? (ended ? 'The handoff has ended. Control went back to the agent.' : live.note || 'disconnected')
+    : isLive ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+
+  return (
+    <main className="lv-root">
+      {handoff && info?.own_handoff && !ended && (
+        <section className="lv-handoff" aria-live="polite">
+          <div className="lv-handoff-text">
+            <strong>You have control of this browser.</strong>
+            {handoff.instructions && <span>{handoff.instructions}</span>}
+          </div>
+          <div className="lv-handoff-act">
+            <button className="lv-btn lv-btn-quiet" disabled={busy} onClick={() => void complete('failed')}>Can&apos;t do it</button>
+            <button className="lv-btn lv-btn-accent" disabled={busy} onClick={() => void complete('done')}>Done</button>
+          </div>
+        </section>
+      )}
+      {handoff && !info?.own_handoff && !ended && (
+        <section className="lv-handoff lv-handoff-quiet" aria-live="polite">A person has control of this browser right now.</section>
+      )}
+      {ended && <section className="lv-handoff lv-handoff-quiet" aria-live="polite">Handoff {ended}. Control went back to the agent.</section>}
+
+      <nav className="lv-tabs" aria-label="Tabs">
+        {live.tabs.map((t) => (
+          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url}
+            aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => live.show(t.id)}>
+            {t.id === live.agent && <span className="lv-agent-line" title="the agent is here" />}
+            <Fav url={t.url} /><span className="lv-trunc">{tabName(t)}</span>
+          </button>
+        ))}
+      </nav>
+      <div className="lv-bar">
+        <span className={'lv-dot ' + (isLive ? 'on' : live.state === 'closed' ? 'off' : 'wait')} aria-hidden />
+        <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>
+        <button className={'lv-btn lv-seg' + (live.follow ? ' on' : '')} aria-pressed={live.follow} title="Show whichever tab the agent is using"
+          onClick={() => live.setFollow(!live.follow)}>Follow agent</button>
+        {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
+        {control && (
+          <button className={'lv-btn lv-seg' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
+            title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
+        )}
+      </div>
+      <div className={'lv-screen' + (interact ? ' driving' : '')}>
+        <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
+          style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4 }}
+          onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
+          onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
+          onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />
+        {msg && (
+          <div className="lv-msg-over">
+            <span>{msg}</span>
+            {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
+          </div>
+        )}
+      </div>
+      <footer className="lv-foot">{interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : ''}</footer>
+    </main>
+  );
+}

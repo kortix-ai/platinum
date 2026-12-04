@@ -1127,6 +1127,20 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		}
 	}
 
+	// The template's memory-ranges is what CH faults guest RAM from (ondemand, below). It is warmed
+	// into the page cache at agent start and after a bake (warmSnapshotPageCache), but a busy host
+	// can evict it later, and a restore then faults the guest's working set from disk: the first
+	// fork of a cold template took 17 s to its first HTTP answer against 2.5 s warm (main.go). So
+	// every restore samples the image's residency (a few ms) and, when under syncWarmHotFrac, reads
+	// it in within templateRestoreWarmBudget, the resume path's sync warm with its memory guard.
+	tWarm := time.Now()
+	warmRead, warmResident, warmSkip := warmStopSnapMemorySyncUntil(sandboxID, snapDir, templateRestoreWarmBudget(), nil)
+	msWarm := time.Since(tWarm).Milliseconds()
+	if warmRead > 0 {
+		log.Printf("[host-agent] restore_clone %s: template image was %.0f%% resident; read %d MiB in %dms before the restore",
+			sandboxID, warmResident*100, warmRead>>20, msWarm)
+	}
+
 	// Spawn CH with --restore. Bare flags only: memory/cpu/disk/net all come from the
 	// patched config.json that CH loads via source_url=file://...
 	// CH process spawn itself does NOT need the snapshot mutex — only the brief window
@@ -1371,11 +1385,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
+		msWarm, warmSkipLabel(warmRead, warmSkip),
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
 		tHygiene.Sub(tReady).Milliseconds(),
@@ -2133,4 +2148,30 @@ func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duratio
 		return fmt.Errorf("guest err: %s", guestText(errStr))
 	}
 	return nil
+}
+
+// templateRestoreWarmBudget bounds the read of a cold template image before a restore
+// (restoreCloneFrom): PT_TEMPLATE_RESTORE_WARM_MS, default 3000; 0 turns it off.
+func templateRestoreWarmBudget() time.Duration {
+	ms := 3000
+	// Not envInt: that maps 0 back to the default, and 0 must turn the warm off.
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PT_TEMPLATE_RESTORE_WARM_MS"))); err == nil {
+		ms = v
+	}
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// warmSkipLabel names what the pre-restore warm did, for the [perf] line: "read" when it read the
+// image in, else why it did not ("hot", "memory tight", "disabled", ...).
+func warmSkipLabel(read int64, skipped string) string {
+	if read > 0 {
+		return "read"
+	}
+	if skipped == "" {
+		return "none"
+	}
+	return strings.ReplaceAll(skipped, " ", "_")
 }

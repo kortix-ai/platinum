@@ -188,3 +188,11 @@ test('a folder\'s own index page takes the group the folder sits in as its eyebr
   assert.match(page, /n\.type === 'folder' && n\.index\?\.url === page\.url\) return section;/);
   assert.ok(ALL.some((e) => e.kind === 'folder' && e.index), 'the sidebar has a folder that opens its own index page');
 });
+
+test('retired Docker and interpreter tutorials are absent, and Browsers belongs to More products', () => {
+  for (const page of ['docker', 'code-interpreter']) {
+    assert.ok(!PUBLISHED.includes(page), `${page} is retired`);
+    assert.ok(!SIDEBAR_PAGES.includes(page), `${page} must not appear in navigation`);
+  }
+  assert.equal(ALL.find((e) => e.path === 'browsers')?.section, 'More products');
+});

@@ -8,6 +8,9 @@
   same methods.
 - `browsers.create(cdp_access="restricted")` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`. The async client takes it too.
+- `browsers.live_url(id, mode=...)` mints a live link (`url` to show or embed, `cdp_url` for your own viewer) that only
+  watches (`view`) or also sends input (`control`); `browsers.revoke_live_url` cuts one off. `browsers.handoff.start|get|complete`
+  hands the browser to a person and holds the agent's input until it ends. The async client has the same.
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 - `browsers.create(metadata=...)` and `browsers.profiles.create(name, metadata=...)` tag a browser or a saved profile with
@@ -16,6 +19,17 @@
 - `browsers.profiles.create(name, exportable=False)` and `browsers.profiles.update(profile_id, exportable=False)` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(profile_id, metadata=...)` replaces a profile's metadata. The async client has the same methods.
+- `browsers.create(max_duration_minutes=60, on_expire="delete")` caps how long a browser runs in one go: at
+  `expires_at` the server pauses it, or deletes it with `on_expire="delete"`. The async client takes both too.
+- `platinum.browser_use` (extra `browser-use`, browser-use 1.0.9, Python 3.11+): `PlatinumBrowser` creates a Platinum
+  browser, returns a `browser_use.Browser` on a CDP URL that lives `ttl_seconds` (minted with `rotate=True`, so the
+  create's own URL stops working), and on exit, also after an error or a cancel, deletes the browser or rotates its CDP
+  URL and pauses it. `save_profile=True` saves the profile first, only after a block that ended without an exception.
+  A failed or cancelled start deletes the browser, a create still in flight or timed out included: the create carries
+  an Idempotency-Key and a `platinum_browser_use` metadata tag the cleanup finds it by. The browser is created with
+  `max_duration_minutes` (default `ttl_seconds` plus 10 minutes) and `on_expire` as `on_exit`, so the server ends it
+  when the process cannot. A browser from a saved profile is restricted by default. `import platinum` does not import
+  `browser_use`.
 - `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
   `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 

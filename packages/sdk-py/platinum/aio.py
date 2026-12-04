@@ -560,6 +560,40 @@ class _AsyncSecrets:
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
+class _AsyncBrowserHandoff:
+    """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
+    While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
+    what would race the person: ``block="input"`` (default) refuses Input, navigation,
+    tab and dialog commands; ``block="all"`` refuses everything but what keeps the
+    browser responsive. Each refusal is a CDP error naming the handoff."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def start(self, browser_id: str, instructions: Optional[str] = None,
+              timeout_seconds: Optional[int] = None, block: Optional[str] = None) -> dict[str, Any]:
+        """A control link for the person (``url``, ``cdp_url``) and the ``handoff``.
+        One at a time: a second answers 409 ``handoff_active``. It ends by
+        ``complete``, by the person's Done on the page, or after ``timeout_seconds``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff",
+            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block})))
+
+    async def get(self, browser_id: str) -> dict[str, Any]:
+        """``{"handoff": ...}`` from the browser (``GET /v1/browsers/{id}``): the active handoff,
+        or the last to end; ``None`` when none."""
+        b = cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        return {"handoff": b.get("handoff")}
+
+    async def complete(self, browser_id: str, result: Optional[str] = None,
+                 note: Optional[str] = None) -> dict[str, Any]:
+        """Ends the active handoff (``result`` ``"done"`` or ``"failed"``) and lets the agent go.
+        409 ``no_active_handoff`` when none is active."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff/complete",
+            json=_compact({"result": result, "note": note})))
+
+
 class _AsyncBrowsers:
     """Headless Chromium with a persistent profile, driven over CDP. Off until
     the operator enables it; every call 404s while it is off."""
@@ -576,7 +610,9 @@ class _AsyncBrowsers:
                cdp_access: Optional[str] = None,
                headful: Optional[bool] = None,
                web_bot_auth: Union[bool, dict[str, str], None] = None,
-               metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+               metadata: Optional[Dict[str, str]] = None,
+               max_duration_minutes: Optional[int] = None,
+               on_expire: Optional[str] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -586,8 +622,9 @@ class _AsyncBrowsers:
         ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
         (http, https or socks5; credentials may instead ride in the URL), or Platinum's
         residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
-        languages follow the exit country (with a fingerprint on, its ``country`` defaults to
-        the proxy's) and WebRTC never sends UDP around the proxy.
+        languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
+        its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
+        For your own proxy, ``country`` routes nothing: your proxy picks the exit.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
@@ -598,12 +635,16 @@ class _AsyncBrowsers:
         platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
         (``browsers.signing_keys``).
         ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
-        ``list(metadata=...)`` finds the browsers that carry it."""
+        ``list(metadata=...)`` finds the browsers that carry it.
+        ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
+        the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
+        is ready and again at each resume. Omitted: no limit."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata}),
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -652,6 +693,26 @@ class _AsyncBrowsers:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
             json={"profile_id": profile_id}))
+
+    async def live_url(self, browser_id: str, mode: Optional[str] = None,
+                 ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
+        for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
+        mouse, keys and text. Neither runs script, reads cookies or navigates to a new URL:
+        the control plane enforces it. ``cdp_url(rotate=True)`` revokes every link."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))
+
+    async def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
+        """New connections on the link are refused, and open ones close."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url/{_resource_id_segment(link_id, 'live link id')}"))
+
+    @property
+    def handoff(self) -> "_AsyncBrowserHandoff":
+        """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
+        return _AsyncBrowserHandoff(self._c)
 
 
 class _AsyncBrowserProfiles:

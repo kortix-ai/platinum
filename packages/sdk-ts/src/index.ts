@@ -1094,6 +1094,51 @@ export interface BrowserProxyView {
   locale: string | null;
 }
 
+/** A live link: the browser's screen for someone who must not hold its CDP URL. The control
+ *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text. Neither
+ *  runs script, reads cookies, storage or network traffic, or navigates to a new URL. */
+export interface BrowserLiveUrl {
+  /** lvl_<ulid>: `browsers.revokeLiveUrl(id, link)` cuts it off. */
+  id: string;
+  mode: 'view' | 'control';
+  /** The page to show, or embed in an iframe. The link rides in its fragment. */
+  url: string;
+  /** The same link as a CDP WebSocket URL, for a viewer of your own. */
+  cdp_url: string;
+  /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
+  expires_at: string;
+}
+
+export interface BrowserLiveUrlOptions {
+  /** `view` (default) or `control`. */
+  mode?: 'view' | 'control';
+  /** 60..86400 seconds (server default 3600). */
+  ttlSeconds?: number;
+}
+
+/** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
+ *  (the agent's) lose what would race the person, answered with a CDP error. Live links are not held. */
+export interface BrowserHandoff {
+  id: string;
+  status: 'active' | 'done' | 'failed' | 'timeout';
+  /** `input`: Input, navigation, tab and dialog commands. `all`: everything but what keeps the browser responsive. */
+  block: 'input' | 'all';
+  instructions: string | null;
+  started_at: string;
+  expires_at: string;
+  ended_at: string | null;
+  note: string | null;
+}
+
+export interface BrowserHandoffOptions {
+  /** What the person should do, shown on the live page (at most 2000 characters). */
+  instructions?: string;
+  /** 30..3600 seconds (server default 600); the handoff then ends as `timeout`. */
+  timeoutSeconds?: number;
+  /** What connections made with the browser's CDP URL (the agent's) lose meanwhile (default `input`). */
+  block?: 'input' | 'all';
+}
+
 /** A CDP URL is a credential: it carries a token and expires. */
 export interface BrowserCdpUrl {
   cdp_url: string;
@@ -1128,8 +1173,8 @@ export interface BrowserCreateOptions {
    *  machine every time for one profile. `country` picks languages and timezone (give your
    *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
-  /** Route the browser through a proxy. Its timezone and languages follow the exit country and
-   *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
+  /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
+   *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
    *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
    *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. */
   proxy?: BrowserProxy;
@@ -1723,6 +1768,41 @@ export class Platinum {
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/live-url — a link to the browser's screen: `url` to show or embed,
+     *  `cdp_url` for a viewer of your own. Rotating the CDP URL revokes every link. */
+    liveUrl: async (id: string, opts?: BrowserLiveUrlOptions): Promise<BrowserLiveUrl> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.mode !== undefined) body.mode = opts.mode;
+      if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
+    },
+    /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */
+    revokeLiveUrl: async (id: string, linkId: string): Promise<{ id: string; revoked: true }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url/${resourceIdSegment(linkId, 'live link id')}`),
+    /** A person takes the browser for a while (2FA, a CAPTCHA), then hands it back. */
+    handoff: {
+      /** POST /v1/browsers/:id/handoff — a control link for the person; the agent's CDP
+       *  connections are held (`block`) until it ends. One at a time (409 handoff_active). */
+      start: async (id: string, opts?: BrowserHandoffOptions): Promise<BrowserLiveUrl & { handoff: BrowserHandoff }> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.instructions !== undefined) body.instructions = opts.instructions;
+        if (opts?.timeoutSeconds !== undefined) body.timeout_seconds = opts.timeoutSeconds;
+        if (opts?.block !== undefined) body.block = opts.block;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff`, body);
+      },
+      /** The browser's `handoff` (GET /v1/browsers/:id): the active one, or the last to end; null when none. */
+      get: async (id: string): Promise<{ handoff: BrowserHandoff | null }> => {
+        const b = await this.request<{ handoff?: BrowserHandoff | null }>('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`);
+        return { handoff: b.handoff ?? null };
+      },
+      /** POST /v1/browsers/:id/handoff/complete — ends it (409 no_active_handoff when none) and lets the agent go. */
+      complete: async (id: string, opts?: { result?: 'done' | 'failed'; note?: string }): Promise<{ handoff: BrowserHandoff }> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.result !== undefined) body.result = opts.result;
+        if (opts?.note !== undefined) body.note = opts.note;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff/complete`, body);
+      },
+    },
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
