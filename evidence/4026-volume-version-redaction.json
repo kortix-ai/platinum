@@ -522,7 +522,7 @@
       "kind": "ci",
       "commit": "c09090daa58b4ab127a1c831cb15ae818d93276f",
       "result": "pass",
-      "detail": "Local at this commit: apps/api tsc exit 0; the redaction int test 45 pass 3 times; 46 covering API test files pass, except the audit_events plan test of stallReadIndexes, which fails at 317c3654fc on the same database; openapi tests 14 pass and codegen up to date; sdk-ts 35 pass, sdk-py 36 passed; the Go Redact tests 13 pass 3 times, vet and gofmt clean; 25 API and 9 Go mutations, each alone, fail their tests.",
+      "detail": "Local at this commit: apps/api tsc exit 0; the redaction int test 45 pass 3 times; 45 covering API test files pass, except stallReadIndexes: its audit_events plan test fails at 317c3654fc too (same database), and its live-index plan test for a create failed in 1 of 2 runs here and passed at 317c3654fc; openapi tests 14 pass and codegen up to date; sdk-ts 35 pass, sdk-py 36 passed; the Go Redact tests 13 pass 3 times, vet and gofmt clean; 25 API and 9 Go mutations, each alone, fail their tests.",
       "source": "cd apps/api && bun test --timeout 300000 src/api/volumes.redact.int.test.ts (DATABASE_URL: the Postgres 16 test container on port 55634, both migration lanes; in-process S3; host command answered by a fake host); scratchpad gotest.sh -count=1 -run Redact -v ./internal/volgw/ (Debian trixie container, pt-volfs built from cmd/pt-volfs/main.c); one mutation at a time by a scratch script that runs the test file and restores the source (cmp clean after); red runs at 317c3654fc with only the test seams added (the final transaction pause hook; for the reattach test, an export of attachTx)"
     }
   ],
