@@ -14965,7 +14965,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Removes the content the named versions added or changed, for good. Every other version reads as before: a kept version that still serves the content as a live file is a 409 content_still_live naming it and the path, and the request changes nothing.",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made.",
                 "properties": {
                   "commits": {
                     "type": "array",

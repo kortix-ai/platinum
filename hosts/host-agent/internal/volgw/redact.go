@@ -32,16 +32,25 @@ type RedactCommit struct {
 	Base   volimg.CommitRef `json:"base"`
 }
 
+// MaxRedactScanBytes caps the distinct stored block bytes one run reads
+// (the holders' and bases' images): past it the run is refused (422
+// redaction_too_large) before any block is read. Every block is read and
+// hashed once; 64 GiB is about 4 minutes at 300 MB/s from the bucket.
+var MaxRedactScanBytes int64 = 64 << 30
+
 // RedactResult is the command's result.
 type RedactResult struct {
-	// Units: the 4 KiB units of redacted content (journal units included).
-	Units        int            `json:"units"`
+	// Units: the distinct 4 KiB units of redacted content (by their bytes).
+	Units int `json:"units"`
+	// JournalUnits: the units found in holders' clean journals.
 	JournalUnits int            `json:"journalUnits"`
 	Paths        []RedactPaths  `json:"paths"`
 	Holders      []RedactHolder `json:"holders"`
 	// Applied: the scrubbed images are stored (Apply and no live holder).
-	Applied   bool  `json:"applied"`
-	ElapsedMs int64 `json:"elapsedMs"`
+	Applied bool `json:"applied"`
+	// ScannedBytes: the stored block bytes read and hashed.
+	ScannedBytes int64 `json:"scannedBytes"`
+	ElapsedMs    int64 `json:"elapsedMs"`
 }
 
 // RedactPaths lists the files one redacted commit added or changed.
@@ -64,8 +73,9 @@ type RedactHolder struct {
 	ImageJSON string `json:"imageJson,omitempty"`
 }
 
-// Redact finds the content the redacted commits wrote in every holder and,
-// with Apply and no holder serving it live, zeroes it where it is residue.
+// Redact finds the content the redacted commits wrote in every holder, by
+// its bytes at any offset, and, with Apply and no holder serving it live,
+// zeroes it where it is residue.
 func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error) {
 	start := time.Now()
 	if r.OrgID == "" || r.VolumeID == "" || len(r.Redact) == 0 {
@@ -79,8 +89,9 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 	ctx = volimg.WithVolume(ctx, r.VolumeID)
 	st := g.cfg.Store
 	out := &RedactResult{Paths: []RedactPaths{}, Holders: []RedactHolder{}}
-	var units []volimg.RedactUnit
-	for _, c := range r.Redact {
+	per := make([][]volimg.RedactUnit, len(r.Redact))
+	var all []volimg.RedactUnit
+	for i, c := range r.Redact {
 		us, paths, err := volimg.RedactedUnits(ctx, st, r.OrgID, r.VolumeID, c.Commit, c.Base)
 		if errors.Is(err, volimg.ErrUnsupportedExt4) {
 			return nil, ext4Refused(err, map[string]any{"commit_id": c.Commit.CommitID})
@@ -88,27 +99,47 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 		if err != nil {
 			return nil, fmt.Errorf("volgw: redact %s: %w", c.Commit.CommitID, err)
 		}
-		units = append(units, us...)
+		per[i] = us
+		all = append(all, us...)
 		if paths == nil {
 			paths = []string{}
 		}
 		out.Paths = append(out.Paths, RedactPaths{CommitID: c.Commit.CommitID, Paths: paths})
 	}
-	sort.SliceStable(units, func(a, b int) bool { return units[a].Off < units[b].Off })
-	seen := map[int64]bool{}
-	for _, u := range units {
-		if !seen[u.Off] {
-			seen[u.Off] = true
-			out.Units++
-			if u.Journal {
-				out.JournalUnits++
+	// The match reads every distinct stored block of the holders and bases
+	// once: refuse a run past the cap before reading any.
+	refs := append([]volimg.CommitRef{}, r.Holders...)
+	for _, c := range r.Redact {
+		refs = append(refs, c.Base)
+	}
+	n, err := volimg.ScanBytes(ctx, st, r.OrgID, r.VolumeID, refs)
+	if err != nil {
+		return nil, fmt.Errorf("volgw: redact: %w", err)
+	}
+	if n > MaxRedactScanBytes {
+		return nil, apiErr(422, "redaction_too_large",
+			fmt.Sprintf("the versions to check hold %d GiB of distinct data; one redaction reads up to %d GiB", (n+(1<<30)-1)>>30, MaxRedactScanBytes>>30),
+			map[string]any{"scan_bytes": n, "max_scan_bytes": MaxRedactScanBytes, "retryable": false})
+	}
+	scan := volimg.NewRedactScan(st, r.OrgID, r.VolumeID, all)
+	// The content: each version's units, less those its base serves in a file.
+	want := map[volimg.SHA]bool{}
+	for i, c := range r.Redact {
+		inBase, err := scan.FileHashes(ctx, c.Base)
+		if err != nil {
+			return nil, fmt.Errorf("volgw: redact: base %s: %w", c.Base.CommitID, err)
+		}
+		for _, u := range per[i] {
+			if !inBase[u.Hash] {
+				want[u.Hash] = true
 			}
 		}
 	}
+	out.Units = len(want)
 	holds := make([]volimg.RedactHold, 0, len(r.Holders))
 	live := false
 	for _, h := range r.Holders {
-		hold, err := volimg.RedactHolds(ctx, st, r.OrgID, r.VolumeID, h, units)
+		hold, err := scan.Holds(ctx, h, want)
 		if err != nil {
 			return nil, fmt.Errorf("volgw: redact: holder %s: %w", h.CommitID, err)
 		}
@@ -116,6 +147,7 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 			continue
 		}
 		live = live || len(hold.Live) > 0
+		out.JournalUnits += len(hold.Journal)
 		holds = append(holds, hold)
 	}
 	byID := map[string]volimg.CommitRef{}
@@ -139,8 +171,9 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 		}
 		out.Holders = append(out.Holders, res)
 	}
+	out.ScannedBytes = scan.Scanned
 	out.ElapsedMs = time.Since(start).Milliseconds()
-	g.cfg.Logf("[volgw] redact %s: %d units (%d journal), %d holders, applied=%v, %dms", r.VolumeID, out.Units, out.JournalUnits, len(out.Holders), out.Applied, out.ElapsedMs)
+	g.cfg.Logf("[volgw] redact %s: %d units (%d in journals), %d holders, %d MiB read, applied=%v, %dms", r.VolumeID, out.Units, out.JournalUnits, len(out.Holders), out.ScannedBytes>>20, out.Applied, out.ElapsedMs)
 	return out, nil
 }
 

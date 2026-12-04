@@ -3,8 +3,9 @@ removes the content the named versions added or changed and keeps every other ve
 changes nothing; the head and a body without confirm_data_loss are refused; a kept version that serves the
 content as a live file is a 409 content_still_live naming it and the path; an applied redaction makes every
 read of the version a 410 version_redacted, lists its tombstone, and leaves the files of the other versions
-byte for byte. Whether the freed units were zeroed in the bucket is not observable through the API: the
-host-agent Go test (volgw/redact_test.go) proves it against real pt-volfs images."""
+byte for byte, and the content is found by its bytes at another path. Whether the freed units were zeroed in the bucket is not observable through the API: the
+host-agent Go tests (volgw/redact_test.go, redact_content_test.go) prove it against real pt-volfs images,
+and a copy plus a removal in one save, which no public route makes, is proved there too."""
 from __future__ import annotations
 
 import gutil as g
@@ -22,7 +23,9 @@ def redaction(ctx):
     and a body without confirm_data_loss are refused. Redacting S answers 200 done; then S's file read is a
     410 version_redacted, GET /commits/S returns redacted_at and the fixed message, every other version
     reads keep.txt and after.txt as written, and a second redaction of S is a 410. A second secret that a
-    later version still holds is a 409 content_still_live naming that version and the path."""
+    later version still holds is a 409 content_still_live naming that version and the path. A third secret
+written, removed, and written again at another path is a 409 content_still_live naming the new path: the
+content is matched by its bytes, wherever a kept version holds it."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -90,6 +93,22 @@ def _redaction(ctx, vols):
     code, b = _redact(ctx, v, [c_secret], confirm_data_loss=True)
     if code != 410 or b.get("code") != "version_redacted":
         raise Fail(f"a second redaction -> {code}: {str(b)[:200]}, wanted 410 version_redacted")
+
+    ctx.metric("reached", "found_elsewhere")
+    third = b"".join(f"SYNTHETIC-THIRD-{i:08d}\n".encode() for i in range(4096))
+    c_third = must_put(ctx, v, "/third.env", third)["commit_id"]
+    code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/third.env')}")
+    if code not in (200, 201) or not isinstance(b, dict) or not b.get("commit_id"):
+        raise Fail(f"DELETE /third.env -> {code}: {str(b)[:200]}")
+    c_again = must_put(ctx, v, "/backup/third.env", third)["commit_id"]
+    must_put(ctx, v, "/after2.txt", b"y\n")
+    code, b = _redact(ctx, v, [c_third], confirm_data_loss=True)
+    holders = b.get("holders") or []
+    if code != 409 or b.get("code") != "content_still_live" or not any(h.get("commit_id") == c_again and "backup/third.env" in (h.get("paths") or []) for h in holders):
+        raise Fail(f"redact a version whose bytes a kept one serves at another path -> {code}: {str(b)[:300]}, wanted 409 content_still_live naming {c_again} backup/third.env")
+    code, body = _read(ctx, v, "/third.env", c_third)
+    if code != 200 or body != third:
+        raise Fail(f"a refused redaction changed the version: read -> {code}")
 
     ctx.metric("reached", "still_live")
     c_live = must_put(ctx, v, "/second.env", secret[::-1])["commit_id"]

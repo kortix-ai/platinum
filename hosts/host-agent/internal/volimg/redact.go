@@ -1,35 +1,43 @@
 package volimg
 
 // Redaction (volume.gateway.redact): the bytes a set of commits wrote,
-// found again in every other commit of the volume and zeroed where they are
-// residue.
+// found again by content in every other commit of the volume and zeroed
+// where they are residue.
 //
 // A redacted commit's content is measured in 4 KiB filesystem units: the
 // data units of each regular file the commit added or changed against its
-// base (Diff), and the units of its journal, whose bytes differ from the
-// base's at the same image offset and are not all zeros. The journal counts
-// because a guest that mounts the volume with data=journal logs file data
-// there; with the default data=ordered it logs metadata only. File bytes are
-// never inside an inode or an xattr: pt-volfs mkfs makes every volume without
-// inline_data (ext4features.go), and a commit that carries it is refused.
+// base (Diff) whose bytes differ from the base's at the same image offset and
+// are not all zeros. A unit whose bytes the base already serves in one of its
+// files is not content the commit wrote (an append keeps the old part, a copy
+// of an existing file is not new). File bytes are never inside an inode or
+// an xattr: pt-volfs mkfs makes every volume without inline_data
+// (ext4features.go), and a commit that carries it is refused.
 //
-// A holder is any other commit whose unit at the same offset still holds the
-// same bytes: the same 1 MiB block sha, or a unit that hashes the same.
-// Files never move inside ext4 without being written, so a unit that kept
-// its bytes kept its offset. Each unit a holder holds is one of
+// A holder is any other commit with a unit, at any offset, whose bytes hash
+// to a unit of that content: a copy, a move or a merge lays the same bytes
+// at other offsets, and a removed copy leaves them there as residue. Every
+// stored 1 MiB block of every holder is read and its 4 KiB units hashed;
+// a block is read once per run however many holders share it (the block sha
+// names its bytes). Each unit a holder holds is one of
 //
 //   - live: a regular file of the holder owns it (its path), the holder's
 //     journal owns it and the journal is not clean, or the bitmap counts it
 //     in use and no file of the index owns it (metadata, an open unlinked
 //     file). Live content is never changed: the caller is told.
 //   - journal: a unit of a clean journal's log (the journal superblock says
-//     the log is empty: s_start 0). No transaction is read from it again.
+//     the log is empty: s_start 0). No transaction is read from it again. A
+//     guest that mounts with data=journal logs file data there.
 //   - residue: a unit the block bitmap counts free. The files API frees an
 //     overwritten or removed file's units without zeroing them (pt-volfs has
 //     no discard), so a later commit keeps the old bytes there.
 //
 // The scrub zeroes the journal and residue units only, so every file of a
 // scrubbed holder reads byte for byte as before.
+//
+// The match is by whole aligned 4 KiB units. A copy that shifts the bytes
+// inside a unit (a partial copy at another file offset) or transforms them
+// (compressed, encrypted, re-encoded) is not found; a unit of common bytes
+// that another file also holds makes that file a live holder.
 
 import (
 	"bytes"
@@ -43,10 +51,9 @@ import (
 // RedactUnit is one 4 KiB unit of redacted content: its image offset, the
 // sha256 of its bytes, and the 1 MiB block sha it was read from.
 type RedactUnit struct {
-	Off     int64
-	Hash    SHA
-	Block   SHA
-	Journal bool
+	Off   int64
+	Hash  SHA
+	Block SHA
 }
 
 // RedactLive is content a holder still serves: a file's path, or the owner
@@ -115,7 +122,7 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 	}
 	units := map[int64]RedactUnit{}
 	rbuf, bbuf := make([]byte, FSBlockSize), make([]byte, FSBlockSize)
-	add := func(off int64, journal bool) error {
+	add := func(off int64) error {
 		if _, ok := units[off]; ok || off < 0 || off+FSBlockSize > rImg.Desc.SizeBytes {
 			return nil
 		}
@@ -142,7 +149,7 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 				return nil
 			}
 		}
-		units[off] = RedactUnit{Off: off, Hash: Sum(rbuf), Block: rs, Journal: journal}
+		units[off] = RedactUnit{Off: off, Hash: Sum(rbuf), Block: rs}
 		return nil
 	}
 	var paths []string
@@ -153,19 +160,10 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 		paths = append(paths, ch.Path)
 		for _, x := range ch.M.Extents {
 			for off := int64(x.ImageOff) &^ (FSBlockSize - 1); off < int64(x.ImageOff+x.Len); off += FSBlockSize {
-				if err := add(off, false); err != nil {
+				if err := add(off); err != nil {
 					return nil, nil, err
 				}
 			}
-		}
-	}
-	j, err := readJournal(rl)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, off := range j.log {
-		if err := add(off, true); err != nil {
-			return nil, nil, err
 		}
 	}
 	out := make([]RedactUnit, 0, len(units))
@@ -177,45 +175,102 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 	return out, paths, nil
 }
 
-// RedactHolds reports what commit h holds of units (RedactedUnits of every
-// redacted commit, sorted by offset).
-func RedactHolds(ctx context.Context, st BlockStore, org, vol string, h CommitRef, units []RedactUnit) (RedactHold, error) {
-	out := RedactHold{CommitID: h.CommitID}
-	img, err := LoadImage(ctx, st, org, vol, h)
-	if err != nil {
-		return out, err
-	}
-	l := NewLayered(ctx, st, org, img, 64<<20)
-	buf := make([]byte, FSBlockSize)
-	var held []RedactUnit
+// RedactScan matches redacted content by its bytes in whole images.
+type RedactScan struct {
+	st       BlockStore
+	org, vol string
+	cand     map[SHA]bool
+	// cache: the units of a 1 MiB block (by its sha) that hash to a
+	// candidate. A block is read and hashed once per scan.
+	cache map[SHA][]unitHit
+	// Scanned is the bytes read and hashed.
+	Scanned int64
+}
+
+type unitHit struct {
+	k uint16 // unit index inside the block
+	h SHA
+}
+
+// NewRedactScan matches the units of every redacted commit (RedactedUnits).
+func NewRedactScan(st BlockStore, org, vol string, units []RedactUnit) *RedactScan {
+	s := &RedactScan{st: st, org: org, vol: vol, cand: map[SHA]bool{}, cache: map[SHA][]unitHit{}}
 	for _, u := range units {
-		if u.Off+FSBlockSize > img.Desc.SizeBytes {
-			continue
+		s.cand[u.Hash] = true
+	}
+	return s
+}
+
+// ScanBytes is what a scan of refs reads at most: their distinct stored
+// blocks. The caller refuses a run past its cap before any block is read.
+func ScanBytes(ctx context.Context, st BlockStore, org, vol string, refs []CommitRef) (int64, error) {
+	seen := map[SHA]bool{}
+	for _, r := range refs {
+		img, err := LoadImage(ctx, st, org, vol, r)
+		if err != nil {
+			return 0, err
 		}
-		s, ok := img.BlockSHA(u.Off / BlockSize)
-		if !ok {
-			continue
-		}
-		if s != u.Block {
-			if _, err := l.ReadAt(buf, u.Off); err != nil {
-				return out, err
+		for i := int64(0); i < img.NumBlocks(); i++ {
+			if sha, ok := img.BlockSHA(i); ok {
+				seen[sha] = true
 			}
-			if Sum(buf) != u.Hash {
-				continue
-			}
-		}
-		if len(held) == 0 || held[len(held)-1].Off != u.Off {
-			held = append(held, u)
 		}
 	}
-	if len(held) == 0 {
-		return out, nil
-	}
-	// Owners: every regular file's extents, against the held offsets.
-	owner := make([]string, len(held))
-	idx, err := LoadIndex(ctx, st, org, vol, h)
+	return int64(len(seen)) * BlockSize, nil
+}
+
+// hits returns every unit of ref's image whose bytes hash to a candidate, in
+// offset order.
+func (s *RedactScan) hits(ctx context.Context, ref CommitRef) (*Layered, []RedactUnit, error) {
+	img, err := LoadImage(ctx, s.st, s.org, s.vol, ref)
 	if err != nil {
-		return out, err
+		return nil, nil, err
+	}
+	l := NewLayered(ctx, s.st, s.org, img, 64<<20)
+	var buf []byte
+	var out []RedactUnit
+	for i := int64(0); i < img.NumBlocks(); i++ {
+		sha, ok := img.BlockSHA(i)
+		if !ok {
+			continue // a hole reads as zeros
+		}
+		hs, seen := s.cache[sha]
+		if !seen {
+			if buf == nil {
+				buf = make([]byte, BlockSize)
+			}
+			if _, err := l.ReadAt(buf, i*BlockSize); err != nil {
+				return nil, nil, err
+			}
+			s.Scanned += BlockSize
+			for k := 0; k < BlockSize/FSBlockSize; k++ {
+				u := buf[k*FSBlockSize : (k+1)*FSBlockSize]
+				if IsZero(u) {
+					continue
+				}
+				if h := Sum(u); s.cand[h] {
+					hs = append(hs, unitHit{k: uint16(k), h: h})
+				}
+			}
+			s.cache[sha] = hs
+		}
+		for _, x := range hs {
+			out = append(out, RedactUnit{Off: i*BlockSize + int64(x.k)*FSBlockSize, Hash: x.h, Block: sha})
+		}
+	}
+	return l, out, nil
+}
+
+// fileOwners names, for each unit (offset order), the regular file of ref's
+// index whose extents cover it, or "".
+func fileOwners(ctx context.Context, st BlockStore, org, vol string, ref CommitRef, held []RedactUnit) ([]string, error) {
+	owner := make([]string, len(held))
+	if len(held) == 0 {
+		return owner, nil
+	}
+	idx, err := LoadIndex(ctx, st, org, vol, ref)
+	if err != nil {
+		return nil, err
 	}
 	err = idx.Walk(ctx, "", func(e *Entry) bool {
 		if e.Type != TypeFile {
@@ -232,6 +287,47 @@ func RedactHolds(ctx context.Context, st BlockStore, org, vol string, h CommitRe
 		}
 		return true
 	})
+	return owner, err
+}
+
+// FileHashes is the set of candidate units that ref serves in its files: a
+// redacted commit's base, whose own content is not the commit's.
+func (s *RedactScan) FileHashes(ctx context.Context, ref CommitRef) (map[SHA]bool, error) {
+	_, held, err := s.hits(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := fileOwners(ctx, s.st, s.org, s.vol, ref, held)
+	if err != nil {
+		return nil, err
+	}
+	out := map[SHA]bool{}
+	for k, u := range held {
+		if owner[k] != "" {
+			out[u.Hash] = true
+		}
+	}
+	return out, nil
+}
+
+// Holds reports what commit h holds, at any offset, of the units whose
+// hashes are in want.
+func (s *RedactScan) Holds(ctx context.Context, h CommitRef, want map[SHA]bool) (RedactHold, error) {
+	out := RedactHold{CommitID: h.CommitID}
+	l, all, err := s.hits(ctx, h)
+	if err != nil {
+		return out, err
+	}
+	var held []RedactUnit
+	for _, u := range all {
+		if want[u.Hash] {
+			held = append(held, u)
+		}
+	}
+	if len(held) == 0 {
+		return out, nil
+	}
+	owner, err := fileOwners(ctx, s.st, s.org, s.vol, h, held)
 	if err != nil {
 		return out, err
 	}

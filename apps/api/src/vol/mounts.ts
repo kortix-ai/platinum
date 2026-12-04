@@ -1636,6 +1636,43 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
   };
 }
 
+/**
+ * The images a new full-volume mount's host is given (`prepared` read them
+ * before the transaction that inserts the row). A redaction (vol/redact.ts)
+ * may have given one of those versions a scrubbed image since: the host
+ * would then serve the old image, residue included, and commit on it. The
+ * rows are read again FOR SHARE in the inserting transaction; the
+ * redaction's final transaction locks them FOR UPDATE before it reads the
+ * mounts, so a mount row is either seen there (a blocker) or inserted after
+ * the redaction committed, where this check refuses a stale image with 409
+ * base_changed (retryable). A folder (sub_path) mount serves a derived image
+ * and commits folder versions, whose merge copies files, never free units.
+ */
+export function mountedImages(prepared: Array<Pick<PreparedMount, 'commit' | 'subPath' | 'sharedfs'>>): Array<{ commitId: string; imageSha: string }> {
+  return prepared.filter((p) => !p.sharedfs && !p.subPath && p.commit?.commitId).map((p) => ({ commitId: p.commit.commitId, imageSha: p.commit.imageSha }));
+}
+
+/** The FOR SHARE read of mountedImagesCheck, to pipeline with the inserts; null when there is none. */
+export function mountedImagesSql(refs: Array<{ commitId: string }>): SQL | null {
+  if (!refs.length) return null;
+  const ids = [...new Set(refs.map((r) => r.commitId))].sort();
+  return sql`SELECT id, image_sha FROM volume_commits WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) ORDER BY id FOR SHARE`;
+}
+
+/** Refuse a mount whose version got another image since it was prepared. */
+export function mountedImagesCheck(refs: Array<{ commitId: string; imageSha: string }>, rows: Array<{ id: string; image_sha: string }>): void {
+  const now = new Map(rows.map((r) => [r.id, r.image_sha]));
+  const stale = refs.find((r) => now.has(r.commitId) && now.get(r.commitId) !== r.imageSha);
+  if (stale) {
+    throw new VolConflict(409, 'base_changed', `version ${stale.commitId} got a new image while this mount was prepared (a redaction scrubbed it); retry`, { commit_id: stale.commitId, retryable: true, retry_after: 1 });
+  }
+}
+
+export async function assertMountedImagesCurrent(tx: Tx, refs: Array<{ commitId: string; imageSha: string }>): Promise<void> {
+  const q = mountedImagesSql(refs);
+  if (q) mountedImagesCheck(refs, await tx.execute(q) as Array<{ id: string; image_sha: string }>);
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1673,15 +1710,22 @@ export async function insertMountRows(
     Object.assign(v, { state: 'parked', error: `no room: the sandbox already has ${max} private mounts` });
   }
   const withRow = holds.filter((h) => h.vol);
+  const images = mountedImages(prepared);
+  const imagesQ = mountedImagesSql(images);
   if (afterInsertQueued) {
     // Do NOT Promise.all lazy drizzle builders with tx.execute checks: they
     // reach postgres.js through different microtasks and can overtake each
     // other. Queue the INSERTs synchronously before invoking the checks, so
     // they see this pass's rows and the original FK/lock order is preserved.
-    const inserts = inOrder(tx, [
+    // The images' FOR SHARE read goes first, in the same round trip.
+    const sent = inOrder(tx, [
+      ...(imagesQ ? [imagesQ] : []),
       ...(values.length ? [tx.insert(volumeMounts).values(values).returning()] : []),
       ...(withRow.length ? [tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning()] : []),
     ]);
+    const imagesRead = imagesQ ? sent.shift()! : null;
+    imagesRead?.catch(() => {});
+    const inserts = sent;
     // Attach handlers BEFORE invoking the callback, which can throw even
     // though its typed result is a promise. Never leave an INSERT unobserved.
     const inserted = Promise.allSettled(inserts);
@@ -1690,10 +1734,12 @@ export async function insertMountRows(
     try { checked = Promise.resolve(afterInsertQueued()); }
     catch (e) { checked = Promise.reject(e); }
     const [results, check] = await Promise.all([inserted, Promise.allSettled([checked])]);
+    if (imagesRead) mountedImagesCheck(images, await imagesRead);
     for (const r of results) if (r.status === 'rejected') throw r.reason;
     if (check[0]!.status === 'rejected') throw check[0]!.reason;
     return results.flatMap((r) => (r as PromiseFulfilledResult<MountRow[]>).value);
   }
+  if (imagesQ) mountedImagesCheck(images, await tx.execute(imagesQ));
   const rows: MountRow[] = values.length ? await tx.insert(volumeMounts).values(values).returning() : [];
   if (withRow.length) rows.push(...await tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning());
   return rows;

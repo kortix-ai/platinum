@@ -246,31 +246,32 @@ func TestRedactScrubsResidueAndKeepsEveryFile(t *testing.T) {
 }
 
 // A guest that mounts with data=journal logs file data in the journal. j1
-// is the genesis with a copy of the secret in a journal log unit, as such a
-// guest leaves it; the holder h keeps that journal. A clean journal's copy is
-// zeroed and h's files and fsck stay intact; a journal that still needs
-// recovery is live and nothing is scrubbed.
+// is c1 (secret.env) with a copy of the secret's first unit in a journal log
+// unit, as such a guest leaves it; the holder h is the genesis whose journal
+// kept that copy (the file is not in h). A clean journal's copy is zeroed and
+// h's files and fsck stay intact; a journal that still needs recovery is
+// live and nothing is scrubbed.
 func TestRedactJournalCopy(t *testing.T) {
 	for _, clean := range []bool{true, false} {
 		r := newRedactRig(t)
-		m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, r.g0)
-		r.must(err)
-		img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
-		off := journalLogUnit(t, r.helper, img)
-		_, err = img.WriteAt(redactSecret()[:volimg.FSBlockSize], off)
-		r.must(err)
-		j1 := r.publish(img, r.commitID(), redactIdx(r, r.g0))
-		hm, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, j1)
-		r.must(err)
-		himg := volimg.NewLayered(r.ctx, r.st, r.org, hm, 1<<30)
-		if !clean {
-			super := journalSuper(t, r.helper, himg)
-			var b [4]byte
-			binary.BigEndian.PutUint32(b[:], 1)
-			_, err = himg.WriteAt(b[:], super+28)
+		withJournalCopy := func(from volimg.CommitRef, dirty bool) volimg.CommitRef {
+			m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, from)
 			r.must(err)
+			img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+			off := journalLogUnit(t, r.helper, img)
+			_, err = img.WriteAt(redactSecret()[:volimg.FSBlockSize], off)
+			r.must(err)
+			if dirty {
+				super := journalSuper(t, r.helper, img)
+				var b [4]byte
+				binary.BigEndian.PutUint32(b[:], 1)
+				_, err = img.WriteAt(b[:], super+28)
+				r.must(err)
+			}
+			return r.publish(img, r.commitID(), redactIdx(r, from))
 		}
-		h := r.publish(himg, r.commitID(), redactIdx(r, r.g0))
+		j1 := withJournalCopy(r.c1, false)
+		h := withJournalCopy(r.g0, !clean)
 		if r.markerUnits(h) == 0 {
 			t.Fatalf("clean=%v: rig: the holder's journal has no copy", clean)
 		}
@@ -278,9 +279,6 @@ func TestRedactJournalCopy(t *testing.T) {
 		res, err := r.g.Redact(r.ctx, RedactReq{OrgID: r.org, VolumeID: r.vol, Apply: true,
 			Redact: []RedactCommit{{Commit: j1, Base: r.g0}}, Holders: []volimg.CommitRef{r.g0, h}})
 		r.must(err)
-		if res.JournalUnits == 0 {
-			t.Fatalf("clean=%v: no journal unit in the redacted content", clean)
-		}
 		if holderOf(res, r.g0.CommitID) != nil {
 			t.Fatalf("clean=%v: the genesis holds the journal copy", clean)
 		}
@@ -298,7 +296,7 @@ func TestRedactJournalCopy(t *testing.T) {
 			}
 			continue
 		}
-		if hh.Journal == 0 || len(hh.Live) != 0 || !res.Applied {
+		if hh.Journal == 0 || res.JournalUnits == 0 || len(hh.Live) != 0 || !res.Applied {
 			t.Fatalf("clean journal: %+v applied=%v, want its copy zeroed", hh, res.Applied)
 		}
 		ref := r.putImage(h, *hh)

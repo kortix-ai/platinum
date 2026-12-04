@@ -612,6 +612,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   let row: VolumeRecord;
   try {
     row = await db.transaction(async (tx: Tx) => {
+      // The source version, read again: a redaction may have landed while its
+      // files were copied (assertVersionUnchanged).
+      await assertVersionUnchanged(tx, src, at);
       // The root disk of a forked sandbox belongs to that sandbox (rootVolume.ts): not counted.
       if (counted) await assertCountQuota(tx, src.orgId);
       const now = new Date();
@@ -763,6 +766,10 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
     return appendRestore(tx, locked, to, commitId, author);
+  }).catch(async (e: unknown) => {
+    // Refused inside the transaction: the copied files are this restore's alone.
+    if (e instanceof VolConflict) await discardPreparedRestore(vol, commitId);
+    throw e;
   });
   restored(row);
   return row;
@@ -801,12 +808,37 @@ export async function discardPreparedRestore(vol: Pick<VolumeRecord, 'id' | 'org
   }
 }
 
+/**
+ * A version a restore or a fork copied before its transaction, read again
+ * FOR SHARE inside it: 410 when it was redacted since, 404 when it was
+ * purged, 409 version_changed (retryable) when a redaction gave it a new
+ * image since it was read (the copied files are the old image). A
+ * redaction's final transaction locks the same row FOR UPDATE, so the two
+ * never interleave.
+ */
+export async function assertVersionUnchanged(tx: Tx, vol: Pick<VolumeRecord, 'name'>, c: CommitRecord): Promise<void> {
+  const [now] = await tx.select({ id: volumeCommits.id, redactedAt: volumeCommits.redactedAt, purgedAt: volumeCommits.purgedAt, imageSha: volumeCommits.imageSha })
+    .from(volumeCommits).where(eq(volumeCommits.id, c.id)).limit(1).for('share');
+  if (now?.redactedAt) throw versionRedacted(vol, now);
+  if (!now || now.purgedAt) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit ${JSON.stringify(c.id)}`, { ref: c.id });
+  if (now.imageSha !== c.imageSha) {
+    throw new VolConflict(409, 'version_changed', `version ${c.id} was rewritten while this request copied it (a redaction scrubbed it); retry`, { commit_id: c.id, retryable: true, retry_after: 1 });
+  }
+}
+
 /** A restore's head move, in the caller's transaction, on the volume row it locked FOR UPDATE. */
 export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitRecord, commitId: string, author: Author, opts: { rewind?: boolean } = {}): Promise<CommitRecord> {
   // A fast-ack loss's rewind (fastack.ts claimAndRewind) is not refused by a
   // live writer: the head it would keep names a block in no store, and the
   // same transaction marks that writer's mounts lost.
   if (!opts.rewind) await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
+  // `to` was resolved, and its files copied, before the volume was locked: a
+  // redaction (vol/redact.ts) or a purge may have landed since. Read it again
+  // FOR SHARE, so a redaction that has not committed yet waits for this one.
+  // Not a fast-ack rewind: its lost writer's pending blocks sit on versions
+  // every redaction of the volume checks, which block it (redact.ts
+  // blockersOf unflushed), so none runs while a rewind can.
+  if (!opts.rewind) await assertVersionUnchanged(tx, locked, to);
   return appendHead(tx, locked, {
     id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
     authorKind: author.kind, authorId: author.id, baseId: to.id, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null,

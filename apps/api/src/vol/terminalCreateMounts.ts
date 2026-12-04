@@ -6,7 +6,7 @@ import { sql } from 'drizzle-orm';
 import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
 import { volLimits } from '../config';
-import { freshMountRow, volMountPayload, type MountRow, type PreparedMount } from './mounts';
+import { freshMountRow, mountedImages, mountedImagesCheck, mountedImagesSql, volMountPayload, type MountRow, type PreparedMount } from './mounts';
 import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
@@ -45,7 +45,7 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
       syncMode: p.vol.syncMode, volFormat: p.vol.volFormat ?? 1, durability: p.vol.durability ?? 'async',
       fork: !!p.vol.forkedFromVolumeId, commit: p.commit };
   });
-  return { sandboxId, orgId, rows, checks, variants };
+  return { sandboxId, orgId, rows, checks, variants, images: mountedImages(prepared) };
 }
 export type TerminalCreateMountPlan = NonNullable<ReturnType<typeof terminalCreateMountPlan>>;
 
@@ -53,9 +53,13 @@ export type TerminalCreateMountPlan = NonNullable<ReturnType<typeof terminalCrea
  * a failed INSERT and aborted checks, before the connection may be retried. */
 export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan): Promise<void> {
   const ids = [...new Set(plan.rows.map(r => r.volumeId))].sort();
+  // The mounted versions' images read again FOR SHARE (mounts.ts
+  // mountedImages: a redaction may have scrubbed one since it was prepared).
+  const imagesQ = mountedImagesSql(plan.images);
   const sent = inOrder(tx, [
     sql`SELECT set_config('pt.mount_prior_timeout', current_setting('lock_timeout'), true),
                set_config('lock_timeout', '2000ms', true)`,
+    ...(imagesQ ? [imagesQ] : []),
     // Keep ordinary insertMountRows/assertSingleWriter order: FK locks first,
     // then rootvol shared locks in volume-id order, then live writer checks.
     tx.insert(volumeMounts).values(plan.rows),
@@ -65,5 +69,7 @@ export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan
   ]);
   const first = Promise.all(sent);
   first.catch(() => {});
-  return Promise.allSettled(sent).then(() => first).then(() => {});
+  return Promise.allSettled(sent).then(() => first).then((res) => {
+    if (imagesQ) mountedImagesCheck(plan.images, res[1] as Array<{ id: string; image_sha: string }>);
+  });
 }

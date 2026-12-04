@@ -50,7 +50,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, assertMountedImagesCurrent, mountedImages, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -320,8 +320,10 @@ function redactionAnswer(c: any, rec: RedactionRow) {
   const e = rec.error as { code?: string; status?: number; message?: string } | null;
   if (rec.state === 'failed' && e) {
     const { code, status, message, ...extra } = e;
-    // A host refusal carries no status: a filesystem feature it does not read is a 422, the rest a 502.
-    return err(c, status ?? (code === 'ext4_feature_unsupported' ? 422 : 502), code ?? 'redaction_failed', message ?? 'the redaction failed', { ...extra, redaction: body });
+    // A host refusal carries no status: a filesystem feature it does not read
+    // and a scan past the host's cap are a 422, the rest a 502.
+    const refused = code === 'ext4_feature_unsupported' || code === 'redaction_too_large';
+    return err(c, status ?? (refused ? 422 : 502), code ?? 'redaction_failed', message ?? 'the redaction failed', { ...extra, redaction: body });
   }
   return c.json(body, 200);
 }
@@ -2055,6 +2057,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
+      // The image it was prepared with is still its version's (a redaction may have scrubbed it).
+      await assertMountedImagesCurrent(tx, mountedImages([prepared!]));
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
@@ -2150,6 +2154,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         } else {
           const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
           if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          await assertMountedImagesCurrent(tx, mountedImages([prepared]));
           const [row] = await tx.insert(volumeMounts).values({
             id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
             subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,

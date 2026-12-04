@@ -1178,7 +1178,8 @@ export class Volume {
    * Remove the content the versions `commits` added or changed, for good. Every other version reads as before.
    * `dryRun: true` returns the plan and changes nothing; otherwise `confirmDataLoss: true` is required.
    * Refusals throw with their code: 409 `content_still_live` (a kept version serves the content: its `holders`),
-   * `content_in_fork`, `redaction_blocked`, `volume_changed`, 410 `version_redacted`, 422 `not_redactable`.
+   * `content_in_fork`, `redaction_blocked`, `redaction_in_progress`, `volume_changed`, 410 `version_redacted`,
+   * 422 `not_redactable`, `redaction_too_large`.
    * A redaction still running after 10 minutes comes back with `state: 'running'`: poll `redaction(id)`.
    */
   async redact(commits: string[], opts: { reason: string; dryRun?: boolean; confirmDataLoss?: boolean }): Promise<VolumeRedaction> {

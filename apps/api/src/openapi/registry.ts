@@ -1858,7 +1858,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'POST /v1/volumes/{v}/redactions': {
     type: 'object',
-    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before: a kept version that still serves the content as a live file is a 409 content_still_live naming it and the path, and the request changes nothing.`,
+    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made.`,
     properties: {
       commits: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: 'Commit ids of the volume. Never the head.' },
       reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Why; kept on the record and the audit entry.' },

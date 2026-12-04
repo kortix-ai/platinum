@@ -92,7 +92,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   let sub: Awaited<ReturnType<typeof submitCommit>>;
   try {
     sub = await submitCommit({
-      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
+      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, baseImageSha: base.imageSha, intentId: intent.intentId,
       requireActiveIntent: preset?.uploadIntent === true, requireHead: onHead !== undefined,
       imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
       logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},

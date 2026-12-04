@@ -26,12 +26,35 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 
 const store = new Map<string, Uint8Array>();
+/** One PUT the test holds until it releases it (a restore's or a fork's copy). */
+let hold: { match: (key: string) => boolean; reached: () => void; release: Promise<void> } | null = null;
+/** PUTs the bucket refuses (403: not retried). */
+let refusePut: ((key: string) => boolean) | null = null;
+/** Wait for the held PUT; a request that answers first fails the test with its answer. */
+async function reachedOrAnswered(held: { reached: Promise<void> }, req: Promise<Response>): Promise<void> {
+  await Promise.race([held.reached, req.then(async (r) => { throw new Error(`answered before its copy: ${r.status} ${await r.clone().text()}`); })]);
+}
+function holdPut(match: (key: string) => boolean): { reached: Promise<void>; release: () => void } {
+  let reached!: () => void;
+  let release!: () => void;
+  const r = new Promise<void>((ok) => { reached = ok; });
+  hold = { match, reached, release: new Promise<void>((ok) => { release = ok; }) };
+  return { reached: r, release };
+}
 const server = Bun.serve({
   port: 0,
   async fetch(req) {
     const key = new URL(req.url).pathname.split('/').slice(2).map(decodeURIComponent).join('/');
     if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
-    if (req.method === 'PUT') { store.set(key, new Uint8Array(await req.arrayBuffer())); return new Response(null); }
+    if (req.method === 'PUT') {
+      if (refusePut?.(key)) return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
+      const src = req.headers.get('x-amz-copy-source');
+      const body = src ? store.get(src.split('/').slice(2).map(decodeURIComponent).join('/')) : new Uint8Array(await req.arrayBuffer());
+      if (src && !body) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
+      if (hold?.match(key)) { const h = hold; hold = null; h.reached(); await h.release; }
+      store.set(key, body!);
+      return new Response(src ? '<CopyObjectResult></CopyObjectResult>' : null);
+    }
     if ((req.method === 'GET' || req.method === 'HEAD') && key) {
       const o = store.get(key);
       return o ? new Response(req.method === 'HEAD' ? null : o, { headers: { 'content-length': String(o.length) } }) : new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
@@ -53,6 +76,8 @@ const MIN = 60_000;
 const FILES = ['commit.json', 'index.bin', 'image.json', 'boottrace.bin'];
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const NEW_IMAGE = (id: string) => Buffer.from(JSON.stringify({ v: 1, blockSize: 1048576, sizeBytes: GIB, segmentBlocks: 4096, segments: [sha('e')], scrubbed: id })).toString('base64');
+/** The sha of a scrubbed image: sha256 of its image.json, as volimg names it. */
+const NEW_SHA = (id: string) => new Bun.CryptoHasher('sha256').update(Buffer.from(NEW_IMAGE(id), 'base64')).digest('hex');
 let org = '';
 let host = '';
 let fp = '';
@@ -171,7 +196,7 @@ const answerWith = (o: { live?: Record<string, string>; residue?: string[] }): A
       holders: p.holders.filter((h: any) => live[h.commitId] || residue.includes(h.commitId)).map((h: any) => ({
         commitId: h.commitId, residue: live[h.commitId] ? 0 : 3, journal: 0,
         ...(live[h.commitId] ? { live: [{ path: live[h.commitId], owner: 'file', units: 3 }] } : {}),
-        ...(applied && !live[h.commitId] ? { imageSha: sha('e'), sizeBytes: GIB, imageJson: NEW_IMAGE(h.commitId) } : {}),
+        ...(applied && !live[h.commitId] ? { imageSha: NEW_SHA(h.commitId), sizeBytes: GIB, imageJson: NEW_IMAGE(h.commitId) } : {}),
       })),
     },
   };
@@ -208,19 +233,26 @@ dbTest('dry_run: the plan names the versions, their bases, the holders to scrub 
   const v = await chain('dry');
   await pg`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, commit_id, base_commit_id, lease_expires_at)
            VALUES (${`vci_dry_${process.pid}`}, ${v.id}, ${org}, ${host}, 'vc_pending_upload', ${v.c[4]!}, now() + interval '1 hour')`;
+  // A fork of a holder: only the host's answer says it holds the content.
+  const { newVolumeId } = await import('../vol/paths');
+  const fork = newVolumeId();
+  made.push(fork);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, forked_from_volume_id, forked_from_commit_id)
+           VALUES (${fork}, ${org}, ${`red-dryfork-copy-${process.pid}`}, 'vol', 'vold', 'volume', 'available', 1, ${GIB}, ${fp}, 2, ${v.id}, ${v.c[3]!})`;
   const before = await rows(v);
   const [r, payload] = await withHost(redact(v.name, { commits: [v.c[1]], dry_run: true, confirm_data_loss: undefined }), answerWith({ residue: [v.c[2]!, v.c[3]!], live: { [v.c[4]!]: 'secret.env' } }));
   const j = await r.json() as any;
   expect(r.status, JSON.stringify(j)).toBe(200);
   expect(payload.apply).toBe(false);
   expect(payload.redact).toEqual([{ commit: expect.objectContaining({ commitId: v.c[1] }), base: expect.objectContaining({ commitId: v.c[0] }) }]);
-  expect(holdersSent(payload)).toEqual([v.c[2], v.c[3], v.c[4]].sort());
+  expect(holdersSent(payload)).toEqual([v.c[0], v.c[2], v.c[3], v.c[4]].sort());
   expect(j.state).toBe('done');
   expect(j.dry_run).toBe(true);
   expect(j.plan.versions).toEqual([{ commit_id: v.c[1], base_id: v.c[0], sub_path: '' }]);
   expect(j.plan.scrub).toEqual([v.c[2], v.c[3]].sort());
   expect(j.plan.holders.find((h: any) => h.commit_id === v.c[4]).live).toEqual([{ path: 'secret.env', owner: 'file', units: 3 }]);
   expect(j.plan.blockers.uploads).toEqual([{ intent_id: `vci_dry_${process.pid}`, commit_id: v.c[4] }]);
+  expect(j.plan.forks).toEqual([{ volume_id: fork, name: `red-dryfork-copy-${process.pid}`, commit_id: v.c[3] }]);
   expect(j.plan.refusal.code).toBe('content_still_live');
   expect(j.removed_paths).toEqual([{ commit_id: v.c[1], paths: ['secret.env'] }]);
   expect(await rows(v)).toEqual(before);
@@ -316,7 +348,7 @@ dbTest('an applied redaction: tombstone, scrubbed holders, files and tags gone, 
   expect(red.on_behalf_of).toEqual({ kind: 'user', id: 'u_synthetic', label: 'synthetic user' });
   for (const k of v.keys(v.c[1]!)) expect(store.has(k)).toBe(false);
   for (const h of [v.c[2]!, v.c[3]!]) {
-    expect(after.find((x) => x.id === h).image_sha).toBe(sha('e'));
+    expect(after.find((x) => x.id === h).image_sha).toBe(NEW_SHA(h));
     const key = v.keys(h).find((k) => k.endsWith('/image.json'))!;
     expect(Buffer.from(store.get(key)!).toString('base64')).toBe(NEW_IMAGE(h));
   }
@@ -373,3 +405,241 @@ dbTest('an applied redaction: tombstone, scrubbed holders, files and tags gone, 
   const [still] = await pg`SELECT redacted_at IS NOT NULL AS r FROM volume_commits WHERE id = ${v.c[1]!}`;
   expect(still?.r).toBe(true);
 }, 120_000);
+
+// ── delta 1: every kept version, folder versions, races, held image, audit ──
+
+/** A version outside the head chain: a side version (onHead false) or a folder (sub_path) one. */
+async function addCommit(v: Vol, o: { baseId: string; subPath?: string; at?: Date; size?: number }): Promise<string> {
+  const { newCommitId } = await import('../vol/paths');
+  const id = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, sub_path, author_kind, author_id, image_sha, index_sha, size_bytes, s3_written, created_at)
+           VALUES (${id}, ${v.id}, ${org}, NULL, false, 'side', ${o.baseId}, ${o.subPath ?? ''}, 'sandbox', 'sbx_writer', ${sha('7')}, ${sha('a')}, ${o.size ?? GIB}, true, ${o.at ?? new Date()})`;
+  for (const k of v.keys(id)) store.set(k, new TextEncoder().encode(`${k} original`));
+  return id;
+}
+const auditRows = async (id: string) => { await (await import('../audit')).flushAudit(); return auditCount(id); };
+const auditCount = async (id: string) => (await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${org} AND action = 'volume.redact' AND metadata->>'redaction_id' = ${id}`)[0]!.n as number;
+
+dbTest('every kept version is checked: versions before the redacted one, its base and side versions; a side version that serves it live is a 409 naming it', async () => {
+  const v = await chain('every');
+  const side = await addCommit(v, { baseId: v.c[2]! });
+  const [r, payload] = await withHost(redact(v.name, { commits: [v.c[2]] }), answerWith({ residue: [v.c[3]!], live: { [side]: 'secret.env' } }));
+  const j = await r.json() as any;
+  expect(holdersSent(payload)).toEqual([v.c[0], v.c[1], v.c[3], v.c[4], side].sort());
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('content_still_live');
+  expect(j.holders).toEqual([{ commit_id: side, paths: ['secret.env'], owners: ['file'] }]);
+}, 60_000);
+
+dbTest('a side version whose base was purged is compared with the nearest kept head version', async () => {
+  const v = await chain('purgedbase');
+  const side = await addCommit(v, { baseId: v.c[2]! });
+  await pg`UPDATE volume_commits SET expired_at = now(), purged_at = now() WHERE id IN (${v.c[1]!}, ${v.c[2]!})`;
+  const [r, payload] = await withHost(redact(v.name, { commits: [side], dry_run: true }), answerWith({}));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(200);
+  expect(j.plan.versions).toEqual([{ commit_id: side, base_id: v.c[0], sub_path: '' }]);
+  expect(payload.redact[0].base.commitId).toBe(v.c[0]);
+}, 60_000);
+
+dbTest('a folder (sub_path) version alone is 422 not_redactable naming the version it merged into; named with it, both are redacted', async () => {
+  const v = await chain('folder');
+  const folder = await addCommit(v, { baseId: v.c[1]!, subPath: 'docs', at: new Date(Date.now() - 8.5 * MIN) });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, result_commit_id, finished_at)
+           VALUES (${`vmj_red_${process.pid}`}, ${v.id}, ${folder}, 'docs', 'done', ${v.c[2]!}, now())`;
+  const before = await rows(v);
+  const r = await redact(v.name, { commits: [folder] });
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(422);
+  expect(j.code).toBe('not_redactable');
+  expect(j.why).toBe('sub_path_merged');
+  expect(j.merged_into).toEqual([v.c[2]]);
+  expect(await rows(v)).toEqual(before);
+  const [n] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE host_id = ${host} AND payload->>'volumeId' = ${v.id}`;
+  expect(n!.n).toBe(0);
+  const [ok, payload] = await withHost(redact(v.name, { commits: [folder, v.c[2]] }), answerWith({ residue: [v.c[3]!] }));
+  const k = await ok.json() as any;
+  expect(ok.status, JSON.stringify(k)).toBe(200);
+  expect(payload.redact.map((x: any) => x.commit.commitId)).toEqual([v.c[2]]);
+  const after = await rows(v);
+  expect(after.find((x) => x.id === v.c[2]).redacted_at).not.toBeNull();
+  const [f] = await pg`SELECT redacted_at FROM volume_commits WHERE id = ${folder}`;
+  expect(f!.redacted_at).not.toBeNull();
+}, 60_000);
+
+dbTest('a folder version made after the oldest redacted one: 409 redaction_blocked with sub_path_versions, not retryable', async () => {
+  const v = await chain('folderafter');
+  const folder = await addCommit(v, { baseId: v.c[2]!, subPath: 'docs' });
+  const r = await redact(v.name, { commits: [v.c[1]] });
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.retryable).toBe(false);
+  expect(j.blockers.sub_path_versions).toEqual([folder]);
+}, 60_000);
+
+dbTest('a restore that copied its files before the redaction of its version finished: 410 version_redacted, head unchanged', async () => {
+  const v = await chain('restorerace');
+  const known = new Set(v.c);
+  const held = holdPut((k) => k.includes(`/${v.id}/`) && k.endsWith('/image.json') && !v.c.some((c) => k.includes(c)));
+  const restore = Promise.resolve(send('POST', `/${v.name}/restore`, { to: v.c[1] }));
+  try { await reachedOrAnswered(held, restore); } finally { hold = null; }
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  held.release();
+  const res = await restore;
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(410);
+  expect(b.code).toBe('version_redacted');
+  const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(vol!.head_commit_id).toBe(v.c[4]);
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id}`;
+  expect(n!.n).toBe(known.size);
+}, 60_000);
+
+dbTest('a fork that copied its files before the redaction of its version finished: 410 version_redacted, no fork volume', async () => {
+  const v = await chain('forkrace');
+  // At the size a new volume is made at: the fork copies, never grows.
+  await pg`UPDATE volume_commits SET size_bytes = ${1024 * GIB} WHERE id = ${v.c[1]!}`;
+  const name = `red-forkcopy-${process.pid}`;
+  const held = holdPut((k) => k.endsWith('/image.json') && !k.includes(`/${v.id}/`));
+  const fork = Promise.resolve(send('POST', `/${v.name}/fork`, { name, at: v.c[1] }));
+  try { await reachedOrAnswered(held, fork); } finally { hold = null; }
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  held.release();
+  const res = await fork;
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(410);
+  expect(b.code).toBe('version_redacted');
+  const [n] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${org} AND name = ${name} AND deleted_at IS NULL`;
+  expect(n!.n).toBe(0);
+}, 60_000);
+
+dbTest('a fork made from a holder while the host ran: 409 content_in_fork from the final check, nothing changed', async () => {
+  const v = await chain('holderfork');
+  const { newVolumeId } = await import('../vol/paths');
+  const fork = newVolumeId();
+  made.push(fork);
+  const before = await rows(v);
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), (p) => ({
+    ...answerWith({ residue: [v.c[2]!, v.c[3]!] })(p),
+    before: async () => {
+      await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, forked_from_volume_id, forked_from_commit_id)
+               VALUES (${fork}, ${org}, ${`red-hfork-copy-${process.pid}`}, 'vol', 'vold', 'volume', 'available', 1, ${GIB}, ${fp}, 2, ${v.id}, ${v.c[2]!})`;
+    },
+  }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('content_in_fork');
+  expect(j.forks).toEqual([{ volume_id: fork, name: `red-hfork-copy-${process.pid}`, commit_id: v.c[2] }]);
+  expect(await rows(v)).toEqual(before);
+}, 60_000);
+
+dbTest('a mount opened while the host ran: 409 redaction_blocked from the final check, nothing changed', async () => {
+  const v = await chain('latemount');
+  const before = await rows(v);
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), (p) => ({
+    ...answerWith({ residue: [v.c[2]!, v.c[3]!] })(p),
+    before: async () => {
+      await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, base_commit_id, mounted_commit_id, state)
+               VALUES (${`vm_late_${process.pid}`}, ${v.id}, ${org}, ${`sbx_late_${process.pid}`}, '/data', ${v.c[4]!}, ${v.c[4]!}, 'mounted')`;
+    },
+  }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.blockers.mounts).toEqual([{ mount_id: `vm_late_${process.pid}`, sandbox_id: `sbx_late_${process.pid}`, commit_id: v.c[4] }]);
+  expect(await rows(v)).toEqual(before);
+  await pg`DELETE FROM volume_mounts WHERE id = ${`vm_late_${process.pid}`}`;
+}, 60_000);
+
+dbTest('a writer that read a holder\'s image before the swap and commits after: refused with 409 base_changed, no new version', async () => {
+  const v = await chain('stale');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!, v.c[4]!] }));
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  const { submitCommit } = await import('../vol/commits');
+  const { newCommitId } = await import('../vol/paths');
+  const late = newCommitId();
+  // Built by the files API on the head as it read it before the swap.
+  await expect(submitCommit({
+    volumeId: v.id, commitId: late, baseCommitId: v.c[4]!, baseImageSha: sha('4'), imageSha: sha('8'), indexSha: sha('b'), sizeBytes: GIB,
+    logicalBytes: 0, fileCount: 0, authorKind: 'api_key', authorId: 'key_writer', headKind: 'api',
+  } as any)).rejects.toMatchObject({ status: 409, code: 'base_changed' });
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE id = ${late}`;
+  expect(n!.n).toBe(0);
+  // One built on the scrubbed image lands.
+  const ok = await submitCommit({
+    volumeId: v.id, commitId: newCommitId(), baseCommitId: v.c[4]!, baseImageSha: NEW_SHA(v.c[4]!), imageSha: sha('8'), indexSha: sha('b'), sizeBytes: GIB,
+    logicalBytes: 0, fileCount: 0, authorKind: 'api_key', authorId: 'key_writer', headKind: 'api',
+  } as any);
+  expect(ok.outcome).toBe('fast');
+}, 60_000);
+
+dbTest('a new mount of a holder that read its image before the swap is refused; one that reads after gets the scrubbed image', async () => {
+  const v = await chain('mountsha');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[4]!] }));
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  const { assertMountedImagesCurrent } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  await expect(db.transaction((tx: any) => assertMountedImagesCurrent(tx, [{ commitId: v.c[4]!, imageSha: sha('4') }])))
+    .rejects.toMatchObject({ status: 409, code: 'base_changed' });
+  await db.transaction((tx: any) => assertMountedImagesCurrent(tx, [{ commitId: v.c[4]!, imageSha: NEW_SHA(v.c[4]!) }]));
+}, 60_000);
+
+dbTest('cleanup that cannot reach the bucket: the record stays cleaning and every reader gets the scrubbed image.json from Postgres', async () => {
+  const v = await chain('stall');
+  const imageKey = v.keys(v.c[2]!).find((k) => k.endsWith('/image.json'))!;
+  refusePut = (k) => k === imageKey;
+  try {
+    const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+    const j = await r.json() as any;
+    expect(r.status, JSON.stringify(j)).toBe(202);
+    expect(j.state).toBe('cleaning');
+    expect(new TextDecoder().decode(store.get(imageKey))).toBe(`${imageKey} original`);
+    const { readWithMetaFallback } = await import('../vol/meta');
+    const { volS3 } = await import('../vol/s3');
+    const got = await readWithMetaFallback(volS3()!, imageKey, org, 'image', NEW_SHA(v.c[2]!), v.c[2]!);
+    expect(Buffer.from(got!).toString('base64')).toBe(NEW_IMAGE(v.c[2]!));
+  } finally {
+    refusePut = null;
+  }
+  const { resumeRedactions } = await import('../vol/redact');
+  await resumeRedactions();
+  expect(Buffer.from(store.get(imageKey)!).toString('base64')).toBe(NEW_IMAGE(v.c[2]!));
+  const [c] = await pg`SELECT meta_flushed FROM volume_commits WHERE id = ${v.c[2]!}`;
+  expect(c!.meta_flushed).toBe(true);
+  const [rec] = await pg`SELECT state FROM volume_commit_redactions WHERE volume_id = ${v.id}`;
+  expect(rec!.state).toBe('done');
+}, 60_000);
+
+dbTest('the outcome is audited once, however many callers finish the record', async () => {
+  const v = await chain('auditonce');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ live: { [v.c[3]!]: 'secret.env' } }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  const { finishRedaction } = await import('../vol/redact');
+  await Promise.all(Array.from({ length: 6 }, () => finishRedaction(j.redaction.id)));
+  expect(await auditRows(j.redaction.id)).toBe(1);
+  // A record several callers finish at once.
+  const w = await chain('auditrace');
+  const { startRedaction } = await import('../vol/redact');
+  const { resolveVolume } = await import('../vol/service');
+  const rec = await startRedaction((await resolveVolume(org, w.id))!, { commits: [w.c[1]!], reason: 'race', dryRun: false }, { apiKeyId: 'key_redact_test', userId: null });
+  const [cmd] = await pg`SELECT id, payload FROM host_commands WHERE id = ${rec.commandId!}`;
+  const a = answerWith({ live: { [w.c[3]!]: 'secret.env' } })(cmd!.payload);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(a.result as any)}, finished_at = now() WHERE id = ${cmd!.id}`;
+  await Promise.all(Array.from({ length: 8 }, () => finishRedaction(rec.id)));
+  expect(await auditRows(rec.id)).toBe(1);
+}, 60_000);
+
+dbTest('a host that refuses a scan past its cap: 422 redaction_too_large', async () => {
+  const v = await chain('toolarge');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), () => ({
+    status: 'failed', errorMessage: 'redaction_too_large: the versions to check hold 70 GiB of distinct data; one redaction reads up to 64 GiB',
+    result: { code: 'redaction_too_large', error: 'the versions to check hold 70 GiB of distinct data; one redaction reads up to 64 GiB' },
+  }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(422);
+  expect(j.code).toBe('redaction_too_large');
+}, 60_000);

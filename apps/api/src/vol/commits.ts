@@ -70,6 +70,12 @@ export async function beginIntent(args: {
   /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
   leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
+  // The base row FOR SHARE, in the transaction that opens the intent: a
+  // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
+  // it reads the blockers, so this intent is either seen there or opened
+  // after the redaction committed.
+  if (args.baseCommitId && ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  if (args.baseCommitId) await ex.select({ id: volumeCommits.id }).from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
   const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
@@ -157,6 +163,14 @@ type SubmitArgs = {
    * base, so only a commit straight onto that base keeps the check true.
    */
   requireHead?: boolean;
+  /**
+   * The base's image sha as the writer read it (the files API). A redaction
+   * (vol/redact.ts) may give the base a scrubbed image after the read; a
+   * commit built on the old one carries its residue and is refused with 409
+   * base_changed. A mount needs none: its base is held by the mount row,
+   * which blocks a redaction.
+   */
+  baseImageSha?: string | null;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -915,6 +929,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
+    }
+    if (args.baseImageSha && base && base.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${base.id} got a new image while this write was built (a redaction scrubbed it); retry`, { retryable: true, retry_after: 1 });
     }
     // What the writing mount is known to have been given.
     // A sole writer (root disk, exclusive mount) was fenced above to commit
