@@ -17,7 +17,7 @@
 //   warm templates    per-repository warm templates rebuilt when their inputs     every minute
 //                     change, retired and pruned (images/warm.ts)
 //   api allowance     API runner VMs' free monthly minutes credited against     every 30 min
-//                     their usage (allowance.ts)
+//                     what their usage was charged (allowance.ts)
 //
 // A task running when this process stops leading is told so (its signal
 // aborts): a build in flight is then recorded interrupted, never promoted by
