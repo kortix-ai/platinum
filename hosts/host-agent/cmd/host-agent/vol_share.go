@@ -578,13 +578,36 @@ var (
 	}
 	// volShareSharedfsReadyFn waits for a shared volume's client mount.
 	volShareSharedfsReadyFn = sharedfsReady
+	// volShareMoveFn moves a guest without vol_share_mount onto this host's agent.
+	volShareMoveFn = volShareMoveToHostAgent
 )
+
+// volShareGuestCap is the guest agent's cap for vol_share_mount (invm-agent
+// volshare.go volShareCap).
+const volShareGuestCap = "vol1.nodefs"
+
+// volShareMoveToHostAgent puts this host's agent in a guest whose agent
+// predates shared volumes (a template built before them, booted from its own
+// disk or resumed from memory), as a disk mount does for an agent without
+// volume verbs (platform_boot.go). It does not wait for PT_PLATFORM_AGENT:
+// a disk mount has the exec path to fall back on, a share has none, and an
+// agent with agent_upgrade (every agent since volumes) is moved in place,
+// installed on the root disk for the next boot. It reports whether the guest
+// now mounts shares, and errGuestBusy when an attach to a running sandbox
+// found its agent busy (the caller retries).
+func volShareMoveToHostAgent(ctx context.Context, sandboxID string, refuseIfBusy bool) (bool, error) {
+	ok, _, err := moveToHostAgentFor(ctx, sandboxID, volShareGuestCap, 3*time.Second, refuseIfBusy, true)
+	return ok, err
+}
 
 // volShareReadyWait bounds the wait for a shared volume's client mount.
 var volShareReadyWait = 90 * time.Second
 
 // volShareGuestMount mounts one attachment in the guest (idempotent there).
-func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) error {
+// A guest whose agent predates shared volumes is first moved onto this
+// host's agent. refuseIfBusy is for an attach to a running sandbox: that move
+// is not made while the guest's agent has open requests (errGuestBusy).
+func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt, refuseIfBusy bool) error {
 	rctx, cancel := context.WithTimeout(ctx, volShareReadyWait)
 	err := volShareSharedfsReadyFn(rctx, a.VolumeID)
 	cancel()
@@ -592,7 +615,17 @@ func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) er
 		return err
 	}
 	volShareEnsureListener(sandboxID)
-	r, err := volShareGuestFn(ctx, sandboxID, volGuestReq{Op: "vol_share_mount", AttachmentID: a.AttachmentID, MountPath: a.MountPath, ReadOnly: a.ReadOnly}, 30*time.Second)
+	req := volGuestReq{Op: "vol_share_mount", AttachmentID: a.AttachmentID, MountPath: a.MountPath, ReadOnly: a.ReadOnly}
+	r, err := volShareGuestFn(ctx, sandboxID, req, 30*time.Second)
+	if err == nil && isUnknownOp(r) {
+		moved, merr := volShareMoveFn(ctx, sandboxID, refuseIfBusy)
+		if errors.Is(merr, errGuestBusy) {
+			return errGuestBusy
+		}
+		if moved {
+			r, err = volShareGuestFn(ctx, sandboxID, req, 30*time.Second)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -601,8 +634,8 @@ func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) er
 			return ce
 		}
 		if isUnknownOp(r) {
-			// The guest's agent, baked into its template, predates shared
-			// volumes: no retry changes that.
+			// The guest's agent predates shared volumes and could not be
+			// moved onto this host's (it has no agent_upgrade).
 			return &vold.CodedError{Code: volTemplateLacksShare, Msg: "the guest agent has no vol_share_mount (its template was built before shared volumes)"}
 		}
 		return volGuestErr("vol_share_mount", r)
@@ -616,7 +649,7 @@ func volShareMountAll(ctx context.Context, sandboxID string) (atts []volShareAtt
 	atts = volSharesOf(sandboxID)
 	errs = make([]error, len(atts))
 	for i, a := range atts {
-		errs[i] = volShareGuestMount(ctx, sandboxID, a)
+		errs[i] = volShareGuestMount(ctx, sandboxID, a, false)
 		if errs[i] != nil {
 			log.Printf("[host-agent] %s: node share %s at %s: %v", sandboxID, a.AttachmentID, a.MountPath, errs[i])
 		}
@@ -672,7 +705,7 @@ func volCmdShareAttach(ctx context.Context, payload json.RawMessage) (any, error
 		return nil, fmt.Errorf("volume.share.attach: invalid payload")
 	}
 	volShareRegister(p.SandboxID, p.volShareAtt)
-	if err := volShareGuestMount(ctx, p.SandboxID, p.volShareAtt); err != nil {
+	if err := volShareGuestMount(ctx, p.SandboxID, p.volShareAtt, true); err != nil {
 		// Nothing reads as attached: the control plane ends the row.
 		volShareDeregister(p.SandboxID, p.AttachmentID)
 		volShareEnd(vold.ShareCloseReq{Peer: volShareSocket(p.SandboxID), Attachment: p.AttachmentID})

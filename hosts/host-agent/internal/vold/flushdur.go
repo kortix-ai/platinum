@@ -670,6 +670,13 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 		}
 		return err
 	}
+	// The manifest is off the host and its link is published: it is the
+	// chain's head from here on, whether or not the local head file below
+	// is written. Advancing only after that write would leave a failed write
+	// retrying this seq with a new manifest, which its own link refuses as
+	// a seal, and would leave the L2-only objects it names unkept.
+	f.seq, f.prev, f.prevEp = mf.Seq, head, mf.Epoch
+	m.keepFlushRecord(f, &flushRecord{at: time.Now(), epoch: mf.Epoch, shas: onL2})
 	b, err := json.Marshal(flushHead{Org: m.org(), Head: head, Seq: mf.Seq, Epoch: mf.Epoch})
 	if err != nil {
 		return err
@@ -678,12 +685,7 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	if err := writeFileSynced(p, b); err != nil {
-		return err
-	}
-	f.seq, f.prev, f.prevEp = mf.Seq, head, mf.Epoch
-	m.keepFlushRecord(f, &flushRecord{at: time.Now(), epoch: mf.Epoch, shas: onL2})
-	return nil
+	return writeFileSynced(p, b)
 }
 
 // dropFlushHead removes the mount's flush head when it is retired: its

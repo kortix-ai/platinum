@@ -315,6 +315,59 @@ func TestConditionalWrites(t *testing.T) {
 	}
 }
 
+// A conditional write checked the version, then renamed over the file in
+// a second step: writers from the same version could all pass the check
+// and all be acknowledged while one overwrote the others. The check is
+// now part of the rename's transaction. "*" (exists) on a missing file
+// fails instead of creating it.
+func TestConditionalWritesAreAtomic(t *testing.T) {
+	r := newRig(t)
+	if x := r.put("va", "/missing.txt", []byte("x"), url.Values{"if": {"*"}}); x.status != 412 {
+		t.Fatalf("if=* on a missing file: %d %s", x.status, x.body)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/missing.txt"}}, nil); got.status != 404 {
+		t.Fatalf("if=* created the file: %d", got.status)
+	}
+	x := r.put("va", "/f.txt", []byte("base"), nil)
+	if x.status != 201 {
+		t.Fatalf("create: %d %s", x.status, x.body)
+	}
+	if x := r.put("va", "/f.txt", []byte("star"), url.Values{"if": {"*"}}); x.status != 201 {
+		t.Fatalf("if=* on an existing file: %d %s", x.status, x.body)
+	}
+	fp := r.put("va", "/f.txt", []byte("base"), nil).json(t)["entry"].(map[string]any)["fp"].(string)
+	const n = 16
+	var wg sync.WaitGroup
+	won := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf("writer %d", i)
+			x := r.put("va", "/f.txt", []byte(body), url.Values{"if": {fp}})
+			switch x.status {
+			case 201:
+				won <- body
+			case 412:
+			default:
+				t.Errorf("writer %d: %d %s", i, x.status, x.body)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(won)
+	var wins []string
+	for b := range won {
+		wins = append(wins, b)
+	}
+	if len(wins) != 1 {
+		t.Fatalf("%d writers from one version acknowledged (%v), want exactly 1", len(wins), wins)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/f.txt"}}, nil); string(got.body) != wins[0] {
+		t.Fatalf("the file holds %q, the acknowledged write was %q", got.body, wins[0])
+	}
+}
+
 // Reads at a stamp see the volume as it was then.
 func TestReadAtStamp(t *testing.T) {
 	r := newRig(t)

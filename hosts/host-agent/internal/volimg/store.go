@@ -299,11 +299,33 @@ const (
 	// abandoned and sent again. On 2026-09-24 a bucket slowdown held single
 	// block PUTs for 15-23 s, inside minio's own retries, with every hedge
 	// off (the share was lowered, or more than 16 PUTs were in flight): the
-	// commits waited out the stall. The last attempt keeps putTimeout, so a
+	// commits waited out the stall. The later rounds get putDeadline, so a
 	// link that is truly this slow still finishes.
 	putStallBase = 2 * time.Second
 	putStallRate = 4 << 20 // bytes per second
+	// putDeadlineRate is the slowest upload putDeadline still lets finish.
+	putDeadlineRate = 1 << 20 // bytes per second
+	// putShortRounds are the rounds cut at putStallAfter; the rest are cut
+	// at putDeadline.
+	putShortRounds = 3
+	// putRounds is a PUT's rounds for an error that is neither a stall nor
+	// a failure of the bucket (those get pts3.ServerRounds).
+	putRounds = 4
 )
+
+// putDeadlineBase is the per-request deadline of a PUT's later rounds before
+// its body's share (putDeadline). A var for tests.
+var putDeadlineBase = 15 * time.Second
+
+// putDeadline is how long one PUT request of n bytes may run in the rounds
+// after the short ones: putDeadlineBase plus the body at putDeadlineRate (a
+// 1 MiB block 16 s, a 64 MiB index.bin 79 s). Those rounds used to run
+// putTimeout (60 s) whatever the size: on 2026-12-03 one map segment PUT hung
+// ~70 s before a 500 InternalError, the next round landed a second later,
+// and the mount's unsaved age passed its 60 s RPO waiting on it.
+func putDeadline(n int) time.Duration {
+	return putDeadlineBase + time.Duration(n)*time.Second/putDeadlineRate
+}
 
 // putStallAfter is how long one PUT request of n bytes may run.
 func putStallAfter(n int) time.Duration {
@@ -662,23 +684,33 @@ func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 	// every retry and hedge; those readers keep it alive until they finish.
 	body = bytes.Clone(body)
 	var err error
-	// Four rounds, or pts3.ServerRounds for a PUT the bucket refused.
-	const attempts = 4
+	// The first putShortRounds rounds cut a request at putStallAfter, the
+	// rest at putDeadline: no request runs unbounded by its size. A stall
+	// or a PUT the bucket refused gets pts3.ServerRounds rounds, anything
+	// else putRounds.
 	for attempt := 0; ; attempt++ {
 		stall := putStallAfter(len(body))
-		if attempt >= attempts-1 {
-			stall = putTimeout
+		if attempt >= putShortRounds {
+			stall = putDeadline(len(body))
 		}
 		if err = s.putHedged(ctx, key, body, stall); err == nil || ctx.Err() != nil {
 			return err
 		}
-		if attempt+1 >= pts3.Rounds(err, attempts) {
+		if attempt+1 >= putRoundsFor(err) {
 			return err
 		}
 		if sleepCtx(ctx, putRetryWait(err, attempt)) != nil {
 			return err
 		}
 	}
+}
+
+// putRoundsFor is how many rounds a PUT that failed with err gets.
+func putRoundsFor(err error) int {
+	if errors.Is(err, errPutStalled) {
+		return pts3.ServerRounds
+	}
+	return pts3.Rounds(err, putRounds)
 }
 
 // putRetryWait is the pause before PUT round attempt+2. A stalled request
@@ -721,7 +753,9 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // Each request is cut after stall, counted from when it holds its slot (a
 // wait in the queue is not a stall), and reports errPutStalled.
 func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall time.Duration) error {
-	cctx, cancel := context.WithTimeout(ctx, putTimeout)
+	// The round's own bound (its wait for a slot included) never cuts a
+	// request inside its stall budget.
+	cctx, cancel := context.WithTimeout(ctx, max(putTimeout, stall))
 	defer cancel()
 	ch := make(chan error, 3)
 	one := func(hedge bool) {

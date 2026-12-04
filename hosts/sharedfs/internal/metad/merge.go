@@ -155,7 +155,7 @@ func mergeBytes(cur []byte, ln int64, rs []int64, data []byte) []byte {
 }
 
 // runMerges computes and stores the jobs, mergeWidth at once.
-func (s *Server) runMerges(cs *ChunkStore, jobs []*mergeJob) {
+func (s *Server) runMerges(cs *ChunkStore, org string, jobs []*mergeJob) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, mergeWidth)
 	for _, j := range jobs {
@@ -177,7 +177,7 @@ func (s *Server) runMerges(cs *ChunkStore, jobs []*mergeJob) {
 			}
 			cur := j.curB
 			if j.k.cur != "" {
-				b, err := s.getChunkRaw(cs, j.k.cur)
+				b, err := s.getChunkRaw(cs, org, j.k.cur)
 				if err != nil {
 					j.err = err
 					return
@@ -314,7 +314,7 @@ func (c *txc) mergeOne() (*wire2.Resp, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.runMerges(cs, jobs)
+		s.runMerges(cs, c.v.orgName(), jobs)
 		s.stats.mergedInTxn.Add(int64(len(jobs)))
 		got := make(map[int]clist.Hash, len(jobs))
 		for _, j := range jobs {
@@ -416,7 +416,7 @@ func (v *Volume) premerge(cid, ep string, req *wire2.Req) (*mergeMemo, func()) {
 		mine = append(mine, own{pk, e})
 	}
 	v.pmu.Unlock()
-	v.srv.runMerges(cs, jobs)
+	v.srv.runMerges(cs, v.orgName(), jobs)
 	for _, j := range jobs {
 		if j.err == nil {
 			mm.put(j.k, j.sha)

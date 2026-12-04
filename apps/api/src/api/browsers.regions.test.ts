@@ -73,7 +73,7 @@ mock.module('../browsers/profiles', () => ({
   putProfileState: async () => ({}), saveProfile: async () => ({}),
 }));
 mock.module('../browsers/proxy', () => ({ ProxyInput: z.object({ type: z.string() }).passthrough(), checkProxy: () => {} }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({ audit: async () => {}, auditRaw: async () => {} }));
 
 const { browsersRoute } = await import('./browsers');
 const app = new Hono<{ Variables: { auth: any } }>();

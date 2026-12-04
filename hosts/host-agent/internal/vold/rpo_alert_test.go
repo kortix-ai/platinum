@@ -3,6 +3,7 @@
 package vold
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -185,5 +186,60 @@ func TestRpoWarningsFallBackToAlert(t *testing.T) {
 	defer mu.Unlock()
 	if len(got) != 1 || got[0] != "vold.rpo_at_risk" {
 		t.Fatalf("alerts %q, want the at-risk warning", got)
+	}
+}
+
+// A breach while the first commit try is still retrying (2026-12-03: one
+// map segment PUT hung ~70 s, the next round landed and nothing was lost)
+// does not alert; once a try has failed, or the try runs rpoInFlightGrace
+// past the RPO, it does.
+func TestRpoBreachWaitsForTheRetries(t *testing.T) {
+	m, _ := rpoMount(t, &fakeGuest{caps: []string{GuestCap}}, GuestCap)
+	var mu sync.Mutex
+	alerts := map[string]int{}
+	m.d.cfg.Alert = func(err error, tags map[string]string) { mu.Lock(); alerts[tags["where"]]++; mu.Unlock() }
+	m.d.cfg.Warn = func(error, map[string]string) {}
+	breaches := func() int { mu.Lock(); defer mu.Unlock(); return alerts["vold.rpo_breach"] }
+	rearm := func() { m.rpoAlert.Store(monoclock.Now() - int64(2*time.Hour)) }
+	rpoWrite(t, m, 2*unitsPerBlock, "x")
+
+	// Past the 60 s target, a commit try in flight for 65 s, nothing failed.
+	m.commitSince.Store(monoclock.Now() - int64(65*time.Second))
+	t.Cleanup(func() { m.commitSince.Store(0) })
+	age(m, 70*time.Second)
+	m.rpoCheck(time.Now())
+	if n := breaches(); n != 0 {
+		t.Fatalf("%d breach alerts while the first try still retries, want none", n)
+	}
+
+	// The try fails (its retries spent): the breach alerts.
+	m.noteFailure(errors.New("put maps 1234: InternalError"))
+	m.rpoCheck(time.Now())
+	if n := breaches(); n != 1 {
+		t.Fatalf("%d breach alerts after a failed try, want 1", n)
+	}
+
+	// A failure from before the oldest unsaved write does not count; a try
+	// in flight that long past the RPO does.
+	rearm()
+	m.failedAt.Store(monoclock.Now() - int64(10*time.Minute))
+	m.rpoCheck(time.Now())
+	if n := breaches(); n != 1 {
+		t.Fatalf("an old failure raised the breach: %d alerts", n)
+	}
+	age(m, 60*time.Second+rpoInFlightGrace+5*time.Second)
+	m.rpoCheck(time.Now())
+	if n := breaches(); n != 2 {
+		t.Fatalf("%d breach alerts with a try in flight %s past the RPO, want 2", n, rpoInFlightGrace)
+	}
+
+	// No try in flight: past the target is a breach at once, as before.
+	rearm()
+	m.commitSince.Store(0)
+	m.failedAt.Store(0)
+	age(m, 70*time.Second)
+	m.rpoCheck(time.Now())
+	if n := breaches(); n != 3 {
+		t.Fatalf("%d breach alerts with no try in flight, want 3", n)
 	}
 }

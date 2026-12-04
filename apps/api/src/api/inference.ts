@@ -455,12 +455,34 @@ function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: n
   return s && { ...s, estimated: true };
 }
 
-/** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
+// The `usage` keys a caller may see: OpenAI's, plus `cost` (Platinum's price,
+// set below) and `cache_write_tokens` (billed at its own rate). Everything else
+// an upstream provider adds (its own cost, account flags, a block named after
+// itself) is dropped, whatever it is called.
+const USAGE_KEYS = new Set(['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details']);
+const USAGE_DETAIL_KEYS: Record<string, Set<string>> = {
+  prompt_tokens_details: new Set(['cached_tokens', 'audio_tokens', 'cache_write_tokens']),
+  completion_tokens_details: new Set(['reasoning_tokens', 'audio_tokens', 'accepted_prediction_tokens', 'rejected_prediction_tokens']),
+};
+
+/** Keeps only the allowed `usage` keys, in place; detail objects keep only their numeric allowed keys. */
+function allowListUsage(usage: Record<string, any>): void {
+  for (const k of Object.keys(usage)) {
+    if (!USAGE_KEYS.has(k)) { delete usage[k]; continue; }
+    const allowed = USAGE_DETAIL_KEYS[k];
+    if (!allowed) continue;
+    const d = usage[k];
+    if (!d || typeof d !== 'object' || Array.isArray(d)) { delete usage[k]; continue; }
+    for (const dk of Object.keys(d)) if (!allowed.has(dk) || typeof d[dk] !== 'number') delete d[dk];
+  }
+}
+
+/** Platinum's price on `usage` (`usage.cost`, USD); every key outside the allow-list removed. */
 function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
   const tokens = tokenCounts(usage);
   const step = req.step;
   const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
-  delete usage.cost; delete usage.cost_details; delete usage.is_byok;
+  allowListUsage(usage);
   if (!tokens) return null;
   const charge = costMicros(tokens, model.price);
   usage.cost = Number((charge / 1_000_000).toFixed(9));

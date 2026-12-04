@@ -34,6 +34,7 @@ const GIB = 1024 ** 3;
 // The mount state sets live with the mount state machine (volumeMountState.ts).
 import { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES } from './volumeMountState';
 import { fsTypeOf, type FsType } from './sharedfs';
+import type { Attribution } from './validate';
 import { PT_REGION } from '../cpRegion';
 export { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES };
 
@@ -124,6 +125,7 @@ export function serializeCommit(c: CommitRecord, tags: string[] = [], withOverwr
     id: c.id, volume_id: c.volumeId, seq: c.seq === null ? null : Number(c.seq), on_head: c.onHead, kind: c.kind,
     parent_id: c.parentId, base_id: c.baseId, merged_from: c.mergedFrom ?? [],
     author: { kind: c.authorKind, id: c.authorId ?? c.sandboxId ?? null, mount_id: c.mountId ?? null },
+    on_behalf_of: c.onBehalfOf ?? null, message: c.message ?? null,
     created_at: iso(c.createdAt), logical_bytes: Number(c.logicalBytes), file_count: Number(c.fileCount),
     overwritten_count: c.overwrittenCount, tags,
     stats: {
@@ -353,7 +355,13 @@ function uniqueViolation(e: any): boolean {
 
 /** userId: the member the caller resolves to (an API key's owner too), who a
  *  volume this author creates is attributed to for per-member spend. */
-export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null; userId?: string | null };
+/**
+ * Who writes a commit: the authenticated caller (kind, id). A files-API
+ * write, upload or restore may add who it was written for and why
+ * (Attribution, vol/validate.ts): recorded beside kind and id, never in their
+ * place.
+ */
+export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null; userId?: string | null } & Partial<Attribution>;
 
 /**
  * Create a volume: a row plus an `init` commit whose image and index are byte
@@ -774,7 +782,7 @@ export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitReco
   if (!opts.rewind) await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
   return appendHead(tx, locked, {
     id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
-    authorKind: author.kind, authorId: author.id, baseId: to.id,
+    authorKind: author.kind, authorId: author.id, baseId: to.id, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null,
   });
 }
 

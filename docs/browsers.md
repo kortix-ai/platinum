@@ -141,6 +141,8 @@ context = pw.contexts[0] if pw.contexts else pw.new_context()
 
 Reuse the first context to see the cookies and storage already in the profile. A new context starts empty.
 
+To run a [browser-use](sdk/browser-use.md) agent on a browser, the Python SDK's `platinum.browser_use` adapter creates it, connects browser-use, and deletes or pauses it when the run ends.
+
 ## Drive a browser from an AI agent
 
 The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can create a browser, open pages, read them, click, type, and take screenshots without writing CDP or Playwright code. The server keeps the CDP URL to itself and never puts it in a tool result.
@@ -223,6 +225,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
+
+Each browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections. It is `null` while the browser starts and for one that never became ready. The dashboard shows it for each browser and the median above the list.
 
 An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
@@ -335,7 +339,7 @@ const capped = await client.browsers.create({ max_duration_minutes: 60 });
 console.log(capped.expires_at);
 ```
 ```python
-capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+capped = client.browsers.create(max_duration_minutes=60)
 print(capped["expires_at"])
 ```
 ```bash
