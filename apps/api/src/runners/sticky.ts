@@ -15,17 +15,18 @@
 //            starts from this disk), the VM shut the disk down cleanly (the image's
 //            run-job.sh writes CLEAN_STOP at the disk's root once the job's
 //            writes are flushed: a fork without a fresh one is a VM cut off
-//            mid-write), and the disk is still at the version the fork was
-//            made from (a compare-and-swap on the generation, under the disk
-//            row's lock): of jobs that forked the same version, the first one
-//            promoted wins, whole, and the others are discarded, so a copy of
-//            an older version (an overlapping push, a standby VM's old fork)
-//            never replaces a newer one. Copies never merge, so a version is
-//            always exactly what one successful job left.
+//            mid-write), and the current version does not outrank it
+//            (replaceRefusal(), a compare-and-swap under the disk row's lock):
+//            among the jobs of one commit the last to finish wins, whole; a
+//            copy of another commit replaces only an earlier run's version,
+//            and never from an older fork than that version's, so an
+//            overlapping older push or a VM that held an old fork never rolls
+//            the disk back. Copies never merge, so a version is always
+//            exactly what one successful job left.
 //   discard  anything else: a failed or cancelled job, a job of another
 //            repository, a pull request or other untrusted event, a job on
 //            another branch or of a repository whose default branch is not
-//            known, a copy of a version the disk has since moved past.
+//            known, a copy the current version outranks.
 //
 // The replaced version is discarded too. Every volume a disk owns is one
 // lease's, so the lease row is also how a volume is deleted: state
@@ -224,6 +225,8 @@ export async function dropLease(orgId: string, leaseId: string, reason: string):
 
 type JobFacts = {
   repo: string; repoId?: number | null; conclusion: string | null; completedAt: Date | null; event: string | null;
+  /** The commit the job ran (runner_jobs, else its run) and when its run was created; for replaceRefusal(). */
+  headSha?: string | null; runAt?: Date | null;
   /** The branch the job ran on (runner_jobs, else its run), and the repository's default branch (runner_repos). */
   headBranch: string | null; defaultBranch: string | null;
 };
@@ -253,17 +256,50 @@ export function refusal(lease: { repo: string; repoId?: number | null }, job: Jo
 export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
   committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
 
+/** What the promotion rule compares, of a copy and of the disk's current version. */
+export type Candidate = {
+  /** The version the copy was forked from. */
+  base: number;
+  /** When its job finished. */
+  finishedAt: Date | null;
+  /** The commit its job ran, and when its run started (runner_runs.created_at: run_started_at, else created_at); null when not known. */
+  sha: string | null; runAt: Date | null;
+};
+
 /**
- * Why a copy forked from version `baseGeneration` may not replace the disk's
- * current `generation`, or null when it may. Pure. A copy is a whole disk, so
- * one of an older version would throw away everything the versions since added:
- * of overlapping jobs that forked the same version, the first to be promoted
- * wins and the rest are discarded (their work is in no version, which only
- * costs a cache miss), and a VM that held its copy for a long time (a standby)
- * never rolls the disk back.
+ * Why a copy may not replace the disk's current version, or null when it may.
+ * Pure; `version` is null for a disk with no version (or none whose job is
+ * known). A copy is a whole disk and copies never merge, so the rule picks
+ * which one is kept, and never one older than the version:
+ *
+ *  - Of the same commit (the several jobs of one push all fork the disk):
+ *    the one that finished last, whole. That is the push's slowest job, in
+ *    this repository the image build, whose BuildKit state is the copy worth
+ *    keeping. Its jobs may fork different versions (one of them promoted while
+ *    others were starting), so the base is not compared here: all of them
+ *    started from this push's versions or the one before it.
+ *  - Of another commit: only one whose run started no earlier than the
+ *    version's, and only a copy forked from no older a version than the
+ *    current one was. An overlapping older push that finishes last, or a VM
+ *    that held an old fork for a long time (a standby), never rolls the disk
+ *    back.
+ *  - Commit or push not known: the copy that finished last, forked from no
+ *    older a version than the current one was.
  */
-export const movedOn = (baseGeneration: number, generation: number) =>
-  baseGeneration === generation ? null : `the disk moved on: this copy is of generation ${baseGeneration}, the disk is at ${generation}`;
+export function replaceRefusal(copy: Candidate, version: Candidate | null, committedAt: Date | null): string | null {
+  if (!version) return newerThan(copy.finishedAt, committedAt) ? null : 'a job that finished later was kept';
+  if (copy.sha && version.sha && copy.sha === version.sha) {
+    return newerThan(copy.finishedAt, committedAt) ? null : 'a job of the same commit that finished later was kept';
+  }
+  if (copy.base < version.base) {
+    return `the copy is older than the disk's version: it was forked from generation ${copy.base}, the version from ${version.base}`;
+  }
+  if (copy.sha && version.sha && copy.runAt && version.runAt) {
+    return copy.runAt.getTime() >= version.runAt.getTime() ? null
+      : `the version is of a later run (${version.sha.slice(0, 12)}) than this copy's (${copy.sha.slice(0, 12)})`;
+  }
+  return newerThan(copy.finishedAt, committedAt) ? null : 'a job that finished later was kept';
+}
 
 /** Why the fork may not be promoted for want of a clean stop, or null when its VM stopped cleanly. Unreadable counts as not clean. */
 async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
@@ -279,8 +315,13 @@ async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeI
   }
 }
 
-/** Make the lease's fork the disk's current version, if it is still newer. The replaced version is discarded. */
-async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
+/**
+ * Make the lease's fork the disk's current version, unless the current one
+ * outranks it (replaceRefusal()). The replaced version is discarded. A
+ * compare-and-swap under the disk row's lock: concurrent sweeps promote one
+ * disk one copy at a time, each against the version the last one left.
+ */
+async function promote(orgId: string, leaseId: string, diskId: string, copy: Omit<Candidate, 'base'>): Promise<string | null> {
   return db.transaction(async (tx: any) => {
     const [disk] = await tx.select().from(runnerStickyDisks)
       .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
@@ -288,11 +329,19 @@ async function promote(orgId: string, leaseId: string, diskId: string, finishedA
     const [lease] = await tx.select().from(runnerStickyLeases)
       .where(and(eq(runnerStickyLeases.id, leaseId), eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased'))).limit(1).for('update');
     if (!lease?.volumeId) return 'the copy is gone';
-    // Compare-and-swap on the generation, under the disk row's lock: only a
-    // copy of the current version may become the next one.
-    const moved = movedOn(lease.baseGeneration, disk.generation);
-    if (moved) return moved;
-    if (!newerThan(finishedAt, disk.committedAt)) return 'a job that finished later was kept';
+    // The current version: its lease (what it was forked from) and its job.
+    const [cur] = await tx.select({
+      base: runnerStickyLeases.baseGeneration,
+      sha: sql<string | null>`COALESCE(${runnerJobs.headSha}, ${runnerRuns.headSha})`, runAt: runnerRuns.createdAt,
+    }).from(runnerStickyLeases)
+      .leftJoin(runnerJobs, and(eq(runnerJobs.orgId, runnerStickyLeases.orgId), eq(runnerJobs.id, runnerStickyLeases.jobId)))
+      .leftJoin(runnerRuns, and(eq(runnerRuns.orgId, runnerJobs.orgId), eq(runnerRuns.id, runnerJobs.runId)))
+      .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')))
+      .limit(1).for('update', { of: runnerStickyLeases });
+    const version: Candidate | null = cur ? { base: cur.base, finishedAt: disk.committedAt, sha: cur.sha ?? null, runAt: cur.runAt ?? null } : null;
+    const why = replaceRefusal({ ...copy, base: lease.baseGeneration }, version, disk.committedAt);
+    if (why) return why;
+    const finishedAt = copy.finishedAt;
     const t = now();
     await tx.update(runnerStickyLeases).set({ state: 'discarding', reason: `replaced by ${leaseId}`, updatedAt: t })
       .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')));
@@ -332,6 +381,7 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
         repo: runnerJobs.repo, repoId: sql<number | null>`COALESCE(${runnerJobs.repoId}, ${runnerRepos.repoId})`.mapWith(Number),
         conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
         event: runnerRuns.event,
+        headSha: sql<string | null>`COALESCE(${runnerJobs.headSha}, ${runnerRuns.headSha})`, runAt: runnerRuns.createdAt,
         headBranch: sql<string | null>`COALESCE(${runnerJobs.headBranch}, ${runnerRuns.headBranch})`,
         defaultBranch: runnerRepos.defaultBranch,
       }).from(runnerJobs)
@@ -344,7 +394,7 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
     let why = refusal(lease, job);
     if (!why && !lease.diskId) why = 'the disk was deleted';
     if (!why) why = await cleanStopRefusal(orgId, lease, vols);
-    if (!why) why = await promote(orgId, lease.id, lease.diskId!, job!.completedAt);
+    if (!why) why = await promote(orgId, lease.id, lease.diskId!, { finishedAt: job!.completedAt, sha: job!.headSha ?? null, runAt: job!.runAt ?? null });
     if (why) await setLease(lease.id, orgId, { state: 'discarding', reason: why }, ['leased']);
     else promoted++;
   }
