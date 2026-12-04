@@ -291,7 +291,7 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 - **Where they go.** A JSON body takes `on_behalf_of` and `message`: an upload plan, an upload commit, `files/copy`, `files/move`, `files/folder` and `restore`. `PUT files/content` and `DELETE files` take them as query parameters: `on_behalf_of_kind`, `on_behalf_of_id` and `on_behalf_of_label` together, and `message`. `null` is the same as leaving a field out.
 - **Long messages.** The URL of a request, encoded, must stay under 16 KiB, or the request is refused with `431`. A 2,000-character message of 3-byte characters (CJK, for example) encodes to 18,000 bytes. Send a long message in the JSON body of an upload instead. The JSON bodies of an upload commit, copy, move, a new folder and a restore are read up to 64 KiB (`413 payload_too_large` past it).
 - **Uploads.** `on_behalf_of` and `message` are one pair, never mixed. Name it in the plan or in the commit. When the commit call names either field, its pair replaces the plan's whole, and a field it leaves out is `null`. When it names neither, the plan's pair is recorded. The commit's answer carries the pair of the commit it names in `commit_id`, read from that commit and never taken from the call. The commit body is optional: an empty body is `{}`, and any other body must be a JSON object (`400` otherwise).
-- **A repeated upload commit.** Retrying the commit call of an upload is safe, also while the first call still runs (a retry after a timeout). One upload makes at most one commit. A call that finds the upload committed by another call makes no new commit. It answers `200` with the same `commit_id` and the pair that commit was recorded with, not the pair the repeated call sent: compare the answer with the pair you sent to see whether yours was used. Its `outcome` is what the first call answered, as the commit stands now: `fast` after `fast`, `merged` after `merged` (`head_commit_id` is then the merge's commit), `queued` until the merge lands (a merge that failed stays `queued`; its side commit is listed with `include_side=true`), and `noop` after `noop` (`commit_id` is then the commit the upload left alone). Otherwise its `head_commit_id` is the head when the repeated call runs. `overwritten` and `skipped` are empty, and `files` is left out. A call that runs while the first one is still being built waits for it and then answers the same way. An upload that was cancelled, lapsed or refused answers `404 not_found`.
+- **A repeated upload commit.** Retrying the commit call of an upload is safe, also while the first call still runs (a retry after a timeout). One upload makes at most one commit. A call that finds the upload committed by another call makes no new commit. It answers `200` with the same `commit_id` and the pair that commit was recorded with, not the pair the repeated call sent: compare the answer with the pair you sent to see whether yours was used. Its `outcome` is what the first call answered, as the commit stands now: `fast` after `fast`, `merged` after `merged` (`head_commit_id` is then the merge's commit), `queued` until the merge lands (a merge that failed stays `queued`; its side commit is listed with `include_side=true`), and `noop` after `noop` (`commit_id` is then the commit the upload left alone). Otherwise its `head_commit_id` is the head when the repeated call runs. `overwritten` and `skipped` are empty, and `files` is left out. A call that runs while the first one is still being built waits for it and then answers the same way. An upload that was cancelled, lapsed or refused answers `404 not_found`, except that a call naming `base_id` answers `409 head_moved` while the head is not that commit (see below).
 - **`outcome: "noop"`** means the call made no commit, so it recorded no pair. A file write, an upload, a copy, a move, a removal or a new folder answers it only when its result is byte for byte the commit it started from. `commit_id` then names that commit: the head, or, when another write moved the head after an upload was planned, the commit the upload was planned on. An upload commit's answer then carries that commit's `on_behalf_of` and `message`, not the ones the call sent. Writing what the volume already holds is not a no-op. With overwrite on (the default of `PUT files/content`, `overwrite: true` in an upload plan), bytes equal to the stored file replace it: the write makes a commit, records the pair it was given and lists the file in `overwritten`. A new folder that already exists makes a commit too. A sandbox mount's commit does answer `noop` when the mount has nothing new to save, and it takes neither field.
 - **A write that waits for a merge.** When another write moves the head while yours is built, yours lands as a side commit and a merge commit brings it onto the head (`outcome: "queued"`, or the merge's outcome). The merge commit carries the pair of the side commits it merged when every one of them carries the same pair (one side commit always does), and none (`null`, `null`) when they differ. Each side commit keeps its own pair: list it with `GET /commits?include_side=true`, or read it by its id. Retention thins a merge commit as it thins a sandbox's commits (a write that landed straight on the head, a restore and a fork are not thinned): once the merge commit is older than 1 hour and is not among the newest 50 commits on the head, `GET /commits` keeps it, and the pair on it, only when it is the newest of the thinned commits in its 10-minute window or something holds it, such as a tag. A side commit is not thinned: `include_side=true` lists it with its pair for the history window, 7 days by default.
 - **Writes that record none.** A fork, a sandbox mount's commit, a bucket source's sync, a write through the S3 API, and the internal rewinds and drive-to-shared moves record `null` for both: none of them takes the fields.
@@ -358,6 +358,35 @@ curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Beare
 - **Size.** A plan without `overwrite` is refused with `403 quota_exceeded` when what the volume holds, less what its removes free, plus what it writes is more than the volume's size. What the volume holds and what a remove frees are counted in the filesystem's blocks. A removed file counts the blocks it holds, at most its size: a sparse file's holes free nothing. A hardlinked file counts nothing (it keeps its data through its other links), and space reserved but never written (`fallocate`) is not counted. The count reads at most 100,000 paths of the removes and 262,144 of their extents; past that, the refusal says the upload frees "at least" the bytes counted.
 - **Cancel.** Cancelling an upload whose commit changed nothing (`noop`) answers `200` and changes nothing. Cancelling one that made a commit answers `409 conflict`.
 - **The plan answer counts them.** The plan's answer carries `removes`, the number of removes the plan holds. A server whose volume gateway cannot apply removes refuses the plan with `409 removes_unsupported` and plans nothing. A client that sends removes to an older API, which answers without `removes`, cancels that plan: the SDKs do this and raise `removes_unsupported`.
+
+### Save only on the version you read
+
+Two writers that read the same head must not both land. Pass `base_id`, the commit you read, and the upload lands only with that commit as its parent, on the head. It is never merged with another write.
+
+```ts
+const vol = await client.volumes.get("data");
+const base = vol.headCommitId;                // the version you read
+await vol.files.upload((up) => { up.file(new TextEncoder().encode("v2"), "/config.yaml"); },
+  { overwrite: true, base_id: base });   // ConflictError head_moved when another write landed first
+```
+```python
+vol = client.volumes.get("data")
+base = vol.head_commit_id                      # the version you read
+vol.files.upload(lambda up: up.file(b"v2", "/config.yaml"), overwrite=True, base_id=base)
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overwrite": true, "base_id": "vc_...", "files": [...]}'
+# {"upload_id": "vu_...", "missing": [...], "base_id": "vc_...", ...}: send the missing blocks, then
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload/vu_.../commit" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"base_id": "vc_..."}'
+```
+
+- **The plan checks it.** A plan whose `base_id` is not the head answers `409 head_moved` (`head_commit_id` names the head). Nothing is planned: no upload slot is taken and no bytes are reserved. A `base_id` that names no commit of the volume answers `404 commit_not_found`, as `GET /commits/{ref}` does. Only a commit id is a base: a tag or `head` is refused the same way.
+- **The plan answer echoes it.** The answer carries the `base_id` the request named. An API that does not check `base_id` answers without it: cancel that plan. The SDKs do this and raise `base_id_unsupported`.
+- **The commit checks it again.** Send the same `base_id` on the commit. When another write moved the head after the plan, the commit answers `409 head_moved`. Nothing changes, and the upload is released (`upload_released: true`): read the head and plan again. A repeated commit call answers `head_moved` again. A repeated call after a commit that landed answers what the first call answered. The outcome is `fast` (or `noop` when nothing changed), never `merged` or `queued`.
+- **The plan binds it.** The commit's `base_id` must be the commit the upload was planned on. Another one answers `400 base_mismatch` (`base_id` and `plan_base_id` name both). Nothing changes and the upload is kept.
+- **Without `base_id`** nothing is checked: a commit after another write moved the head is merged with it, as before.
 
 ## Use any S3 client
 
@@ -427,6 +456,9 @@ A full volume behaves like a full disk inside the sandbox. Read your organizatio
 | `payload_too_large` | 413 | A single REST write was over 64 MiB. Use the SDK or `pt vol cp`. |
 | `path_not_found` | 404, 409 | 404: a read names a path the commit does not hold. 409: an upload's commit removes a path its base does not hold, and nothing changed. |
 | `removes_unsupported` | 409 | The volume's gateway cannot apply an upload's removes yet. Nothing was planned. |
+| `head_moved` | 409 | An upload's `base_id` is not the volume's head. Nothing changed; a released upload says `upload_released`. Read the head and plan again. |
+| `base_mismatch` | 400 | An upload's commit names another `base_id` than the commit the upload was planned on. Nothing changed. |
+| `base_id_unsupported` | 409 | SDK only: the API answered a plan without echoing `base_id`, so it did not check it. The plan was cancelled. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError`.
 

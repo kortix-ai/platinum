@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `files.upload(fill, { base_id })` lands the upload only with that commit as its parent, on the volume's head: another
+  write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
+  not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
+  upload of one plan (10,000 files).
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
