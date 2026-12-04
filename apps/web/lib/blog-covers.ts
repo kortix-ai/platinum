@@ -16,6 +16,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'cheapest-sandbox-for-ai-agents': { art: 'scale', label: 'Pricing' },
   'claude-code-remote': { art: 'coding-agents', label: 'Claude Code' },
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
+  'coding-agent-start-times': { art: 'coding-agents', label: 'Coding agents' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
   'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },
   'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
