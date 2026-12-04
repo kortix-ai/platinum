@@ -21,8 +21,13 @@ export async function run(cfg: Config, scaler: Scaler, log: Logger, signal: Abor
   log('info', 'scaler started', {
     mode: cfg.mode, queue: cfg.queue, size: cfg.size, image: cfg.image, max_runners: cfg.maxRunners,
     ttl: cfg.ttlSeconds, caches: cfg.caches.map((c) => `${c.tag}:${c.path}`).join(',') || undefined,
+    cache_promote: cfg.caches.length ? cfg.cachePromote : undefined,
+    protected_branches: cfg.caches.length && cfg.cachePromote === 'protected'
+      ? (cfg.protectedBranches.join(',') || 'pipeline default branch') : undefined,
     resumed: resumed || undefined, platinum: cfg.platinumUrl,
   });
+  const promotion = scaler.describePromotion();
+  if (promotion) log('warn', promotion);
   let failures = 0;
   while (!signal.aborted) {
     try {

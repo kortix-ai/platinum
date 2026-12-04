@@ -43,8 +43,14 @@ async function procsStarted(n: number): Promise<void> {
   throw new Error(`only some of ${n} processes started`);
 }
 
-function job(id: string, n: number, slug = 'api', queue = 'platinum') {
-  return { number: n, created_at: `2026-12-03T10:0${n}:00Z`, pipeline: { slug }, jobs: [{ id, state: 'scheduled', agent_query_rules: [`queue=${queue}`] }] };
+function job(id: string, n: number, slug = 'api', queue = 'platinum', build: { branch?: string; pr?: boolean; defaultBranch?: string } = {}) {
+  return {
+    number: n, created_at: `2026-12-03T10:0${n}:00Z`,
+    branch: build.branch ?? 'main',
+    pull_request: build.pr ? { id: String(100 + n), base: 'main', repository: 'https://github.com/someone/fork' } : null,
+    pipeline: { slug, default_branch: build.defaultBranch ?? 'main' },
+    jobs: [{ id, state: 'scheduled', agent_query_rules: [`queue=${queue}`] }],
+  };
 }
 
 beforeEach(() => {
@@ -165,6 +171,120 @@ describe('acquire mode', () => {
     expect(i).toBeGreaterThan(-1);
     expect(j).toBeGreaterThan(i);
     expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }]);
+  });
+});
+
+describe('a job is served once', () => {
+  // REVIEW #4024: the "outage" run-loop test once saw 2 finished VMs where it
+  // expected 1. Both finishes are for different VMs of the same job: the mock
+  // keeps the job `scheduled` after its VM finished, and the run loop (10 ms
+  // poll) can start a second VM for it before the test (10 ms watch) aborts.
+  test('a job still listed as scheduled after its VM finished is not started again', async () => {
+    bk.builds = [job('j1', 1)];
+    const s = scaler(cfg([], acquireEnv));
+    expect(await s.tick()).toBe(1);
+    await s.settle();
+    // A listing that lags behind (or the mock, which never moves the job on).
+    expect(await s.tick()).toBe(0);
+    await s.settle();
+    expect(pt.creates().length).toBe(1);
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }]);
+  });
+
+  test('the run loop serves a job once even when the watcher is slow to stop it', async () => {
+    bk.builds = [job('j1', 1)];
+    const c = cfg(['--poll-interval', '1s'], acquireEnv);
+    c.pollIntervalMs = 5;
+    const s = scaler(c);
+    const ctl = new AbortController();
+    const done = run(c, s, log, ctl.signal);
+    for (let i = 0; i < 400 && pt.calledFinish().length === 0; i++) await Bun.sleep(5);
+    // Give the loop many more passes before stopping it: the review's race, made certain.
+    await Bun.sleep(100);
+    ctl.abort();
+    await done;
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }]);
+    expect(pt.creates().length).toBe(1);
+  });
+});
+
+describe('cache promotion needs a protected-ref decision', () => {
+  const caches = ['--cache', 'deps-{pipeline}:/cache/deps'];
+
+  test('acquire, default policy: only a non-PR build of the pipeline default branch promotes', async () => {
+    bk.builds = [
+      job('j-main', 1, 'api', 'platinum', { branch: 'main' }),
+      job('j-feature', 2, 'api', 'platinum', { branch: 'feature/x' }),
+      job('j-pr', 3, 'api', 'platinum', { branch: 'main', pr: true }),
+      job('j-trunk', 4, 'web', 'platinum', { branch: 'trunk', defaultBranch: 'trunk' }),
+    ];
+    pt.exitCodes = [0, 0, 0, 0];
+    const s = scaler(cfg([...caches, '--max-runners', '4'], acquireEnv));
+    expect(await s.tick()).toBe(4);
+    await s.settle();
+    const byJob = Object.fromEntries(pt.calledFinish().map((f) => [pt.sandboxes.get(f.id)!.body.metadata.buildkite_job_id, f.success]));
+    expect(byJob).toEqual({ 'j-main': true, 'j-feature': false, 'j-pr': false, 'j-trunk': true });
+    const done = logs.filter((l) => l.msg === 'runner done').map((l) => l.fields!.caches);
+    expect(done.filter((x) => x === 'promote').length).toBe(2);
+    expect(done.some((x) => typeof x === 'string' && x.includes('not a protected branch'))).toBe(true);
+    expect(done.some((x) => typeof x === 'string' && x.includes('pull request'))).toBe(true);
+  });
+
+  test('a build with no branch or no default branch in the listing does not promote', async () => {
+    bk.builds = [job('j1', 1)];
+    delete (bk.builds[0] as any).branch;
+    bk.builds.push(job('j2', 2));
+    delete (bk.builds[1]!.pipeline as any).default_branch;
+    const s = scaler(cfg(caches, acquireEnv));
+    await s.tick(); await s.settle();
+    expect(pt.calledFinish().map((f) => f.success)).toEqual([false, false]);
+  });
+
+  test('--protected-branch globs replace the default branch', async () => {
+    bk.builds = [
+      job('j-rel', 1, 'api', 'platinum', { branch: 'release/2026.12' }),
+      job('j-main', 2, 'api', 'platinum', { branch: 'main' }),
+    ];
+    const s = scaler(cfg([...caches, '--protected-branch', 'release/*'], acquireEnv));
+    await s.tick(); await s.settle();
+    const byJob = Object.fromEntries(pt.calledFinish().map((f) => [pt.sandboxes.get(f.id)!.body.metadata.buildkite_job_id, f.success]));
+    expect(byJob).toEqual({ 'j-rel': true, 'j-main': false });
+  });
+
+  test('--cache-promote always and never', async () => {
+    bk.builds = [job('j1', 1, 'api', 'platinum', { branch: 'feature/x', pr: true })];
+    let s = scaler(cfg([...caches, '--cache-promote', 'always'], acquireEnv));
+    await s.tick(); await s.settle();
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }]);
+    bk.builds = [job('j2', 2)];
+    s = scaler(cfg([...caches, '--cache-promote', 'never'], acquireEnv));
+    await s.tick(); await s.settle();
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: true }, { id: 'sbx_2', success: false }]);
+  });
+
+  test('metrics mode cannot tell which build a VM ran, so the default policy never promotes', async () => {
+    const s = scaler(cfg([...['--cache', 'deps-{queue}:/cache/deps']]));
+    bk.metrics = { scheduled: 1, running: 0, waiting: 0, idle: 0, busy: 0 };
+    expect(await s.tick()).toBe(1);
+    await s.settle();
+    expect(pt.calledFinish()).toEqual([{ id: 'sbx_1', success: false }]);
+  });
+
+  test('a resumed VM keeps the decision made at launch; a record without one does not promote', async () => {
+    const statePath = join(dir, 'state-promote.json');
+    for (const id of ['sbx_a', 'sbx_b']) {
+      pt.sandboxes.set(id, { id, state: 'running', body: {}, procs: new Map([['p1', { cmd: [], env: {}, timeout_ms: 1, running: false, exit_code: 0, stdout: '' }]]) });
+    }
+    writeFileSync(statePath, JSON.stringify({ runners: [
+      { key: 'ja', jobId: 'ja', sandboxId: 'sbx_a', apiUrl: pt.url, handle: 'p1', startedAt: 1, promote: true },
+      { key: 'jb', jobId: 'jb', sandboxId: 'sbx_b', apiUrl: pt.url, handle: 'p1', startedAt: 1 },
+    ] }));
+    const s = scaler(cfg([...caches, '--state-file', statePath], acquireEnv), new StateStore(statePath));
+    expect(await s.resume()).toBe(2);
+    await s.settle();
+    expect(pt.calledFinish().sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: 'sbx_a', success: true }, { id: 'sbx_b', success: false },
+    ]);
   });
 });
 
