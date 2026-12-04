@@ -383,6 +383,10 @@ export async function forwardCreateToRegion(c: Context, origin: string): Promise
   const out = new Headers();
   upstream.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) out.set(k, v); });
   out.set('x-pt-served-by', origin);
+  // The owner region's API answered, so its handler (or its own safety net) recorded the create:
+  // the net here must not add an unaudited_mutation row for it. A 5xx may be a gateway between
+  // the regions that the owner never saw, so that one is still recorded here.
+  if (upstream.status < 500) c.set('audited' as never, true as never);
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
