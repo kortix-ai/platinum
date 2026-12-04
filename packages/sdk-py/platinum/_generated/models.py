@@ -1633,6 +1633,7 @@ class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
+    console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
 
 
 class RootDisk(BaseModel):

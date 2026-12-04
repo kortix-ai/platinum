@@ -74,13 +74,13 @@ A browser runs headless unless you ask for headful. Both have the same size and 
 Pick headful when a site checks for a real display. Pick headless for everything else.
 
 ```ts
-// Send "headful": true in the body of POST /v1/browsers (see the curl tab).
+const browser = await client.browsers.create({ headful: true });
 ```
 ```python
-# Send "headful": true in the body of POST /v1/browsers (see the curl tab).
+browser = client.browsers.create(headful=True)
 ```
 ```bash
-pt api POST /v1/browsers -d '{"headful": true}'
+pt browser create --headful
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
@@ -133,6 +133,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `proxy` | none | A proxy for the browser's traffic. See [Fingerprint and proxies](browsers-identity.md#route-through-your-own-proxy). |
 | `web_bot_auth` | `false` | Sign every request the browser sends. `true` signs under the platform's key, `{ key_id }` under one of your own. See [Fingerprint and proxies](browsers-identity.md#sign-requests-with-web-bot-auth). |
 | `cdp_access` | `full` | `restricted` keeps cookies and stored data out of reach of CDP clients. See [Restricted CDP](#restricted-cdp). |
+| `console_events` | `false` | `true` sends the page's console calls and uncaught errors to your CDP client, and lets pages tell a client is attached. See [Console events](#console-events). |
 | `max_duration_minutes` | none | Pause the browser once it has run this long in one go, 1 to 10080. See [Manage browsers](browsers-manage.md#cap-how-long-a-browser-runs). |
 | `on_expire` | `pause` | `delete` deletes the browser at `max_duration_minutes` instead. |
 | `metadata` | none | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](browsers-manage.md#tag-browsers-and-profiles). |
@@ -156,6 +157,58 @@ Reuse the first context to see the cookies and storage already in the profile. A
 To run a [browser-use](frameworks/browser-use.md) agent on a browser, use the Python SDK's `platinum.browser_use` adapter.
 
 > **Warning:** A CDP URL gives full control of the browser, its cookies and its signed-in sessions included. Keep it out of logs and source control.
+
+### A browser always has a page
+
+A browser starts with one blank page (`about:blank`). It never starts on a New Tab page or loads a site by itself.
+
+A browser always keeps at least one page open. When the last page closes, a new blank page opens about one second later. If your client opens its own page within that second, no blank page opens.
+
+Plan for that page in your client:
+
+- `context.pages()` can list the blank page beside your own pages.
+- After you close the last page, `context.waitForEvent('page')` can return the blank page.
+- To work in a fresh page, call `context.newPage()` instead of closing every page first.
+
+### Console events
+
+Console events are off by default. Pages then cannot tell that a CDP client is attached. What
+differs for your client:
+
+- It does not get the page's console calls (`console.log` and the like) or its uncaught errors. In
+  Playwright and Puppeteer, `page.on("pageerror")` never fires, and `page.on("console")` hears only
+  Chrome's own log entries, such as a resource that failed to load.
+- A function you expose (`exposeFunction`, `exposeBinding`) is a JavaScript stand-in for the first
+  moments of each new document, until the browser puts the real one in its place. Calls the page
+  makes then, even from an inline script, are kept and reach your client right after, in order. A
+  page that leaves the document within those moments loses the calls it made there.
+- Execution contexts have no `uniqueId`.
+
+Navigation, clicks, typing, `evaluate`, `setContent`, frames, popups, workers and exposed
+functions work as before, with Playwright and Puppeteer.
+
+The reason is a cost a page can measure. Playwright and Puppeteer turn on Chrome's Runtime domain
+for every page, and Chrome then copies every console call's arguments for the client. A page that
+logs a large object and times it sees the difference, and detection sites report "developer tools
+open" or "CDP detected". The browser answers the Runtime domain for your client instead, so the
+copying never happens.
+
+Create the browser with `console_events: true` when you need the page's console calls or errors,
+for example to debug a page. Pages can then tell that a client is attached. The setting is fixed at
+create, kept across pause and resume, and applies to every CDP client of the browser, the
+dashboard's live view included.
+
+```ts
+const browser = await client.browsers.create({ console_events: true });
+```
+```python
+browser = client.browsers.create(console_events=True)
+```
+```bash
+pt browser create --console-events
+```
+
+The create's answer says `"console_events": true`.
 
 ## Restricted CDP
 

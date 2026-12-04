@@ -1935,6 +1935,8 @@ export interface components {
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
+            console_events?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -4967,6 +4969,11 @@ export interface operations {
                      * @enum {string}
                      */
                     cdp_access?: "full" | "restricted";
+                    /**
+                     * @description false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on("pageerror") never fires; page.on("console") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */

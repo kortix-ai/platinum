@@ -196,3 +196,29 @@ dbTest('a sub_path image derived again with other bytes at the same key is walke
   expect(store.has(ok('maps', first.mapSha))).toBe(false);
   await pg`DELETE FROM volume_subimages WHERE volume_id = ${volId(v)}`;
 }, 60_000);
+
+dbTest('what an fsync-class mount acknowledged and no commit holds survives the sweep and the trash window', async () => {
+  const { sweepOrg } = await import('./gc');
+  const v = 50;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, durability, created_at)
+           VALUES (${volId(v)}, ${org}, ${`v${v}`}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 'fsync', ${new Date(OLD)})`;
+  // One acknowledged flush (epoch 1) of mount mnt_x generation 2: its link,
+  // its manifest and the block it names, all old and reached by no commit.
+  const blk = sha('flushed-block');
+  const mf = new TextEncoder().encode(JSON.stringify({ v: 1, volumeId: volId(v), mountId: 'mnt_x', generation: 2, seq: 1, epoch: 1, blocks: { 0: blk } }));
+  const mfSha = createHash('sha256').update(mf).digest('hex');
+  store.set(ok('blocks', mfSha), { body: mf, mtime: OLD });
+  store.set(ok('blocks', blk), { body: new Uint8Array(100), mtime: OLD });
+  store.set(`${P()}${volId(v)}/flushchain/mnt_x/g2/${'1'.padStart(20, '0')}`,
+    { body: new TextEncoder().encode(JSON.stringify({ v: 1, kind: 'flush', seq: 1, head: mfSha, epoch: 1 })), mtime: OLD });
+  try {
+    const r1 = await sweepOrg(org, { now: Date.now() + 6000 });
+    expect(r1.reason).toBeUndefined();
+    const r2 = await sweepOrg(org, { now: Date.now() + 50 * 3_600_000 });
+    expect(r2.reason).toBeUndefined();
+    expect(store.has(ok('blocks', mfSha))).toBe(true);
+    expect(store.has(ok('blocks', blk))).toBe(true);
+  } finally {
+    await pg`DELETE FROM volumes WHERE id = ${volId(v)}`;
+  }
+}, 60_000);

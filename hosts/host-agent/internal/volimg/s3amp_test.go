@@ -26,6 +26,9 @@ type throttlingS3 struct {
 	// slowDownPuts / slowDownGets: how many more of each get a 503; <0 is all.
 	slowDownPuts, slowDownGets atomic.Int64
 	stallPuts                  atomic.Bool
+	// hangPuts: how many more PUTs are held open until the client gives
+	// up (a request the bucket never answers); <0 is all.
+	hangPuts atomic.Int64
 	// outageUntil: unix nanos before which every GET, HEAD and PUT gets a
 	// 500 InternalError, a bucket briefly down rather than throttling.
 	outageUntil atomic.Int64
@@ -62,7 +65,7 @@ func (f *throttlingS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPut:
 		f.puts.Add(1)
-		if f.stallPuts.Load() {
+		if f.stallPuts.Load() || slowDown(&f.hangPuts) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
 			return
