@@ -416,7 +416,9 @@ test('the CDP proxy applies a launch fingerprint over the create one, read again
       },
     },
   });
-  const port = 39900 + Math.floor(Math.random() * 90);
+  // Below Linux's ephemeral range (32768-60999): an outgoing connection from a test running beside
+  // this one takes its local port from that range, and held a port picked there (EADDRINUSE on CI).
+  const port = 22200 + Math.floor(Math.random() * 90);
   const proxy = Bun.spawn(['node', join(d, 'cdp-proxy.js')], {
     stdout: 'ignore', stderr: 'ignore',
     env: { ...process.env, PT_PROXY_PORT: String(port), PT_CHROMIUM_PORT: String(chrome.port), PT_BROWSER_FP: b64(us), PT_BROWSER_FP_FILE: fpFile },
