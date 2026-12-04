@@ -113,7 +113,7 @@ jobs:
       go: ${{ steps.plan.outputs.go }}
       go_digest: ${{ steps.plan.outputs.go_digest }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Warns on the lines a PR adds; never fails, so it cannot block anyone.
       - name: retired product names (warning only)
         if: github.event_name == 'pull_request'
@@ -137,7 +137,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Some infra shell guards drive `bun test` or a bun runner. Pinned to the
       # same version as the suites: 'latest' would let a bun point-release turn
       # a BLOCKING job red with no repo change.
@@ -241,14 +241,14 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
       # The rules come from the default branch, never from the PR: a branch cut before a rule
       # (#3058's strict dynamic test) or one that edits evidence/check.py is still judged by main's.
       - name: check out the checker (default branch, never the PR's code)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: trusted
@@ -265,7 +265,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: apps/api unit tests (no DB)
@@ -290,7 +290,7 @@ jobs:
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-unit-logs
           path: ${{ runner.temp }}/api-unit.log
@@ -325,7 +325,7 @@ jobs:
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
@@ -388,7 +388,7 @@ jobs:
             bash scripts/test-files.sh "$RUNNER_TEMP/api-int" "$API_INT_JOBS" 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-int-logs
           path: ${{ runner.temp }}/api-int.log
@@ -400,7 +400,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: apps/edge tests
@@ -411,7 +411,7 @@ jobs:
           bun run test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: edge-test-logs
           path: ${{ runner.temp }}/edge-tests.log
@@ -425,10 +425,10 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 22 }
       - name: apps/runner-cache tests
         working-directory: apps/runner-cache
@@ -439,7 +439,7 @@ jobs:
           bun run test 2>&1 | tee "$RUNNER_TEMP/runner-cache-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runner-cache-test-logs
           path: ${{ runner.temp }}/runner-cache-tests.log
@@ -451,7 +451,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
       - name: Native HTTP calibration in the isolated CI runtime
@@ -461,7 +461,7 @@ jobs:
           bun --no-env-file run calibrate:runtime 2>&1 | tee "$RUNNER_TEMP/native-runtime.log"
       - name: upload calibration failure evidence
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-runtime-logs
           path: ${{ runner.temp }}/native-runtime.log
@@ -473,10 +473,10 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - name: sdk-ts unit tests
         working-directory: packages/sdk-ts
@@ -504,7 +504,7 @@ jobs:
           ANONYMIZED_TELEMETRY=false "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m pytest tests/test_browser_use.py 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdk-test-logs
           path: ${{ runner.temp }}/sdk-tests.log
@@ -516,7 +516,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       # The mcp package wraps @platinum-dev/sdk (file:../sdk-ts, resolved to its
@@ -532,7 +532,7 @@ jobs:
           bun test 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mcp-test-logs
           path: ${{ runner.temp }}/mcp-tests.log
@@ -544,7 +544,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       # Topological order, the same one the release build uses: the cli
@@ -567,7 +567,7 @@ jobs:
           bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-test-logs
           path: ${{ runner.temp }}/cli-tests.log
@@ -579,7 +579,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       # The provider depends on the published @platinum-dev/sdk (its public types
@@ -593,7 +593,7 @@ jobs:
           bun test 2>&1 | tee -a "$RUNNER_TEMP/mastra-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mastra-test-logs
           path: ${{ runner.temp }}/mastra-tests.log
@@ -612,7 +612,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
       - name: apps/web unit tests
@@ -623,7 +623,7 @@ jobs:
           bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-test-logs
           path: ${{ runner.temp }}/web-tests.log
@@ -645,7 +645,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Some suites drive `bun test` or a bun runner; pinned like every other job.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.3.14 }
@@ -666,7 +666,7 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/infra-sh.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: infra-sh-logs
           path: ${{ runner.temp }}/infra-sh.log
@@ -687,8 +687,8 @@ jobs:
       matrix:
         module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka, clients/ptfs, hosts/sharedfs, hosts/volfmt]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
@@ -796,7 +796,7 @@ jobs:
           TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-test-logs-${{ env.MODULE_SLUG }}
           path: ${{ runner.temp }}/go-tests.log
@@ -825,8 +825,8 @@ jobs:
       matrix:
         shard: [chunk, bundle, rest]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: hosts/host-agent/go.mod
           cache-dependency-path: hosts/host-agent/go.sum
@@ -850,7 +850,7 @@ jobs:
           go test -json -race -timeout 18m "${sel[@]}" ./internal/volimg/ 2>&1 | tee "$RUNNER_TEMP/go-volimg.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-volimg-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/go-volimg.log
@@ -869,8 +869,8 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: hosts/host-agent/go.mod
           cache-dependency-path: hosts/host-agent/go.sum
@@ -904,7 +904,7 @@ jobs:
             ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
       - name: upload test log
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-volfs-trixie-logs
           path: ${{ runner.temp }}/go-volfs.log
@@ -940,7 +940,7 @@ jobs:
       issues: write
       statuses: read # a feature PR's head `Benchmaxxer / dynamic` status (test_lanes.py pr_verdict)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: infra/ci
       - name: verdict
@@ -958,29 +958,29 @@ jobs:
         run: |
           printf '{"sha":"%s","run":"%s","event":"%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_EVENT_NAME" > "$RUNNER_TEMP/proof.json"
       - if: steps.verdict.outputs.prove_guards == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-guards-${{ needs.changes.outputs.guards_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_api == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-api-${{ needs.changes.outputs.api_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_edge == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-edge-${{ needs.changes.outputs.edge_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_sdk == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-sdk-${{ needs.changes.outputs.sdk_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_web == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-web-${{ needs.changes.outputs.web_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_infra == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-infra-${{ needs.changes.outputs.infra_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - if: steps.verdict.outputs.prove_go == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - name: check out the reporter (default branch, never the PR's code)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: trusted
