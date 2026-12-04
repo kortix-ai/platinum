@@ -286,12 +286,12 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 ```
 
 - **Stored on the commit.** Both are optional. `history` and the single commit read return them. The commit's `author` is still the API key or user that called: `on_behalf_of` is added next to it and never replaces it.
-- **Fields.** `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000 characters. Characters are Unicode code points. None of the four may be blank: a value needs at least one visible character. A value is blank when nothing is left after every separator, control, format, unassigned and private-use code point (Unicode general categories Z and C) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out. So a value of only spaces, zero-width spaces (U+200B), word joiners (U+2060) or soft hyphens (U+00AD) is refused, and so is a message of only newlines. Platinum stores the values as you send them and does not interpret them. A bad value is a `400 bad_request` and nothing is written.
+- **Fields.** `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000 characters. Characters are Unicode code points. None of the four may be blank. A value is blank when nothing is left after every separator, control, format, surrogate and private-use code point (Unicode general categories Z, Cc, Cf, Cs and Co) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out. So a value of only spaces, zero-width spaces (U+200B), word joiners (U+2060) or soft hyphens (U+00AD) is refused, and so is a message of only newlines. Any other code point counts, also one that shows nothing on its own: a value of only a variation selector (U+FE0F), a combining grapheme joiner (U+034F) or a code point Unicode has not assigned is accepted. These categories do not change between Unicode versions, so the rule is the same on every server. Platinum stores the values as you send them and does not interpret them. A bad value is a `400 bad_request` and nothing is written.
 - **Characters.** Control characters are refused everywhere, a carriage return (`\r`) included. Only `message` may hold a newline or a tab. `kind`, `id` and `label` must not hold a bidirectional control (U+202A to U+202E, U+2066 to U+2069) or a line or paragraph separator (U+2028, U+2029): each one is shown as a name on one line. Beside a visible character, all four accept the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D): names and emoji use them.
 - **Where they go.** A JSON body takes `on_behalf_of` and `message`: an upload plan, an upload commit, `files/copy`, `files/move`, `files/folder` and `restore`. `PUT files/content` and `DELETE files` take them as query parameters: `on_behalf_of_kind`, `on_behalf_of_id` and `on_behalf_of_label` together, and `message`. `null` is the same as leaving a field out.
 - **Long messages.** The URL of a request, encoded, must stay under 16 KiB, or the request is refused with `431`. A 2,000-character message of 3-byte characters (CJK, for example) encodes to 18,000 bytes. Send a long message in the JSON body of an upload instead. The JSON bodies of an upload commit, copy, move, a new folder and a restore are read up to 64 KiB (`413 payload_too_large` past it).
 - **Uploads.** `on_behalf_of` and `message` are one pair, never mixed. Name it in the plan or in the commit. When the commit call names either field, its pair replaces the plan's whole, and a field it leaves out is `null`. When it names neither, the plan's pair is recorded. The commit's answer carries the pair of the commit it names in `commit_id`, read from that commit and never taken from the call. The commit body is optional: an empty body is `{}`, and any other body must be a JSON object (`400` otherwise).
-- **A repeated upload commit.** Send the commit call of one upload one at a time: wait for its answer, or for the call to fail, before you send it again. Two commit calls of one upload that run at the same time are not supported. A commit call of an upload that already committed (a retry whose answer was lost) makes no new commit. It answers `200` with the same `commit_id` and the pair that commit was recorded with, not the pair the repeated call sent: compare the answer with the pair you sent to see whether yours was used. Its `outcome` is `fast` when the first answer was `fast`, and `queued` when the first answer was `queued` or `merged`. Its `head_commit_id` is the head when the repeated call runs, `overwritten` and `skipped` are empty, and `files` is left out. A commit call after an answer `noop` answers `404 not_found`: that upload made no commit and has ended.
+- **A repeated upload commit.** Retrying the commit call of an upload is safe, also while the first call still runs (a retry after a timeout). One upload makes at most one commit. A call that finds the upload committed by another call makes no new commit. It answers `200` with the same `commit_id` and the pair that commit was recorded with, not the pair the repeated call sent: compare the answer with the pair you sent to see whether yours was used. Its `outcome` is what the first call answered, as the commit stands now: `fast` after `fast`, `merged` after `merged` (`head_commit_id` is then the merge's commit), `queued` while the merge has not landed, and `noop` after `noop` (`commit_id` is then the commit the upload left alone). Otherwise its `head_commit_id` is the head when the repeated call runs. `overwritten` and `skipped` are empty, and `files` is left out. A call that runs while the first one is still being built waits for it and then answers the same way. An upload that was cancelled, lapsed or refused answers `404 not_found`.
 - **`outcome: "noop"`** means the call made no commit, so it recorded no pair. A file write, an upload, a copy, a move, a removal or a new folder answers it only when its result is byte for byte the commit it started from. `commit_id` then names that commit: the head, or, when another write moved the head after an upload was planned, the commit the upload was planned on. An upload commit's answer then carries that commit's `on_behalf_of` and `message`, not the ones the call sent. Writing what the volume already holds is not a no-op. With overwrite on (the default of `PUT files/content`, `overwrite: true` in an upload plan), bytes equal to the stored file replace it: the write makes a commit, records the pair it was given and lists the file in `overwritten`. A new folder that already exists makes a commit too. A sandbox mount's commit does answer `noop` when the mount has nothing new to save, and it takes neither field.
 - **A write that waits for a merge.** When another write moves the head while yours is built, yours lands as a side commit and a merge commit brings it onto the head (`outcome: "queued"`, or the merge's outcome). The merge commit carries the pair of the side commits it merged when every one of them carries the same pair (one side commit always does), and none (`null`, `null`) when they differ. Each side commit keeps its own pair: list it with `GET /commits?include_side=true`, or read it by its id. Retention thins a merge commit as it thins a sandbox's commits (a write that landed straight on the head, a restore and a fork are not thinned): once the merge commit is older than 1 hour and is not among the newest 50 commits on the head, `GET /commits` keeps it, and the pair on it, only when it is the newest of the thinned commits in its 10-minute window or something holds it, such as a tag. A side commit is not thinned: `include_side=true` lists it with its pair for the history window, 7 days by default.
 - **Writes that record none.** A fork, a sandbox mount's commit, a bucket source's sync, a write through the S3 API, and the internal rewinds and drive-to-shared moves record `null` for both: none of them takes the fields.
@@ -329,6 +329,33 @@ curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" -H "Authoriza
 ```
 
 Pass `at` (a commit id or a tag) to any read to see an older version. On a block volume, `vol.files.upload()` sends a whole directory and skips data the volume already holds, and `copy` copies within the volume. Both are block-only; on a shared volume, use a mount or S3.
+
+### Save several changes as one version
+
+On a block volume, one upload can remove paths and write files in the same commit. A rename plus an edit is one version in the history, not two.
+
+```ts
+await vol.files.upload((up) => {
+  up.remove("/a.txt");                       // removed first
+  up.file(new TextEncoder().encode("b"), "/b.txt");
+  up.file(new TextEncoder().encode("c2"), "/c.txt");
+}, { overwrite: true });
+```
+```python
+vol.files.upload(lambda up: up.remove("/a.txt").file(b"b", "/b.txt").file(b"c2", "/c.txt"), overwrite=True)
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overwrite": true, "removes": ["/a.txt"],
+    "files": [{"path": "/b.txt", "size": 1, "blocks": ["3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"]}]}'
+# {"upload_id": "vu_...", "missing": ["3e23..."], "removes": 1, ...}: send the missing blocks, then commit the upload.
+```
+
+- **Order.** The commit removes the paths in `removes` first, then makes the folders in `dirs`, then writes the files in `files`. So removing `/a.txt` and writing `/b.txt` is a rename, and removing `/cfg` and writing `/cfg/new.yaml` replaces the folder.
+- **Folders.** A folder in `removes` is removed with everything in it.
+- **Paths.** A path in `removes` is checked like a file path: it is absolute, it is not the root and not `/lost+found`, and it is named once. It must not also be in `files` or `dirs` (`400 bad_request`). A plan may hold only removes. A plan holds at most 10,000 removes.
+- **All or nothing.** Every path in `removes` must exist in the commit the upload was planned on. One that does not refuses the whole commit with `409 path_not_found`, whose `path` names it. Nothing changes, and the upload is released (`upload_released: true`): plan it again.
+- **The plan answer counts them.** The plan's answer carries `removes`, the number of removes the plan holds. A server whose volume gateway cannot apply removes refuses the plan with `409 removes_unsupported` and plans nothing. A client that sends removes to an older API, which answers without `removes`, cancels that plan: the SDKs do this and raise `removes_unsupported`.
 
 ## Use any S3 client
 
@@ -396,6 +423,8 @@ A full volume behaves like a full disk inside the sandbox. Read your organizatio
 | `template_lacks_volume_support` | 409 | The template is too old. Build a new one. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
 | `payload_too_large` | 413 | A single REST write was over 64 MiB. Use the SDK or `pt vol cp`. |
+| `path_not_found` | 409 | An upload's commit removes a path its base does not hold. Nothing changed. |
+| `removes_unsupported` | 409 | The volume's gateway cannot apply an upload's removes yet. Nothing was planned. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError`.
 

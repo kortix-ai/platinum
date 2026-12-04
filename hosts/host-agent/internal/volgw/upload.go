@@ -11,6 +11,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -58,6 +59,10 @@ type PlanReq struct {
 	Overwrite bool             `json:"overwrite"`
 	Files     []UploadFile     `json:"files"`
 	Dirs      []string         `json:"dirs"`
+	// Removes are paths the commit removes before it writes Dirs and Files:
+	// remove "a" and write "b" is a rename. A folder goes with its contents.
+	// A path missing at the commit's base refuses the whole commit.
+	Removes []string `json:"removes"`
 }
 
 // PlanResp answers a plan.
@@ -69,6 +74,11 @@ type PlanResp struct {
 	// client only compresses when its plan names the codec, so an older
 	// gateway is never sent bytes it cannot read.
 	Codecs []string `json:"codecs"`
+	// Removes is how many paths of the plan's removes this gateway took. A
+	// gateway that predates removes decodes a plan without them and answers
+	// without this field, so a caller that sent removes and reads no count
+	// knows they would be dropped and cancels the plan.
+	Removes int `json:"removes"`
 }
 
 // BlockCodecDeflateRaw is a block sent as a raw DEFLATE stream (RFC 1951,
@@ -92,6 +102,7 @@ type uploadState struct {
 	overwrite    bool
 	files        []planFile // clean paths
 	dirs         []string
+	removes      []string // clean paths, sorted, none under another
 	nblocks      int
 	lens         map[volimg.SHA]int32 // sha -> chunk length
 	mu           sync.Mutex
@@ -100,21 +111,34 @@ type uploadState struct {
 	storing      map[volimg.SHA]int // missing chunks being stored right now, by writer count
 	// ended: cancelled, refused for good or committed. No chunk starts to be
 	// stored for it after that, and it cannot commit.
-	ended    bool
-	expires  time.Time
-	deadline time.Time // expires never passes it
-	used     time.Time // last use, for fair eviction
+	ended bool
+	// committed: it ended because a commit call built its commit.
+	committed bool
+	expires   time.Time
+	deadline  time.Time // expires never passes it
+	used      time.Time // last use, for fair eviction
 }
 
 type uploadTable struct {
 	mu     sync.Mutex
 	m      map[string]*uploadState
 	blocks int // chunks named by live plans
+	// done: plans a commit call built, kept for uploadTTL after their slot
+	// is freed, so a second commit call that looks one up after the first
+	// built it hears "committed", not a bare not found.
+	done map[string]doneUpload
 }
 
-func newUploadTable(string) *uploadTable { return &uploadTable{m: map[string]*uploadState{}} }
+type doneUpload struct {
+	org, vol string
+	at       time.Time
+}
 
-// sweepLocked forgets expired plans.
+func newUploadTable(string) *uploadTable {
+	return &uploadTable{m: map[string]*uploadState{}, done: map[string]doneUpload{}}
+}
+
+// sweepLocked forgets expired plans and old marks of committed ones.
 func (t *uploadTable) sweepLocked(now time.Time) {
 	for k, u := range t.m {
 		if now.After(u.expires) {
@@ -122,6 +146,22 @@ func (t *uploadTable) sweepLocked(now time.Time) {
 			t.blocks -= u.nblocks
 		}
 	}
+	for k, d := range t.done {
+		if now.Sub(d.at) > uploadTTL {
+			delete(t.done, k)
+		}
+	}
+}
+
+// committed frees a built plan's slot and remembers that it was built.
+func (t *uploadTable) committed(st *uploadState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if u, ok := t.m[st.id]; ok && u == st {
+		delete(t.m, st.id)
+		t.blocks -= u.nblocks
+	}
+	t.done[st.id] = doneUpload{st.org, st.vol, time.Now()}
 }
 
 // add admits a plan under the caps.
@@ -271,6 +311,9 @@ func (t *uploadTable) get(id, org, vol string) (*uploadState, error) {
 	t.sweepLocked(now)
 	u, ok := t.m[id]
 	if !ok || u.org != org || u.vol != vol {
+		if d, built := t.done[id]; built && d.org == org && d.vol == vol {
+			return nil, errUploadCommitted()
+		}
 		return nil, apiErr(404, "not_found", "upload not found or expired", nil)
 	}
 	u.expires = now.Add(uploadTTL)
@@ -322,6 +365,9 @@ func uploadMode(m uint32) uint32 { return m & 0o1777 }
 func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) {
 	if len(r.Files) > MaxPlanFiles {
 		return nil, badRequest("at most 10000 files per upload")
+	}
+	if len(r.Removes) > MaxPlanFiles {
+		return nil, badRequest("at most 10000 removes per upload")
 	}
 	if r.CommitID == "" {
 		r.CommitID = volimg.NewID("vc")
@@ -384,7 +430,13 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 			return nil, badRequest("bad dir path " + d)
 		}
 		st.dirs = append(st.dirs, p)
+		seen[p] = true
 	}
+	removes, err := planRemoves(r.Removes, seen)
+	if err != nil {
+		return nil, err
+	}
+	st.removes = removes
 	if !r.Overwrite && len(st.files) > 0 {
 		idx, err := g.index(ctx, r.Org, r.Volume, r.Base)
 		if err != nil {
@@ -392,6 +444,9 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		}
 		var exists []string
 		for _, f := range st.files {
+			if underAny(f.path, st.removes) {
+				continue // the commit removes what is there first
+			}
 			if _, ok, err := idx.Lookup(ctx, f.path); err != nil {
 				return nil, err
 			} else if ok {
@@ -450,7 +505,8 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires, Codecs: []string{BlockCodecDeflateRaw}}
+	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires, Codecs: []string{BlockCodecDeflateRaw},
+		Removes: len(r.Removes)}
 	for s := range st.missing {
 		resp.Missing = append(resp.Missing, s.String())
 	}
@@ -459,6 +515,47 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		return nil, err
 	}
 	return resp, nil
+}
+
+// planRemoves validates a plan's removes: each a clean path below the root,
+// named once, and not a file or folder the same plan writes (seen). It
+// returns them sorted with every path under another one left out: removing a
+// folder removes its contents.
+func planRemoves(in []string, seen map[string]bool) ([]string, error) {
+	out := make([]string, 0, len(in))
+	named := map[string]bool{}
+	for _, r := range in {
+		p, err := volimg.CleanPath(r)
+		if err != nil || p == "" {
+			return nil, badRequest("bad remove path " + r)
+		}
+		if named[p] {
+			return nil, badRequest("duplicate remove path " + r)
+		}
+		if seen[p] {
+			return nil, badRequest("path " + r + " is both removed and written by this upload")
+		}
+		named[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	kept := out[:0]
+	for _, p := range out {
+		if len(kept) == 0 || !volimg.IsUnder(p, kept[len(kept)-1]) {
+			kept = append(kept, p)
+		}
+	}
+	return kept, nil
+}
+
+// underAny reports whether p is one of dirs or inside one of them.
+func underAny(p string, dirs []string) bool {
+	for _, d := range dirs {
+		if volimg.IsUnder(p, d) {
+			return true
+		}
+	}
+	return false
 }
 
 // UploadBlock stores one chunk after hashing it: a client never names a key.
@@ -546,6 +643,13 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex, codec s
 
 func errUploadEnded() error {
 	return apiErr(404, "not_found", "upload not found or expired: it was cancelled or has ended", nil)
+}
+
+// errUploadCommitted answers a commit call of an upload that another commit
+// call has built: the same 404 as an ended upload, and "committed" says the
+// commit exists, so the caller answers from it rather than plan again.
+func errUploadCommitted() error {
+	return apiErr(404, "not_found", "upload not found or expired: another commit call of it has committed it", map[string]any{"committed": true})
 }
 
 // end marks the plan ended and returns the bytes it may have left in the
@@ -646,8 +750,11 @@ func (st *uploadState) missingNow() []volimg.SHA {
 
 func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, r UploadCommitReq) (*UploadCommitResult, error) {
 	st.mu.Lock()
-	ended := st.ended
+	ended, committed := st.ended, st.committed
 	st.mu.Unlock()
+	if committed {
+		return nil, errUploadCommitted()
+	}
 	if ended {
 		return nil, errUploadEnded()
 	}
@@ -680,11 +787,40 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 		return nil, err
 	}
 	defer unlock()
+	// Again under the volume's lock: a second commit call of this upload that
+	// passed the check above while the first was building waits for the lock
+	// and finds the upload ended here. It never builds the commit a second
+	// time (its files would replace the first build's under the same id).
+	st.mu.Lock()
+	ended, committed = st.ended, st.committed
+	st.mu.Unlock()
+	if committed {
+		return nil, errUploadCommitted()
+	}
+	if ended {
+		return nil, errUploadEnded()
+	}
 	s, err := g.open(ctx, r.Org, r.Volume, base, r.CommitID)
 	if err != nil {
 		return nil, err
 	}
 	defer s.abort()
+	// Removes first, then folders, then files: remove "a" and write "b" is a
+	// rename in one commit. Every remove must name a path the base holds, or
+	// nothing is written.
+	for _, p := range st.removes {
+		if _, err := s.fs.Stat(p); err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+				return nil, apiErr(409, "path_not_found", "a path the upload removes does not exist at its base", map[string]any{"path": "/" + p})
+			}
+			return nil, fsErr(err, p)
+		}
+	}
+	for _, p := range st.removes {
+		if err := s.remove(p, true); err != nil {
+			return nil, err
+		}
+	}
 	for _, d := range st.dirs {
 		if err := s.mkdirs(d); err != nil {
 			return nil, err
@@ -731,7 +867,10 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 	if err != nil {
 		return nil, fsErr(err, "")
 	}
-	g.uploads.remove(id)
+	st.mu.Lock()
+	st.committed = true
+	st.mu.Unlock()
+	g.uploads.committed(st)
 	st.end()
 	return &UploadCommitResult{CommitOut: out, Files: len(files)}, nil
 }

@@ -157,16 +157,18 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 // override or isolate (U+202A-U+202E, U+2066-U+2069), which can make one
 // name read as another, and no line or paragraph separator (U+2028, U+2029).
 const NAME_FORMAT = /[\u202A-\u202E\u2066-\u2069\u2028\u2029]/;
-// A value must show its reader something: at least one code point that is
-// not invisible. Invisible is every control, format, unassigned, private-use
-// and surrogate code point (general category C), every separator (Z), and
-// five that are a letter or a symbol by category and blank by design: the
-// Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 and the blank braille
-// pattern U+2800. A zero-width space, a word joiner or a soft hyphen alone
-// is blank, as spaces alone are. Beside a visible character they stay
-// allowed: names and emoji use the direction marks (U+200E, U+200F, U+061C)
-// and the joiners (U+200C, U+200D).
-const VISIBLE = /[^\p{C}\p{Z}\u115F\u1160\u3164\uFFA0\u2800]/u;
+// A value is not blank: at least one code point is left after taking out
+// every control (Cc), format (Cf), surrogate (Cs) and private-use (Co) code
+// point, every separator (Z), and five that are a letter or a symbol by
+// category and blank by design: the Hangul fillers U+115F, U+1160, U+3164
+// and U+FFA0 and the blank braille pattern U+2800. A zero-width space, a
+// word joiner or a soft hyphen alone is blank, as spaces alone are. Beside
+// another code point they stay allowed: names and emoji use the direction
+// marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D). The
+// categories named are stable across Unicode versions, so the rule does not
+// change with the runtime's Unicode tables; any other code point counts,
+// including a mark that shows nothing alone (U+FE0F, U+034F).
+const VISIBLE = /[^\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Z}\u115F\u1160\u3164\uFFA0\u2800]/u;
 
 type FieldRule = { control: RegExp; name: boolean };
 const NAME: FieldRule = { control: CONTROL, name: true };
