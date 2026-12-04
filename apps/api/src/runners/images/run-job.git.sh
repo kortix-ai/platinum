@@ -28,7 +28,7 @@
 #      the mirror's objects and advertises its refs while it fetches;
 #   2. the mirror from the cache (at boot, or in the hook within
 #      CI_GIT_JOB_WAIT_S and only when its packs are at most
-#      CI_GIT_JOB_MAX_MB, default 1024, over the relay, and
+#      CI_GIT_JOB_MAX_MB, default 4096, over the relay, and
 #      CI_GIT_JOB_BRIDGE_MAX_MB, default 1024, over the bridge, whose NIC
 #      cap makes a big mirror slower than the checkout it would save): a
 #      manifest, then each pack. Packs land complete (rename, .pack before
@@ -109,10 +109,10 @@ exit 0
 HOOK
   chmod 0755 "$tpl/hooks/reference-transaction"
 
-  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" jobmax="${CI_GIT_JOB_MAX_MB:-1024}" bridgemax="${CI_GIT_JOB_BRIDGE_MAX_MB:-1024}" prev url="${CI_CACHE_URL%/}" bridge gw
+  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" jobmax="${CI_GIT_JOB_MAX_MB:-4096}" bridgemax="${CI_GIT_JOB_BRIDGE_MAX_MB:-1024}" prev url="${CI_CACHE_URL%/}" bridge gw
   [[ "$wait" =~ ^[0-9]{1,3}$ ]] || wait=10
   [[ "$jobwait" =~ ^[0-9]{1,3}$ ]] || jobwait=30
-  [[ "$jobmax" =~ ^[0-9]{1,6}$ ]] || jobmax=1024
+  [[ "$jobmax" =~ ^[0-9]{1,6}$ ]] || jobmax=4096
   [[ "$bridgemax" =~ ^[0-9]{1,6}$ ]] || bridgemax=1024
   # The bridge: the fallback when CI_CACHE_URL is the relay, and the path
   # whose bound applies when CI_CACHE_URL is the bridge itself (or an

@@ -175,7 +175,7 @@ In job mode the download is on the job's clock, so the hook gives up after
 `CI_GIT_JOB_WAIT_S` (default 30 s) and takes a mirror only when its packs fit
 the bound of the path it comes over. Where run-job.sh reaches the cache over
 the host's vsock relay (that is then the job's cache URL), the hook asks there first, up
-to `CI_GIT_JOB_MAX_MB` (default 1024), past the NIC's speed cap. Over the
+to `CI_GIT_JOB_MAX_MB` (default 4096), past the NIC's speed cap. Over the
 bridge, the bound is `CI_GIT_JOB_BRIDGE_MAX_MB` (default 1024): at the NIC cap
 a bigger mirror takes longer than the checkout it saves. A relay that does not
 answer (no connection, or its 502) sends the hook to the bridge, within the same

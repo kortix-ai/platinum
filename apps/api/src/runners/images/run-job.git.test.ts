@@ -227,14 +227,14 @@ describe('run-job.git.sh', () => {
     expect(bridge.seen).toEqual([]);
   });
 
-  test('organization runner (job): each path has its own bound', async () => {
+  test('organization runner (job): the relay takes mirrors up to 4096 MiB, the bridge up to 1024 MiB', async () => {
     const repo = sourceRepo();
     // 3 GiB of packs: within the relay's bound, so it is downloaded (here the
     // sizes do not match, so it fails and the bridge is tried), and over the
     // bridge's, so the bridge downloads nothing.
     const big = ['runner-git-mirror 1', ...repo.packs.map((f) => `pack ${f} ${1.5 * 1024 ** 3}`), `ref ${repo.head} refs/heads/main`].join('\n') + '\n';
     const relay = fakeCache(repo, { manifest: big }), bridge = fakeCache(repo, { manifest: big });
-    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: relay.url, CI_CACHE_BRIDGE_URL: bridge.url, CI_GIT_JOB_MAX_MB: '4096' });
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: relay.url, CI_CACHE_BRIDGE_URL: bridge.url });
     expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
     expect(relay.seen.filter((p) => p.startsWith('/git/v1/pack/')).length).toBeGreaterThan(0);
     expect(bridge.seen).toEqual(['/git/v1/manifest']);
