@@ -17,6 +17,15 @@ import {
 } from './image';
 import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
 
+// The headful supervisor sources its display and capture hold from the guest bundle (image.ts
+// HEADFUL_FILES); this is the script it runs, those files put back where they are sourced.
+const HEADFUL_EXPANDED = (() => {
+  const f = guestFiles(HEADFUL_SUPERVISOR);
+  expect(HEADFUL_SUPERVISOR).toContain('. $R/display.sh\n');
+  expect(HEADFUL_SUPERVISOR).toContain('. $R/hold.sh\n');
+  return HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', f['display.sh']).replace('. $R/hold.sh\n', f['hold.sh']);
+})();
+
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
 /** The program the guest's sh runs for a template build's entrypoint: written by the build's
@@ -263,21 +272,22 @@ test('an upgrade waits for a Chromium that is still starting instead of answerin
 test('the headful supervisor reaches the guest unchanged and starts its display before Chromium', () => {
   expect(throughTheBuild(HEADFUL_TEMPLATE_BUILD.entrypoint, 'pt-app-headful')).toBe(HEADFUL_SUPERVISOR);
   expect(Bun.spawnSync(['sh', '-n', '-c', HEADFUL_SUPERVISOR]).exitCode).toBe(0);
+  expect(Bun.spawnSync(['sh', '-n', '-c', HEADFUL_EXPANDED]).exitCode).toBe(0);
   expect(HEADFUL_TEMPLATE).toMatch(/^headful-browser-de0a4992-[0-9a-f]{8}$/);
   expect(HEADFUL_TEMPLATE_BUILD.image).toContain('onkernel/chromium-headful@sha256:');
   const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
-  const xvfb = HEADFUL_SUPERVISOR.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
-  const wm = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
-  const chromium = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/chromium.flags)`);
+  const xvfb = HEADFUL_EXPANDED.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
+  const wm = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
+  const chromium = HEADFUL_EXPANDED.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/chromium.flags)`);
   expect(xvfb).toBeGreaterThan(0);
   expect(wm).toBeGreaterThan(xvfb);
   expect(chromium).toBeGreaterThan(wm);
   // Each Chromium start waits (bounded) for the window manager to own the display.
-  expect(HEADFUL_SUPERVISOR).toContain("xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]");
+  expect(HEADFUL_EXPANDED).toContain("xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]");
   // The rest is the headless supervisor's: the same watch, proxy, log cap and restart loop.
   const watchOf = (sup: string) => sup.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/)?.[1];
-  expect(watchOf(HEADFUL_SUPERVISOR)).toBe(watchOf(BROWSER_SUPERVISOR)!);
-  for (const line of ['bash $R/watch.sh $c &', 'bash $R/watch.sh logs &', 'node $R/cdp-proxy.js']) expect(HEADFUL_SUPERVISOR).toContain(line);
+  expect(watchOf(HEADFUL_EXPANDED)).toBe(watchOf(BROWSER_SUPERVISOR)!);
+  for (const line of ['bash $R/watch.sh $c &', 'bash $R/watch.sh logs &', 'node $R/cdp-proxy.js']) expect(HEADFUL_EXPANDED).toContain(line);
   expect(BROWSER_SUPERVISOR).not.toMatch(/DISPLAY=|openbox/);
 });
 
@@ -289,9 +299,9 @@ test('headful Chromium draws a maximized X11 window with WebGL, and keeps every 
   expect(CHROMIUM_FLAGS.filter((f) => !HEADFUL_FLAGS.includes(f)).sort()).toEqual([...dropped].sort());
   // The fingerprint's window size and headless-only screen switch stay out: the display and the
   // window manager set both.
-  expect(HEADFUL_SUPERVISOR).not.toContain('--window-size=');
-  expect(HEADFUL_SUPERVISOR).not.toContain('--screen-info=');
-  expect(HEADFUL_SUPERVISOR).toContain('"--user-agent=$PT_BROWSER_UA"');
+  expect(HEADFUL_EXPANDED).not.toContain('--window-size=');
+  expect(HEADFUL_EXPANDED).not.toContain('--screen-info=');
+  expect(HEADFUL_EXPANDED).toContain('"--user-agent=$PT_BROWSER_UA"');
 });
 
 test('a headful template never serves a headless create, nor the other way round', () => {
@@ -332,9 +342,37 @@ test('the template is captured held before Chromium, with the builder env, never
   // The warm-up never touches the customer's profile.
   const warm = BROWSER_SUPERVISOR.slice(hold, ready);
   expect(warm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
-  // The headful template is not captured: its supervisor has no hold.
-  expect(HEADFUL_TEMPLATE_BUILD).not.toHaveProperty('capture');
-  expect(HEADFUL_SUPERVISOR).not.toContain('PT_BROWSER_CAPTURE');
+  // The headful template is captured the same way, with its display up before the hold: the
+  // image keeps the display server and window manager, and a restore starts only Chromium.
+  expect(HEADFUL_TEMPLATE_BUILD).toMatchObject({ capture: 'stateful', captureCondition: BROWSER_TEMPLATE_BUILD.captureCondition,
+    capture_env: BROWSER_TEMPLATE_BUILD.capture_env });
+  const hHold = HEADFUL_EXPANDED.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]');
+  const hReady = HEADFUL_EXPANDED.indexOf(': >/run/pt-browser/warm');
+  const hDisplay = HEADFUL_EXPANDED.indexOf(' Xvfb :1 ');
+  const hWm = HEADFUL_EXPANDED.indexOf('openbox --sm-disable');
+  const hProxy = HEADFUL_EXPANDED.indexOf('node $R/cdp-proxy.js');
+  const hExported = HEADFUL_EXPANDED.indexOf('export "$l"');
+  expect(hDisplay).toBeGreaterThan(0);
+  expect(hWm).toBeGreaterThan(hDisplay);
+  expect(hHold).toBeGreaterThan(hWm);
+  expect(hReady).toBeGreaterThan(hHold);
+  expect(hExported).toBeGreaterThan(hReady);
+  expect(hProxy).toBeGreaterThan(hExported);
+  // Its warm-up Chromium waits for the display and draws on it, never on the customer's profile.
+  const hWarm = HEADFUL_EXPANDED.slice(hHold, hReady);
+  expect(hWarm).toContain('xprop -root _NET_SUPPORTING_WM_CHECK');
+  expect(hWarm).toContain('DISPLAY=:1 ');
+  expect(hWarm).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile &');
+  // A warm-up that died (no display) ends the wait at once.
+  expect(hWarm).toContain('|| ! kill -0 $c 2>/dev/null ||');
+  // It is marked ready either way, loudly when the warm-up never answered: refusing would abort
+  // the capture, and three aborts turn warm starts off for the shared template (seedBaker.ts).
+  expect(HEADFUL_EXPANDED).toContain('[ -n "$w" ] || echo "[pt-browser] WARNING: warm-up never answered"');
+  // boot_id is read before the image is taken, so every copy of one image shares it.
+  expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
+  expect(BROWSER_SUPERVISOR).not.toContain('kill -0 $c');
+  // The headless supervisor has no display.
+  expect(BROWSER_SUPERVISOR).not.toContain('Xvfb');
   // Both still fit the template entrypoint cap.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
 });
@@ -394,14 +432,16 @@ test.skipIf(bashMajor < 4)('a held guest waits through the builder env and start
     // Started by a CDP probe when no env arrives.
     const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(a.d, 'go'));
     expect(Bun.spawnSync(['sh', '-c', probe]).exitCode).toBe(0);
-    expect(await exited(a.p, 2000)).toBe(true);
+    // A generous ceiling for what must happen (it returns as soon as it does): on a loaded CI
+    // runner 2 s was not enough and this failed main's deploy (2026-12-03, 862975888).
+    expect(await exited(a.p, 10_000)).toBe(true);
     // Started by the create's env, which the host writes after it reseeds the guest.
     expect(await exited(b.p, 1)).toBe(false);
     writeFileSync(join(b.d, 'pt-env'), 'PT_BROWSER_START=1\n');
-    expect(await exited(b.p, 2000)).toBe(true);
+    expect(await exited(b.p, 10_000)).toBe(true);
   } finally { a.p.kill(9); b.p.kill(9); }
   const d = a.d;
   // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
-});
+}, 30_000);

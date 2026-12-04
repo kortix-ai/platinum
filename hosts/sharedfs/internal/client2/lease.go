@@ -382,7 +382,10 @@ func (c *Client) inoLoaded(ino uint64) bool {
 // ---- auto lease policy ----
 
 // noteOp counts a shared-mode namespace op in dir (and a few ancestors); a
-// dir that sees ≥32 within 1 s gets a lease request.
+// dir that sees ≥32 within 1 s gets a lease request: the highest such dir
+// whose last request was not refused (an ancestor of dirs another mount
+// leases answers EBUSY; the dir itself can still be had, e.g. by rm -rf
+// once its op recalled that mount's lease).
 func (c *Client) noteOp(dir uint64) {
 	if c.cfg.NoLeases {
 		return
@@ -399,7 +402,7 @@ func (c *Client) noteOp(dir uint64) {
 			d.counts[cur] = oc
 		}
 		oc.n++
-		if oc.n >= autoLeaseOps {
+		if oc.n >= autoLeaseOps && !now.Before(d.backoff[cur]) {
 			want = cur // keep going: prefer the highest qualifying ancestor
 		}
 		cur = d.parent[cur]
@@ -587,10 +590,12 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 // batch's, are skipped (ownBatchSkip).
 func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	v0 := c.dvers.get(dir) // an event in dir applied after this point makes the listing stale
-	all, plus, errno := c.readdirPlus(dir)
+	gen := c.evGen.Load()
+	all, plus, noXa, errno := c.readdirPlus(dir)
 	if errno != 0 {
 		return errno
 	}
+	c.cacheRead(gen, func() { c.xc.put(nil, noXa...) })
 	din, errno := c.getattr(dir, true)
 	if errno != 0 {
 		return errno

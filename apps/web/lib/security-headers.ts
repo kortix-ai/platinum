@@ -44,3 +44,15 @@ export const SECURITY_HEADERS: ReadonlyArray<{ key: string; value: string }> = [
   { key: 'X-Content-Type-Options', value: 'nosniff' },
   { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
 ];
+
+// The live view (/live, app/live) answers with these instead, for the keys they share: any site
+// may frame it, because its link rides in the URL fragment and is the only access to the browser
+// (docs/browsers.md, "Live view"). The rest of the baseline CSP stays. X-Frame-Options has no
+// "allow" value, so it is set to one browsers ignore (Chrome logs it and goes on); with a
+// frame-ancestors directive present, CSP3 also has browsers ignore X-Frame-Options.
+export const LIVE_CONTENT_SECURITY_POLICY = CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", 'frame-ancestors *');
+export const LIVE_HEADERS: ReadonlyArray<{ key: string; value: string }> = [
+  { key: 'Content-Security-Policy', value: LIVE_CONTENT_SECURITY_POLICY },
+  { key: 'X-Frame-Options', value: 'ALLOWALL' },
+  { key: 'Referrer-Policy', value: 'no-referrer' },
+];

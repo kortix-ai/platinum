@@ -143,6 +143,42 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
     allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
   },
+  // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
+  // name them too, rather than renumbering every other model's.
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
+  BrowserLiveUrl: {
+    type: 'object',
+    description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
+      + 'not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or '
+      + 'network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.',
+    properties: {
+      id: { type: 'string', description: 'lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.' },
+      mode: ref('BrowserLiveMode'),
+      url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
+      cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['id', 'mode', 'url', 'cdp_url', 'expires_at'],
+  },
+  BrowserHandoff: {
+    type: 'object',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
+    properties: {
+      id: { type: 'string', description: 'hnd_<ulid>' },
+      status: ref('BrowserHandoffStatus'),
+      block: ref('BrowserHandoffBlock'),
+      instructions: { type: ['string', 'null'] },
+      started_at: { type: 'string' },
+      expires_at: { type: 'string', description: 'When an active handoff ends by itself, as timeout.' },
+      ended_at: { type: ['string', 'null'] },
+      note: { type: ['string', 'null'], description: 'What the person or the API said when it ended.' },
+    },
+    required: ['id', 'status', 'block', 'instructions', 'started_at', 'expires_at', 'ended_at', 'note'],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -171,6 +207,7 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       last_error: { type: ['string', 'null'] },
       proxy: {
@@ -220,7 +257,7 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
-      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. '
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null.',
@@ -296,6 +333,46 @@ export const COMPONENTS: Record<string, JSON> = {
         },
       },
     },
+  },
+  // Named, so each generated client names them once (an inline enum renumbers every later StatusN in the Python models).
+  BrowserSigningKeyJwk: {
+    type: 'object', description: 'A public key as a JWK, as the key directory lists it.',
+    properties: {
+      kty: { type: 'string', enum: ['OKP'] }, crv: { type: 'string', enum: ['Ed25519'] },
+      x: { type: 'string', description: 'base64url public key.' }, kid: { type: 'string', description: 'Its thumbprint.' },
+    },
+    required: ['kty', 'crv', 'x', 'kid'],
+  },
+  BrowserSigningKeySource: { type: 'string', enum: ['generated', 'uploaded'] },
+  BrowserSigningKeyStatus: {
+    type: 'string', enum: ['active', 'retiring', 'retired'],
+    description: '`retiring`: rotated, still published and signing until retires_at. `retired`: neither.',
+  },
+  BrowserSigningKey: {
+    type: 'object',
+    description: 'An organization\'s own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform\'s key. '
+      + 'Reads show the public key only; the private key is stored sealed and never returned.',
+    properties: {
+      id: { type: 'string', description: 'The key\'s JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.' },
+      name: { type: ['string', 'null'] },
+      public_key: ref('BrowserSigningKeyJwk'),
+      source: ref('BrowserSigningKeySource'),
+      signature_agent: {
+        type: 'string',
+        description: 'The Signature-Agent its signatures carry: Platinum\'s directory for the organization, or the directory URL given at create.',
+      },
+      directory_url: {
+        type: 'string',
+        description: 'Where Platinum serves this key\'s signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: '
+          + 'proxy your /.well-known/http-message-signatures-directory to it.',
+      },
+      status: ref('BrowserSigningKeyStatus'),
+      replaces: { type: ['string', 'null'], description: 'The key this one rotated.' },
+      replaced_by: { type: ['string', 'null'], description: 'The key that rotated this one.' },
+      retires_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -976,6 +1053,17 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { path: { type: 'string' }, reason: { type: 'string' } },
     required: ['path', 'reason'],
   },
+  OnBehalfOf: {
+    type: 'object',
+    description: 'Who the authenticated caller wrote a commit for, in the caller\'s own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.',
+    properties: {
+      kind: { type: 'string', minLength: 1, maxLength: 32, description: 'e.g. user, agent, system.' },
+      id: { type: 'string', minLength: 1, maxLength: 128, description: 'An opaque id in the caller\'s system.' },
+      label: { type: 'string', minLength: 1, maxLength: 200, description: 'A display name.' },
+    },
+    required: ['kind', 'id', 'label'],
+    additionalProperties: false,
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -986,6 +1074,8 @@ export const COMPONENTS: Record<string, JSON> = {
       parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
       merged_from: { type: 'array', items: { type: 'string' } },
       author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume\'s own commits, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.' },
+      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume\'s own commits; the earlier block commits of a volume moved from block to shared keep theirs.' },
       created_at: { type: 'string' },
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
@@ -1526,6 +1616,20 @@ const CreateRequest: JSON = {
 };
 
 // ── request bodies, keyed "METHOD path" ──
+// on_behalf_of and message on a block volume's write, upload, copy, move,
+// removal, new folder or restore (vol/validate.ts): stored on the commit,
+// returned by history. A shared volume refuses them (422 sharedfs_unsupported).
+const onBehalfOfField: JSON = {
+  oneOf: [ref('OnBehalfOf'), { type: 'null' }],
+  description: 'Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given.',
+};
+const messageField: JSON = {
+  type: ['string', 'null'], minLength: 1, maxLength: 2000,
+  description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message.',
+};
+const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
+const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
+
 export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers': {
     type: 'object',
@@ -1591,11 +1695,55 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/live-url': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
+      timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
+      note: { type: 'string', maxLength: 500 },
+    },
+  },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
     properties: {
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
       rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
+  'POST /v1/browsers/signing-keys': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      signature_agent: { type: 'string', maxLength: 2048, description: 'Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization.' },
+      private_key: {
+        description: 'Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. '
+          + 'Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
+  'POST /v1/browsers/signing-keys/{id}/rotate': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      overlap_seconds: { type: 'integer', minimum: 0, maximum: 2592000, default: 86400, description: 'How long the old key stays published and signing beside the new one.' },
+      private_key: {
+        description: 'The new key, as for create. Omitted: Platinum generates one.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
     },
   },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
@@ -1652,7 +1800,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
-  'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
+  'POST /v1/volumes/{v}/restore': {
+    type: 'object',
+    description: SMALL_BODY,
+    properties: { to: { type: 'string', description: 'A commit id or tag.' }, on_behalf_of: onBehalfOfField, message: messageField },
+    required: ['to'],
+  },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
@@ -1672,17 +1825,34 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         },
       },
       dirs: { type: 'array', items: { type: 'string' } },
+      on_behalf_of: { ...onBehalfOfField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
+      message: { ...messageField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
     },
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
-  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': { type: 'object', properties: {} },
+  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
+    type: 'object',
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Send the commit call of one upload one at a time: two calls of one upload at the same time are not supported. A commit call of an upload that an earlier call committed records nothing new: it answers that commit, with the pair that commit was recorded with (outcome fast after fast, queued after queued or merged). After an answer noop the upload has ended: 404 not_found. ${SMALL_BODY}`,
+    properties: { on_behalf_of: onBehalfOfField, message: messageField },
+  },
   'POST /v1/volumes/{v}/files/copy': {
     type: 'object',
-    properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' } },
+    description: SMALL_BODY,
+    properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField },
     required: ['src', 'dst'],
   },
   'POST /v1/volumes/{v}/files/move': {
-    type: 'object', properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' } }, required: ['src', 'dst'],
+    type: 'object', description: SMALL_BODY,
+    properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField }, required: ['src', 'dst'],
+  },
+  'POST /v1/volumes/{v}/files/folder': {
+    type: 'object', description: SMALL_BODY,
+    properties: {
+      path: { type: 'string', description: 'The folder, created with any missing parents.' },
+      mode: { type: 'integer', description: 'Shared volumes: the folder\'s mode.' }, mtime_ms: { type: 'integer', description: 'Shared volumes: its modification time, unix ms.' },
+      on_behalf_of: onBehalfOfField, message: messageField,
+    },
+    required: ['path'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}': {
     type: 'object',
@@ -1927,6 +2097,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     };
   })(),
 };
+// web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
+(REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
+  oneOf: [
+    { type: 'boolean', description: 'true: sign under the platform\'s key. 400 web_bot_auth_unavailable when the installation has none.' },
+    {
+      type: 'object', title: 'BrowserWebBotAuthKey', additionalProperties: false,
+      properties: { key_id: { type: 'string', description: 'One of your organization\'s signing keys (GET /v1/browsers/signing-keys).' } },
+      required: ['key_id'],
+    },
+  ],
+  default: false,
+  description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. '
+    + 'true signs under the platform\'s key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization\'s own keys. '
+    + 'An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.',
+};
 
 /** Media-type exceptions to the default JSON overlay. Keeping these keyed in
  * the same live-route namespace makes generated clients honest without
@@ -1947,14 +2132,48 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
       required: ['rows', 'total', 'has_more'],
     },
   },
-  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'GET /v1/browsers/{id}': {
+    '200': {
+      allOf: [ref('Browser'), {
+        type: 'object',
+        properties: { handoff: { oneOf: [ref('BrowserHandoff'), { type: 'null' }], description: 'The active handoff, or the last one to end; null when none.' } },
+        required: ['handoff'],
+      }],
+    },
+  },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
+  'DELETE /v1/browsers/{id}/live-url/{link}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, revoked: { type: 'boolean', enum: [true] } }, required: ['id', 'revoked'] },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    '200': { allOf: [ref('BrowserLiveUrl'), { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] }] },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
@@ -1980,6 +2199,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
       required: ['id', 'status'],
+    },
+  },
+  'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
+  'GET /v1/browsers/signing-keys': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserSigningKey') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
+  'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'DELETE /v1/browsers/signing-keys/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
     },
   },
   'POST /v1/inference/chat/completions': {
@@ -2433,10 +2669,20 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '404': ref('ApiError'), '409': ref('ApiError'),
   },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
-    '200': { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' } } }] },
+    '200': { allOf: [ref('CommitResult'), { type: 'object', properties: {
+      files: { type: 'integer' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
+      message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
+    } }] },
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
   'POST /v1/volumes/{v}/files/move': { '200': ref('CommitResult') },
+  'POST /v1/volumes/{v}/files/folder': {
+    '201': {
+      description: 'A block volume\'s answer. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded.',
+      allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }],
+    },
+  },
   'DELETE /v1/volumes/{v}/files': { '200': ref('CommitResult') },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
@@ -2475,9 +2721,23 @@ const putFileMode = q('mode', 'string', false, {
     + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
 });
 
+
+// PUT files/content and DELETE files carry on_behalf_of and message in the
+// query: the PUT's body is the file, a DELETE has none.
+const ATTRIBUTION_QUERY: JSON[] = [
+  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets.' }),
+  q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
+  q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
+  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
+];
+
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -2535,8 +2795,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/usage': [q('path'), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
-  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' })],
-  'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
+  'PUT /v1/volumes/{v}/files/content': [
+    q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' }),
+    ...ATTRIBUTION_QUERY,
+  ],
+  'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean'), ...ATTRIBUTION_QUERY],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
 // Both browser lists take the metadata filter, ahead of their paging parameters.

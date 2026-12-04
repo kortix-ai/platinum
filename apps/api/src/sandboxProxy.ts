@@ -689,6 +689,13 @@ export type SandboxProxyWSData = {
   /** Settles the request meter for a leg prepared before the 101: served on open, released if the upgrade fails. */
   meterFinish?: (served: boolean) => void;
   /**
+   * A CDP connection the control plane reads (browsers/liveRelay.ts tagCdpSocket): a live
+   * link's, filtered to its scope, or an agent's on a browser's CDP port, held back while a
+   * person has control. `wrapClient` is what the edge leg delivers the guest's messages to.
+   */
+  cdp?: unknown;
+  wrapClient?: (ws: import('bun').ServerWebSocket<SandboxProxyWSData>) => unknown;
+  /**
    * The grant this socket was upgraded on (sandbox hosts only; an app host has
    * no token to judge): its port, the preview token it presented on a private
    * port, and routeReadSeq() before its route was read. Judged again on every
@@ -1196,7 +1203,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     data.meterFinish?.(true);
     data.meterFinish = undefined;
-    data.prepared.attach(ws as any);
+    data.prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
     return;
   }
   // Reserve before the edge is dialled. A refused reservation is an explicit
@@ -1236,7 +1243,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     finish(true);
     data.prepared = prepared;
-    prepared.attach(ws as any);
+    prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
     for (const msg of data.pendingFromClient) {
       try { data.upstream?.send(msg as any); } catch {}
     }

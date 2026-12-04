@@ -99,13 +99,14 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
+| `web_bot_auth: { key_id }` | Signs under one of your organization's own keys instead. See [Web Bot Auth](#web-bot-auth). |
 | `web_bot_auth` | `true` signs every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the platform's key. Keys are published at `/.well-known/http-message-signatures-directory`. `400 web_bot_auth_unavailable` when the installation has no key. |
 | `metadata` | String tags that reads return, such as your own user's id. See [Tag browsers and profiles](#tag-browsers-and-profiles). CLI: `--metadata key=value`, repeatable. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ### Headful browsers
 
-With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price; the display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price, and starts the same way: from a memory image of a booted browser, not a cold boot. The display uses about 80 MB of its memory. `get` and `list` show `headful: true`. It combines with `fingerprint` (the screen is the display's 1920x1080; the rest of the fingerprint applies) and with `proxy`.
 
 ```ts
 const browser = await client.browsers.create({ headful: true });
@@ -116,6 +117,14 @@ browser = client.browsers.create(headful=True)
 ```bash
 pt browser create --headful
 ```
+
+### Browser images
+
+Every browser starts from a prebuilt image that all organizations share, one per kind: headless and headful. You never build or set one up. Platinum builds both images by itself in its home region when a release starts, and checks them every 10 minutes. Every region uses those images.
+
+While an image is built for the first time, a create of that kind answers `503 browser_template_unavailable` with `Retry-After: 60`. Retry after that delay. After a release that changes an image, creates keep starting on the previous image until the new one is ready. A create with `proxy` or `web_bot_auth` needs the new image, so it gets the same `503` until then. If a build fails, the `503` says so, and the build is retried automatically, waiting longer after each failure.
+
+On a self-hosted deployment, an operator can start a build at once with `POST /v1/browsers/template` on the home region (admin only; send `{"headful": true}` for the headful image). This is optional.
 
 ## Connect
 
@@ -131,6 +140,8 @@ context = pw.contexts[0] if pw.contexts else pw.new_context()
 ```
 
 Reuse the first context to see the cookies and storage already in the profile. A new context starts empty.
+
+To run a [browser-use](sdk/browser-use.md) agent on a browser, the Python SDK's `platinum.browser_use` adapter creates it, connects browser-use, and deletes or pauses it when the run ends.
 
 ## Drive a browser from an AI agent
 
@@ -214,6 +225,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
+
+An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
 ### Browser statuses
 
@@ -324,7 +337,7 @@ const capped = await client.browsers.create({ max_duration_minutes: 60 });
 console.log(capped.expires_at);
 ```
 ```python
-capped = client.request("POST", "/v1/browsers", json={"max_duration_minutes": 60})
+capped = client.browsers.create(max_duration_minutes=60)
 print(capped["expires_at"])
 ```
 ```bash
@@ -415,6 +428,163 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/cdp-url" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"rotate": true}'
 ```
+
+## Live view
+
+A live link shows a browser's screen to someone who must not hold its CDP URL. Embed it in your app, or send it to a person.
+
+The control plane checks every command on the link against its mode. The page's own controls are not the boundary. A link holds no credential for the browser's CDP port, so it cannot become a full CDP connection.
+
+| Mode | The person can | The person cannot |
+|---|---|---|
+| `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
+| `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
+
+A `control` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
+
+### Create a live link
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, { mode: "view", ttlSeconds: 600 });
+console.log(link.url);
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="view", ttl_seconds=600)
+print(link["url"])
+```
+```bash
+pt browser live-url brw_01... --mode view --ttl 600
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "view", "ttl_seconds": 600}'
+```
+
+The answer has four fields you use:
+
+- `url` is the page to show or embed.
+- `cdp_url` is the same link as a CDP WebSocket URL, for a viewer of your own.
+- `expires_at` ends new connections. A connection already open stays open.
+- `id` names the link, so you can revoke it.
+
+`mode` defaults to `view`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
+
+### Embed the live page
+
+```html
+<iframe
+  src="https://platinum.dev/live#wss://3000-01kx....sbx.platinum.dev/?t=lv1...."
+  style="width: 100%; aspect-ratio: 16 / 10; border: 0"
+  allow="clipboard-read; clipboard-write"></iframe>
+```
+
+Use the `url` from the answer as `src`. The page shows the browser's tabs and follows the tab the agent uses. A `view` link shows "View only" and sends no input. A `control` link sends your mouse and keyboard after you press "Take control".
+
+Any site may frame the page. The link rides in the URL fragment, which no server receives. Whoever holds the URL has the link, so treat it as a secret.
+
+The page posts messages to its parent window. Each is `{ type: "platinum.live", event }`, where `event` is `connected`, `disconnected` or `handoff_ended`. A `handoff_ended` message also carries `status`.
+
+### Hand off to a person
+
+A handoff gives a person control of the browser while the agent waits. Use it when a page needs a 2FA code, a login or a CAPTCHA.
+
+```ts
+const h = await client.browsers.handoff.start(browser.id, {
+  instructions: "Enter the code we texted you, then press Done.",
+  timeoutSeconds: 600,
+});
+// Show h.url to the person.
+```
+```python
+h = client.browsers.handoff.start(browser["id"],
+                                  instructions="Enter the code we texted you, then press Done.",
+                                  timeout_seconds=600)
+# Show h["url"] to the person.
+```
+```bash
+pt browser handoff start brw_01... --instructions "Enter the code we texted you, then press Done." --timeout 600
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"instructions": "Enter the code we texted you, then press Done.", "timeout_seconds": 600}'
+```
+
+The answer is a `control` link plus `handoff`. The page shows the instructions with a Done and a "Can't do it" button. A browser has one active handoff at a time. A second start answers 409 `handoff_active`.
+
+While the handoff is active, connections made with the browser's CDP URL (the agent's) lose what would race the person:
+
+- `block: "input"`, the default, keeps the agent's hands off. It refuses `Input` commands, `Page.navigate`, `reload`, history navigation and `stopLoading`, and opening, closing and switching tabs. It refuses dialogs and file inputs too, and the two ways to send a command the lock cannot read: `Target.sendMessageToTarget` and `Target.exposeDevToolsProtocol`. Every other command passes, script included. `Runtime.evaluate` and `Runtime.callFunctionOn` can still click, navigate or change the page, and read what the person types into it.
+- `block: "all"` keeps the agent's hands and eyes off. It refuses every command except what keeps the browser responsive: `Runtime.runIfWaitingForDebugger`, target discovery and attach, `Page.screencastFrameAck`, and `Fetch.continueRequest`, `continueResponse` and `continueWithAuth`. Those three go on without overrides, so a paused request continues as the browser made it, and an auth challenge falls to the browser. Use `all` when the person types a password or a code.
+  The agent's connection receives no page content either. No screencast frames reach it, so a screencast or a video it started before the handoff skips the handoff and resumes after it. The control plane acks the frames for it. Console messages, binding calls, exceptions, log entries, dialog text, and `DOM` and `Accessibility` events do not reach it either. It still receives target, frame, execution-context and load events, and the blanked `Network` and `Fetch` events, so its view of the page is current when the handoff ends. In those, every URL loses its query and fragment, in URL fields and in the headers that carry one (`Referer`, `Location`, `Origin`, and any URL inside `Link` or `Refresh`), and every tab title is blank. An answer to a command it sent before the handoff, such as a `Runtime.evaluate` waiting on a promise, is withheld: the agent gets a CDP error and can send the command again once the handoff ends. Until it does, Playwright's `page.url()` can show the URL without its query.
+
+In both modes the agent's `Network`, `Fetch`, `Audits` and `DOMStorage` events lose request and response bodies, cookies, raw header lines, WebSocket and EventSource payloads, and storage values. `Network` events lose every header. `Fetch` events lose `Cookie`, `Set-Cookie` and `Authorization`, so the agent can still answer a paused request. Messages tunnelled to a non-flat session are dropped. Under `input` the agent still sees every other page event and every answer. What it set up before the handoff keeps running, such as an init script or a request handler.
+
+Each refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
+
+Live links are not held. The handoff's own link acts during the handoff, and so does every other `control` link, including the dashboard's viewer. A `view` link never acts. An agent that drives through a `control` link of its own is not held either, so give an agent the CDP URL, never a control link.
+
+The lock holds connections that reach the browser through the control plane. A host's edge serves its port 80 to anyone unless its peer gate is enforced, and a CDP URL's token sent straight to the host's address would skip the lock. On a self-hosted installation, [gate each host's edge proxy](self-hosting/hardening.md#gate-each-hosts-edge-proxy) (`EDGE_PEER_GATE=enforce`).
+
+A handoff ends in one of three ways. The person presses Done or "Can't do it", you complete it, or its timeout passes. `timeout_seconds` accepts 30 to 3600, and the default is 600. The handoff's link stops working when the handoff ends.
+
+```ts
+await client.browsers.handoff.complete(browser.id, { result: "done" });
+const { handoff } = await client.browsers.handoff.get(browser.id);
+```
+```python
+client.browsers.handoff.complete(browser["id"], result="done")
+handoff = client.browsers.handoff.get(browser["id"])["handoff"]
+```
+```bash
+pt browser handoff complete brw_01...
+pt browser handoff status brw_01...
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff/complete" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"result": "done"}'
+curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`.
+
+### Revoke a live link
+
+Revoking a link refuses new connections and closes open ones.
+
+```ts
+await client.browsers.revokeLiveUrl(browser.id, link.id);
+```
+```python
+client.browsers.revoke_live_url(browser["id"], link["id"])
+```
+```bash
+pt browser revoke-live-url brw_01... lvl_01...
+```
+```curl
+curl -X DELETE "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url/$LINK_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+[Rotating the CDP URL](#rotate-cdp-urls) revokes every live link of the browser.
+
+### Build your own viewer
+
+Connect any CDP client to `cdp_url`. Both modes accept discovery and screencast commands:
+
+- `Target.setDiscoverTargets`, which the control plane answers itself and never sends on, and `getTargets`, `getTargetInfo`, `attachToTarget` with `flatten: true`, and `detachFromTarget`.
+- `Page.startScreencast`, `stopScreencast`, `screencastFrameAck`, `captureScreenshot` and `getLayoutMetrics`.
+- `Browser.getVersion`, and `Runtime.evaluate` of `performance.timeOrigin` only, with `returnByValue: true`.
+
+A `control` link also accepts `Input.dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`, `imeSetComposition`, `dispatchTouchEvent` and `dispatchDragEvent`. It accepts `Page.bringToFront`, `reload`, `getNavigationHistory` and `handleJavaScriptDialog` too. Any other command answers a CDP error, and the connection stays open.
+
+A `control` link never steps through history: it refuses `Page.navigateToHistoryEntry`, and a mouse event whose `button` is `back` or `forward`. A tab that started on the new tab page keeps it in its history, and that page runs with powers no website has.
+
+A session on one of Chromium's own pages (`chrome://`, the new tab page), a `file://` page or Chromium's DevTools port takes no command. A tab is judged by where it is now. The control plane turns on target discovery on every link's connection itself, so it learns of each move, whether by a page script, a redirect or a history step, whether or not your viewer asks. Your viewer receives discovery events only after it calls `Target.setDiscoverTargets`, which the control plane answers itself, without applying its `filter`. Pages on any host count as web pages, `localhost` included, so a link can show an app the agent runs in its sandbox. On a [restricted browser](#restricted-cdp) the browser's own rules apply underneath, so its tabs on `localhost` or a private address take no command either. A link to a restricted browser connects only once the browser has proven its policy in force, as any client does. Until then the connection waits, and if the proof fails it gets a 503.
+
+Two more methods are answered by Platinum, not Chromium. `Platinum.getLiveInfo` returns the link's mode, expiry and active handoff. `Platinum.completeHandoff` with `{"result": "done"}` ends the handoff from its own link. The link also receives `Platinum.handoffStarted` and `Platinum.handoffEnded` events.
+
+The live view uses CDP screencast frames, so it shows page content only. Native pickers, permission prompts and file choosers do not appear.
 
 ## Delete a browser
 
@@ -789,6 +959,159 @@ A saved profile is a credential too. Its session cookies can sign in without a p
 - No key can download a [sealed profile](#sealed-profiles), an admin key included.
 - Keep downloaded state files out of source control.
 
+## Web Bot Auth
+
+A browser can sign every http(s) request it sends. Sites whose bot manager verifies signed agents, such as Cloudflare, can then recognize your agent. The signature is an [HTTP Message Signature](https://www.rfc-editor.org/rfc/rfc9421) in the [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/) profile.
+
+- `web_bot_auth: true` signs under the platform's key.
+- `web_bot_auth: { "key_id": "..." }` signs under one of your organization's own keys.
+
+Use your own key to keep your own reputation. A shared key gives every customer one identity. Cloudflare can [revoke every bot an organization owns](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/policy/) after repeated violations.
+
+### Create a signing key
+
+Platinum generates an Ed25519 key for you. The private key is stored encrypted and is never returned.
+
+```ts
+const key = await client.browsers.signingKeys.create({ name: "checkout-agent" });
+console.log(key.id, key.signature_agent);
+```
+```python
+key = client.browsers.signing_keys.create(name="checkout-agent")
+print(key["id"], key["signature_agent"])
+```
+```bash
+pt browser signing-key create --name checkout-agent
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/signing-keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "checkout-agent"}'
+```
+
+To bring your own key, upload its private key as PKCS#8 PEM or as a JWK. Only Ed25519 keys are accepted. Any other type fails with `400 unsupported_key_type`.
+
+```ts
+import { readFile } from "node:fs/promises";
+
+const own = await client.browsers.signingKeys.create({ private_key: await readFile("key.pem", "utf8") });
+```
+```python
+with open("key.pem") as f:
+    own = client.browsers.signing_keys.create(private_key=f.read())
+```
+```bash
+# Make a key with: openssl genpkey -algorithm ed25519 -out key.pem
+pt browser signing-key create --private-key-file key.pem
+```
+```curl
+jq -n --rawfile k key.pem '{private_key: $k}' | curl -X POST "$PT_API_URL/v1/browsers/signing-keys" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" --data-binary @-
+```
+
+A key reads back with its public key only.
+
+| Field | Meaning |
+|---|---|
+| `id` | The key's JWK thumbprint ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638)). Sites see it as `keyid`. |
+| `public_key` | The public key as a JWK. |
+| `source` | `generated` or `uploaded`. |
+| `signature_agent` | The URL each signature names in its `Signature-Agent` header. |
+| `directory_url` | Where Platinum serves this key's signed key directory. |
+| `status` | `active`, then `retiring` after a rotation, then `retired` when the overlap ends. |
+| `replaces`, `replaced_by`, `retires_at` | The rotation this key is part of. |
+
+List keys with `signingKeys.list` and read one with `signingKeys.get` (`pt browser signing-key list | get`). Reads need `browsers:read`. Creating, rotating, and deleting need `browsers:write`. Each create, rotation, and delete is recorded in the [audit log](audit.md).
+
+### Sign with your key
+
+Pass the key's `id` as `web_bot_auth.key_id`. A key that is not your organization's fails with `404 signing_key_not_found`.
+
+```ts
+const browser = await client.browsers.create({ web_bot_auth: { key_id: key.id } });
+```
+```python
+browser = client.browsers.create(web_bot_auth={"key_id": key["id"]})
+```
+```bash
+pt browser create --web-bot-auth-key "$KEY_ID"
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"web_bot_auth": {"key_id": "'$KEY_ID'"}}'
+```
+
+`get` shows the key as `web_bot_auth_key_id`. The private key never enters the browser. The browser asks Platinum for one signature per site, good for one minute. If signing fails, that request goes out unsigned.
+
+Each request carries three headers.
+
+```http
+Signature-Agent: "https://api.platinum.dev/v1/web-bot-auth/directories/wbd_..."
+Signature-Input: sig1=("@authority" "signature-agent");created=1764700000;keyid="...";alg="ed25519";expires=1764700060;nonce="...";tag="web-bot-auth"
+Signature: sig1=:...:
+```
+
+This is the form [Cloudflare's verifier](https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/) accepts.
+
+- The key is Ed25519, the key type Cloudflare verifies.
+- `Signature-Agent` is a quoted string. Cloudflare refuses the dictionary form of newer drafts.
+- `keyid` is the key's JWK thumbprint, and `tag` is `web-bot-auth`.
+- `expires` is one minute after `created`. Cloudflare keeps no nonce list, so a short life limits replay.
+
+### Key directories
+
+By default, a key names your organization's directory on Platinum, at `/v1/web-bot-auth/directories/<id>`. It is a JSON Web Key Set of your organization's keys, and no one else's. Its media type is `application/http-message-signatures-directory+json`. Each key signs the response, as the draft recommends. Verifiers that follow the draft fetch the directory from the `Signature-Agent` URL.
+
+To use your own domain, pass `signature_agent` when you create the key. Then serve the directory at `/.well-known/http-message-signatures-directory` on that host. You can proxy that path to the key's `directory_url`. Pass the body and the `Content-Type`, `Content-Digest`, `Signature-Input`, and `Signature` headers through unchanged. Platinum signs that response for your host, so a key Platinum generated works too.
+
+### Register with Cloudflare
+
+Cloudflare verifies the agents in its [signed agents](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/) program. It requires the key directory at `/.well-known/http-message-signatures-directory` on your host. So register a key that has your own `signature_agent`.
+
+1. Create a key with `signature_agent` on your host, and serve its directory there.
+2. In the Cloudflare dashboard, go to **Manage Account** > **Configurations** > **Bot Submission Form**.
+3. For **Verification Method**, choose **Request Signature**.
+4. For **Validation Instructions**, enter your key directory URL, then submit.
+5. Follow the request under **BotBase** > **Submission history**.
+
+[Cloudflare's Web Bot Auth guide](https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/) has the full steps. A signed agent must follow Cloudflare's [policy](https://developers.cloudflare.com/bots/concepts/bot/signed-agents/policy/).
+
+### Rotate a key
+
+Rotation adds a new key beside the old one, with the same `signature_agent`. Both stay published, and both sign, for `overlap_seconds`. The default is one day. A browser keeps signing with the key it was created with. When the overlap ends, the old key leaves the directory. Its browsers then sign with the newest key.
+
+```ts
+const next = await client.browsers.signingKeys.rotate(key.id, { overlap_seconds: 86400 });
+```
+```python
+next_key = client.browsers.signing_keys.rotate(key["id"], overlap_seconds=86400)
+```
+```bash
+pt browser signing-key rotate "$KEY_ID" --overlap 86400
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID/rotate" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overlap_seconds": 86400}'
+```
+
+Pass `private_key` to rotate to a key you bring. A key rotates once; rotate its newest successor next. After a leak, rotate with `overlap_seconds: 0`. Verifiers may then miss the new key until their cached directory expires.
+
+### Delete a key
+
+Deleting a key removes it and its stored private key. Within 30 seconds, its browsers move to the newest key of its rotation. With no key left, they send requests unsigned.
+
+```ts
+await client.browsers.signingKeys.delete(key.id);
+```
+```python
+client.browsers.signing_keys.delete(key["id"])
+```
+```bash
+pt browser signing-key rm "$KEY_ID"
+```
+```curl
+curl -X DELETE "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
 ## Errors
 
 Errors use the standard `{ error, code }` shape.
@@ -809,6 +1132,13 @@ Errors use the standard `{ error, code }` shape.
 | `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
 | `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
 | `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `unsupported_key_type` | 400 | An uploaded signing key is not Ed25519. |
+| `web_bot_auth_unavailable` | 400 | `web_bot_auth: true` on an installation with no platform key. |
+| `signing_key_not_found` | 404 | No such signing key in your organization. |
+| `signing_key_exists` | 409 | That key is already one of your organization's signing keys. |
+| `signing_key_rotated` | 409 | The key was already rotated. Rotate its newest successor. |
+| `signing_key_retired` | 409 | The key's overlap ended. Create the browser with its successor. |
+| `signing_key_limit` | 409 | Your organization holds 20 signing keys. Delete a retired one first. |
 | `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
 | `residential_proxy_budget_exhausted` | 503 | The platform's managed proxy traffic for the month has reached its limit. Nothing is left behind. |
 | `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
@@ -819,7 +1149,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_cdp_restrict_failed` | 502 | Restricted CDP could not be set up or proven in the new browser. Nothing is left behind. |
 | `browser_not_ready` | 503 | The browser is not answering. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` finished but the browser was not ready in time. It stays running; call `get` and connect when it is `running`. |
-| `browser_template_unavailable` | 503 | Browsers are still being set up. Retry after `Retry-After` seconds. |
+| `browser_template_unavailable` | 503 | The [browser image](#browser-images) is still being built, which takes a few minutes, or its build failed and is being retried. Retry after `Retry-After` seconds. |
 
 Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 
@@ -832,6 +1162,7 @@ Quota and credit errors are the same as for [sandboxes](sandboxes.md).
 | CDP URL lifetime | 60 to 86400 seconds, default 3600 |
 | Maximum run time | 1 to 10080 minutes in one go, or none |
 | Idle timeout | 0 (never) to 43200 minutes |
+| Signing keys per organization | 20, retired keys included |
 | Saved profile size | 4 MiB of state JSON |
 | Page size for `list` | 1 to 200, default 50 |
 | Metadata per browser or profile | 50 keys of 1 to 64 characters, values of 1 to 512 characters, 16 KiB in all |

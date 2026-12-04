@@ -268,6 +268,7 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 | `profiles.create(name, { exportable?, metadata? })` / `profiles.list({ limit?, offset?, metadata? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values. `exportable: false` makes a [sealed profile](../browsers.md#sealed-profiles) |
 | `profiles.update(id, { exportable?, metadata? })` | Seal a profile (`exportable: false`, permanent) or replace its metadata |
 | `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
+| `signingKeys.create({ name?, signature_agent?, private_key? })` / `signingKeys.list()` / `signingKeys.get(id)` / `signingKeys.rotate(id, { overlap_seconds? })` / `signingKeys.delete(id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create({ web_bot_auth: { key_id } })` signs with one |
 
 ## Templates
 

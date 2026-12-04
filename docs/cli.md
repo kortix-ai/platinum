@@ -186,12 +186,18 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser create --cdp-access restricted` | Create a browser whose CDP clients can drive pages but cannot read its cookies. See [Restricted CDP](browsers.md#restricted-cdp). |
+| `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Print a live link's page, or its scoped CDP URL with `--cdp`. See [Live view](browsers.md#live-view). |
+| `pt browser revoke-live-url <id> <link-id>` | Revoke one live link. Open connections on it close. |
+| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | Hand the browser to a person and back. `start` prints their control link. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
 | `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
 | `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |
 | `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
 | `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
 | `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
+| `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Sign every request the browser sends under the platform key / one of your signing keys. See [Web Bot Auth](browsers.md#web-bot-auth). |
+| `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Create a Web Bot Auth signing key: generated, or uploaded from a PEM or JWK file (`-` reads stdin). Never prints the private key. |
+| `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | List, show, rotate, or delete signing keys. |
 
 ## Deploy apps
 

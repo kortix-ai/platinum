@@ -64,5 +64,4 @@ use the [API reference](/docs/api).
 
 - **[Commands & code execution](exec.md)** — one-shot commands and code
 - **[Terminal](terminal.md)** — an interactive shell
-- **[Run Docker in a sandbox](docker.md)** — `dockerd` as a managed process, Compose stacks that survive a stop
 - **[Filesystem](filesystem.md)** — read, write, and search files

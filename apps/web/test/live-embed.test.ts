@@ -1,0 +1,47 @@
+// The embeddable live view (/live): any site may frame it, the rest of the site stays unframeable,
+// and the page and the dashboard run one shared viewer rather than two copies.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import nextConfig from '../next.config';
+import { CONTENT_SECURITY_POLICY, LIVE_CONTENT_SECURITY_POLICY, SECURITY_HEADERS } from '../lib/security-headers';
+
+const directives = (csp: string) => new Map(csp.split(';').map((d) => d.trim()).filter(Boolean)
+  .map((d) => { const [name, ...values] = d.split(/\s+/); return [name, values.join(' ')] as const; }));
+
+test('/live may be framed by any site; every other path still may not', async () => {
+  const rules = await nextConfig.headers!();
+  const all = rules.findIndex((r) => r.source === '/:path*');
+  const live = rules.findIndex((r) => r.source === '/live');
+  assert.ok(all >= 0 && live > all, 'the /live rule comes after the site-wide one, so its keys win');
+  const h = new Map(rules[live]!.headers.map((x) => [x.key, x.value]));
+  const d = directives(h.get('Content-Security-Policy')!);
+  assert.equal(d.get('frame-ancestors'), '*');
+  // The rest of the baseline stays.
+  assert.equal(d.get('base-uri'), "'self'");
+  assert.equal(d.get('object-src'), "'none'");
+  assert.equal(d.get('form-action'), "'self'");
+  assert.notEqual(h.get('X-Frame-Options'), 'DENY');
+  assert.equal(h.get('Referrer-Policy'), 'no-referrer');
+  assert.equal(LIVE_CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", 'frame-ancestors *'));
+  // Site-wide: unchanged.
+  assert.deepEqual(new Map(rules[all]!.headers.filter((x) => x.key !== 'X-Automation-Policy').map((x) => [x.key, x.value])),
+    new Map(SECURITY_HEADERS.map((x) => [x.key, x.value])));
+  assert.equal(rules.some((r) => r.source !== '/live' && r.headers.some((x) => /frame-ancestors \*/.test(x.value))), false);
+});
+
+test('the dashboard and the live page share one viewer: no second socket loop, no second input mapping', () => {
+  const read = (p: string) => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
+  const tab = read('app/dashboard/BrowsersTab.tsx'), page = read('app/live/live-page.tsx');
+  for (const src of [tab, page]) {
+    assert.match(src, /useLiveView\(/);
+    assert.doesNotMatch(src, /new WebSocket\(/);
+    assert.doesNotMatch(src, /Page\.startScreencast|windowsVirtualKeyCode/);
+  }
+  // The dashboard asks for a control live link, never the browser's CDP URL, for its viewer.
+  assert.match(tab, /\/live-url`, \{ mode: 'control'/);
+  // The page connects only to what linkFromFragment accepted, and never stores or logs the link.
+  assert.match(page, /linkFromFragment\(window\.location\.hash/);
+  assert.doesNotMatch(page, /localStorage|sessionStorage|console\./);
+});

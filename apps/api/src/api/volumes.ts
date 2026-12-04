@@ -56,7 +56,10 @@ import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { envInt, rateCheck } from '../rateLimit';
-import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
+import {
+  assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
+  pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange, type Attribution,
+} from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
@@ -145,9 +148,16 @@ const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-export const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
-  ? { kind: 'api_key', id: auth.apiKeyId, userId: auth.userId ?? null }
-  : { kind: 'user', id: auth.userId ?? null, userId: auth.userId ?? null });
+/**
+ * The commit author: always the authenticated caller. `said` (on_behalf_of
+ * and message from the request) rides beside it and never changes kind or id.
+ */
+export const authorOf = (auth: AuthCtx, said?: Attribution): Author => ({
+  ...(auth.apiKeyId
+    ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null }
+    : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null }),
+  ...(said ? { onBehalfOf: said.onBehalfOf, message: said.message } : {}),
+});
 
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
 export function fail(c: any, e: unknown) {
@@ -967,20 +977,22 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/restore', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    const body = await jsonObjectBody(c.req);
+    const body = await jsonObjectBody(cappedText(c.req.raw));
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
     if (body.path !== undefined && body.path !== null && typeof body.path !== 'string') return err(c, 400, 'bad_request', 'path must be a volume path');
     const rpath = typeof body.path === 'string' ? normalizeVolPath(body.path) : '';
+    const said = attributionFromBody(body);
     // A shared volume restores in place (vol/sharedfsHistory.ts): the whole
     // volume or one path, as ordinary writes every mount sees live.
     if (isSharedfs(vol)) {
+      assertNoSharedAttribution(said);
       const r = await sfsRestore(vol, body.to, `/${rpath}`);
       await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: body.to, path: `/${rpath}`, commit_id: r.commit.id } });
       return c.json({ ...r.commit, restore: r.restore });
     }
     if (rpath !== '') return err(c, 422, 'block_unsupported', 'a block volume restores whole: restore without path, or copy the path from the commit');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
-    const row = await restoreVolume(vol, to, authorOf(auth));
+    const row = await restoreVolume(vol, to, authorOf(auth, said));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
     return c.json(serializeCommit(row));
   }))
@@ -1182,7 +1194,12 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'path must name a file, not the root');
-    if (isSharedfs(vol)) return sharedfsPut(c, vol, path);
+    // The body is the file, so on_behalf_of and message come as query parameters.
+    const said = attributionFromQuery((k) => c.req.query(k));
+    if (isSharedfs(vol)) {
+      assertNoSharedAttribution(said);
+      return sharedfsPut(c, vol, path);
+    }
     assertNotLostFound(path);
     const declared = c.req.header('content-length');
     const len = declared === undefined ? undefined : Number(declared);
@@ -1218,7 +1235,7 @@ export const volumesRoute = new Hono<Env>()
       // If-Match: the write lands only while the file is at that version (its
       // read ETag); otherwise 412 and nothing is written.
       const ifMatch = c.req.header('if-match');
-      return withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite, mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
+      return withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth, said), path, body, { overwrite, mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
     }, (w) => Number(w.extra.size ?? len ?? 0)).finally(() => releaseFit());
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
     const version = r.extra.version ?? r.commit_id;
@@ -1231,10 +1248,13 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
+    const body = await jsonObjectBody(c.req, { allowEmpty: false });
+    const plan = normalizePlan(body);
+    // Kept on the plan's intent until its commit lands.
+    const said = attributionFromBody(body);
     // What the plan adds under each mounted folder (overwrites counted in full).
     const release = await assertPlanFits(vol, plan);
-    const r = await planUpload(vol, plan).catch((e) => { release(); throw e; });
+    const r = await planUpload(vol, plan, { attribution: said }).catch((e) => { release(); throw e; });
     holdPlan(vol.id, r.upload_id, release, r.expires_at);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
@@ -1279,7 +1299,10 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId'))).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
+    // An empty body is {}; anything else must be a JSON object. When it names
+    // on_behalf_of or message, its pair replaces the plan's whole.
+    const said = attributionFromBody(await jsonObjectBody(cappedText(c.req.raw)));
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), c.req.param('uploadId'))).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
@@ -1290,10 +1313,11 @@ export const volumesRoute = new Hono<Env>()
     if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const b = await jsonObjectBody(c.req, { allowEmpty: false });
+    const b = await jsonObjectBody(cappedText(c.req.raw), { allowEmpty: false });
     const t = copyTarget(b);
+    const said = attributionFromBody(b);
     const release = await assertTreeFits(vol, finalDst(t), t.src, { move: false }, (p) => sizeAtHead(vol, p));
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -1303,11 +1327,13 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/files/folder', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    const b = await jsonObjectBody(c.req, { allowEmpty: false });
+    const b = await jsonObjectBody(cappedText(c.req.raw), { allowEmpty: false });
     const path = normalizeVolPath(b.path);
     if (!path) return err(c, 400, 'bad_request', 'path must name a folder below the root');
     assertNotLostFound(path);
+    const said = attributionFromBody(b);
     if (isSharedfs(vol)) {
+      assertNoSharedAttribution(said);
       // The new folder's mode and modification time (unix ms), when given:
       // a drive copied between volumes keeps them.
       const attrs = {
@@ -1322,10 +1348,13 @@ export const volumesRoute = new Hono<Env>()
     const plan = normalizePlan({ overwrite: false, files: [], dirs: [`/${path}`] });
     const release = await assertPlanFits(vol, plan);
     try {
-      const up = await planUpload(vol, plan);
-      const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), up.upload_id));
+      const up = await planUpload(vol, plan, { attribution: said });
+      const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth, said), up.upload_id));
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
-      return c.json({ ...withoutExtra(r), path: `/${path}` }, 201);
+      // Like a file write, copy, move or removal, the answer names the commit
+      // and does not repeat its on_behalf_of and message: history returns them.
+      const { extra: _extra, on_behalf_of: _onBehalfOf, message: _message, ...res } = r;
+      return c.json({ ...res, path: `/${path}` }, 201);
     } finally {
       release();
     }
@@ -1334,9 +1363,11 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/files/move', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    const b = await jsonObjectBody(c.req, { allowEmpty: false });
+    const b = await jsonObjectBody(cappedText(c.req.raw), { allowEmpty: false });
     const t = copyTarget(b);
+    const said = attributionFromBody(b);
     if (isSharedfs(vol)) {
+      assertNoSharedAttribution(said);
       const dst = finalDst(t);
       const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
       await versionSharedfsWrite(vol.id, r.stamp, { changed: 1, deleted: 1 });
@@ -1344,7 +1375,7 @@ export const volumesRoute = new Hono<Env>()
       return c.json({ outcome: 'moved', commit_id: r.stamp, stamp: r.stamp, path: r.entry.path });
     }
     const release = await assertTreeFits(vol, finalDst(t), t.src, { move: true }, (p) => sizeAtHead(vol, p));
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -1354,7 +1385,9 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
+    const said = attributionFromQuery((k) => c.req.query(k));
     if (isSharedfs(vol)) {
+      assertNoSharedAttribution(said);
       const recursive = boolQ(c.req.query('recursive'));
       const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
       // a folder's removal counts the folder: what was in it is not known here
@@ -1363,7 +1396,7 @@ export const volumesRoute = new Hono<Env>()
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
     assertNotLostFound(path);
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
