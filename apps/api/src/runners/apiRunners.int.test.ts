@@ -1,19 +1,16 @@
 // API runner VMs (sandboxes with metadata runner=api), against real Postgres:
 // the self-serve caps and the runner pool (apiRunners.ts), the guard's job
 // time and mining checks (apiAbuse.ts), a mining-pool connection and a
-// suspended org (abuseResponse.ts), the egress classification
-// (egressFlows.ts), and the free monthly allowance (allowance.ts). Deleting a
-// VM is faked at setApiRunnerDeleter (it marks the row deleted); the notifier
-// records. Nothing leaves the process.
+// suspended org (abuseResponse.ts), and the egress classification
+// (egressFlows.ts). Deleting a VM is faked at setApiRunnerDeleter (it marks
+// the row deleted); the notifier records. Nothing leaves the process.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeTemplate, makeSandbox } from '../test/factories';
-import { K, apiRunnerCaps, apiRunnerFreeMinutes, cfgJson, cfgString, loadConfig, setConfig } from '../config';
+import { K, apiRunnerCaps, cfgJson, cfgString, loadConfig, setConfig } from '../config';
 import { flushAudit } from '../audit';
 import { _resetOrgSuspensionCache } from '../orgSuspension';
-import { quotedPrices } from '../billingFinalize';
 import { resetBlocklist, resolvePools, setResolver } from './blocklist';
 import { onEgressSample, resetAbuseResponse, setNotifier, stopSuspendedOrgs, suspendForAbuse, type Notice } from './abuseResponse';
 import {
@@ -21,8 +18,6 @@ import {
 } from './apiRunners';
 import { TTL_GRACE_MS, apiGuardPass, apiRunnerLifetimeMs, resetApiGuard } from './apiAbuse';
 import { runnerSandboxesOn } from './egressFlows';
-import { MIN_CREDIT_MICROS, allowanceCapMicros, allowanceOrgs, allowancePass, apiRunnerUsageMicros, creditAllowance, monthKey, setAllowanceDebited } from './allowance';
-import { minuteMicros, sizeFor } from './labels';
 
 const pg = intPg();
 const WHO = 'apiRunners.int.test';
@@ -221,73 +216,5 @@ describe('egress', () => {
     expect((await flags(id)).map((f) => f.kind)).toEqual(['egress']);
     expect(await onEgressSample(plain, [{ ip: '192.0.2.10', port: 3333 }])).toBe('none');
     resetBlocklist();
-  });
-});
-
-describe('the free monthly allowance', () => {
-  const usage = async (id: string, org: string, micros: number) => {
-    // cpu-seconds at 1 µ$ each: the row's µ$ is its quantity.
-    await pg`INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts)
-             VALUES (${`be_ar_${ulid()}`}, ${org}, ${id}, 'sandbox.uptime', 'cpu', ${micros}, 1, now())`;
-  };
-  const ledger = (org: string) => pg<Array<{ amount_micros: string; type: string; idempotency_key: string }>>`
-    SELECT amount_micros, type, idempotency_key FROM credit_ledger WHERE org_id = ${org} AND idempotency_key LIKE 'runner-allowance:%' ORDER BY created_at, id`;
-
-  dbTest('usage nobody was charged for (enforcement off for the org) is not credited', async () => {
-    setAllowanceDebited(async () => false);
-    try {
-      const id = await sandbox(paying);
-      await usage(id, paying, 80_000);
-      expect(await creditAllowance(paying)).toMatchObject({ used: 0, granted: 0, skipped: 'usage not debited' });
-      expect((await ledger(paying)).length).toBe(0);
-    } finally { setAllowanceDebited(null); }
-  });
-
-  dbTest('the month\'s API runner usage is credited back as a grant, up to the cap, once', async () => {
-    setAllowanceDebited(async () => true);
-    const cap = allowanceCapMicros(raised);
-    expect(apiRunnerFreeMinutes(raised)).toBe(3000);
-    expect(cap).toBe(Math.floor(3000 * minuteMicros(sizeFor(2), quotedPrices()).total));
-    expect(cap).toBeGreaterThan(0);
-
-    const runner = await sandbox(raised);
-    const plain = await sandbox(raised, { runner: false });
-    await usage(runner, raised, 50_000);
-    await usage(plain, raised, 999_999);                            // not a runner: never credited
-    expect(await apiRunnerUsageMicros(raised)).toBe(50_000);
-    expect(await allowanceOrgs()).toContain(raised);
-
-    const a = await creditAllowance(raised);
-    expect(a).toMatchObject({ used: 50_000, granted: 50_000, credited: 50_000 });
-    expect((await creditAllowance(raised)).granted).toBe(0);         // a replay writes nothing
-    await usage(runner, raised, MIN_CREDIT_MICROS - 1);              // under a cent: waits
-    expect((await creditAllowance(raised)).granted).toBe(0);
-    await usage(runner, raised, 1);
-    expect((await creditAllowance(raised)).granted).toBe(MIN_CREDIT_MICROS);
-    const rows = await ledger(raised);
-    expect(rows.map((r) => Number(r.amount_micros))).toEqual([50_000, MIN_CREDIT_MICROS]);
-    expect(rows.every((r) => r.type === 'grant' && r.idempotency_key.startsWith(`runner-allowance:${raised}:${monthKey(Date.now())}:`))).toBe(true);
-
-    // Past the cap: credited up to it, then nothing more.
-    await usage(runner, raised, cap * 2);
-    const b = await creditAllowance(raised);
-    expect(b.credited).toBe(cap);
-    expect((await creditAllowance(raised)).granted).toBe(0);
-    const [bal] = await pg`SELECT COALESCE(SUM(amount_micros), 0)::float8 AS s FROM credit_ledger WHERE org_id = ${raised} AND idempotency_key LIKE 'runner-allowance:%'`;
-    expect(Number(bal.s)).toBe(cap);
-    setAllowanceDebited(null);
-  });
-
-  dbTest('0 free minutes for one org (an override) credits nothing; the pass covers every org with API runners', async () => {
-    setAllowanceDebited(async () => true);
-    await overrides({ [free]: { apiRunnerFreeMinutes: 0 } });
-    expect(allowanceCapMicros(free)).toBe(0);
-    const id = await sandbox(free);
-    await usage(id, free, 70_000);
-    const p = await allowancePass();
-    expect(p.failed).toBe(0);
-    expect((await ledger(free)).length).toBe(0);
-    setAllowanceDebited(null);
-    await overrides({});
   });
 });

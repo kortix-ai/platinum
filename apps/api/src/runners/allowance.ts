@@ -3,51 +3,61 @@
 // Each org gets config.ts apiRunnerFreeMinutes (runners.api_free_minutes,
 // 3000 by default) 2-vCPU runner minutes per calendar month (UTC). Usage is
 // billed as it always is (the sampler bills an API runner VM like any
-// sandbox); this gives it back. On the region leader (maintenance.ts
-// 'api-allowance'), for every org with an API runner VM alive this month:
+// sandbox); this gives back what was actually charged for it. On each
+// region's leader (maintenance.ts 'api-allowance'), for every org with an API
+// runner VM alive this month in this region:
 //
-//   used    the month's usage of its runner-tagged sandboxes (metadata
-//           runner=api), cpu + memory + disk, read exactly as invoices and
-//           spend limits read it (usageSource.ts usagePeriod);
-//   cap     what that many 2-vCPU minutes cost at the live prices (labels.ts
-//           minuteMicros, the runner catalog's own price);
-//   owed    min(used, cap), less what this month's allowance rows already
-//           credited.
+//   debited  what this region's runner-tagged sandboxes (metadata runner=api)
+//            were charged for the month: the 'usage' ledger rows of their
+//            uptime settlements (billingFinalize.ts usageIdempotencyKey,
+//            'flush:<sandbox>:...'), filed under the month they bill
+//            (metadata.period). Only money that left the wallet counts, so
+//            usage metered while debits were off for the org (enforcement
+//            off, out of scope, internal) is never credited, including the
+//            part of a month before enforcement was turned on;
+//   cap      what that many 2-vCPU minutes cost at the live prices (labels.ts
+//            minuteMicros, the runner catalog's own price);
+//   owed     what this region's debits are still owed, but never more than
+//            the room left under the cap after every region's credits:
+//            min(debited - credited here, cap - credited in all regions).
 //
-// Only an org whose usage is debited (billingFinalize.ts debitEnabledFor:
-// enforcement on and in scope, not internal) is credited: crediting usage
-// nobody was charged for would be free money.
+// Each region credits its own sandboxes' debits (the sandbox rows live in the
+// region's database), and every region's credits count against one cap, under
+// one per-org-month advisory lock on the global database. An org with runners
+// in two regions is credited the sum of both regions' debits, up to the cap.
 //
 // What is owed is credited as one 'grant' ledger row (credits.ts
 // applyCreditAdjustment; never cash, so it never counts toward a paid tier)
-// keyed runner-allowance:<org>:<YYYY-MM>:<total credited after it>, under a
-// per-org-month advisory lock: a replay, or a second leader, writes nothing.
-// A credit is never taken back, so the month's credit only grows, and stops
-// at the cap. Small amounts wait for the next pass (MIN_CREDIT_MICROS) unless
-// they reach the cap.
-//
-// An org running API runners in two regions in one month is credited against
-// each region's usage alone, capped by the shared ledger total: never more
-// than the cap, possibly less than the two regions' sum (not verified on a
-// multi-region deployment).
+// keyed runner-allowance:<org>:<YYYY-MM>:<region>:<credited here after it>: a
+// replay, or a second leader, writes nothing. A credit is never taken back,
+// so the month's credit only grows, and stops at the cap. Small amounts wait
+// for the next pass (MIN_CREDIT_MICROS) unless they fill the cap.
 
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { apiRunnerFreeMinutes } from '../config';
 import { applyCreditAdjustment } from '../credits';
-import { debitEnabledFor, quotedPrices } from '../billingFinalize';
-import { usageMicros, usagePeriod } from '../usageSource';
+import { quotedPrices } from '../billingFinalize';
 import { minuteMicros, sizeFor } from './labels';
 import { API_RUNNER_KEY, API_RUNNER_VALUE } from './apiRunners';
 
-/** Credits smaller than this (1 cent) wait for the next pass, unless they reach the cap. */
+/** Credits smaller than this (1 cent) wait for the next pass, unless they fill the cap. */
 export const MIN_CREDIT_MICROS = 10_000;
+
+/**
+ * The region this control plane credits for, in the ledger keys. Unset
+ * PT_REGION is the home region (cpRegion.ts), so a single-region deployment
+ * that later names its home region keeps the same keys.
+ */
+export const ALLOWANCE_REGION = PT_REGION || PT_HOME_REGION;
 
 export const monthKey = (ms: number) => new Date(ms).toISOString().slice(0, 7);
 const monthStart = (ms: number) => { const d = new Date(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); };
 const nextMonthStart = (ms: number) => { const d = new Date(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); };
 const keyPrefix = (orgId: string, month: string) => `runner-allowance:${orgId}:${month}:`;
+const regionKeyPrefix = (orgId: string, month: string, region: string) => `${keyPrefix(orgId, month)}${region}:`;
 
 /** µ$ the org's monthly allowance is worth now: its free minutes of a 2-vCPU runner at the live prices. */
 export function allowanceCapMicros(orgId: string): number {
@@ -56,63 +66,94 @@ export function allowanceCapMicros(orgId: string): number {
   return Math.floor(minutes * minuteMicros(sizeFor(2), quotedPrices()).total);
 }
 
-/** µ$ of usage the org's API runner VMs accrued in the month containing `now` (this region's). */
-export async function apiRunnerUsageMicros(orgId: string, now = Date.now()): Promise<number> {
-  const start = monthStart(now);
+/**
+ * The org's API runner sandboxes in this region that can have billed the
+ * month containing `now`, deleted ones included. A VM lives at most a day
+ * (the TTL's maximum, apiAbuse.ts), so one created two days before the month
+ * began is the oldest that can have used it.
+ */
+const runnerSandboxIds = (orgId: string, now: number) => sql`
+  SELECT s.id FROM sandboxes s
+   WHERE s.org_id = ${orgId} AND s.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE}
+     AND s.created_at >= ${new Date(monthStart(now) - 2 * 86_400_000).toISOString()}::timestamptz
+     AND s.created_at < ${new Date(nextMonthStart(now)).toISOString()}::timestamptz`;
+
+/**
+ * µ$ this region's API runner VMs of the org were actually charged for the
+ * month containing `now`: their settled uptime debits (cpu, memory and disk;
+ * credit_ledger type 'usage', keys 'flush:<sandbox>:...') filed under that
+ * month. Read on `db`: in a region, credit_ledger is the replicated copy, so a
+ * debit not replicated yet is counted on a later pass, never twice.
+ */
+export async function apiRunnerDebitedMicros(orgId: string, now = Date.now()): Promise<number> {
+  const start = new Date(monthStart(now)).toISOString();
   const [r] = await db.execute(sql`
-    SELECT COALESCE(SUM(${usageMicros('u')}), 0)::float8 AS micros
-      FROM ${usagePeriod(start, orgId)} u
-      JOIN sandboxes s ON s.id = u.sandbox_id AND s.org_id = u.org_id
-     WHERE u.org_id = ${orgId} AND u.event_type = 'sandbox.uptime'
-       AND s.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE}`) as unknown as Array<{ micros: number }>;
-  return Math.floor(Number(r?.micros ?? 0));
+    SELECT COALESCE(SUM(-l.amount_micros), 0)::float8 AS micros
+      FROM credit_ledger l
+     WHERE l.org_id = ${orgId} AND l.type = 'usage'
+       AND l.created_at >= ${start}::timestamptz
+       AND l.idempotency_key LIKE 'flush:%'
+       AND l.metadata->>'period' = ${start}
+       AND l.metadata->>'sandboxId' IN (${runnerSandboxIds(orgId, now)})`) as unknown as Array<{ micros: number }>;
+  return Math.max(0, Math.floor(Number(r?.micros ?? 0)));
 }
 
-/** µ$ this month's allowance rows have credited the org. */
-export async function allowanceCreditedMicros(orgId: string, month: string, ex: { execute: (q: any) => Promise<any> } = dbGlobal): Promise<number> {
+/** µ$ the month's allowance rows have credited the org: in every region, and in `region`. */
+export async function allowanceCreditedMicros(
+  orgId: string, month: string, region = ALLOWANCE_REGION, ex: { execute: (q: any) => Promise<any> } = dbGlobal,
+): Promise<{ all: number; here: number }> {
   const [r] = await ex.execute(sql`
-    SELECT COALESCE(SUM(amount_micros), 0)::float8 AS micros FROM credit_ledger
-     WHERE org_id = ${orgId} AND type = 'grant' AND idempotency_key LIKE ${keyPrefix(orgId, month) + '%'}`) as Array<{ micros: number }>;
-  return Number(r?.micros ?? 0);
+    SELECT COALESCE(SUM(amount_micros), 0)::float8 AS all_micros,
+           COALESCE(SUM(amount_micros) FILTER (WHERE idempotency_key LIKE ${regionKeyPrefix(orgId, month, region) + '%'}), 0)::float8 AS here_micros
+      FROM credit_ledger
+     WHERE org_id = ${orgId} AND type = 'grant' AND idempotency_key LIKE ${keyPrefix(orgId, month) + '%'}`) as Array<{ all_micros: number; here_micros: number }>;
+  return { all: Number(r?.all_micros ?? 0), here: Number(r?.here_micros ?? 0) };
 }
 
-export type AllowanceResult = { orgId: string; used: number; cap: number; credited: number; granted: number; skipped?: string };
+export type AllowanceResult = {
+  orgId: string;
+  /** µ$ this region's API runner VMs were charged in the month. */
+  debited: number;
+  cap: number;
+  /** µ$ credited for the month in every region, after this pass. */
+  credited: number;
+  /** µ$ credited for the month against this region's debits, after this pass. */
+  creditedHere: number;
+  /** µ$ this pass credited. */
+  granted: number;
+  skipped?: string;
+};
 
-let debited: (orgId: string) => Promise<boolean> = (orgId) => debitEnabledFor(orgId);
-/** Tests: whether an org's usage is debited (null restores billing's own answer). */
-export const setAllowanceDebited = (fn: ((orgId: string) => Promise<boolean>) | null) => { debited = fn ?? ((orgId) => debitEnabledFor(orgId)); };
-
-/** Bring one org's allowance credit for the month containing `now` up to date. */
-export async function creditAllowance(orgId: string, now = Date.now()): Promise<AllowanceResult> {
+/** Bring one org's credit for this region's API runner debits in the month containing `now` up to date. */
+export async function creditAllowance(orgId: string, now = Date.now(), region = ALLOWANCE_REGION): Promise<AllowanceResult> {
   const cap = allowanceCapMicros(orgId);
-  const out: AllowanceResult = { orgId, used: 0, cap, credited: 0, granted: 0 };
+  const out: AllowanceResult = { orgId, debited: 0, cap, credited: 0, creditedHere: 0, granted: 0 };
   if (cap <= 0) return { ...out, skipped: 'no free minutes' };
-  if (!await debited(orgId)) return { ...out, skipped: 'usage not debited' };
   const month = monthKey(now);
-  out.used = await apiRunnerUsageMicros(orgId, now);
-  const target = Math.min(out.used, cap);
+  out.debited = await apiRunnerDebitedMicros(orgId, now);
   await dbGlobal.transaction(async (tx) => {
+    // One lock per org and month, whatever the region: every region's credits share the cap.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${keyPrefix(orgId, month)}, 0))`);
-    out.credited = await allowanceCreditedMicros(orgId, month, tx);
-    const owed = target - out.credited;
-    if (owed <= 0 || (owed < MIN_CREDIT_MICROS && target < cap)) return;
+    const credited = await allowanceCreditedMicros(orgId, month, region, tx);
+    out.credited = credited.all; out.creditedHere = credited.here;
+    const room = cap - credited.all;
+    const owed = Math.min(out.debited - credited.here, room);
+    if (owed <= 0 || (owed < MIN_CREDIT_MICROS && owed < room)) return;
     const res = await applyCreditAdjustment({
       orgId, amountMicros: owed, type: 'grant', tx,
-      idempotencyKey: `${keyPrefix(orgId, month)}${target}`,
+      idempotencyKey: `${regionKeyPrefix(orgId, month, region)}${credited.here + owed}`,
       description: `Free runner minutes (${month})`,
       actorType: 'system',
-      metadata: { runnerAllowance: true, month, usedMicros: out.used, capMicros: cap, freeMinutes: apiRunnerFreeMinutes(orgId) },
+      metadata: { runnerAllowance: true, month, region, debitedMicros: out.debited, capMicros: cap, freeMinutes: apiRunnerFreeMinutes(orgId) },
     });
-    if (res.applied) { out.granted = owed; out.credited += owed; }
+    if (res.applied) { out.granted = owed; out.credited += owed; out.creditedHere += owed; }
   });
   return out;
 }
 
 /**
  * Orgs with an API runner VM alive at some point in the month containing
- * `now`, deleted ones included. A VM lives at most a day (the TTL's maximum,
- * apiAbuse.ts), so one created two days before the month began is the oldest
- * that can have used it.
+ * `now`, deleted ones included (same window as runnerSandboxIds).
  */
 export async function allowanceOrgs(now = Date.now()): Promise<string[]> {
   const start = monthStart(now);
