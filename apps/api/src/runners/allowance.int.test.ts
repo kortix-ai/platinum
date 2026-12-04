@@ -12,7 +12,7 @@ import { cleanupOrg, makeOrg, makeTemplate, makeSandbox } from '../test/factorie
 import { db } from '../db/client';
 import { K, apiRunnerFreeMinutes, cfgJson, loadConfig, setConfig } from '../config';
 import { flushAudit } from '../audit';
-import { quotedPrices, usageIdempotencyKey } from '../billingFinalize';
+import { finalizeInterval, quotedPrices, usageIdempotencyKey } from '../billingFinalize';
 import { recordSettlementRows, shipSettlement, type SettlementKind } from '../billingSettlementShip';
 import { periodStartMs } from '../billingAccumulator';
 import {
@@ -157,6 +157,35 @@ describe('the free monthly allowance', () => {
 
     // The same org's credit, read for the other region, sees only that region's share.
     expect((await creditAllowance(o, Date.now(), 'other-region'))).toMatchObject({ creditedHere: 40_000, credited: cap, granted: 0 });
+  });
+
+  // The charges above are written the way a flush writes them. This one goes
+  // through billing's own settlement (finalizeInterval), so a change to the
+  // flush's key or metadata (sandboxId, period) cannot silently stop the
+  // allowance from seeing real charges. The first interval settles with debits
+  // off for the org, the second with them on: only the second is credited.
+  dbTest('a real uptime settlement of a runner VM is credited; one settled with debits off is not', async () => {
+    const o = await org();
+    const settle = async (enforced: boolean) => {
+      const id = await sandbox(o);
+      const at = new Date(Date.now() - 600_000);
+      await pg`UPDATE sandboxes SET started_at = now() - interval '1 day' WHERE id = ${id}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${at}, storage_billed_through = ${at} WHERE sandbox_id = ${id}`;
+      const r = await finalizeInterval({
+        spec: { sandboxId: id, orgId: o, userId: null, cpu: 2, ramMb: 8192, diskGb: 20 },
+        endAt: new Date(), computeUntil: true, terminal: true,
+        flags: enforced ? { enforced: true, allowlist: [o] } : { enforced: false, allowlist: null },
+      });
+      expect(r.billed).toBe(true);
+      return r.debitedMicros;
+    };
+
+    expect(await settle(false)).toBe(0);                              // debits off: metered, never charged
+    expect(await creditAllowance(o)).toMatchObject({ debited: 0, granted: 0 });
+    const charged = await settle(true);                               // debits on: charged
+    expect(charged).toBeGreaterThan(MIN_CREDIT_MICROS);
+    expect(await creditAllowance(o)).toMatchObject({ debited: charged, granted: charged });
+    expect((await allowanceRows(o)).map((r) => Number(r.amount_micros))).toEqual([charged]);
   });
 
   dbTest('only this month\'s uptime charges of runner VMs count', async () => {
