@@ -55,4 +55,11 @@ printf 'PT_NET_X;rm=1\nPT_NET_OK=a\r\n' > "$W/host.env"
 out=$(run PT_FLEET_PROFILE=0)
 [ "$out" = "PT_NET_OK=a" ] && pass "only plain key names, CR stripped" || fail "odd keys: $out"
 
+# 6) a setting given in the installer's environment is written even when the
+# host lacks it (enabling fair sharing at install), and the host's value wins
+printf 'PT_NET_FAIR_FLOOR_MBPS=40\n' > "$W/host.env"
+out=$(run PT_FLEET_PROFILE=0 PT_NET_FAIR_LINK_MBPS=1050 PT_NET_FAIR_FLOOR_MBPS=99)
+grep -qxF 'PT_NET_FAIR_LINK_MBPS=1050' <<<"$out" && pass "a PT_NET_* setting from the installer env is written" || fail "env setting lost: $out"
+grep -qxF 'PT_NET_FAIR_FLOOR_MBPS=40' <<<"$out" && [ "$(grep -c '^PT_NET_FAIR_FLOOR_MBPS=' <<<"$out")" = 1 ] && pass "the host's own value wins over the installer env" || fail "env overrode the host: $out"
+
 echo; echo "  host-install PT_VM/PT_NET carry: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
