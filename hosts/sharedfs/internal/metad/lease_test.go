@@ -140,6 +140,13 @@ func TestRecallFlushThenVisible(t *testing.T) {
 	if r := a.lease(d); r.Errno != wire2.EBUSY {
 		t.Fatalf("re-grant during cooldown: %+v", r)
 	}
+	// ... except to the client whose op made the recall (it works here now)
+	if r := b.lease(d); r.Errno != 0 {
+		t.Fatalf("grant to the recaller during cooldown: %+v", r)
+	}
+	if r := a.lease(d); r.Errno != wire2.EBUSY {
+		t.Fatalf("old holder got the recaller's lease: %+v", r)
+	}
 }
 
 // Reads by another client inside a leased subtree are served the committed

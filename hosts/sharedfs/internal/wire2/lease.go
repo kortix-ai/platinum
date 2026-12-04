@@ -107,6 +107,10 @@ type RespL struct {
 	Retained    *RetainResult `json:"retd,omitempty"`  // ORetain
 	Versions    []Version     `json:"vers,omitempty"`  // OVersions
 	Inodes      []Inode       `json:"ins,omitempty"`   // OReaddir with Plus
+	// HasXattrs (OReaddir with Plus, parallel to Dirents): whether the
+	// entry's inode has xattrs at this read; false = none, so the client
+	// answers listxattr without a getxattrs call. Absent from an older metad.
+	HasXattrs []bool `json:"hx,omitempty"`
 	// OLand
 	Conflicts []Conflict  `json:"conflicts,omitempty"`
 	Land      *LandResult `json:"land,omitempty"`

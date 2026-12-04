@@ -8,6 +8,9 @@ const (
 
 	LandCheck = "check"
 	LandApply = "apply"
+	// LandBy: Event.By of a land's events. Its creates name inodes that
+	// may carry xattrs from the fork (every other create is a new inode).
+	LandBy = "metad-land"
 
 	ConflictFail       = "fail"
 	ConflictChildWins  = "child-wins"
