@@ -369,6 +369,16 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
 }
 HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
   PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY)
+# Every other PT_VM_* / PT_NET_* key the host already has survives too, whether
+# or not the list above names it: a per-VM or network setting dropped here
+# silently changes the host's limits on a normal reinstall.
+_vmnet=""
+if [ -r /etc/platinum/host.env ]; then
+  _vmnet=$(sed -nE 's/^(PT_(VM|NET)_[A-Za-z0-9_]+)=.*/\1/p' /etc/platinum/host.env | sort -u | while read -r _k; do
+    printf '%s\n' "$HOST_CARRY" | grep -q "^$_k=" || echo "$_k"; done)
+fi
+# shellcheck disable=SC2086 # one key name per word
+[ -z "$_vmnet" ] || HOST_CARRY=$(printf '%s\n%s\n' "$HOST_CARRY" "$(carry_keys /etc/platinum/host.env $_vmnet)" | sed '/^$/d')
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
 # Object storage. host.env is rewritten below and this installer never wrote
 # these, so a host installed with it ran with S3 off (no volumes, no CAS
