@@ -602,6 +602,7 @@ func (c *Client) allocIno() (uint64, syscall.Errno) {
 				c.refillLocked(time.Time{}, true)
 			}
 			c.amu.Unlock()
+			c.xc.put(nil, n) // a new inode has no xattrs (any later change logs EvAttr)
 			return n, 0
 		}
 		if c.allocNext != 0 {
@@ -1038,10 +1039,11 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 		return nil, nil, 0, errno
 	}
 	gen := c.evGen.Load()
-	all, plus, errno := c.readdirPlus(ino)
+	all, plus, noXa, errno := c.readdirPlus(ino)
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
+	c.cacheRead(gen, func() { c.xc.put(nil, noXa...) })
 	d := &dirc{ents: make(map[string]wire2.Dirent, len(all)), complete: true}
 	for _, e := range all {
 		d.set(e.Name, e)
@@ -1082,23 +1084,25 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 }
 
 // readdirPlus lists a dir (all pages); with metad's readdir-plus each entry
-// comes with its inode (plus[i] nil when the server didn't send one).
-func (c *Client) readdirPlus(ino uint64) ([]wire2.Dirent, []*wire2.Inode, syscall.Errno) {
-	var all []wire2.Dirent
-	var plus []*wire2.Inode
+// comes with its inode (plus[i] nil when the server didn't send one), and
+// noXa lists the entries metad says have no xattrs.
+func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
 	cursor := ""
 	for {
 		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true})
 		if errno != 0 {
-			return nil, nil, errno
+			return nil, nil, nil, errno
 		}
 		all = append(all, r.Dirents...)
-		for i := range r.Dirents {
-			if len(r.Inodes) == len(r.Dirents) && r.Inodes[i].Ino == r.Dirents[i].Ino {
+		for i, e := range r.Dirents {
+			if len(r.Inodes) == len(r.Dirents) && r.Inodes[i].Ino == e.Ino {
 				in := r.Inodes[i]
 				plus = append(plus, &in)
 			} else {
 				plus = append(plus, nil)
+			}
+			if len(r.HasXattrs) == len(r.Dirents) && !r.HasXattrs[i] {
+				noXa = append(noXa, e.Ino)
 			}
 		}
 		// an empty page with a cursor that moved on is not the end (an
@@ -1108,7 +1112,7 @@ func (c *Client) readdirPlus(ino uint64) ([]wire2.Dirent, []*wire2.Inode, syscal
 		}
 		cursor = r.Cursor
 	}
-	return all, plus, 0
+	return all, plus, noXa, 0
 }
 
 func (c *Client) prefetchAttrs(inos []uint64) {
