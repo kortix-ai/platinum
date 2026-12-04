@@ -99,6 +99,5 @@ See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
 - [Run Codex in a cloud sandbox](codex.md)
 - [Develop inside a sandbox](dev-sandbox.md)
 - [Secrets](secrets.md) and [Networking](networking.md)
-- [Run Docker in a sandbox](docker.md): let the agent build and run containers
 - [Claude Code remote](/blog/claude-code-remote): SSH in from any device, a tmux session that survives a stop
 - [Background agents](/blog/background-agents-infrastructure): many coding agents in parallel, one sandbox each

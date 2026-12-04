@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-s3-whole-recursion",
+  "pr": 3955,
+  "commit": "98e2e757121d4fe5c8aa11341cfb7aa51e3cbd94",
+  "claim": "A volume S3 write past 64 MiB with no block hashes up front (unaligned multipart complete, cross-volume copy) finishes: 2 of 2 test writes complete, 0 of 2 before.",
+  "metrics": [
+    {
+      "name": "block-volume writes past one single PUT, hashes unknown, that finish within 20 s",
+      "unit": "writes",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumeS3.write.test.ts (writes: 3 unaligned parts of 65 MiB + 8 B; one 65 MiB + 7 B copy source): before = this commit with writeWhole's reopener reading the reassigned segment list (both probes killed at the 20 s deadline, exit 137), after = this commit (both pass, 1.1 s for the file)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.block_rehash_past_one_put",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on this PR's head (load lane): a 67 MiB unaligned multipart upload to a block volume, then a CopyObject into another block volume, both read back",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/volumeS3.write.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/volumeS3.write.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the reopener reading the reassigned segment list: both probes never finished and were killed at the 20 s deadline (code 137, want 0 and 'ok'); the probe process spun at full CPU with no timer firing"
+    },
+    {
+      "id": "apps/api typecheck",
+      "kind": "unit",
+      "command": "cd apps/api && bunx tsc --noEmit",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "98e2e757121d4fe5c8aa11341cfb7aa51e3cbd94",
+      "result": "pass",
+      "detail": "volumeS3.write.test.ts 2/2, volumeS3.parts and volumeS3.guard tests pass, tsc --noEmit clean",
+      "source": "the commands in tests[], run on this commit on a developer machine (macOS, bun 1.3.14)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from this developer machine; the PR's CI lanes cover it"
+    },
+    {
+      "what": "the giga check against the old code",
+      "why": "the lane runs this PR's head only; on the old code the complete never answers and stalls that control plane, which the unit test shows without a lane"
+    }
+  ],
+  "rollback": "git revert of this PR; no schema or config change.",
+  "links": [
+    "apps/api/src/api/volumeS3.ts",
+    "apps/api/src/api/volumeS3.write.test.ts",
+    "apps/api/src/test/volumeS3WriteProbe.ts",
+    "verify/giga/checks_volume_s3.py"
+  ]
+}
