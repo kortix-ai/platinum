@@ -51,6 +51,7 @@ describe('settings', () => {
     expect(caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' })).toEqual([{ tag: 'a', path: '/a' }, { tag: 'b', path: '/b' }]);
     expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'a:/b' })).toThrow(/clashes/);
     expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/a' })).toThrow(/clashes/);
+    expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/a/inner' })).toThrow(/clashes/);
     // project: namespaced under the verified project id; a tag that grows past 63 is refused.
     const tok = `x.${Buffer.from(JSON.stringify({ project_id: '7', project_path: 'Grp/App' })).toString('base64url')}.y`;
     expect(caches({ ...ex, PLATINUM_JOB_CACHES: 'project', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' }, tok)).toEqual([{ tag: 'a', path: '/a' }, { tag: 'p7.b', path: '/b' }]);
@@ -106,8 +107,17 @@ describe('settings', () => {
     expect(() => parseDuration('soon', 'x')).toThrow(ConfigError);
     expect(() => parseCaches('bad tag:/x', 'x', 'p')).toThrow(/tag/);
     expect(() => parseCaches('a:relative', 'x', 'p')).toThrow(/absolute/);
-    expect(() => parseCaches('a:/x/../etc', 'x', 'p')).toThrow(/absolute/);
+    expect(() => parseCaches('a:/x/../etc', 'x', 'p')).toThrow(/segments/);
     expect(() => parseCaches('a:/x,a:/y', 'x', 'p')).toThrow(/twice/);
+    // The rest of the API's guest mount rule (vol/paths.ts validateGuestMountPath, volumeMountPathsOverlap).
+    expect(() => parseCaches('a:/x/', 'x', 'p')).toThrow(/trailing/);
+    expect(() => parseCaches('a:/x//y', 'x', 'p')).toThrow(/segments/);
+    expect(() => parseCaches('a:/x/./y', 'x', 'p')).toThrow(/segments/);
+    expect(() => parseCaches('a:/x y', 'x', 'p')).toThrow(/character/);
+    expect(() => parseCaches('a:/x%2e', 'x', 'p')).toThrow(/character/);
+    expect(() => parseCaches(`a:/${'x'.repeat(255)}`, 'x', 'p')).toThrow(/255/);
+    expect(() => parseCaches('a:/c,b:/c/npm', 'x', 'p')).toThrow(/overlaps '\/c'/);
+    expect(() => parseCaches('a:/c', 'x', 'p')).not.toThrow();
     // The API refuses a tag over 63 characters, so the executor does too (a long {project} slug).
     expect(() => parseCaches(`npm-{project}:/c`, 'x', 'p'.repeat(60))).toThrow(/1-63/);
     expect(parseCaches(`n-{project}:/c`, 'x', 'p'.repeat(61))[0]!.tag).toHaveLength(63);

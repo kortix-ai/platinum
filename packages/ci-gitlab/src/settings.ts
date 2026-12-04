@@ -29,6 +29,20 @@ export type RunnerImage = (typeof IMAGES)[number];
 /** Guest directories no volume (so no cache) may be mounted in: the API's vol/paths.ts BLOCKED_GUEST_PREFIXES. */
 const PROTECTED_GUEST_DIRS = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var'];
 
+/** Equal or nested mount paths collide (the API's vol/paths.ts volumeMountPathsOverlap): one would shadow the other. */
+export function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/** The API's guest mount rule (vol/paths.ts validateGuestMountPath), so a bad path fails here with its reason, not as a 400 at create. */
+function guestPathProblem(path: string): string | null {
+  if (!path.startsWith('/') || path === '/' || path.endsWith('/')) return 'must be an absolute path below /, with no trailing /';
+  if (/[\\%\0\r\n\t ]/.test(path) || /[\u0000-\u001f\u007f]/.test(path) || path.normalize('NFC') !== path) return 'contains a character the API refuses';
+  if (path.length > 255) return 'is longer than 255 characters';
+  if (path.slice(1).split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return 'must not contain empty, . or .. segments';
+  return null;
+}
+
 export type CacheSpec = { tag: string; path: string; size_gb?: number };
 export type PromotePolicy = 'always' | 'protected' | 'never';
 /** What a job's own PLATINUM_RUNNER_CACHES may do besides `none`. */
@@ -164,9 +178,8 @@ export function parseCaches(v: string, what: string, projectSlug: string | null)
     const sm = /^(.*):(\d+)$/.exec(path);
     if (sm) { path = sm[1]!; size_gb = Number(sm[2]); }
     if (!CACHE_TAG_RE.test(tag)) throw new ConfigError(`${what}: cache tag '${tag}' must be 1-63 of [A-Za-z0-9._-], starting with a letter or digit`);
-    if (!path.startsWith('/') || path.split('/').includes('..') || path === '/') {
-      throw new ConfigError(`${what}: cache path '${path}' must be an absolute path below /`);
-    }
+    const bad = guestPathProblem(path);
+    if (bad) throw new ConfigError(`${what}: cache path '${path}' ${bad}`);
     const blocked = PROTECTED_GUEST_DIRS.find((d) => path === d || path.startsWith(d + '/'));
     if (blocked) {
       throw new ConfigError(`${what}: cache path '${path}' is under ${blocked}, where the API mounts no volume; ` +
@@ -176,7 +189,8 @@ export function parseCaches(v: string, what: string, projectSlug: string | null)
       throw new ConfigError(`${what}: cache size ${size_gb} GB is out of range (1-1000)`);
     }
     if (seenTag.has(tag)) throw new ConfigError(`${what}: cache tag '${tag}' is listed twice`);
-    if (seenPath.has(path)) throw new ConfigError(`${what}: cache path '${path}' is listed twice`);
+    const nested = [...seenPath].find((q) => pathsOverlap(q, path));
+    if (nested) throw new ConfigError(`${what}: cache path '${path}' ${nested === path ? 'is listed twice' : `overlaps '${nested}'`}`);
     seenTag.add(tag); seenPath.add(path);
     out.push(size_gb === undefined ? { tag, path } : { tag, path, size_gb });
   }
@@ -382,7 +396,7 @@ export function resolveCaches(s: Settings, id: JobIdentity): CacheSpec[] {
       mine = parseCaches(s.jobCaches, what, id.projectSlug);
     }
     for (const c of mine) {
-      const clash = out.find((o) => o.tag === c.tag || o.path === c.path);
+      const clash = out.find((o) => o.tag === c.tag || pathsOverlap(o.path, c.path));
       if (clash) throw new ConfigError(`${what}: cache ${c.tag}:${c.path} clashes with the executor's cache ${clash.tag}:${clash.path}`);
       out.push(c);
     }

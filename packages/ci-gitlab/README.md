@@ -101,6 +101,9 @@ build:
 A cache path cannot be under `/bin` `/boot` `/dev` `/etc` `/lib` `/lib64` `/proc`
 `/root` `/run` `/sbin` `/sys` `/usr` or `/var` (the API mounts no volume there):
 mount it elsewhere and point the tool at it, as `npm_config_cache` does above.
+Two caches cannot share a path or sit one inside the other. These are the
+API's own mount rules, checked before the VM is created, so a bad path fails
+the job with its reason.
 
 The TTL is a hard lifetime: the VM is deleted at it even if cleanup never ran
 (a crashed runner host), so nothing is left running or billed.
