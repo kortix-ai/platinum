@@ -153,6 +153,8 @@ context = pw.contexts[0] if pw.contexts else pw.new_context()
 
 Reuse the first context to see the cookies and storage already in the profile. A new context starts empty. A CDP URL lasts one hour by default. Mint a new one with [`cdp-url`](browsers-manage.md#mint-a-fresh-cdp-url).
 
+To run a [browser-use](frameworks/browser-use.md) agent on a browser, use the Python SDK's `platinum.browser_use` adapter.
+
 > **Warning:** A CDP URL gives full control of the browser, its cookies and its signed-in sessions included. Keep it out of logs and source control.
 
 ## Restricted CDP

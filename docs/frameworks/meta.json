@@ -5,6 +5,7 @@
   "pages": [
     "index",
     "adk",
+    "browser-use",
     "deepagents",
     "mastra",
     "openai-agents",

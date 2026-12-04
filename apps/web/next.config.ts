@@ -77,7 +77,7 @@ const nextConfig: NextConfig = {
       // The Docker tutorial was retired; dockerd runs as a managed process.
       { source: "/docs/docker", destination: "/docs/processes", permanent: true },
       // The agent-framework pages moved to their own tab (2026-12-04).
-      { source: "/docs/sdk/:fw(adk|deepagents|mastra|openai-agents|pydantic-ai)", destination: "/docs/frameworks/:fw", permanent: true },
+      { source: "/docs/sdk/:fw(adk|browser-use|deepagents|mastra|openai-agents|pydantic-ai)", destination: "/docs/frameworks/:fw", permanent: true },
       // /pricing is a page of its own (app/pricing) since 2026-11-30; the old redirect to /#pricing is gone.
     ];
   },
