@@ -81,7 +81,7 @@ export const SPAWN_COOLDOWN_MAX_MS = 30_000;
 // ── why a VM goes ──────────────────────────────────────────────────────────
 
 /** A reason that is a VM's normal end rather than a fault: such a reap ends `done`, every other `failed`. */
-const CLEAN = new Set(['job finished', 'job cancelled before pickup', 'repository disabled', 'idle past TTL', 'runner exited 0']);
+const CLEAN = new Set(['job finished', 'job cancelled before pickup', 'warm VM no longer wanted', 'repository disabled', 'idle past TTL', 'runner exited 0']);
 export const endState = (reason: string): 'done' | 'failed' => (CLEAN.has(reason) ? 'done' : 'failed');
 
 export type VmView = {
@@ -96,6 +96,8 @@ export type VmView = {
   spawning: boolean;
   /** A debug hold keeps it past its job's end (runners/debugShell.ts held). */
   held?: boolean;
+  /** How long it may wait idle for a job: IDLE_TTL_MS, or its pool's warm pool idleMinutes (runners/warmPool.ts). */
+  idleTtlMs?: number;
 };
 
 const DEAD_SANDBOX = new Set(['failed-start', 'stopped', 'stopping', 'archived', 'archiving']);
@@ -121,7 +123,7 @@ export function verdict(v: VmView, now: number): string | null {
     && (v.jobCompletedAt == null || now - v.jobCompletedAt > COMPLETION_GRACE_MS)) return 'job finished';
   if (v.state === 'busy' && now - (v.busyAt ?? now) > MAX_JOB_MS) return 'exceeded job time limit';
   if (now - v.createdAt > MAX_VM_MS) return 'outlived VM age limit';
-  if (v.state === 'idle' && now - (v.readyAt ?? now) > IDLE_TTL_MS) return 'idle past TTL';
+  if (v.state === 'idle' && now - (v.readyAt ?? now) > (v.idleTtlMs ?? IDLE_TTL_MS)) return 'idle past TTL';
   return null;
 }
 
@@ -154,8 +156,32 @@ export function planSpawns(demand: Demand[], orgLive: number, spawnRoom: number,
   return out;
 }
 
-/** VMs of a pool beyond its queued jobs: idle ones this many can go. */
-export const surplusOf = (queued: number, unbound: number): number => Math.max(0, unbound - queued);
+/** VMs of a pool beyond its queued jobs and its warm VMs (`warm`): idle ones this many can go. */
+export const surplusOf = (queued: number, unbound: number, warm = 0): number => Math.max(0, unbound - queued - warm);
+
+/** A pool's warm pool target (runners/warmPool.ts), with its demand: `want` unbound VMs on top of its `queued` jobs. */
+export type WarmWant = { pool: string; label: string; want: number; queued: number; unbound: number };
+
+/**
+ * How many warm VMs to start for each pool, after the queued jobs' spawns
+ * (`spawned`, per pool, already planned this pass): each pool's shortfall
+ * against its queued jobs plus its warm target, within the room left under
+ * the org's cap and the spawn cap (`room`) and the host slots left for its
+ * label (`slots`, by label, each keeping `reserve` free). `slots` is spent
+ * as planned.
+ */
+export function planWarm(wants: WarmWant[], spawned: Map<string, number>, room: number, slots: Map<string, number>, reserve: number): Array<{ pool: string; label: string; n: number }> {
+  const out: Array<{ pool: string; label: string; n: number }> = [];
+  let left = Math.max(0, room);
+  for (const w of wants) {
+    if (left <= 0) break;
+    const short = w.queued + w.want - w.unbound - (spawned.get(w.pool) ?? 0);
+    const free = Math.max(0, (slots.get(w.label) ?? 0) - reserve);
+    const n = Math.min(Math.max(0, short), left, free);
+    if (n > 0) { out.push({ pool: w.pool, label: w.label, n }); left -= n; slots.set(w.label, (slots.get(w.label) ?? 0) - n); }
+  }
+  return out;
+}
 
 /** The cooldown after `failures` failed spawns in a row. */
 export const cooldownMs = (failures: number): number => Math.min(SPAWN_COOLDOWN_MAX_MS, SPAWN_COOLDOWN_BASE_MS * 2 ** Math.max(0, failures - 1));

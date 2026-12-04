@@ -499,6 +499,47 @@ export function validateRunnerCaches(v: unknown): string | null {
   return null;
 }
 
+/**
+ * runners.warm_pool: runner VMs started ahead of demand (runners/warmPool.ts).
+ * Per org, per label, how many ready runners to keep waiting for a job, in
+ * each of the org's pools (runner scope and label) that ran a job of the
+ * label in the last `activeMinutes`. A warm VM is an ordinary runner VM,
+ * registered and idle: GitHub hands it the next job at once. It is billed to
+ * the org like any idle runner VM, so the list is per org. `idleMinutes` is how
+ * long one waits before it is replaced; a refill starts only while the pool's
+ * hosts keep `reserveSlots` slots of the label's size free beyond it.
+ */
+export type RunnerWarmPool = { on: boolean; orgs: Record<string, Record<string, number>>; activeMinutes: number; idleMinutes: number; reserveSlots: number };
+export const RUNNER_WARM_POOL_DEFAULT: RunnerWarmPool = { on: false, orgs: {}, activeMinutes: 60, idleMinutes: 30, reserveSlots: 1 };
+/** The most warm VMs one (org, label) may ask for: the org's runner cap still bounds them all. */
+export const RUNNER_WARM_MAX = 20;
+export function validateRunnerWarmPool(v: unknown): string | null {
+  const obj = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(v)) return `must be an OBJECT {on, orgs, activeMinutes, idleMinutes, reserveSlots}, got ${j(v)}`;
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (k === 'on') { if (typeof x !== 'boolean') return `on must be a boolean, got ${j(x)}`; continue; }
+    if (k === 'activeMinutes' || k === 'idleMinutes') {
+      if (!(typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 1440)) return `${k} must be an integer 1-1440, got ${j(x)}`;
+      continue;
+    }
+    if (k === 'reserveSlots') {
+      if (!(typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 1000)) return `reserveSlots must be an integer 0-1000, got ${j(x)}`;
+      continue;
+    }
+    if (k !== 'orgs') return `unknown key ${JSON.stringify(k)}: one of on, orgs, activeMinutes, idleMinutes, reserveSlots`;
+    if (!obj(x)) return `orgs must be an OBJECT {"<org id>": {"<label>": count}}, got ${j(x)}`;
+    for (const [org, labels] of Object.entries(x as Record<string, unknown>)) {
+      if (!/^org_[A-Za-z0-9_-]{1,80}$/.test(org)) return `orgs: key ${JSON.stringify(org)} must be an org id`;
+      if (!obj(labels)) return `orgs[${org}] must be an OBJECT {"<label>": count}, got ${j(labels)}`;
+      for (const [label, n] of Object.entries(labels as Record<string, unknown>)) {
+        if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(label)) return `orgs[${org}]: key ${JSON.stringify(label)} must be a runner label`;
+        if (!(typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= RUNNER_WARM_MAX)) return `orgs[${org}][${label}] must be an integer 0-${RUNNER_WARM_MAX}, got ${j(n)}`;
+      }
+    }
+  }
+  return null;
+}
+
 export function validatePoolRamRatios(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by pool name, got ${j(v)}`;
@@ -1318,6 +1359,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
   'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache, only for runners that take one repository\'s jobs (a personal account\'s, or a repository with a sticky disk); the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
+  'runners.warm_pool': { type: 'json', default: RUNNER_WARM_POOL_DEFAULT, validate: validateRunnerWarmPool, category: 'runners', description: 'Runners: ready runner VMs kept waiting ahead of demand (runners/warmPool.ts), so a job is picked up by a runner that is already registered instead of waiting for a VM to be created and booted. {"on": kill switch, "orgs": {"<org id>": {"<label>": count}}, "activeMinutes": 60, "idleMinutes": 30, "reserveSlots": 1}. Each listed org keeps `count` idle runners of the label in every pool (runner scope and label) of its that ran a job of the label in the last activeMinutes, within its runner cap; queued jobs come first. A warm VM is an ordinary runner VM and is billed to the org like any idle runner VM (per second it exists). One idle for idleMinutes is replaced. A refill starts only while the hosts the org\'s runners are placed on keep reserveSlots slots of the label\'s size free beyond it, and never spills from runners.host_pool to the general fleet. Off, or an org not listed: VMs start on demand only, as before.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
   'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this>, pool_fallback=any. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
@@ -1559,6 +1601,7 @@ export const K = {
   RUNNERS_SPAWNS_PER_MIN_RESTRICTED: 'runners.spawns_per_min_restricted',
   RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
   RUNNERS_CACHES:                    'runners.caches',
+  RUNNERS_WARM_POOL:                 'runners.warm_pool',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
