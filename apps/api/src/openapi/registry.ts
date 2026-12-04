@@ -2659,7 +2659,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['upload_id', 'missing', 'expires_at'],
     },
     '400': ref('ApiError'),
-    '409': { ...ref('ApiError'), description: 'removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them; nothing was planned.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/files/upload': {

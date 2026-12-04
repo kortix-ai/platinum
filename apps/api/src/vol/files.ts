@@ -567,11 +567,9 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     // Nothing a plan without overwrite writes replaces anything, so what the
     // volume holds now plus the plan is a floor of what it would hold: past
     // the size it cannot commit, and is refused before any block is sent.
-    const used = Number(vol.logicalBytes ?? 0);
-    if (!plan.overwrite && used + total > maxBytes) {
-      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
-        `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
-    }
+    // A plan with removes frees bytes first: its gateway counts them at the
+    // plan's base, and the same check runs on its answer (below).
+    if (!plan.removes.length) assertFits(vol, plan, total, 0);
   }
   const base = await headOf(vol);
   if (opts.baseId && base.id !== opts.baseId) throw headMoved(vol);
@@ -618,6 +616,15 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
       'the volume\'s gateway does not take removes in an upload yet; nothing was planned or changed. Remove the paths with DELETE files, or retry later',
       { removes: plan.removes.length });
   }
+  if (plan.removes.length && maxBytes > 0) {
+    try {
+      assertFits(vol, plan, total, Number(r.removedBytes ?? 0));
+    } catch (e) {
+      await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
+      await finishIntent(intentId, 'released').catch(() => {});
+      throw e;
+    }
+  }
   const missing = (r.missing ?? []) as string[];
   const reserve = missingBytes(plan, missing);
   try {
@@ -646,6 +653,23 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     // predates them, and cancels the plan rather than commit without them.
     removes: plan.removes.length,
   };
+}
+
+/**
+ * The size check of a plan without overwrite: what the volume holds, less
+ * what its removes free (`freed`, a floor its gateway counted at the plan's
+ * base), plus what it writes, must fit. A floor of freed bytes can refuse a
+ * plan that would fit, never admit one that would not; the commit's own
+ * filesystem bounds what lands either way.
+ */
+function assertFits(vol: VolumeRecord, plan: UploadPlan, total: number, freed: number) {
+  const maxBytes = Number(vol.maxBytes ?? 0);
+  const used = Number(vol.logicalBytes ?? 0);
+  if (maxBytes <= 0 || plan.overwrite || Math.max(0, used - freed) + total <= maxBytes) return;
+  throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
+    freed > 0
+      ? `the volume holds ${used} of ${maxBytes} bytes; the upload frees ${freed} and adds ${total}. Remove files or use another volume`
+      : `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
 }
 
 /** Block encodings the CP forwards (x-pt-block-codec). */
@@ -711,6 +735,20 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
       json: {}, write: true, timeoutMs: UPLOAD_COMMIT_TIMEOUT_MS, hostId: it?.hostId,
     });
   } catch (e) {
+    // Another commit call of this upload built its commit while this one
+    // waited for the volume's lock on the gateway: once that call has
+    // recorded it, answer what it answered. Checked first: a committed plan
+    // is never released, whatever else the answer says (an intent ended
+    // released here would make the first call's commit be refused).
+    if (it && e instanceof GatewayError && e.extra?.committed === true) {
+      const ended = await waitUntil(headKey(vol.id), COMMITTED_WAIT_MS, async () => {
+        const now = await uploadIntent(vol, uploadId);
+        return now && now.state !== 'active' ? now : null;
+      });
+      const again = ended ? await recordedAnswer(vol, ended) : null;
+      if (again) return again;
+      throw uploadEnded();
+    }
     // Refused for good (a path conflict or a full volume against the plan's
     // base): the gateway dropped the plan, so its slot is free and only what
     // it staged stays reserved. An incomplete upload or a transient error
@@ -720,18 +758,6 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
       if (it) await endUploadIntent(it.id, Number(stagedBytes ?? 0)).catch(() => {});
       const out = volumeFull(vol, new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true }));
       throw out;
-    }
-    // Another commit call of this upload built its commit while this one
-    // waited for the volume's lock on the gateway: once that call has
-    // recorded it, answer what it answered.
-    if (it && e instanceof GatewayError && e.extra?.committed === true) {
-      const ended = await waitUntil(headKey(vol.id), MERGE_WAIT_MS, async () => {
-        const now = await uploadIntent(vol, uploadId);
-        return now && now.state !== 'active' ? now : null;
-      });
-      const again = ended ? await recordedAnswer(vol, ended) : null;
-      if (again) return again;
-      throw uploadEnded();
     }
     throw e;
   }
@@ -802,6 +828,13 @@ function recordedPair(c: CommitRecord): { on_behalf_of: OnBehalfOf | null; messa
 
 const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;
 
+/**
+ * How long a commit call the gateway refused as committed waits for the
+ * call that built the commit to record it: that call has the commit built
+ * and only records it (one transaction). Past it, the call answers 404.
+ */
+export const COMMITTED_WAIT_MS = 10_000;
+
 export async function renewUploadCommitLease(intentId: string): Promise<void> {
   // A bound Date is not serialisable inside raw sql; an ISO string cast is.
   const until = new Date(Date.now() + UPLOAD_COMMIT_TIMEOUT_MS + 60_000).toISOString();
@@ -817,7 +850,13 @@ export async function renewUploadCommitLease(intentId: string): Promise<void> {
 export async function cancelUpload(vol: VolumeRecord, uploadId: string) {
   const it = await uploadIntent(vol, uploadId);
   if (!it) throw new VolConflict(404, 'not_found', 'upload not found');
-  if (it.state === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
+  const cancelled = { upload_id: uploadId, cancelled: true, staged_bytes: null as number | null };
+  // An upload whose commit changed nothing made no commit: cancelling it
+  // changes nothing, as it did when such an upload ended released.
+  if (it.state === 'done') {
+    if (await madeNoCommit(vol, it)) return cancelled;
+    throw new VolConflict(409, 'conflict', 'the upload already committed');
+  }
   let staged: number | null = null;
   if (it.state === 'active') {
     try {
@@ -828,9 +867,18 @@ export async function cancelUpload(vol: VolumeRecord, uploadId: string) {
       // cannot be reached: it cannot commit any more either way.
       if (!(e instanceof GatewayError) || (e.status !== 404 && e.status !== 503)) throw e;
     }
-    if (await endUploadIntent(it.id, staged) === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
+    if (await endUploadIntent(it.id, staged) === 'done') {
+      if (await madeNoCommit(vol, it)) return cancelled;
+      throw new VolConflict(409, 'conflict', 'the upload already committed');
+    }
   }
-  return { upload_id: uploadId, cancelled: true, staged_bytes: staged };
+  return { ...cancelled, staged_bytes: staged };
+}
+
+/** An upload that ended done with no commit of its id: its commit was a noop. */
+async function madeNoCommit(vol: VolumeRecord, it: UploadIntent): Promise<boolean> {
+  const c = await commitById(it.commitId);
+  return !c || c.volumeId !== vol.id;
 }
 
 /** Uploads planned on this volume that have not committed, been cancelled or lapsed. */

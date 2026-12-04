@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -162,7 +163,8 @@ func TestUploadPlanRemovesAreValidated(t *testing.T) {
 		{"the root", PlanReq{Removes: []string{"/"}}, "bad_request", 0},
 		{"twice", PlanReq{Removes: []string{"/a", "a"}}, "bad_request", 0},
 		{"a dot-dot path", PlanReq{Removes: []string{"/../a"}}, "bad_request", 0},
-		{"over the bound", PlanReq{Removes: make([]string, MaxPlanFiles+1)}, "bad_request", 0},
+		{"over the bound", PlanReq{Removes: manyPaths(MaxPlanFiles + 1)}, "bad_request", 0},
+		{"at the bound", PlanReq{Removes: manyPaths(MaxPlanFiles)}, "", MaxPlanFiles},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -261,5 +263,146 @@ func TestTwoCommitCallsOfOneUploadBuildOnce(t *testing.T) {
 	_, err = g.UploadCommit(r.ctx, resp.UploadID, UploadCommitReq{Org: r.org, Volume: "other"})
 	if codeOf(err) != "not_found" || errors.As(err, &ae) && ae.Extra["committed"] == true {
 		t.Fatalf("a call for another volume = %#v, want a bare not_found", err)
+	}
+}
+
+// manyPaths is n distinct valid remove paths.
+func manyPaths(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("/r/%05d", i)
+	}
+	return out
+}
+
+// nestedRig is a base holding the folder cfg with cfg/x.yaml, and a sibling
+// cfg.bak whose name sorts between "cfg" and "cfg/x.yaml" ('.' < '/').
+func nestedRig(t *testing.T) (*mergeRig, *Gateway, volimg.CommitRef) {
+	r := newMergeRig(t, 0)
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: func(string, ...any) {}})
+	r.must(err)
+	base := r.genesis(64<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
+		_, err := fs.Mkdir("cfg", volimg.Attrs{Mode: 0o755})
+		r.must(err)
+		writeBench(r, fs, img, "cfg/x.yaml", []byte("x\n"))
+		writeBench(r, fs, img, "cfg.bak", []byte("bak\n"))
+	})
+	return r, g, base
+}
+
+// A folder, a sibling that sorts between it and its contents, and a path
+// inside the folder, all present at the base: one commit removes all three.
+// (Before: the path inside was compared only with the sibling, kept, and
+// removed after its folder was gone: 404 path_not_found, every time.)
+func TestUploadNestedRemoveWithASiblingSortedBetween(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		removes []string
+		kept    bool
+	}{
+		{"with the sibling", []string{"/cfg", "/cfg.bak", "/cfg/x.yaml"}, false},
+		{"without the sibling", []string{"/cfg", "/cfg/x.yaml"}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, g, base := nestedRig(t)
+			resp, _ := uploadOf(r, g, base, c.removes, nil, map[string][]byte{"/n.txt": []byte("n\n")})
+			out, err := g.UploadCommit(r.ctx, resp.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol})
+			if err != nil {
+				t.Fatalf("commit = %#v, want it to land", err)
+			}
+			wantGone(r, g, out.Commit, "cfg")
+			wantGone(r, g, out.Commit, "cfg/x.yaml")
+			if c.kept {
+				wantBytes(r, g, out.Commit, "cfg.bak", "bak\n")
+			} else {
+				wantGone(r, g, out.Commit, "cfg.bak")
+			}
+			wantBytes(r, g, out.Commit, "n.txt", "n\n")
+		})
+	}
+}
+
+// A path inside a removed folder that the base does not hold refuses the
+// whole commit with 409 path_not_found, like any other missing remove.
+func TestUploadNestedRemoveOfMissingPathRefusesCommit(t *testing.T) {
+	r, g, base := nestedRig(t)
+	resp, _ := uploadOf(r, g, base, []string{"/cfg", "/cfg/missing.yaml"}, nil, map[string][]byte{"/n.txt": []byte("n\n")})
+	_, err := g.UploadCommit(r.ctx, resp.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol})
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Status != 409 || ae.Code != "path_not_found" || ae.Extra["path"] != "/cfg/missing.yaml" {
+		t.Fatalf("commit = %#v, want 409 path_not_found naming /cfg/missing.yaml", err)
+	}
+}
+
+// A second commit call that runs between the first call marking the plan
+// committed and the end of that call is refused as committed and never
+// releases the plan: a released answer would make the control plane end the
+// intent released and drop the first call's commit.
+func TestUploadCommittedPlanIsNeverReleased(t *testing.T) {
+	r, g, base := nestedRig(t)
+	resp, _ := uploadOf(r, g, base, nil, nil, map[string][]byte{"/n.txt": []byte("n\n")})
+	st, err := g.uploads.get(resp.UploadID, r.org, r.vol)
+	r.must(err)
+	st.mu.Lock()
+	st.committed = true // the first call, between building and freeing the slot
+	st.mu.Unlock()
+	_, err = g.UploadCommit(r.ctx, resp.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol})
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Extra["committed"] != true || ae.Extra["uploadReleased"] != nil {
+		t.Fatalf("second call = %#v, want committed and no uploadReleased", err)
+	}
+	if _, err := g.uploads.get(resp.UploadID, r.org, r.vol); err != nil {
+		t.Fatalf("the plan was released: %v", err)
+	}
+}
+
+// A plan without overwrite counts the bytes its removes free at its base
+// (the control plane's size check subtracts them); with overwrite it does
+// not count.
+func TestUploadPlanCountsBytesItsRemovesFree(t *testing.T) {
+	r, g, base := nestedRig(t)
+	plan := func(overwrite bool) *PlanResp {
+		resp, err := g.UploadPlan(r.ctx, PlanReq{Org: r.org, Volume: r.vol, Base: base, CommitID: r.commitID(),
+			Overwrite: overwrite, Removes: []string{"/cfg", "/cfg.bak"}})
+		r.must(err)
+		g.uploads.remove(resp.UploadID)
+		return resp
+	}
+	if got := plan(false).RemovedBytes; got != int64(len("x\n")+len("bak\n")) {
+		t.Fatalf("removedBytes = %d, want %d", got, len("x\n")+len("bak\n"))
+	}
+	if got := plan(true).RemovedBytes; got != 0 {
+		t.Fatalf("removedBytes with overwrite = %d, want 0", got)
+	}
+}
+
+// The marks of built plans are bounded: past maxDoneUploads the oldest is
+// dropped first, and an expired one is dropped on the next lookup.
+func TestUploadDoneMarksAreBounded(t *testing.T) {
+	tb := newUploadTable("")
+	for i := 0; i <= maxDoneUploads; i++ {
+		tb.committed(&uploadState{id: fmt.Sprintf("vu_%05d", i), org: "org", vol: "vol"})
+	}
+	if len(tb.done) != maxDoneUploads || len(tb.doneQ) != maxDoneUploads {
+		t.Fatalf("marks = %d (queue %d), want %d", len(tb.done), len(tb.doneQ), maxDoneUploads)
+	}
+	if _, err := tb.get("vu_00000", "org", "vol"); err == nil || errors.As(err, new(*Error)) && err.(*Error).Extra["committed"] == true {
+		t.Fatalf("the oldest mark = %#v, want it dropped (a bare not_found)", err)
+	}
+	last := fmt.Sprintf("vu_%05d", maxDoneUploads)
+	if _, err := tb.get(last, "org", "vol"); codeOf(err) != "not_found" || err.(*Error).Extra["committed"] != true {
+		t.Fatalf("the newest mark = %#v, want committed", err)
+	}
+	tb.mu.Lock()
+	first := tb.doneQ[0]
+	d := tb.done[first]
+	d.at = time.Now().Add(-uploadTTL - time.Second)
+	tb.done[first] = d
+	tb.mu.Unlock()
+	if _, err := tb.get(first, "org", "vol"); err.(*Error).Extra["committed"] == true {
+		t.Fatalf("an expired mark still answers committed")
+	}
+	if len(tb.done) != maxDoneUploads-1 {
+		t.Fatalf("marks after expiry = %d, want %d", len(tb.done), maxDoneUploads-1)
 	}
 }

@@ -79,7 +79,17 @@ type PlanResp struct {
 	// without this field, so a caller that sent removes and reads no count
 	// knows they would be dropped and cancels the plan.
 	Removes int `json:"removes"`
+	// RemovedBytes is a floor of the file bytes the removes free at the
+	// plan's base, counted only for a plan without overwrite (whose size the
+	// caller checks against the volume's): regular files with one link,
+	// under a bound on the index rows read. 0 when not counted.
+	RemovedBytes int64 `json:"removedBytes"`
 }
+
+// maxRemovedRows bounds the index rows a plan reads to count RemovedBytes.
+// Past it the count stops: a floor, so a size check built on it may refuse
+// a plan that would fit, never admit one that would not.
+const maxRemovedRows = 100_000
 
 // BlockCodecDeflateRaw is a block sent as a raw DEFLATE stream (RFC 1951,
 // the browser's CompressionStream("deflate-raw")).
@@ -102,7 +112,8 @@ type uploadState struct {
 	overwrite    bool
 	files        []planFile // clean paths
 	dirs         []string
-	removes      []string // clean paths, sorted, none under another
+	removes      []string // every remove the plan names, clean and sorted
+	removeRoots  []string // removes not inside another remove: what the commit removes
 	nblocks      int
 	lens         map[volimg.SHA]int32 // sha -> chunk length
 	mu           sync.Mutex
@@ -124,9 +135,12 @@ type uploadTable struct {
 	m      map[string]*uploadState
 	blocks int // chunks named by live plans
 	// done: plans a commit call built, kept for uploadTTL after their slot
-	// is freed, so a second commit call that looks one up after the first
-	// built it hears "committed", not a bare not found.
-	done map[string]doneUpload
+	// is freed (at most maxDoneUploads of them, the oldest dropped first),
+	// so a second commit call that looks one up after the first built it
+	// hears "committed", not a bare not found. doneQ holds them oldest
+	// first: forgetting expired ones pops its front and never scans.
+	done  map[string]doneUpload
+	doneQ []string
 }
 
 type doneUpload struct {
@@ -134,11 +148,16 @@ type doneUpload struct {
 	at       time.Time
 }
 
+// maxDoneUploads bounds the marks of built plans a gateway keeps. Past it a
+// late second commit call of the oldest one hears a bare not found, which
+// its control plane also handles (the intent it reads says committed).
+const maxDoneUploads = 4096
+
 func newUploadTable(string) *uploadTable {
 	return &uploadTable{m: map[string]*uploadState{}, done: map[string]doneUpload{}}
 }
 
-// sweepLocked forgets expired plans and old marks of committed ones.
+// sweepLocked forgets expired plans and expired marks of committed ones.
 func (t *uploadTable) sweepLocked(now time.Time) {
 	for k, u := range t.m {
 		if now.After(u.expires) {
@@ -146,11 +165,15 @@ func (t *uploadTable) sweepLocked(now time.Time) {
 			t.blocks -= u.nblocks
 		}
 	}
-	for k, d := range t.done {
-		if now.Sub(d.at) > uploadTTL {
-			delete(t.done, k)
-		}
+	for len(t.doneQ) > 0 && now.Sub(t.done[t.doneQ[0]].at) > uploadTTL {
+		t.dropOldestDoneLocked()
 	}
+}
+
+func (t *uploadTable) dropOldestDoneLocked() {
+	delete(t.done, t.doneQ[0])
+	t.doneQ[0] = ""
+	t.doneQ = t.doneQ[1:]
 }
 
 // committed frees a built plan's slot and remembers that it was built.
@@ -161,7 +184,14 @@ func (t *uploadTable) committed(st *uploadState) {
 		delete(t.m, st.id)
 		t.blocks -= u.nblocks
 	}
+	if _, ok := t.done[st.id]; ok {
+		return
+	}
+	for len(t.doneQ) >= maxDoneUploads {
+		t.dropOldestDoneLocked()
+	}
 	t.done[st.id] = doneUpload{st.org, st.vol, time.Now()}
+	t.doneQ = append(t.doneQ, st.id)
 }
 
 // add admits a plan under the caps.
@@ -432,19 +462,23 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		st.dirs = append(st.dirs, p)
 		seen[p] = true
 	}
-	removes, err := planRemoves(r.Removes, seen)
+	removes, roots, err := planRemoves(r.Removes, seen)
 	if err != nil {
 		return nil, err
 	}
-	st.removes = removes
-	if !r.Overwrite && len(st.files) > 0 {
+	st.removes, st.removeRoots = removes, roots
+	var removedBytes int64
+	if !r.Overwrite && (len(st.files) > 0 || len(roots) > 0) {
 		idx, err := g.index(ctx, r.Org, r.Volume, r.Base)
 		if err != nil {
 			return nil, err
 		}
+		if removedBytes, err = freedBytes(ctx, idx, roots); err != nil {
+			return nil, err
+		}
 		var exists []string
 		for _, f := range st.files {
-			if underAny(f.path, st.removes) {
+			if underAny(f.path, st.removeRoots) {
 				continue // the commit removes what is there first
 			}
 			if _, ok, err := idx.Lookup(ctx, f.path); err != nil {
@@ -506,7 +540,7 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		return nil, firstErr
 	}
 	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires, Codecs: []string{BlockCodecDeflateRaw},
-		Removes: len(r.Removes)}
+		Removes: len(r.Removes), RemovedBytes: removedBytes}
 	for s := range st.missing {
 		resp.Missing = append(resp.Missing, s.String())
 	}
@@ -519,33 +553,66 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 
 // planRemoves validates a plan's removes: each a clean path below the root,
 // named once, and not a file or folder the same plan writes (seen). It
-// returns them sorted with every path under another one left out: removing a
-// folder removes its contents.
-func planRemoves(in []string, seen map[string]bool) ([]string, error) {
+// returns all of them sorted (the commit checks each exists at the base),
+// and the roots: those not inside another named remove, which the commit
+// removes (removing a folder removes its contents). A path is a root when
+// none of its ancestors is named, whatever names sort between them ("cfg",
+// "cfg.bak", "cfg/x").
+func planRemoves(in []string, seen map[string]bool) (all, roots []string, err error) {
 	out := make([]string, 0, len(in))
 	named := map[string]bool{}
 	for _, r := range in {
 		p, err := volimg.CleanPath(r)
 		if err != nil || p == "" {
-			return nil, badRequest("bad remove path " + r)
+			return nil, nil, badRequest("bad remove path " + r)
 		}
 		if named[p] {
-			return nil, badRequest("duplicate remove path " + r)
+			return nil, nil, badRequest("duplicate remove path " + r)
 		}
 		if seen[p] {
-			return nil, badRequest("path " + r + " is both removed and written by this upload")
+			return nil, nil, badRequest("path " + r + " is both removed and written by this upload")
 		}
 		named[p] = true
 		out = append(out, p)
 	}
 	sort.Strings(out)
-	kept := out[:0]
 	for _, p := range out {
-		if len(kept) == 0 || !volimg.IsUnder(p, kept[len(kept)-1]) {
-			kept = append(kept, p)
+		root := true
+		for a := volimg.ParentOf(p); a != ""; a = volimg.ParentOf(a) {
+			if named[a] {
+				root = false
+				break
+			}
+		}
+		if root {
+			roots = append(roots, p)
 		}
 	}
-	return kept, nil
+	return out, roots, nil
+}
+
+// freedBytes is a floor of the file bytes removing roots frees at idx:
+// regular files with one link (a hardlinked file may keep its data through
+// a link outside the removes), reading at most maxRemovedRows index rows.
+func freedBytes(ctx context.Context, idx *volimg.Index, roots []string) (int64, error) {
+	var n int64
+	rows := 0
+	for _, p := range roots {
+		err := idx.Walk(ctx, p, func(e *volimg.Entry) bool {
+			rows++
+			if e.Type == volimg.TypeFile && e.Nlink <= 1 {
+				n += int64(e.Size)
+			}
+			return rows < maxRemovedRows
+		})
+		if err != nil {
+			return 0, err
+		}
+		if rows >= maxRemovedRows {
+			break
+		}
+	}
+	return n, nil
 }
 
 // underAny reports whether p is one of dirs or inside one of them.
@@ -701,9 +768,11 @@ func (g *Gateway) releaseOnRefusal(id string, st *uploadState, err error) error 
 		return err
 	}
 	st.mu.Lock()
-	ended := st.ended
+	ended, committed := st.ended, st.committed
 	st.mu.Unlock()
-	if ended { // cancelled already: whoever ended it settled what it staged
+	// Cancelled or committed already: whoever ended it settled what it
+	// staged. A committed plan is never released: its commit stands.
+	if ended || committed {
 		return err
 	}
 	g.uploads.remove(id)
@@ -816,7 +885,7 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 			return nil, fsErr(err, p)
 		}
 	}
-	for _, p := range st.removes {
+	for _, p := range st.removeRoots {
 		if err := s.remove(p, true); err != nil {
 			return nil, err
 		}
@@ -867,11 +936,13 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 	if err != nil {
 		return nil, fsErr(err, "")
 	}
+	// Committed and ended in one locked section: a second call never sees
+	// a committed plan that has not ended, so it is never released (see
+	// releaseOnRefusal). What it staged is settled by the commit.
 	st.mu.Lock()
-	st.committed = true
+	st.committed, st.ended = true, true
 	st.mu.Unlock()
 	g.uploads.committed(st)
-	st.end()
 	return &UploadCommitResult{CommitOut: out, Files: len(files)}, nil
 }
 

@@ -18,8 +18,15 @@
 //   - two commit calls at once, where the gateway builds once and refuses
 //     the other call as committed: both answer the one commit;
 //   - submitCommit refuses an API commit id recorded with another image, and
-//     hands back the recorded row on every outcome.
-import { afterAll, beforeAll, expect } from 'bun:test';
+//     hands back the recorded row on every outcome;
+//   - a gateway answer that says committed and released at once never
+//     releases the plan: the first call's commit is recorded;
+//   - a plan without overwrite subtracts what its removes free before the
+//     volume's size check;
+//   - cancelling an upload whose commit changed nothing answers 200;
+//   - a call refused as committed waits at most COMMITTED_WAIT_MS for the
+//     commit to be recorded (a fake clock).
+import { afterAll, beforeAll, expect, setSystemTime, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -69,6 +76,12 @@ let planned = 0;
 // that build runs waits, then is refused as committed).
 let oldGateway = false;
 let noopNext = false;
+// `releasedToo`: a call refused as committed also says the plan was released
+// (what a gateway before the fix answered in one interleaving).
+// `committedOnly`: every commit call is refused as committed, and nothing
+// records a commit.
+let releasedToo = false;
+let committedOnly = false;
 let holdFirst: null | { gate: Promise<void> } = null;
 const building = new Map<string, Promise<void>>();
 const built = (commitId: string) => ({
@@ -95,13 +108,20 @@ const gateway = Bun.serve({
       return new Response(v, { headers: { 'content-length': String(Buffer.byteLength(v)) } });
     }
     if (u.pathname === '/v1/vol-gw/uploads' && req.method === 'POST') {
-      const b = await req.json() as Plan & { removes?: string[] };
+      const b = await req.json() as Plan & { removes?: string[]; overwrite?: boolean };
       planBodies.push(b);
       const uploadId = `vu_removes_${++planned}`;
       plans.set(uploadId, { base: b.base, commitId: b.commitId, files: b.files, removes: oldGateway ? [] : b.removes ?? [] });
       const missing = [...new Set(b.files.flatMap((f) => f.blocks))].filter((s) => !blocks.has(s));
       const answer: Record<string, unknown> = { uploadId, missing, expiresAt: new Date(Date.now() + 600_000).toISOString(), codecs: [] };
       if (!oldGateway) answer.removes = (b.removes ?? []).length;
+      if (!oldGateway && !b.overwrite) {
+        let freed = 0;
+        for (const [k, v] of trees.get(b.base.commitId) ?? []) {
+          if ((b.removes ?? []).some((r) => k === r || k.startsWith(`${r}/`))) freed += Buffer.byteLength(v);
+        }
+        answer.removedBytes = freed;
+      }
       return Response.json(answer);
     }
     const blk = /^\/v1\/vol-gw\/uploads\/([^/]+)\/blocks\/([0-9a-f]{64})$/.exec(u.pathname);
@@ -118,12 +138,15 @@ const gateway = Bun.serve({
     const m = /^\/v1\/vol-gw\/uploads\/([^/]+)\/commit$/.exec(u.pathname);
     if (m && req.method === 'POST') {
       const id = decodeURIComponent(m[1]!);
+      const refusedCommitted = { code: 'not_found', error: 'upload not found or expired: another commit call of it has committed it', committed: true,
+        ...(releasedToo ? { uploadReleased: true, stagedBytes: 0 } : {}) };
+      if (committedOnly) return Response.json(refusedCommitted, { status: 404 });
       const running = building.get(id);
       if (running) {
         // The volume's lock: wait for the build under way, then find the
         // upload committed.
         await running;
-        return Response.json({ code: 'not_found', error: 'upload not found or expired: another commit call of it has committed it', committed: true }, { status: 404 });
+        return Response.json(refusedCommitted, { status: 404 });
       }
       const p = plans.get(id);
       if (!p) return Response.json({ code: 'not_found', error: 'upload not found or expired' }, { status: 404 });
@@ -218,7 +241,7 @@ const head = async () => (await pg`SELECT head_commit_id FROM volumes WHERE id =
 const commitCount = async () => (await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${volId}`)[0]!.n as number;
 const fileOf = (path: string, text: string) => ({ path, size: Buffer.byteLength(text), blocks: [hex(text)], text });
 /** Plan through the route, send the missing blocks, and return the plan's answer. */
-async function plan(a: any, body: { removes?: unknown; files?: Array<ReturnType<typeof fileOf>>; dirs?: string[] }) {
+async function plan(a: any, body: { removes?: unknown; files?: Array<ReturnType<typeof fileOf>>; dirs?: string[]; overwrite?: boolean }) {
   const files = (body.files ?? []).map(({ text: _t, ...f }) => f);
   const r = await post(a, `/v1/volumes/${volId}/files/upload`, { overwrite: true, ...body, files });
   const answer = await json(r);
@@ -341,7 +364,7 @@ dbTest('a plan\'s removes are checked like its file paths; a plan of removes alo
     ['removed and made a folder', { removes: ['/d'], dirs: ['/d/'] }],
     ['the root', { removes: ['/'] }],
     ['lost+found', { removes: ['/lost+found'] }],
-    ['twice', { removes: ['/a', 'a'] }],
+    ['twice', { removes: ['/a', '/a/'] }],
     ['not a string', { removes: [7] }],
     ['not an array', { removes: '/a' }],
     ['over the bound', { removes: Array.from({ length: 10_001 }, (_, i) => `/r${i}`) }],
@@ -456,3 +479,124 @@ dbTest('submitCommit refuses an API commit id recorded with another image, and h
   expect(noop.outcome).toBe('noop');
   expect(noop.record).toMatchObject({ id: cur!.id });
 });
+
+dbTest('a gateway answer that says committed and released at once: the plan is not released, and the first call\'s commit is recorded', async () => {
+  const a = await app();
+  const p = await plan(a, { files: [fileOf('/both-flags.txt', 'both\n')] });
+  let open!: () => void;
+  holdFirst = { gate: new Promise<void>((r) => { open = r; }) };
+  releasedToo = true;
+  const count = await commitCount();
+  let answers: Response[];
+  try {
+    const first = commit(a, p.answer.upload_id);
+    await Bun.sleep(200);
+    const second = commit(a, p.answer.upload_id);
+    await Bun.sleep(200);
+    open();
+    answers = await Promise.all([first, second]);
+  } finally {
+    holdFirst = null;
+    releasedToo = false;
+  }
+  expect(answers.map((r) => r.status)).toEqual([200, 200]);
+  const [b1, b2] = await Promise.all(answers.map(json));
+  expect(b2).toMatchObject({ commit_id: b1.commit_id });
+  expect(await commitCount()).toBe(count + 1);
+  expect(await head()).toBe(b1.commit_id);
+  expect(await intentState(p.answer.upload_id)).toBe('done');
+});
+
+dbTest('a plan without overwrite: what its removes free counts before the size check; a plan that still does not fit is refused', async () => {
+  const a = await app();
+  const big = 'B'.repeat(60);
+  const small = 's'.repeat(10);
+  expect((await put(a, '/big.bin', big)).status).toBe(201);
+  expect((await put(a, '/small.bin', small)).status).toBe(201);
+  const max = 10 * GIB;
+  const nearlyFull = async () => { await pg`UPDATE volumes SET logical_bytes = ${max - 50} WHERE id = ${volId}`; };
+  try {
+    // Holds max-50: remove 60, write 100: max-10 fits.
+    await nearlyFull();
+    const fits = await plan(a, { overwrite: false, removes: ['/big.bin'], files: [fileOf('/big2.bin', 'C'.repeat(100))] });
+    expect([fits.status, fits.answer.code]).toEqual([200, undefined]);
+    expect((await a.request(`/v1/volumes/${volId}/files/upload/${fits.answer.upload_id}`, { method: 'DELETE' })).status).toBe(200);
+    // Remove 10, write 100: max+40 does not fit, and the gateway's plan is cancelled.
+    const over = await plan(a, { overwrite: false, removes: ['/small.bin'], files: [fileOf('/big3.bin', 'D'.repeat(100))] });
+    expect([over.status, over.answer.code]).toEqual([403, 'quota_exceeded']);
+    expect(cancelled).toContain(`vu_removes_${planned}`);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${volId} AND state = 'active'`)[0]!.n).toBe(0);
+    // No removes: refused before any gateway plan, as before.
+    const plansBefore = planned;
+    const plain = await plan(a, { overwrite: false, files: [fileOf('/big4.bin', 'E'.repeat(100))] });
+    expect([plain.status, plain.answer.code]).toEqual([403, 'quota_exceeded']);
+    expect(planned).toBe(plansBefore);
+  } finally {
+    await pg`UPDATE volumes SET logical_bytes = 100 WHERE id = ${volId}`;
+  }
+});
+
+dbTest('cancelling an upload whose commit changed nothing answers 200 cancelled; one that made a commit answers 409', async () => {
+  const a = await app();
+  const p = await plan(a, { files: [fileOf('/noop-cancel.txt', 'n\n')] });
+  noopNext = true;
+  expect((await json(await commit(a, p.answer.upload_id))).outcome).toBe('noop');
+  const c = await a.request(`/v1/volumes/${volId}/files/upload/${p.answer.upload_id}`, { method: 'DELETE' });
+  expect(c.status).toBe(200);
+  expect(await json(c)).toMatchObject({ upload_id: p.answer.upload_id, cancelled: true, staged_bytes: null });
+  const q = await plan(a, { files: [fileOf('/real-cancel.txt', 'r\n')] });
+  expect((await json(await commit(a, q.answer.upload_id))).outcome).toBe('fast');
+  const d = await a.request(`/v1/volumes/${volId}/files/upload/${q.answer.upload_id}`, { method: 'DELETE' });
+  expect([d.status, (await json(d)).code]).toEqual([409, 'conflict']);
+});
+
+dbTest('the answer names the commit from the row submitCommit hands back, not from a read after the commit landed', async () => {
+  const a = await app();
+  const commits = await import('./commits');
+  const { uploadCommitId } = await import('./files');
+  const { volumes } = await import('../db/schema');
+  const { db } = await import('../db/client');
+  const { eq } = await import('drizzle-orm');
+  const p = await plan(a, { files: [fileOf('/row.txt', 'row\n')] });
+  const vol = (await db.select().from(volumes).where(eq(volumes.id, volId)))[0]!;
+  const id = await uploadCommitId(vol, p.answer.upload_id);
+  const real = commits.commitById;
+  // A read of the new commit after it landed fails (a replica behind, a
+  // dropped connection): the call must not need it.
+  const spy = spyOn(commits, 'commitById').mockImplementation(async (cid: string) => (cid === id ? null : real(cid)) as any);
+  let r: Response;
+  try {
+    r = await post(a, `/v1/volumes/${volId}/files/upload/${p.answer.upload_id}/commit`, { message: 'from the row' });
+  } finally {
+    spy.mockRestore();
+  }
+  expect(r.status).toBe(200);
+  expect(await json(r)).toMatchObject({ commit_id: id, outcome: 'fast', message: 'from the row' });
+});
+
+dbTest('a call refused as committed waits at most COMMITTED_WAIT_MS for the commit to be recorded, on a fake clock', async () => {
+  const a = await app();
+  const { COMMITTED_WAIT_MS } = await import('./files');
+  expect(COMMITTED_WAIT_MS).toBeLessThanOrEqual(10_000);
+  const p = await plan(a, { files: [fileOf('/never-recorded.txt', 'x\n')] });
+  const t0 = Date.now();
+  setSystemTime(new Date(t0));
+  committedOnly = true;
+  let settled = null as Response | null;
+  try {
+    const call: Promise<Response> = commit(a, p.answer.upload_id).then((r: Response) => { settled = r; return r; });
+    await Bun.sleep(700);
+    expect(settled).toBeNull();
+    setSystemTime(new Date(t0 + COMMITTED_WAIT_MS - 1));
+    await Bun.sleep(700);
+    expect(settled).toBeNull();
+    setSystemTime(new Date(t0 + COMMITTED_WAIT_MS + 1));
+    const r = await Promise.race([call, Bun.sleep(2_000).then(() => null)]);
+    expect(r?.status).toBe(404);
+  } finally {
+    committedOnly = false;
+    setSystemTime();
+  }
+  expect(await intentState(p.answer.upload_id)).toBe('active');
+  await a.request(`/v1/volumes/${volId}/files/upload/${p.answer.upload_id}`, { method: 'DELETE' });
+}, 20_000);
