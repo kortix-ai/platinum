@@ -22,7 +22,8 @@
 #      GIT_TEMPLATE_DIR, so the repository actions/checkout creates borrows
 #      the mirror's objects and advertises its refs while it fetches;
 #   2. the mirror from the cache (at boot, or in the hook within
-#      CI_GIT_JOB_WAIT_S): a manifest, then each pack. Packs land complete
+#      CI_GIT_JOB_WAIT_S and only when its packs are at most
+#      CI_GIT_JOB_MAX_MB, default 1024): a manifest, then each pack. Packs land complete
 #      (rename, .pack before .idx) and the refs last, so git never sees a
 #      ref whose objects are missing;
 #   3. ACTIONS_RUNNER_HOOK_JOB_STARTED waits (bounded) for step 2; without a
@@ -100,9 +101,10 @@ exit 0
 HOOK
   chmod 0755 "$tpl/hooks/reference-transaction"
 
-  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" prev url="${CI_CACHE_URL%/}"
+  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" jobmax="${CI_GIT_JOB_MAX_MB:-1024}" prev url="${CI_CACHE_URL%/}"
   [[ "$wait" =~ ^[0-9]{1,3}$ ]] || wait=10
   [[ "$jobwait" =~ ^[0-9]{1,3}$ ]] || jobwait=30
+  [[ "$jobmax" =~ ^[0-9]{1,6}$ ]] || jobmax=1024
   declare -f ci_git_fetch > "$base/fetch.sh" || return 1
   # The hook it replaces in the runner's .env, chained after it.
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' "$envf" 2>/dev/null | tail -n 1)"
@@ -112,7 +114,7 @@ HOOK
 # Runner git warm cache: the job's repository's mirror, within ${jobwait}s.
 r="\${GITHUB_REPOSITORY_ID:-}"
 if [[ "\$r" =~ ^[1-9][0-9]{0,15}\$ ]] && [ ! -e '$base/done' ]; then
-  timeout $jobwait bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' '$url' \$r" </dev/null >>'$root/var/log/ci-git.log' 2>&1
+  timeout $jobwait bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' '$url' \$r $((jobmax * 1048576))" </dev/null >>'$root/var/log/ci-git.log' 2>&1
 fi
 HOOK
   else
@@ -155,11 +157,13 @@ HOOK
   return 0
 }
 
-# The mirror from the cache (of repository $3 in job mode). Writes
-# "$base/done" (one summary line, empty when there is no mirror) whatever
-# happens, unless it is killed.
+# The mirror from the cache (of repository $3 in job mode, and none when
+# its packs are more than $4 bytes: in job mode the download is on the job's
+# clock, and one that cannot finish within the hook's bound is time lost).
+# Writes "$base/done" (one summary line, empty when there is no mirror)
+# whatever happens, unless it is killed.
 ci_git_fetch() {
-  local root="$1" url="$2/git/v1" repo="${3:-}"
+  local root="$1" url="$2/git/v1" repo="${3:-}" max="${4:-0}" need
   local base="$root/var/lib/ci/git"
   local mirror="$base/mirror.git" in="$base/incoming"
   local t0 n=0 bytes=0 refs attempt ok=0 kind name size line own=0
@@ -170,6 +174,10 @@ ci_git_fetch() {
       echo "git mirror: no manifest (attempt $attempt)"; break
     fi
     [ "$(head -n 1 "$in/manifest")" = "runner-git-mirror 1" ] || { echo "git mirror: bad manifest"; break; }
+    if [ "$max" -gt 0 ]; then
+      need="$(awk '$1 == "pack" && $3 ~ /^[0-9]+$/ { s += $3 } END { printf "%.0f", s }' "$in/manifest")"
+      if [ "$need" -gt "$max" ]; then echo "git mirror: $((need / 1048576)) MiB is more than the job-start bound of $((max / 1048576)) MiB"; break; fi
+    fi
     ok=1
     while read -r kind name size; do
       [ "$kind" = pack ] || continue

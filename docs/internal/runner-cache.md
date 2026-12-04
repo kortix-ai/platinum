@@ -171,6 +171,11 @@ nothing until its job starts: the job-started hook names the job's repository
 binding's job (GitHub's webhook naming this runner) is of that repository,
 waiting up to `PT_RUNNER_CACHE_BINDING_WAIT_MS` for the webhook. Before its job
 an organization's runner gets no mirror at all (`repoOnly: false` in the binding).
+In job mode the download is on the job's clock, so the hook takes a mirror only
+when its packs are at most `CI_GIT_JOB_MAX_MB` (default 1024) and gives up after
+`CI_GIT_JOB_WAIT_S` (default 30 s). An organization runner gets `CI_GIT_MIRROR=job`
+only when the `git` lists name one of its org's repositories or owners (or, with
+no lists, always; in auto mode, when the org has a busy repository).
 Which VMs use which cache is the control plane's `runners.caches` (every cache
 off by default; `runners/caches.ts`), sent to `run-job.sh` after the JIT config.
 A host can take one off with `PT_RUNNER_CACHE_{GIT,ACTIONS,RELEASES,ESLINT}=0`.

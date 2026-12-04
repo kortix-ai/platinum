@@ -183,6 +183,21 @@ describe('run-job.git.sh', () => {
     }
   });
 
+  test('organization runner (job): a mirror too big to download at job start is not downloaded', async () => {
+    const repo = sourceRepo();
+    const big = ['runner-git-mirror 1', ...repo.packs.map((f) => `pack ${f} ${3 * 1024 ** 3}`), `ref ${repo.head} refs/heads/main`].join('\n') + '\n';
+    const cache = fakeCache(repo, { manifest: big });
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: cache.url });
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
+    expect(cache.seen).toEqual(['/git/v1/manifest']);
+    expect(existsSync(join(v.base, 'template/objects/info/alternates'))).toBe(false);
+    expect(readFileSync(join(v.root, 'var/log/ci-git.log'), 'utf8')).toContain('more than the job-start bound of 1024 MiB');
+    // The bound is the controller's to raise.
+    const cache2 = fakeCache(repo);
+    const v2 = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: cache2.url, CI_GIT_JOB_MAX_MB: '1' });
+    expect(await hook(v2.base, v2.root, { GITHUB_REPOSITORY_ID: '4242' })).toMatch(/^Git warm cache: 1 refs/);
+  });
+
   test('organization runner (job): a cache that stalls costs at most CI_GIT_JOB_WAIT_S', async () => {
     const stall = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: async () => { await Bun.sleep(10_000); return new Response('late'); } });
     cleanups.push(() => stall.stop(true));
