@@ -182,17 +182,21 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   }, [rect.width, rect.height]);
 
   // ── control ──
+  // The live session is read through liveRef (set on every render, as release() reads it): `live`, and what is
+  // derived from its tabs, is handed to children, so the React compiler cannot keep a callback that depends on it.
   const take = useCallback(async () => {
     if (controller === 'other' || !canDrive || notShown) return;
+    const lv = liveRef.current;
     if (!interactRef.current) {
       // The person drives the tab they see: an agent's popup does not move the view until control returns.
-      personAtTake.current = live.tabs.filter((t) => t.by === 'person').map((t) => t.id);
-      live.setFollow(false);
+      personAtTake.current = lv.tabs.filter((t) => t.by === 'person').map((t) => t.id);
+      lv.setFollow(false);
     }
     interactRef.current = true; setInteract(true); setNotice('');
-    live.cmd('Page.bringToFront', {});
-    // On the New Tab there is no page to type into: the address bar takes the keys.
-    if (ntp) addrRef.current?.focus(); else cvRef.current?.focus({ preventScroll: true });
+    lv.cmd('Page.bringToFront', {});
+    // On an empty New Tab there is no page to type into: the address bar takes the keys. (take() acts only while
+    // the view can be driven, so this is `ntp`, read at the call.)
+    if (isEmptyTab(lv.tabs.find((t) => t.id === lv.watched))) addrRef.current?.focus(); else cvRef.current?.focus({ preventScroll: true });
     if (mineRef.current) return;
     try {
       const r = await api.post(`/v1/browsers/${id}/handoff`, { block: 'input', timeout_seconds: HANDOFF_S, instructions: 'Taken from the dashboard' }, { quiet: true });
@@ -208,7 +212,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         setNotice('Someone else took control first.'); setTick((x) => x + 1);
       } else setNotice(`You are driving, but the agent is not held: ${errText(e)}`);
     }
-  }, [api, id, controller, canDrive, notShown, ntp, live]);
+  }, [api, id, controller, canDrive, notShown]);
 
   // Handing control back: the agent's tab (its newest activity, never one the person opened) comes back
   // to the front over this page's own link, before the handoff ends, so the agent goes on where it was;

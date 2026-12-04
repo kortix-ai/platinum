@@ -210,7 +210,7 @@ test('the New Tab page renders: an empty New Tab, live, the omnibox focused, Tak
   assert.match(view, /h\(ControlPill, \{ controller, handoff, enabled: canDrive && phase === 'live' && !hidden,/);
   assert.equal(hiddenTab('chrome://newtab/', 'drive'), null);
   assert.equal(phaseOf({ status: 'running' }, live('live')), 'live');
-  assert.match(view, /if \(ntp\) addrRef\.current\?\.focus\(\); else cvRef\.current\?\.focus\(\{ preventScroll: true \}\);/);
+  assert.match(view, /if \(isEmptyTab\(lv\.tabs\.find\(\(t\) => t\.id === lv\.watched\)\)\) addrRef\.current\?\.focus\(\); else cvRef\.current\?\.focus\(\{ preventScroll: true \}\);/);
   // The omnibox: Enter sends addressTarget's URL to live.navigate (live-session.ts: the shown tab, or a new one from the New Tab).
   assert.match(view, /const to = addressTarget\(text\);\n    if \(!to\) return;[\s\S]{0,80}const ok = await live\.navigate\(to\.url\);/);
   // +: a real new tab, then the omnibox focused for its address.
