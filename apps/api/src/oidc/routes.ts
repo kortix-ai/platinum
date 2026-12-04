@@ -3,7 +3,7 @@
 //   POST   /trusts       create a trust          (org owner/admin; session or their '*' key)
 //   GET    /trusts       list the org's trusts
 //   GET    /trusts/:id   one trust
-//   DELETE /trusts/:id   delete it, revoking every key it minted
+//   DELETE /trusts/:id   delete it, revoking every live key it minted
 //   POST   /exchange     { token, org_id? } → a short-lived API key. PUBLIC: the
 //                        token is the credential (server.ts lists the path in
 //                        PUBLIC_AUTH_PATHS so the auth middleware lets it through).

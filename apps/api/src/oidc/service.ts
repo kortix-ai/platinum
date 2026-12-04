@@ -20,10 +20,10 @@ import { normalizeScopes } from '../scopes';
 import { auditRaw } from '../audit';
 import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
-import { revokeKeyChain } from '../sandboxKeys';
+import { revokeKeyChainWhere } from '../sandboxKeys';
 import { isOrgTombstoned } from '../orgTombstone';
 import type { AuthCtx } from '../auth';
-import { normalizeIssuer, trustProblem, pickTrust, audienceMatches, claimText, type TrustRow } from './match';
+import { normalizeIssuer, trustProblem, pickTrust, trustPinsToken, claimText, type TrustRow } from './match';
 import { verifyOidcToken, decodeUnverified, OidcError, type JwtClaims } from './jwt';
 
 export { OidcError } from './jwt';
@@ -33,6 +33,8 @@ export const TTL_MAX_S = 86_400;
 export const TTL_DEFAULT_S = 3_600;
 /** Live trusts per organization. */
 export const TRUSTS_PER_ORG_MAX = 50;
+/** Organizations a refused exchange is written to at most (each one's trust pins the token's tenant). */
+export const DENIED_AUDIT_ORGS_MAX = 5;
 
 /** Live OIDC-minted keys per organization: one per running CI job, so far above the ordinary key cap. */
 export function oidcKeysPerOrgMax(): number {
@@ -115,6 +117,19 @@ export function canonicalTrust(input: TrustInput) {
   return { ...shape, scopes, ttlSeconds: ttl, name };
 }
 
+/**
+ * Who a trust stands on (oidc_trusts.created_by): the API key the request came
+ * with, else the session's person. A key is recorded even when it belongs to a
+ * person, so revoking or expiring that key ends the trust's minting, and the
+ * person behind it is still checked through the key (trustCreatorRefusal).
+ * Recording only the person would let a trust made with a leaked, since
+ * revoked key keep minting for as long as its owner stays an admin.
+ */
+export function trustMaker(auth: Pick<AuthCtx, 'apiKeyId' | 'userId'>): string | null {
+  if (auth.apiKeyId?.startsWith('key_')) return auth.apiKeyId;
+  return auth.userId ?? null;
+}
+
 export async function createTrust(auth: AuthCtx, input: TrustInput): Promise<Trust> {
   const t = canonicalTrust(input);
   const id = `oidct_${ulid()}`;
@@ -127,7 +142,7 @@ export async function createTrust(auth: AuthCtx, input: TrustInput): Promise<Tru
     const [row] = await tx.insert(oidcTrusts).values({
       id, orgId: auth.orgId, issuer: t.issuer, audience: t.audience, subjectPattern: t.subjectPattern,
       claims: t.claims, scopes: t.scopes, ttlSeconds: t.ttlSeconds, name: t.name,
-      createdBy: auth.userId ?? auth.apiKeyId ?? null,
+      createdBy: trustMaker(auth),
     }).returning();
     return row;
   });
@@ -151,6 +166,13 @@ export async function getTrust(orgId: string, id: string): Promise<Trust | null>
  * those, down the chain). The row lock taken by the UPDATE is the one an
  * exchange's mint takes FOR SHARE, so no key is minted from a trust after its
  * delete commits. Returns the number of keys revoked, or null when not found.
+ *
+ * The keys are chosen in the database by trust id, never sent back as a list
+ * of ids: a busy trust holds one key per CI job it ever admitted, and a list
+ * past the driver's parameter limit would fail the statement and roll the
+ * delete back. Keys that have already expired are left alone: they
+ * authenticate as nobody, and so does every key minted from them (a delegated
+ * key never outlives its parent, sandboxKeys.ts).
  */
 export async function deleteTrust(orgId: string, id: string): Promise<number | null> {
   const prefixes = await dbGlobal.transaction(async (tx) => {
@@ -159,13 +181,11 @@ export async function deleteTrust(orgId: string, id: string): Promise<number | n
       .where(and(eq(oidcTrusts.id, id), eq(oidcTrusts.orgId, orgId), isNull(oidcTrusts.deletedAt)))
       .returning({ id: oidcTrusts.id });
     if (!t) return null;
-    const rows = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-      eq(apiKeys.orgId, orgId), eq(apiKeys.oidcTrustId, id), isNull(apiKeys.revokedAt),
-    )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
-    const chained = rows.length ? await revokeKeyChain(tx, orgId, rows.map((r) => r.id)) : [];
-    const all = [...rows.map((r) => r.prefix), ...chained];
-    await recordAuthInvalidations(tx, all.map((p) => authCacheKey.apiKey(p)));
-    return all;
+    const revoked = await revokeKeyChainWhere(tx, orgId, sql`oidc_trust_id = ${id} AND revoked_at IS NULL
+      AND (expires_at IS NULL OR expires_at > now())`);
+    // Inserted in bounded slices (authInvalidation.ts), so the other processes drop them too.
+    await recordAuthInvalidations(tx, revoked.map((p) => authCacheKey.apiKey(p)));
+    return revoked;
   });
   if (prefixes === null) return null;
   for (const p of prefixes) evict(authCacheKey.apiKey(p));
@@ -272,10 +292,13 @@ export async function exchange(token: string, opts: { orgId?: string; ip?: strin
   const sub = claims.sub as string;
   const picked = pickTrust(trusts as (Trust & TrustRow)[], claims, opts.orgId);
   if (!picked.ok) {
-    // Tell the organizations that expected this issuer and audience that a token
-    // was turned away: a misconfigured pattern reads as silence otherwise. Only
-    // for a VERIFIED token, so no one can write rows into another org's log.
-    const near = [...new Set(trusts.filter((t) => audienceMatches(claims.aud, t.audience)).map((t) => t.orgId))].slice(0, 5);
+    // Tell the organizations whose trust names this token's tenant that it was
+    // turned away: a misconfigured pattern reads as silence otherwise. Only for a
+    // VERIFIED token, and never an org that merely shares the issuer and
+    // audience: the token's subject, repo, commit and actor belong to its own
+    // tenant, and another customer's log is no place for them (trustPinsToken).
+    const near = [...new Set(trusts.filter((t) => trustPinsToken(t as Trust & TrustRow, claims)).map((t) => t.orgId))]
+      .sort().slice(0, DENIED_AUDIT_ORGS_MAX);
     for (const orgId of near) {
       await auditRaw({
         orgId, action: 'oidc.exchange', resourceType: 'oidc_trust', resourceId: null, status: 'denied',

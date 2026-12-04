@@ -1706,7 +1706,7 @@ class OidcTrust(BaseModel):
     claims: dict[str, str]
     scopes: list[str]
     ttl_seconds: int
-    created_by: str | None = None
+    created_by: str | None = Field(None, description='What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.')
     created_at: AwareDatetime
     last_used_at: AwareDatetime | None = None
 

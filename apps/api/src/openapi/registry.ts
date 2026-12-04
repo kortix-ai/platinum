@@ -2957,7 +2957,8 @@ COMPONENTS.OidcTrust = {
     id: { type: 'string' }, name: { type: ['string', 'null'] }, issuer: { type: 'string' }, audience: { type: 'string' },
     subject_pattern: { type: 'string' }, claims: { type: 'object', additionalProperties: { type: 'string' } },
     scopes: { type: 'array', items: { type: 'string' } }, ttl_seconds: { type: 'integer' },
-    created_by: { type: ['string', 'null'] }, created_at: { type: 'string', format: 'date-time' },
+    created_by: { type: ['string', 'null'], description: 'What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.' },
+    created_at: { type: 'string', format: 'date-time' },
     last_used_at: { type: ['string', 'null'], format: 'date-time' },
   },
   required: ['id', 'issuer', 'audience', 'subject_pattern', 'claims', 'scopes', 'ttl_seconds', 'created_at'],
@@ -2987,7 +2988,7 @@ RESPONSES['GET /v1/auth/oidc/trusts'] = {
 };
 RESPONSES['GET /v1/auth/oidc/trusts/{id}'] = { '200': ref('OidcTrust') };
 RESPONSES['DELETE /v1/auth/oidc/trusts/{id}'] = {
-  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer' } }, required: ['ok', 'keys_revoked'] },
+  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer', description: 'Live keys revoked: those the trust minted that had not expired, and the keys minted from them.' } }, required: ['ok', 'keys_revoked'] },
 };
 RESPONSES['POST /v1/auth/oidc/exchange'] = {
   '200': {

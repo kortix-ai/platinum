@@ -159,6 +159,63 @@ dbTest('a token no trust admits is refused, and the org that expected it sees a 
   expect(rows[0].metadata.reason).toBe('no_matching_trust');
 });
 
+dbTest('a denied token lands only in the log of an org whose trust pins its tenant, never one that only shares issuer and audience', async () => {
+  // orgB trusts GitHub for the same audience, pinned to OTHER tenants: by subject
+  // prefix, and by an exact owner id. An acme token must not reach orgB's log.
+  const bySub = await call(admin(orgB), 'POST', '/v1/auth/oidc/trusts', {
+    issuer: GITHUB_ISSUER, audience: 'https://github.com/acme', subject_pattern: 'repo:other/*', scopes: ['sandboxes:*'],
+  });
+  const byClaim = await call(admin(orgB), 'POST', '/v1/auth/oidc/trusts', {
+    issuer: GITHUB_ISSUER, audience: 'https://github.com/acme', subject_pattern: 'repo:*', claims: { repository_owner_id: '9999' }, scopes: ['sandboxes:*'],
+  });
+  expect(bySub.status).toBe(201);
+  expect(byClaim.status).toBe(201);
+  try {
+    await flushAudit();
+    const [before] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${orgA} AND action = 'oidc.exchange' AND status = 'denied'`;
+    const r = await exchange(await sign(gh, githubClaims({ ref: 'refs/tags/v2', sha: 'deadbeef', actor: 'acme-dev' })));
+    expect(r.status).toBe(403);
+    // Naming orgB does not route the denial there either.
+    expect((await exchange(await sign(gh, githubClaims({ ref: 'refs/tags/v3' })), orgB)).status).toBe(403);
+    await flushAudit();
+    const leaked = await pg`SELECT metadata FROM audit_events WHERE org_id = ${orgB} AND action = 'oidc.exchange' AND status = 'denied'`;
+    expect(leaked.length).toBe(0);
+    // orgA pins acme (repo:acme/*), so it still sees the denial of its own tenant's token.
+    const [after] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${orgA} AND action = 'oidc.exchange' AND status = 'denied'`;
+    expect(after.n).toBe(before.n + 1);
+  } finally {
+    for (const t of [bySub.body?.id, byClaim.body?.id]) if (t) await call(admin(orgB), 'DELETE', `/v1/auth/oidc/trusts/${t}`);
+  }
+});
+
+dbTest('a trust made with an API key records that key, and stops minting once the key is revoked', async () => {
+  const keyId = `key_oidcmaker${process.pid}${Date.now().toString(36)}`;
+  await pg`INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name)
+           VALUES (${keyId}, ${orgA}, ${MAKER}, ${`pt_live_${keyId.slice(4, 17)}`}, 'x', '["*"]'::jsonb, 'maker key')`;
+  const aud = 'https://github.com/acme-by-key';
+  const made = await call({ orgId: orgA, orgRole: 'admin', apiKeyId: keyId, scopes: ['*'], userId: MAKER }, 'POST', '/v1/auth/oidc/trusts', {
+    issuer: GITHUB_ISSUER, audience: aud, subject_pattern: 'repo:acme/*', scopes: ['sandboxes:*'],
+  });
+  expect(made.status).toBe(201);
+  try {
+    expect(made.body.created_by).toBe(keyId);
+    expect((await exchange(await sign(gh, githubClaims({ aud })))).status).toBe(200);
+    // The maker is still an admin of orgA; only the key that made the trust is revoked.
+    await pg`UPDATE api_keys SET revoked_at = now() WHERE id = ${keyId}`;
+    const r = await exchange(await sign(gh, githubClaims({ aud })));
+    expect(r.status).toBe(403);
+    expect(r.body.code).toBe('trust_creator_gone');
+  } finally {
+    await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${made.body.id}`);
+  }
+  // A dashboard session still records the person.
+  const bySession = await call(admin(orgA), 'POST', '/v1/auth/oidc/trusts', {
+    issuer: GITHUB_ISSUER, audience: aud, subject_pattern: 'repo:acme/*', scopes: ['sandboxes:*'],
+  });
+  expect(bySession.body.created_by).toBe(MAKER);
+  await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${bySession.body.id}`);
+});
+
 dbTest('a bad signature, an expired token and an untrusted issuer are refused', async () => {
   const rogue = await makeKey('gh-1', 'RS256');
   expect((await exchange(await sign(rogue, githubClaims()))).body.code).toBe('bad_signature');
@@ -197,6 +254,13 @@ dbTest('GitLab and Buildkite tokens; two orgs trusting one token is ambiguous un
   const amb = await exchange(await sign(gl, gitlabClaims()));
   expect(amb.status).toBe(409);
   expect(amb.body.code).toBe('ambiguous_org');
+  // Both orgs' trusts admit the token, so both see the refusal.
+  await flushAudit();
+  for (const o of [orgA, orgB]) {
+    const rows = await pg`SELECT 1 FROM audit_events WHERE org_id = ${o} AND action = 'oidc.exchange'
+                            AND status = 'denied' AND metadata->>'reason' = 'ambiguous_org'`;
+    expect(rows.length).toBe(1);
+  }
   const picked = await exchange(await sign(gl, gitlabClaims()), orgB);
   expect(picked.status).toBe(200);
   expect(picked.body.org_id).toBe(orgB);
@@ -259,3 +323,39 @@ dbTest('deleting a trust revokes the keys it minted; the next exchange is refuse
   expect(r.status).toBe(401);   // no live GitHub trust anywhere now
   expect((await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${ghTrust}`)).status).toBe(404);
 });
+
+dbTest('deleting a busy trust revokes its live keys in bounded statements, past the driver parameter limit', async () => {
+  // More live keys than one statement may carry parameters (postgres.js: 65534),
+  // plus expired ones from finished jobs, and a key minted from a live one.
+  const LIVE = 66_000, EXPIRED = 3_000;
+  const made = await call(admin(orgA), 'POST', '/v1/auth/oidc/trusts', {
+    issuer: GITHUB_ISSUER, audience: 'https://github.com/acme-busy', subject_pattern: 'repo:acme/*', scopes: ['sandboxes:*'],
+  });
+  expect(made.status).toBe(201);
+  const trustId: string = made.body.id;
+  const tag = `bulk${process.pid}x${Date.now().toString(36)}`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, expires_at, oidc_trust_id)
+           SELECT 'key_' || ${tag} || '_' || g, ${orgA}, 'pt_live_' || ${tag} || '_' || g, 'x', '["sandboxes:*"]'::jsonb, 'oidc: bulk',
+                  CASE WHEN g <= ${LIVE} THEN now() + interval '1 hour' ELSE now() - interval '1 hour' END, ${trustId}
+             FROM generate_series(1, ${LIVE + EXPIRED}) g`;
+  await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, expires_at, sandbox_id, parent_key_id)
+           VALUES (${`key_${tag}_child`}, ${orgA}, ${`pt_live_${tag}_child`}, 'x', '["sandbox:sbx_x"]'::jsonb, 'child',
+                   now() + interval '30 minutes', 'sbx_x', ${`key_${tag}_1`})`;
+  try {
+    const del = await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${trustId}`);
+    expect(del.status).toBe(200);
+    expect(del.body.keys_revoked).toBe(LIVE + 1);
+    const [t] = await pg`SELECT deleted_at FROM oidc_trusts WHERE id = ${trustId}`;
+    expect(t.deleted_at).not.toBeNull();
+    const [n] = await pg`SELECT count(*) FILTER (WHERE revoked_at IS NOT NULL)::int AS revoked,
+                                count(*) FILTER (WHERE revoked_at IS NULL AND expires_at > now())::int AS live
+                           FROM api_keys WHERE id LIKE ${`key_${tag}_%`}`;
+    expect(n.revoked).toBe(LIVE + 1);
+    expect(n.live).toBe(0);
+    const [inv] = await pg`SELECT count(DISTINCT cache_key)::int AS n FROM auth_invalidations WHERE cache_key LIKE ${`apikey:pt_live_${tag}_%`}`;
+    expect(inv.n).toBe(LIVE + 1);
+  } finally {
+    await pg`DELETE FROM auth_invalidations WHERE cache_key LIKE ${`apikey:pt_live_${tag}_%`}`;
+    await pg`DELETE FROM api_keys WHERE id LIKE ${`key_${tag}_%`}`;
+  }
+}, 120_000);
