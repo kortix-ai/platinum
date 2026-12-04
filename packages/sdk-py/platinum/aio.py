@@ -622,8 +622,9 @@ class _AsyncBrowsers:
         ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
         (http, https or socks5; credentials may instead ride in the URL), or Platinum's
         residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
-        languages follow the exit country (with a fingerprint on, its ``country`` defaults to
-        the proxy's) and WebRTC never sends UDP around the proxy.
+        languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
+        its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
+        For your own proxy, ``country`` routes nothing: your proxy picks the exit.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies

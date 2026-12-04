@@ -31,6 +31,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `get` asks the browser whether Chromium answers. `list` does not. So a browser that `get` reports as `unresponsive` can show as `running` in `list`.
 
+Each browser carries `started_in_ms`: how long its create took, from the request until it took CDP connections. It is `null` while the browser starts and for one that never became ready. The dashboard shows it for each browser, with the median above the list.
+
 | Status | Meaning |
 | --- | --- |
 | `starting` | Being created. |

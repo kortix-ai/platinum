@@ -91,7 +91,7 @@ SFS_PG_DSN=postgres://u:pw@db/x
 SFS_PG_CONNS=6
 SFS_FILES_TOKEN=tok-secret
 S3_ACCESS_KEY=AK
-S3_SECRET_KEY=SK
+S3_SECRET_KEY=fixture
 METAD_ARGS="-allow cred,10.0.0.0/8 -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks -kv=pg -durability s3 -s3-endpoint https://s3.nl-ams.scw.cloud -s3-bucket b -s3-prefix p -vol-root p/vol -peer http://x:7601 -gc-keep 24h"
 EOF
 M="$T/mrender"
@@ -100,10 +100,12 @@ E="$M/etc/platinum/sharedfs-metad-fdb.env"
 [ $rc = 0 ] && [ -f "$E" ] && pass "install-metad --render writes the env" || fail "metad render rc=$rc: $out"
 want='METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen 10.0.0.1:7600 -http 10.0.0.1:7601 -files 10.0.0.1:7602 -chunks /var/platinum/data/sharedfs/chunks -files-cache /var/platinum/data/sharedfs/files-cache -cache-max 200G -allow cred,10.0.0.0/8 -durability s3 -s3-endpoint https://s3.nl-ams.scw.cloud -s3-bucket b -s3-prefix p -vol-root p/vol -gc-keep 24h'
 [ "$(grep '^METAD_ARGS=' "$E")" = "$want" ] && pass "METAD_ARGS: fdb store and this box's addresses; every other flag carried; -peer, -kv=pg, old -chunks/-files dropped" || fail "args: $(grep '^METAD_ARGS=' "$E")"
-grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=SK$' "$E" && ! grep -q '^SFS_PG' "$E" \
+grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=fixture$' "$E" && ! grep -q '^SFS_PG' "$E" \
   && pass "the token and S3 keys are carried, the Postgres settings dropped" || fail "env vars: $(cut -d= -f1 "$E" | tr '\n' ' ')"
 [ "$(stat -c %a "$E" 2>/dev/null || stat -f %Lp "$E")" = 600 ] && pass "the env file is 0600" || fail "env mode"
-echo "$out" | grep -q 'tok-secret\|SK' && fail "a secret was printed" || pass "no secret is printed"
+# The secrets are distinctive values matched exactly: the old fixture "SK" matched any output
+# that happened to contain those two letters, e.g. a mktemp path (CI 2026-12-03, #3946).
+echo "$out" | grep -qF -e 'tok-secret' -e 'fixture' && fail "a secret was printed" || pass "no secret is printed"
 MD="$M/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf"
 grep -q '^CPUAffinity=12-15 28-31$' "$MD" && pass "metad is pinned to cores 12-15 (and their SMT siblings), off fdbserver's" || fail "metad cpus: $(cat "$MD" 2>/dev/null)"
 bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" --cpus x --render "$T/mbad" >/dev/null 2>&1 && fail "--cpus x accepted" || pass "refused: --cpus x"

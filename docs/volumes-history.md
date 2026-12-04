@@ -106,6 +106,25 @@ curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&at=before-migr
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## Record who a change is for, and why
+
+On a block volume, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
+
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"to": "before-migration", "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration"}'
+curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT_TOKEN"
+# {"commits": [{"id": "vc_...", "kind": "restore", "author": {"kind": "api_key", ...},
+#   "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration", ...}]}
+```
+
+- `on_behalf_of` is `{kind, id, label}`, all three required: `kind` up to 32 characters, `id` up to 128, `label` up to 200. `message` is up to 2,000. None may be blank, and only `message` may hold a newline or a tab. A bad value is a `400 bad_request` and nothing is written.
+- `author` is still the API key or user that called. `on_behalf_of` sits next to it and never replaces it.
+- A JSON body takes both fields: an upload plan or commit, `files/copy`, `files/move`, `files/folder` and `restore`. `PUT files/content` and `DELETE files` take them as query parameters: `on_behalf_of_kind`, `on_behalf_of_id`, `on_behalf_of_label` and `message`. A URL over 16 KiB is refused with `431`, so send a long message in a JSON body.
+- A write that changes nothing (`outcome: "noop"`) records no pair. A merge commit carries its side commits' pair only when they all agree.
+- A fork, a sandbox mount's commit, a bucket sync and a write through the S3 API record `null` for both.
+- Shared volumes refuse both fields with `422 sharedfs_unsupported`.
+
 ## Limits
 
 | Limit | Value |
