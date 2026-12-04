@@ -53,6 +53,11 @@ exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `bro
 `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,
 `browser_captcha_detect`; manage: `browser_create`, `browser_delete`; solve (opt-in): `browser_captcha_solve`
 
+**runners** — read: `runner_caches_list`; exec: `runner_run` (a managed process, waited to its exit, the output's tail
+returned; cancelling kills it); manage: `runner_create` (`size`, `image`, `caches`, `ttl_seconds`), `runner_finish`
+(`success` keeps or drops the cache writes, then deletes the VM). `sandbox_create` also takes `pool`, `ssh_keys` and
+`ttl_seconds`.
+
 ### Browsers: CAPTCHAs
 
 `browser_captcha_detect` names each CAPTCHA on a tab (Turnstile, the Cloudflare challenge page,

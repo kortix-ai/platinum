@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- `runners.create(size=, image=, caches=, ttl_seconds=)` creates a CI runner VM and returns a `Runner` (id, deadline,
+  cache forks and a sandbox handle); `runners.finish(id, success=)` keeps or drops its cache writes and deletes it;
+  `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`. The async client has the same methods.
+- `auth.oidc_exchange(jwt)` trades a CI job's OIDC token for a short-lived key (sent without the client's key), and
+  `Platinum.from_oidc(jwt)` / `AsyncPlatinum.from_oidc(jwt)` return a client holding it.
+- `sandboxes.create(ttl_seconds=)` and `sandboxes.update(id, ttl_seconds=)`: a hard lifetime, after which the sandbox is
+  deleted.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
   starts, or when it never became ready).
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated

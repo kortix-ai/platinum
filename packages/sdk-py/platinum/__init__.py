@@ -32,7 +32,8 @@ import re
 import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union, cast
+from urllib.parse import quote as _url_quote
 
 import httpx
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
@@ -54,6 +55,8 @@ __all__ = [
     "serialize_network",
     # exec
     "MAX_EXEC_TIMEOUT_MS",
+    # runners
+    "Runner", "RUNNER_SIZES", "RUNNER_IMAGES",
 ]
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
@@ -495,6 +498,9 @@ class Platinum:
         self.webhooks = _Webhooks(self)
         self.browsers = _Browsers(self)
         self.secrets = _Secrets(self)
+        #: Runners: sandboxes sized, imaged and placed for CI work by the API.
+        self.runners = _Runners(self)
+        self.auth = _Auth(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
         self.volumes = _Volumes(self)
@@ -507,6 +513,20 @@ class Platinum:
 
     def close(self) -> None:
         self._http.close()
+
+    @classmethod
+    def from_oidc(cls, token: str, api_url: Optional[str] = None,
+                  timeout: float = _DEFAULT_TIMEOUT,
+                  transport: Optional[httpx.BaseTransport] = None,
+                  retries: int = 3) -> "Platinum":
+        """Exchange a CI job's OIDC token for a short-lived key
+        (``auth.oidc_exchange``) and return a client that uses it — for CI
+        jobs that hold no Platinum key at all."""
+        with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
+                 transport=transport, retries=retries) as anon:
+            minted = anon.auth.oidc_exchange(token)
+        return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
+                   transport=transport, retries=retries)
 
     # ──────────── low-level request (escape hatch) ────────────
     def request(self, method: str, path: str, *,
@@ -542,7 +562,8 @@ class Platinum:
                     headers: Optional[Dict[str, str]] = None,
                     raw: bool = False,
                     raw_response: bool = False,
-                    timeout: Optional[float] = None) -> Any:
+                    timeout: Optional[float] = None,
+                    anonymous: bool = False) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -569,7 +590,14 @@ class Platinum:
         while True:
             try:
                 try:
-                    r = self._http.request(method, self.api_url + path, **kwargs)
+                    if anonymous:
+                        # Routes that authenticate by their body (the OIDC
+                        # exchange) get no authorization header at all.
+                        req = self._http.build_request(method, self.api_url + path, **kwargs)
+                        req.headers.pop("authorization", None)
+                        r = self._http.send(req)
+                    else:
+                        r = self._http.request(method, self.api_url + path, **kwargs)
                 except httpx.TimeoutException as e:
                     raise PlatinumTimeoutError(
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
@@ -656,6 +684,7 @@ class _Sandboxes:
                network: Optional[dict[str, Any]] = None,
                secrets: Optional[List[Any]] = None,
                volumes: Optional[Dict[str, Any]] = None,
+               ttl_seconds: Optional[int] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -706,12 +735,19 @@ class _Sandboxes:
 
             volumes={"/data": vol, "/ref": other.read_only()}
 
+        ``ttl_seconds``: hard lifetime (60..86400). The sandbox is DELETED, not
+        stopped, this long after the create, and billing ends there; the
+        response carries the deadline as ``expires_at`` and
+        ``update(id, ttl_seconds=...)`` moves it.
+
         ``type`` is deprecated: the API ignores it, so it is no longer sent and
         passing it emits a DeprecationWarning.
         """
         if type is not None:
             _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = _check_ttl(ttl_seconds)
         if template is not None:
             body["template"] = template
         if image is not None:
@@ -747,9 +783,16 @@ class _Sandboxes:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
         if volumes is not None:
             body["volumes"] = serialize_volume_mounts(volumes)
+        return self._post_create(body, wait_for_running, wait_timeout_ms)[0]
 
+    def _post_create(self, body: Dict[str, Any], wait_for_running: bool,
+                     wait_timeout_ms: Optional[int]) -> "tuple[Sandbox, dict[str, Any]]":
+        """POST /v1/sandboxes with a body already on the wire shape, plus the
+        running-wait. Returns the handle and the raw create answer, which
+        carries fields the handle does not keep (a runner's ``runner`` block)."""
         query = None
         rpc_timeout = None
+        effective_wait = 60_000
         # Passing wait_timeout_ms alone implies waiting (same rule as the TS
         # SDK, where waitTimeoutMs without waitForRunning already waited).
         if wait_for_running or wait_timeout_ms is not None:
@@ -767,7 +810,7 @@ class _Sandboxes:
         if query is not None and r.get("state") != "running":
             sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                             poll_past_deadline=False, last=r)
-        return sbx
+        return sbx, r
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -832,22 +875,236 @@ class _Sandboxes:
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
     def update(self, sandbox_id: str, *, name: Optional[str] = None,
-               auto_resume: Optional[bool] = None) -> dict[str, Any]:
+               auto_resume: Optional[bool] = None,
+               ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
 
         ``name`` sets the display label (``""`` clears it; 409 if another
         active sandbox uses it). ``auto_resume=False`` stops an inbound request
         to an exposed port from waking the sandbox while it is stopped; only
-        ``start()``/``resume()`` bring it back."""
-        body: dict[str, Any] = {}
-        if name is not None:
-            body["name"] = name
-        if auto_resume is not None:
-            body["auto_resume"] = auto_resume
-        if not body:
-            raise ValueError("update() needs at least one field")
+        ``start()``/``resume()`` bring it back. ``ttl_seconds`` sets a new hard
+        lifetime counted from now (60..86400)."""
+        body = _update_body(name, auto_resume, ttl_seconds)
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json=body))
+
+
+def _update_body(name: Optional[str], auto_resume: Optional[bool],
+                 ttl_seconds: Optional[int]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    if name is not None:
+        body["name"] = name
+    if auto_resume is not None:
+        body["auto_resume"] = auto_resume
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = _check_ttl(ttl_seconds)
+    if not body:
+        raise ValueError("update() needs at least one field")
+    return body
+
+
+# ── Runners as compute ────────────────────────────────────────────────────────
+# A runner VM is an ordinary sandbox the API sizes, images and places for CI
+# work (POST /v1/sandboxes {runner: {...}}). Exec, processes and the terminal
+# are the sandbox ones. Named caches: each (org, tag) is a volume; a runner
+# mounts its own fork at ``path``, and ``runners.finish(id, success=True)``
+# promotes the forks to the next cache version (last writer wins) while
+# ``success=False`` — or an expiry, or a delete without finish — discards them.
+
+#: The runner sizes the API accepts.
+RUNNER_SIZES = ("2vcpu", "4vcpu", "8vcpu", "16vcpu", "32vcpu")
+#: The runner images the API accepts; ``ubuntu-2404`` when omitted.
+RUNNER_IMAGES = ("ubuntu-2404", "ubuntu-2204")
+_TTL_MIN_SECONDS = 60
+_TTL_MAX_SECONDS = 86_400
+#: The finish call stops writers and promotes volumes; give it room.
+_RUNNER_FINISH_TIMEOUT = 300.0
+
+
+def _check_ttl(ttl: Any, field: str = "ttl_seconds") -> int:
+    """A ``ttl_seconds`` before it is sent: whole seconds in 60..86400."""
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or not (_TTL_MIN_SECONDS <= ttl <= _TTL_MAX_SECONDS):
+        raise ValueError(f"{field} must be a whole number of seconds from {_TTL_MIN_SECONDS} to {_TTL_MAX_SECONDS}")
+    return ttl
+
+
+def _runner_create_body(size: str, image: Optional[str], caches: Optional[List[Dict[str, Any]]],
+                        ttl_seconds: Optional[int], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """The POST /v1/sandboxes body of a runner create, rebuilt field by field
+    so a misspelt key is an error here rather than silently dropped."""
+    if size not in RUNNER_SIZES:
+        raise ValueError(f"size must be one of {', '.join(RUNNER_SIZES)}")
+    if image is not None and image not in RUNNER_IMAGES:
+        raise ValueError(f"image must be one of {', '.join(RUNNER_IMAGES)}")
+    runner: Dict[str, Any] = {"size": size}
+    if image is not None:
+        runner["image"] = image
+    if caches is not None:
+        out = []
+        seen: Set[str] = set()
+        for i, c in enumerate(caches):
+            if (not isinstance(c, dict) or not isinstance(c.get("tag"), str) or not c["tag"]
+                    or not isinstance(c.get("path"), str) or not c["path"].startswith("/")):
+                raise ValueError(f"caches[{i}] needs a tag and an absolute path")
+            if c["path"] in seen:
+                raise ValueError(f"caches[{i}]: {c['path']} is mounted twice")
+            seen.add(c["path"])
+            entry: Dict[str, Any] = {"tag": c["tag"], "path": c["path"]}
+            if c.get("size_gb") is not None:
+                sg = c["size_gb"]
+                if isinstance(sg, bool) or not isinstance(sg, int) or sg < 1:
+                    raise ValueError(f"caches[{i}].size_gb must be a positive whole number")
+                entry["size_gb"] = sg
+            out.append(entry)
+        runner["caches"] = out
+    if ttl_seconds is not None:
+        runner["ttl_seconds"] = _check_ttl(ttl_seconds)
+    body: Dict[str, Any] = {"runner": runner}
+    for k, v in extra.items():
+        if v is not None:
+            body[k] = v
+    return body
+
+
+def _runner_info(r: Dict[str, Any], size: str, image: Optional[str]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """(expires_at, the runner block) from a runner create's answer."""
+    info: Dict[str, Any] = r["runner"] if isinstance(r.get("runner"), dict) else {}
+    expires_at = r["expires_at"] if isinstance(r.get("expires_at"), str) else info.get("expires_at")
+    return expires_at, {
+        "size": info.get("size", size),
+        "image": info.get("image", image or "ubuntu-2404"),
+        "expires_at": info.get("expires_at", expires_at),
+        "caches": info["caches"] if isinstance(info.get("caches"), list) else [],
+    }
+
+
+def _to_runner_caches(raw: Any) -> List[Dict[str, Any]]:
+    """GET /v1/runners/caches, whether it arrives bare or as ``{caches}``."""
+    rows = raw if isinstance(raw, list) else ((raw.get("caches") if isinstance(raw, dict) else None) or [])
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        # The API sends used_bytes and last_used_at (api/runnerCaches.ts); size / last_used are the SDK's names.
+        size = next((r.get(k) for k in ("size", "used_bytes", "size_bytes")
+                     if isinstance(r.get(k), int) and not isinstance(r.get(k), bool)), None)
+        last_used = next((r.get(k) for k in ("last_used", "last_used_at") if isinstance(r.get(k), str)), None)
+        out.append({**r, "tag": str(r.get("tag") or ""), "size": size,
+                    "last_used": last_used,
+                    "versions": r.get("versions") if isinstance(r.get("versions"), int) else None})
+    return out
+
+
+def _cache_tag_segment(tag: Any) -> str:
+    """A cache tag as one URL segment. The API owns the tag rules; this refuses
+    only what could not be one segment (empty, a slash, ``.``/``..``, control
+    characters)."""
+    if (not isinstance(tag, str) or not tag or len(tag) > 128 or tag in (".", "..")
+            or any(ch in "/\\" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tag)):
+        raise ValueError("cache tag must be 1-128 characters with no slash or control characters")
+    return _url_quote(tag, safe="")
+
+
+def _finish_body(success: Any) -> Dict[str, Any]:
+    if not isinstance(success, bool):
+        raise ValueError("runners.finish needs success=True or success=False")
+    return {"success": success}
+
+
+def _oidc_body(token: Any) -> Dict[str, Any]:
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("oidc_exchange needs the OIDC token (a JWT)")
+    return {"token": token.strip()}
+
+
+class Runner:
+    """``runners.create()``'s answer: the runner's ``id`` and ``expires_at``,
+    the ``runner`` block of the create response (size, image, expires_at, and
+    caches with their volume and fork ids), and a ``sandbox`` handle to run
+    commands with (``runner.sandbox.process.start(...)``, ``.exec``, ``.sh``)."""
+
+    def __init__(self, id: str, state: Optional[str], expires_at: Optional[str],
+                 runner: Dict[str, Any], sandbox: Any):
+        self.id = id
+        self.state = state
+        self.expires_at = expires_at
+        self.runner = runner
+        self.sandbox = sandbox
+
+    def __repr__(self) -> str:
+        return (f"Runner(id={self.id!r}, size={self.runner.get('size')!r}, "
+                f"state={self.state!r}, expires_at={self.expires_at!r})")
+
+
+class _RunnerCaches:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        """GET /v1/runners/caches — tag, size, last_used and versions of each."""
+        return _to_runner_caches(self._c.request("GET", "/v1/runners/caches"))
+
+    def delete(self, tag: str) -> None:
+        """DELETE /v1/runners/caches/:tag — the cache and every version of it."""
+        self._c.request("DELETE", f"/v1/runners/caches/{_cache_tag_segment(tag)}")
+
+
+class _Runners:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.caches = _RunnerCaches(client)
+
+    def create(self, *, size: str,
+               image: Optional[str] = None,
+               caches: Optional[List[Dict[str, Any]]] = None,
+               ttl_seconds: Optional[int] = None,
+               name: Optional[str] = None,
+               region: Optional[str] = None,
+               env: Optional[Dict[str, str]] = None,
+               ssh_keys: Optional[List[str]] = None,
+               metadata: Optional[Dict[str, Any]] = None,
+               wait_for_running: bool = False,
+               wait_timeout_ms: Optional[int] = None) -> Runner:
+        """POST /v1/sandboxes ``{runner: {size, image?, caches?, ttl_seconds?}}``.
+
+        ``size``: one of :data:`RUNNER_SIZES`. ``image``: one of
+        :data:`RUNNER_IMAGES` (default ``ubuntu-2404``). ``caches``:
+        ``[{"tag": "npm", "path": "/root/.npm", "size_gb": 20}]`` — each mounts
+        this VM's own fork of the org's cache ``tag``. ``ttl_seconds``: hard
+        lifetime (default 3600, max 86400). ``wait_for_running`` /
+        ``wait_timeout_ms`` as for ``sandboxes.create``."""
+        body = _runner_create_body(size, image, caches, ttl_seconds,
+                                   {"name": name, "region": region, "env": env,
+                                    "ssh_keys": ssh_keys, "metadata": metadata})
+        sbx, r = self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms)
+        expires_at, info = _runner_info(r, size, image)
+        return Runner(r["id"], r.get("state"), expires_at, info, sbx)
+
+    def finish(self, runner_id: str, *, success: bool) -> Dict[str, Any]:
+        """POST /v1/sandboxes/:id/runner/finish — stops the VM's writers,
+        promotes its cache forks to the next version when ``success`` (last
+        writer wins) or discards them, then deletes the VM."""
+        return cast("Dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
+            json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+
+    def delete(self, runner_id: str) -> None:
+        """DELETE /v1/sandboxes/:id — without a finish, which discards its cache forks."""
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}")
+
+
+class _Auth:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def oidc_exchange(self, token: str) -> Dict[str, Any]:
+        """POST /v1/auth/oidc/exchange — trade a CI job's OIDC token (GitHub
+        Actions, GitLab, Buildkite) for a short-lived API key scoped by the
+        organization's matching trust: ``{api_key, expires_at, org_id,
+        scopes}``. Sent without this client's key; use
+        :meth:`Platinum.from_oidc` when there is no key to build a client with."""
+        return cast("Dict[str, Any]", self._c._call(
+            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token), anonymous=True))
 
 
 class _Templates:

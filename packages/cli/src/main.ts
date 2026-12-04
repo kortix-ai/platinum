@@ -29,6 +29,7 @@ import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
 import { runnerCommand } from './commands/runner';
+import { authCommand } from './commands/auth';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
@@ -62,6 +63,7 @@ const main = defineCommand({
     webhook: webhookCommand,
     browser: browserCommand,
     runner: runnerCommand,
+    auth: authCommand,
     billing: billingCommand,
     audit: auditCommand,
     api: apiCommand,
@@ -87,7 +89,10 @@ function hoistGlobalFlags(argv: string[]): string[] {
     if (VALUE_FLAGS.has(a) && i < argv.length && !argv[i].startsWith('-')) { lead.push(argv[i]); i++; }
   }
   if (!lead.length || i >= argv.length) return argv;   // nothing leading, or root-level `--help`/`--version`
-  return [...argv.slice(i), ...lead];
+  // Before any `--`: what follows it is a command's words (`pt runner run ID -- make`), not flags.
+  const rest = argv.slice(i);
+  const dd = rest.indexOf('--');
+  return dd < 0 ? [...rest, ...lead] : [...rest.slice(0, dd), ...lead, ...rest.slice(dd)];
 }
 
 // Shown after the auto-generated usage, keyed by command path.
@@ -128,8 +133,17 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt app rollback my-app', 'roll back to the previous release'],
   ],
   'pt runner': [
-    ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that job'],
-    ['pt runner ssh 456', 'the same, by GitHub job id'],
+    ['pt runner create --size 4vcpu --cache npm:/root/.npm --ttl 1h', 'a CI runner VM; prints its id'],
+    ['pt runner run <id> -- npm test', "stream a command; exits with the command's status"],
+    ['pt runner finish <id> --success', 'keep its cache writes, delete the VM'],
+    ['pt runner caches ls', "the org's named caches"],
+    ['pt runner ssh <id>', 'a shell in a runner VM'],
+    ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that GitHub job'],
+  ],
+  'pt auth': [
+    ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],
+    ['pt auth oidc exchange --github --audience platinum', 'the same in GitHub Actions (needs id-token: write)'],
+    ['pt auth oidc trusts create --issuer https://gitlab.com --audience platinum --subject "project_path:acme/*" --scope sandboxes:write', 'accept those tokens (org admin)'],
   ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],

@@ -70,7 +70,7 @@ sbx = client.sandboxes.create(
 )
 ```
 
-`create` also accepts lifecycle timers, `ssh_keys`, `gpus`, `metadata`, and `volumes`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [networking](../networking.md), and [volumes](#volumes).
+`create` also accepts lifecycle timers, `ssh_keys`, `gpus`, `metadata`, and `volumes`. `ttl_seconds` (60 to 86400) is a hard lifetime: the sandbox is deleted, not stopped, at `expires_at`. `update(id, ttl_seconds=)` sets a new one, counted from then. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [networking](../networking.md), and [volumes](#volumes).
 
 Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the handle with `sbx.exposed_url(port)`.
 
@@ -272,6 +272,39 @@ pw = p.chromium.connect_over_cdp(browser["cdp_url"])
 | `profiles.update(profile_id, exportable=, metadata=)` | Seal a profile (`exportable=False`, permanent) or replace its metadata |
 | `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | Replace or read the state as Playwright `storageState` JSON |
 | `signing_keys.create(name=, signature_agent=, private_key=)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=)` / `signing_keys.delete(key_id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create(web_bot_auth={"key_id": ...})` signs with one |
+
+## Runners
+
+`client.runners` creates CI runner VMs: Ubuntu sandboxes the API sizes, images and places for build and test work. A runner has a hard lifetime (`ttl_seconds`, default 3600, max 86400): it is deleted at `expires_at`. Named caches are volumes, one per tag in your organization. Each runner mounts its own fork of a cache at `path`. `finish(id, success=True)` keeps the runner's cache writes as the next version (last writer wins). `success=False` drops them. Both delete the runner. A runner that expires or is deleted without a finish drops its cache writes. The async client has the same methods, awaited.
+
+```python
+runner = client.runners.create(
+    size="4vcpu", caches=[{"tag": "npm", "path": "/root/.npm"}], ttl_seconds=1800,
+    wait_for_running=True,
+)
+p = runner.sandbox.process.start("npm ci && npm test", cwd="/src")
+for chunk in p.stream():
+    if chunk.type == "stdout":
+        print(chunk.data, end="")
+done = p.wait()
+client.runners.finish(runner.id, success=done.exit_code == 0)
+```
+
+| `client.runners` | |
+|---|---|
+| `create(size=, image=, caches=, ttl_seconds=, name=, region=, env=, ssh_keys=, metadata=, wait_for_running=, wait_timeout_ms=)` | `size`: `2vcpu`, `4vcpu`, `8vcpu`, `16vcpu` or `32vcpu`. `image`: `ubuntu-2404` (default) or `ubuntu-2204`. `caches`: `[{"tag", "path", "size_gb"?}]`. Returns a `Runner` with `id`, `state`, `expires_at`, `runner` (a dict: `size`, `image`, `expires_at` and each cache's `volume_id` and `fork_volume_id`) and `sandbox`, the handle to run commands with |
+| `finish(runner_id, success=)` | Keep (`True`) or drop (`False`) the runner's cache writes, then delete it |
+| `delete(runner_id)` | Delete the runner without a finish; its cache writes are dropped |
+| `caches.list()` / `caches.delete(tag)` | Your organization's caches (`tag`, `size`, `last_used`, `versions`) / delete one and every version of it |
+
+### Log in from CI with OIDC
+
+A CI job can trade its own OIDC token (GitHub Actions, GitLab, Buildkite) for a short-lived API key. An organization admin first creates a trust that names the issuer, the audience, a glob on the token's `sub`, and the scopes the key gets (`pt auth oidc trusts create`). The exchange sends no API key.
+
+```python
+client = Platinum.from_oidc(os.environ["CI_JOB_JWT_V2"])
+# or, with a client in hand: client.auth.oidc_exchange(jwt) -> {api_key, expires_at, org_id, scopes}
+```
 
 ## Templates
 

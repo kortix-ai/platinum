@@ -31,6 +31,7 @@ import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
 } from './defaultSandbox.js';
 import { registerBrowserTools } from './browserTools.js';
+import { registerRunnerTools } from './runnerTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
 export type { CdpRoute } from './browserPool.js';
@@ -1023,6 +1024,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      pool: z.string().min(1).max(64).regex(/^[a-z0-9-]+$/, 'pool name').optional()
+        .describe("Host pool to place on (e.g. 'fast'); omit for the general fleet. Falls back to the general fleet when the pool is full."),
+      ssh_keys: z.array(z.string().min(1).max(16_384)).max(16).optional()
+        .describe('OpenSSH public keys written to /root/.ssh/authorized_keys.'),
+      ttl_seconds: z.number().int().min(60).max(86_400).optional()
+        .describe('Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after creation.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1056,6 +1063,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
+      expires_at: z.string().nullable().optional().describe('Only with ttl_seconds: when the sandbox is deleted.'),
       secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
       mounts: z.array(z.object({
@@ -1077,6 +1085,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
+        ...(a.pool ? { pool: a.pool } : {}),
+        ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
+        ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),
         secrets: a.secrets,
         volumes: a.volumes
           ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
@@ -1113,6 +1124,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
+      const expiresAt = a.ttl_seconds !== undefined ? (st.expiresAt ?? null) : undefined;
+      if (a.ttl_seconds !== undefined) lines.push(`[hard lifetime: deleted at ${expiresAt ?? `${a.ttl_seconds}s after creation`}]`);
+      if (a.pool && st.placedPool && st.placedPool !== a.pool) lines.push(`[pool ${a.pool} was full: placed on ${st.placedPool}]`);
       if (mounts?.length) {
         lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}${m.code ? ` (${m.code})` : ''}`).join(', ')}]`);
       }
@@ -1125,6 +1139,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
+          ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
           ...(attached ? { secrets: attached } : {}),
           ...(mounts ? { mounts } : {}),
         },
@@ -2269,6 +2284,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (!confined) {
     registerBrowserTools(server, client, { can: enabled, pool: opts.browserPool ?? defaultBrowserPool });
   }
+
+  // ═══ Runners ═════════════════════════════════════════════════════════════
+  // See runnerTools.ts. A runner VM is outside the confined sandbox too.
+  if (!confined) registerRunnerTools(server, client, { can: enabled });
 
   return server;
 }

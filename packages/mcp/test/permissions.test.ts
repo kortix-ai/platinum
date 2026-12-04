@@ -14,18 +14,19 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
   'secret_list', 'secret_get', 'sandbox_secrets_list',
   'volume_list', 'volume_ls', 'volume_read', 'volume_history',
-  'browser_list', 'browser_get'];
+  'browser_list', 'browser_get', 'runner_caches_list'];
 const EXEC = ['run_command', 'run_code',
   'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
   'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
-  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect'];
+  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect',
+  'runner_run'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
   'volume_write', 'volume_remove', 'volume_move', 'sandbox_volume_commit', 'sandbox_volume_pull'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
   'volume_create', 'volume_delete', 'volume_restore', 'volume_fork',
-  'browser_create', 'browser_delete'];
+  'browser_create', 'browser_delete', 'runner_create', 'runner_finish'];
 // Opt-in like manage: solving a CAPTCHA can break a site's terms.
 const SOLVE = ['browser_captcha_solve'];
 

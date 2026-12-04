@@ -32,6 +32,14 @@ export PLATINUM_API_KEY=pt_live_…
 
 Mint scoped API keys for automation: `pt key create --name ci --scope sandboxes:read --expires-in 30`. See [API keys](api-keys.md).
 
+A CI job can log in with its own OIDC token instead of a stored key. `pt auth oidc exchange` trades the token for a short-lived key and stores it for the profile:
+
+| Command | What it does |
+|---|---|
+| `pt auth oidc exchange --token <jwt\|@file\|$ENV\|->` | Trade a GitHub Actions, GitLab or Buildkite job token for a short-lived key. `--print-key` prints the key instead of storing it. |
+| `pt auth oidc exchange --github [--audience aud]` | The same in GitHub Actions, fetching the job's token (the job needs `permissions: id-token: write`). |
+| `pt auth oidc trusts create --issuer url --audience aud --subject glob --scope s [--claim k=glob] [--ttl 15m]` / `ls` / `rm <id>` | Org admins: which tokens the organization accepts, and the scopes and lifetime of the keys they get. |
+
 ## Global flags and environment variables
 
 Every command accepts these flags, before or after the subcommand.
@@ -80,7 +88,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 
 | Command | What it does |
 |---|---|
-| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [-v NAME:/mount] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). `-v` mounts a [volume](#manage-volumes). |
+| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [-v NAME:/mount] [--ttl 1h] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). `--ttl` is a hard lifetime: the sandbox is deleted, not stopped, after it (60 s to 24 h). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). `-v` mounts a [volume](#manage-volumes). |
 | `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
@@ -198,6 +206,24 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Sign every request the browser sends under the platform key / one of your signing keys. See [Web Bot Auth](browsers.md#web-bot-auth). |
 | `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Create a Web Bot Auth signing key: generated, or uploaded from a PEM or JWK file (`-` reads stdin). Never prints the private key. |
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | List, show, rotate, or delete signing keys. |
+
+## Run CI work on runner VMs
+
+`pt runner` creates CI runner VMs: Ubuntu sandboxes sized and placed for build and test work, deleted at their TTL. Named caches are volumes, one per tag in your organization; each runner mounts its own fork. `finish --success` keeps the runner's cache writes as the next version of each cache, and `--failure` drops them. Both delete the runner.
+
+| Command | What it does |
+|---|---|
+| `pt runner create --size 2vcpu\|4vcpu\|8vcpu\|16vcpu\|32vcpu [--image ubuntu-2404\|ubuntu-2204] [--cache tag:/path[:size_gb]] [--ttl 1h] [--ssh-key key\|@file] [--env K=V] [--json]` | Create a runner, wait until it runs, and print its id. `--cache` repeats. `--ttl` takes seconds or `30m`, `1h`, `1d` (default 1h, max 24h). |
+| `pt runner run <id> -- <cmd…> [--cwd dir] [--env K=V] [--timeout 30m]` | Run a command as a managed process, stream its output, and exit with its status. The first Ctrl-C goes to the command. |
+| `pt runner ssh <id>` | Open a shell in a runner. A GitHub Actions job id or job URL opens the VM running that job. |
+| `pt runner finish <id> --success\|--failure` | Keep or drop the runner's cache writes, then delete it. |
+| `pt runner rm <id>` | Delete a runner without a finish. Its cache writes are dropped. |
+| `pt runner caches ls` / `rm <tag>` | List your organization's caches / delete one and every version of it. |
+
+```bash
+id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)
+if pt runner run "$id" -- 'cd /src && npm ci && npm test'; then pt runner finish "$id" --success; else pt runner finish "$id" --failure; fi
+```
 
 ## Deploy apps
 
