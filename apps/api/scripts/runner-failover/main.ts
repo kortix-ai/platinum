@@ -38,11 +38,37 @@ async function notify(url: string | undefined, text: string) {
   }
 }
 
+/**
+ * Whether a tick can run with this env. Not configured yet (no token, not
+ * enabled) is a skip with a notice, not a failure: #3804 merged the schedule
+ * before its secrets existed, and every tick from 2026-11-28 14:41 failed
+ * (45 of 45 by 11-29 13:00), a red run every 30 minutes for a watchdog that
+ * was never on. Enabled without a token is still a failure, loudly.
+ */
+export function preflight(env: Record<string, string | undefined>):
+  | { run: true; token: string; self: string }
+  | { run: false; fatal: boolean; why: string } {
+  const self = env.GITHUB_REPOSITORY;
+  if (!self) return { run: false, fatal: true, why: 'GITHUB_REPOSITORY is required' };
+  const token = env.GH_TOKEN;
+  if (!token) {
+    return env.RUNNERS_FAILOVER_ENABLED === 'true'
+      ? { run: false, fatal: true, why: 'RUNNERS_FAILOVER_ENABLED=true but there is no token: set the RUNNERS_FAILOVER_APP_ID and RUNNERS_FAILOVER_APP_PRIVATE_KEY secrets, or RUNNERS_FAILOVER_TOKEN' }
+      : { run: false, fatal: false, why: 'runner failover is not configured (no RUNNERS_FAILOVER_APP_* or RUNNERS_FAILOVER_TOKEN secret), so there is nothing to observe; skipped' };
+  }
+  return { run: true, token, self };
+}
+
 async function main() {
   const env = process.env;
-  const token = env.GH_TOKEN;
-  const self = env.GITHUB_REPOSITORY;
-  if (!token || !self) throw new Error('GH_TOKEN and GITHUB_REPOSITORY are required');
+  const pre = preflight(env);
+  if (!pre.run) {
+    if (pre.fatal) throw new Error(pre.why);
+    console.log(`::notice::${pre.why}`);
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${pre.why}\n`);
+    return;
+  }
+  const { token, self } = pre;
   const cfg = loadConfig(env);
   const enabled = env.RUNNERS_FAILOVER_ENABLED === 'true';
   const dryRun = env.RUNNERS_FAILOVER_DRY_RUN !== 'false';

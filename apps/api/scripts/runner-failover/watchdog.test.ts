@@ -420,3 +420,27 @@ describe('config', () => {
     expect(() => loadConfig({ RUNNERS_FAILOVER_CONFIG: `${import.meta.dir}/../../../../.github/runner-failover.json`, RUNNERS_FAILOVER_REPOS: 'bad repo;rm' })).toThrow();
   });
 });
+
+describe('preflight', () => {
+  test('not configured is a skip, not a failure', async () => {
+    const { preflight } = await import('./main.ts');
+    const p = preflight({ GITHUB_REPOSITORY: 'acme/platinum', GH_TOKEN: '' });
+    expect(p.run).toBe(false);
+    if (!p.run) {
+      expect(p.fatal).toBe(false);
+      expect(p.why).toContain('not configured');
+    }
+  });
+  test('enabled without a token fails loudly', async () => {
+    const { preflight } = await import('./main.ts');
+    const p = preflight({ GITHUB_REPOSITORY: 'acme/platinum', RUNNERS_FAILOVER_ENABLED: 'true' });
+    expect(p.run).toBe(false);
+    if (!p.run) expect(p.fatal).toBe(true);
+  });
+  test('no repository is fatal, a token runs', async () => {
+    const { preflight } = await import('./main.ts');
+    const none = preflight({ GH_TOKEN: 't' });
+    expect(none.run === false && none.fatal).toBe(true);
+    expect(preflight({ GITHUB_REPOSITORY: 'acme/platinum', GH_TOKEN: 't' })).toEqual({ run: true, token: 't', self: 'acme/platinum' });
+  });
+});

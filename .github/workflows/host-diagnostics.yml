@@ -354,10 +354,20 @@ jobs:
           # Free text: whatever names no sandbox or mount (a retry loop, a
           # kernel message), from the agent's journal and the kernel's,
           # interleaved by time. Read-only and capped.
+          #
+          # Two reads, merged by timestamp. One journalctl with
+          # `-u platinum-host-agent + _TRANSPORT=kernel` printed NOTHING: -u is
+          # ANDed with the field matches, so it asked for agent lines that are
+          # also kernel lines. 2026-11-29: "is stale" came back empty on node-6
+          # over 24 h and over 1 h while the sandbox input showed the line there.
           if [ -n "${PT_GREP:-}" ]; then
             echo "grep_journal '$PT_GREP' ${recent[*]}:"
-            sudo timeout 90 journalctl "${recent[@]}" -o short-iso --no-pager -u platinum-host-agent + _TRANSPORT=kernel 2>/dev/null \
-              | grep -F -- "$PT_GREP" | tail -n 400 | cut -c1-600 || true
+            {
+              sudo timeout 90 journalctl -u platinum-host-agent "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
+                | grep -F -- "$PT_GREP" || true
+              sudo timeout 60 journalctl _TRANSPORT=kernel "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
+                | grep -F -- "$PT_GREP" || true
+            } | sort -s -k1,1 | tail -n 400 | cut -c1-600 || true
           fi
           REMOTE
           inspect() {
@@ -516,6 +526,32 @@ jobs:
               -e 's/^([0-9-]{10}T[0-9]{2}:[0-9]{2}).*\[db\.silent\] backend [0-9]+ is (.*), and its connection here received nothing.*$/\1 closed: \2/p' \
             | sed -E 's/ \(Client\/ClientRead, .*$/ (Client\/ClientRead)/; s/, [0-9]+ms into.*$//; s/^([^ ]+ [^:]*: [^:]*): .*$/\1/' \
             | sort | uniq -c | tail -n 100 || true
+          # WHICH statement a user read waited on, still without its text: a
+          # [db.hedge] read (no answer for 5 s, re-sent) and a [db.silent]
+          # backend the server reported waiting on IO, each reduced to its verb,
+          # the tables it names and a hash of the statement. 2026-11-29 13:34: a
+          # 4.9 s GET /v1/sandboxes fell in a minute with two hedges and a silence
+          # on IO/DataFileRead, and nothing here could say which query it was.
+          shape() {
+            while IFS= read -r q; do
+              verb=$(printf '%s\n' "$q" | awk '{print tolower($1)}')
+              # set -e + pipefail: a statement naming no table must not end the loop.
+              tabs=$({ printf '%s\n' "$q" | grep -oiE '(from|join|update|into) +"?[a-z_][a-z0-9_]*"?' || true; } \
+                | awk '{gsub(/"/, "", $2); print tolower($2)}' | sort -u | paste -sd, -)
+              echo "$verb ${tabs:-?} #$(printf '%s' "$q" | md5sum | cut -c1-8)"
+            done
+          }
+          slow=$(mktemp)
+          journal | grep -F -e '[db.hedge] ' -e '[db.silent] backend ' > "$slow" || true
+          echo "control-plane db.hedge reads by statement shape (verb, tables, #hash; never the text)"
+          grep -F '[db.hedge] ' "$slow" | sed -nE 's/^.*\[db\.hedge\] (.*) had no answer in [0-9]+ms.*$/\1/p' \
+            | shape | sort | uniq -c | sort -rn | head -n 30 || true
+          echo "control-plane db.silent IO waits by statement shape (wait event, verb, tables, #hash)"
+          grep -F '[db.silent] backend ' "$slow" \
+            | sed -nE 's/^.*left alone: the server reports it [a-z ]+, waiting on (IO\/[A-Za-z]+), -?[0-9]+ms into: (.*) \(quiet [0-9]+ms, checked=.*$/\1\t\2/p' \
+            | while IFS=$'\t' read -r ev q; do echo "$ev $(printf '%s\n' "$q" | shape)"; done \
+            | sort | uniq -c | sort -rn | head -n 30 || true
+          rm -f "$slow"
           REMOTE
             echo "::endgroup::"
           done
