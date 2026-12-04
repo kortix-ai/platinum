@@ -314,7 +314,7 @@ jobs:
         # reports healthy only at 5 s, so the job waited for the 6 s check;
         # probing every 1 s while starting makes the 2 s check pass.
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
           --health-start-period 30s
           --health-start-interval 1s
