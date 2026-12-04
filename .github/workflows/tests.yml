@@ -1079,7 +1079,7 @@ jobs:
             "$RUNNER_TEMP/parts/api-unit.info" \
             "$RUNNER_TEMP/parts/api-int-1.info" \
             "$RUNNER_TEMP/parts/api-int-2.info" ||
-            { echo "::error::apps/api coverage is incomplete (a part is missing; see above): the PR comment says so instead of a number"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
+            { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
           cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: upload merged lcov
         if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
