@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# net-fairshare.sh: manual test tool for fair guest network sharing, the same
+# host qdiscs the host-agent installs when PT_NET_FAIR_LINK_MBPS is set
+# (hosts/host-agent/cmd/host-agent/vm_fairshare.go). Run as root on a host.
+#
+#   net-fairshare.sh setup LINK_MBPS [GUEST_PCT=85] [FLOOR_MBPS=50] [TX_MBPS]
+#       HTB on pt-br0 (guest RX, handle 2:) and on the IFB pt-fair-tx (guest
+#       TX, handle 1:). Guests together get GUEST_PCT % of LINK_MBPS each way.
+#       TX_MBPS defaults to PT_VM_NET_MBPS from /etc/platinum/host.env and is
+#       clamped to it: a guest's TX ceiling never rises.
+#   net-fairshare.sh attach TAP [GUEST_MAC]   shape one guest; the MAC defaults
+#       to the guest MAC the bridge learned on TAP
+#   net-fairshare.sh attach-all               every pt-tap* on pt-br0
+#   net-fairshare.sh status                   classes with rates and counters
+#   net-fairshare.sh teardown                 remove everything this installed
+#
+# Only guest traffic enters these qdiscs: the uplink, tailscale0, SSH and
+# loopback are never touched, so the host keeps (100 - GUEST_PCT) % of the
+# link however busy the guests are.
+#
+# With the stock host-agent (sharing off) CH still caps each NIC at
+# PT_VM_NET_MBPS in both directions, so a guest cannot burst above that here;
+# this shows the sharing and the host headroom, the agent flag shows the burst.
+set -euo pipefail
+
+BR=pt-br0
+IFB=pt-fair-tx
+CONF=/run/pt-net-fairshare.env
+Q=60000
+
+die() { echo "net-fairshare: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+
+class_id() { # guest MAC 02:42:00:00:HI:LO -> HI<<8|LO, in hex
+  local m=${1,,}
+  [[ $m =~ ^02:42:00:00:([0-9a-f]{2}):([0-9a-f]{2})$ ]] || die "MAC $1 is not a guest MAC (02:42:00:00:..:..)"
+  printf '%x' $(( 0x${BASH_REMATCH[1]} << 8 | 0x${BASH_REMATCH[2]} ))
+}
+
+guest_mac() { # the non-permanent MAC the bridge learned on a TAP
+  bridge fdb show br "$BR" brport "$1" 2>/dev/null | awk '!/permanent/ && $1 ~ /^02:42:00:00:/ {print $1; exit}'
+}
+
+cmd_setup() {
+  local link=${1:?LINK_MBPS} pct=${2:-85} floor=${3:-50} tx=${4:-} old
+  old=$(sed -n 's/^PT_VM_NET_MBPS=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+  local guest=$(( link * pct / 100 ))
+  [ -n "$tx" ] || tx=${old:-$guest}
+  [ -n "$old" ] && [ "$old" -gt 0 ] && [ "$tx" -gt "$old" ] && tx=$old
+  [ "$tx" -gt "$guest" ] && tx=$guest
+  [ "$floor" -gt "$tx" ] && floor=$tx
+  ip link show "$BR" >/dev/null 2>&1 || die "$BR missing"
+  ip link show "$IFB" >/dev/null 2>&1 || ip link add "$IFB" type ifb
+  ip link set "$IFB" up
+  tc -batch - <<EOF
+qdisc replace dev $IFB root handle 1: htb default 2 direct_qlen 1000
+class replace dev $IFB parent 1: classid 1:1 htb $(rates $guest $guest)
+class replace dev $IFB parent 1:1 classid 1:2 htb $(rates $floor $floor)
+qdisc replace dev $IFB parent 1:2 fq_codel
+qdisc replace dev $BR root handle 2: htb default 2 direct_qlen 1000
+class replace dev $BR parent 2: classid 2:1 htb $(rates $guest $guest)
+class replace dev $BR parent 2:1 classid 2:2 htb $(rates $floor $guest)
+qdisc replace dev $BR parent 2:2 fq_codel
+EOF
+  printf 'GUEST=%s\nFLOOR=%s\nTX=%s\n' "$guest" "$floor" "$tx" > "$CONF"
+  echo "guests ${guest} Mb/s together each way, floor ${floor}, TX ceiling ${tx} per guest"
+}
+
+cmd_attach() {
+  local tap=${1:?TAP} mac=${2:-} id
+  [ -f "$CONF" ] || die "run setup first"
+  # shellcheck disable=SC1090
+  . "$CONF"
+  [ -n "$mac" ] || mac=$(guest_mac "$tap")
+  [ -n "$mac" ] || die "no guest MAC learned on $tap; pass it"
+  id=$(class_id "$mac")
+  tc -batch - <<EOF
+class replace dev $IFB parent 1:1 classid 1:$id htb $(rates $FLOOR $TX)
+qdisc replace dev $IFB parent 1:$id fq_codel
+class replace dev $BR parent 2:1 classid 2:$id htb $(rates $FLOOR $GUEST)
+qdisc replace dev $BR parent 2:$id fq_codel
+filter replace dev $BR parent 2: protocol all pref 10 handle 0x$id flower dst_mac ${mac,,} classid 2:$id
+qdisc replace dev $tap clsact
+filter replace dev $tap ingress pref 1 handle 1 matchall action skbedit priority 1:$id pipe action mirred egress redirect dev $IFB
+EOF
+  echo "$tap ($mac) -> class $id"
+}
+
+rates() { # rates RATE CEIL -> htb args; bursts are 5 ms of the rate, at least 64 KiB
+  local r=$1 c=$2 br bc
+  br=$(( r * 1000000 / 8 / 200 )); [ $br -gt 65536 ] || br=65536
+  bc=$(( c * 1000000 / 8 / 200 )); [ $bc -gt 65536 ] || bc=65536
+  echo "rate ${r}mbit ceil ${c}mbit burst $br cburst $bc quantum $Q"
+}
+
+taps() { ls /sys/class/net | grep '^pt-tap' || true; }
+
+case "${1:-}" in
+  setup) shift; cmd_setup "$@" ;;
+  attach) shift; cmd_attach "$@" ;;
+  attach-all) for t in $(taps); do cmd_attach "$t" || true; done ;;
+  status)
+    [ -f "$CONF" ] && cat "$CONF"
+    echo "== guest TX ($IFB)"; tc -s class show dev "$IFB" 2>/dev/null | grep -E '^class|Sent|rate [0-9]' || true
+    echo "== guest RX ($BR)"; tc -s class show dev "$BR" 2>/dev/null | grep -E '^class|Sent|rate [0-9]' || true
+    ;;
+  teardown)
+    for t in $(taps); do tc filter show dev "$t" ingress 2>/dev/null | grep -q "$IFB" && tc qdisc del dev "$t" clsact || true; done
+    tc qdisc show dev "$BR" root | grep -q 'htb 2:' && tc qdisc del dev "$BR" root || true
+    ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" || true
+    rm -f "$CONF"; echo "removed"
+    ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

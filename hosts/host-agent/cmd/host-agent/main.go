@@ -1060,6 +1060,10 @@ func main() {
 	if err := ensureL2Isolation(); err != nil {
 		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
 	}
+	// Fair guest network sharing (vm_fairshare.go, PT_NET_FAIR_LINK_MBPS; off
+	// by default): host qdiscs, then every recovered guest's TAP. AFTER
+	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
+	fairShareStartup()
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before

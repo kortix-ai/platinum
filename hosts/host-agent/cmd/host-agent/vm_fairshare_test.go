@@ -1,0 +1,234 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
+)
+
+func setFairEnv(t *testing.T, link, pct, floor, tx, old string) {
+	t.Helper()
+	t.Setenv(envNetFairLinkMbps, link)
+	t.Setenv(envNetFairGuestPct, pct)
+	t.Setenv(envNetFairFloorMbps, floor)
+	t.Setenv(envNetFairTxMbps, tx)
+	t.Setenv(envVMNetMbps, old)
+}
+
+// fakeTC records tc batches instead of running them and resets fair state.
+func fakeTC(t *testing.T, fail error) *[][]string {
+	t.Helper()
+	var calls [][]string
+	oldRun, oldActive := tcRun, fairActive.Load()
+	tcRun = func(lines []string) ([]byte, error) {
+		calls = append(calls, lines)
+		if fail != nil {
+			return []byte("tc said no"), fail
+		}
+		return nil, nil
+	}
+	fairMu.Lock()
+	oldTaps := fairTaps
+	fairTaps = map[string]uint16{}
+	fairMu.Unlock()
+	t.Cleanup(func() {
+		tcRun = oldRun
+		fairActive.Store(oldActive)
+		fairMu.Lock()
+		fairTaps = oldTaps
+		fairMu.Unlock()
+	})
+	return &calls
+}
+
+// Unset is OFF: no config, no tc, and CH's NIC bucket is PT_VM_NET_MBPS as before.
+func TestFairShareOffByDefault(t *testing.T) {
+	setFairEnv(t, "", "", "", "", "500")
+	calls := fakeTC(t, nil)
+	fairActive.Store(nil)
+	if c := fairShareFromEnv(); c != nil {
+		t.Fatalf("unset flag gave %+v, want off", c)
+	}
+	if got := vmRateLimitsFromEnv().NetMbps; got != 500 {
+		t.Errorf("NIC bucket %d, want PT_VM_NET_MBPS 500", got)
+	}
+	if err := fairShareAttachTap("pt-tap-1", "02:42:00:00:01:02"); err != nil || len(*calls) != 0 {
+		t.Errorf("attach while off: err=%v tc=%q, want a no-op", err, *calls)
+	}
+	fairShareDetachTap("pt-tap-1")
+	if len(*calls) != 0 {
+		t.Errorf("detach while off ran tc: %q", *calls)
+	}
+	for _, bad := range []string{"0", "x", "-5"} {
+		t.Setenv(envNetFairLinkMbps, bad)
+		if c := fairShareFromEnv(); c != nil {
+			t.Errorf("%s=%q gave %+v, want off", envNetFairLinkMbps, bad, c)
+		}
+	}
+}
+
+// A guest's TX ceiling never rises above today's per-VM cap, and guests
+// together never get more than the budget.
+func TestFairShareTxNeverAboveTodaysCap(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		link, pct, floor, tx, old string
+		guest, wantTx, wantFloor  uint64
+	}{
+		{"defaults", "1050", "", "", "", "500", 892, 500, 50},
+		{"tx flag above old cap is clamped", "1050", "", "", "900", "500", 892, 500, 50},
+		{"tx flag below old cap is kept", "1050", "", "", "300", "500", 892, 300, 50},
+		{"no old cap: budget", "1050", "", "", "", "", 892, 892, 50},
+		{"old cap above budget: budget", "1000", "50", "", "", "800", 500, 500, 50},
+		{"floor above tx is clamped", "1050", "", "700", "", "500", 892, 500, 500},
+		{"bad pct falls back to 85", "1000", "99", "", "", "500", 850, 500, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setFairEnv(t, tc.link, tc.pct, tc.floor, tc.tx, tc.old)
+			c := fairShareFromEnv()
+			if c == nil {
+				t.Fatal("off")
+			}
+			if c.GuestMbps != tc.guest || c.TxMbps != tc.wantTx || c.FloorMbps != tc.wantFloor {
+				t.Errorf("got %+v, want guest %d tx %d floor %d", c, tc.guest, tc.wantTx, tc.wantFloor)
+			}
+		})
+	}
+}
+
+// Active: CH's bucket is the guest budget (TX held by tc), boots and restores alike.
+func TestFairShareRaisesCHBucketOnlyWhenActive(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	fakeTC(t, nil)
+	fairActive.Store(nil)
+	if got := vmRateLimitsFromEnv().NetMbps; got != 500 {
+		t.Fatalf("configured but not installed: bucket %d, want 500", got)
+	}
+	fairActive.Store(fairShareFromEnv())
+	l := vmRateLimitsFromEnv()
+	if l.NetMbps != 892 {
+		t.Errorf("active: bucket %d, want the 892 guest budget", l.NetMbps)
+	}
+	if got := chNetSpec("pt-tap-1", "02:42:00:00:01:02", l); !strings.HasSuffix(got, ",bw_size=111500000,bw_refill_time=1000") {
+		t.Errorf("--net %q", got)
+	}
+	c := map[string]any{"net": []any{map[string]any{"tap": "x"}}}
+	applyVMRateLimitsToSnapConfig(c, l)
+	rl := c["net"].([]any)[0].(map[string]any)["rate_limiter_config"].(map[string]any)
+	if rl["bandwidth"].(map[string]any)["size"] != uint64(111500000) {
+		t.Errorf("restore limiter %v", rl)
+	}
+}
+
+func TestFairClassID(t *testing.T) {
+	for mac, want := range map[string]uint16{"02:42:00:00:01:01": 0x101, "02:42:00:00:FF:FE": 0xfffe, "02:42:00:00:0a:0b": 0xa0b} {
+		if got, err := fairClassID(mac); err != nil || got != want {
+			t.Errorf("%s: %x %v, want %x", mac, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "nope", "02:00:00:00:00:01", "02:42:00:00:00:05", "02:42:01:00:01:01"} {
+		if _, err := fairClassID(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestFairShareAttachDetach(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	calls := fakeTC(t, nil)
+	fairActive.Store(fairShareFromEnv())
+	if err := fairShareAttachTap("pt-tap-9", "02:42:00:00:0A:0B"); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join((*calls)[0], "\n")
+	for _, want := range []string{
+		"class replace dev pt-fair-tx parent 1:1 classid 1:a0b htb rate 50mbit ceil 500mbit",
+		"class replace dev pt-br0 parent 2:1 classid 2:a0b htb rate 50mbit ceil 892mbit",
+		"filter replace dev pt-br0 parent 2: protocol all pref 10 handle 0xa0b flower dst_mac 02:42:00:00:0a:0b classid 2:a0b",
+		"qdisc replace dev pt-tap-9 clsact",
+		"filter replace dev pt-tap-9 ingress pref 1 handle 1 matchall action skbedit priority 1:a0b pipe action mirred egress redirect dev pt-fair-tx",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("attach batch lacks %q:\n%s", want, got)
+		}
+	}
+	// A second TAP on the same id (a reused address): the first one's teardown
+	// must not take the classes away from it.
+	if err := fairShareAttachTap("pt-tap-10", "02:42:00:00:0a:0b"); err != nil {
+		t.Fatal(err)
+	}
+	n := len(*calls)
+	fairShareDetachTap("pt-tap-9")
+	if len(*calls) != n {
+		t.Errorf("detach of a shared id ran %q", (*calls)[n:])
+	}
+	fairShareDetachTap("pt-tap-10")
+	if len(*calls) != n+1 || !strings.Contains(strings.Join((*calls)[n], "\n"), "class del dev pt-fair-tx classid 1:a0b") {
+		t.Errorf("last detach: %q", (*calls)[n:])
+	}
+	fairShareDetachTap("pt-tap-unknown")
+	if len(*calls) != n+1 {
+		t.Error("detach of an unknown TAP ran tc")
+	}
+}
+
+// Fail closed: a tc failure or a foreign MAC fails the TAP.
+func TestFairShareAttachFailureIsAnError(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	fakeTC(t, errors.New("exit 2"))
+	fairActive.Store(fairShareFromEnv())
+	if err := fairShareAttachTap("pt-tap-1", "02:42:00:00:01:02"); err == nil || !strings.Contains(err.Error(), "tc said no") {
+		t.Errorf("err = %v", err)
+	}
+	if err := fairShareAttachTap("pt-tap-1", "aa:bb:cc:dd:ee:ff"); err == nil {
+		t.Error("foreign MAC accepted")
+	}
+}
+
+func TestFairHostCmdsKeepExistingRoots(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	c := fairShareFromEnv()
+	fresh := strings.Join(fairHostCmds(c, false, false), "\n")
+	for _, want := range []string{
+		"qdisc replace dev pt-fair-tx root handle 1: htb default 2",
+		"qdisc replace dev pt-br0 root handle 2: htb default 2",
+		"class replace dev pt-fair-tx parent 1:1 classid 1:2 htb rate 50mbit ceil 50mbit",
+		"class replace dev pt-br0 parent 2: classid 2:1 htb rate 892mbit ceil 892mbit",
+	} {
+		if !strings.Contains(fresh, want) {
+			t.Errorf("fresh host batch lacks %q", want)
+		}
+	}
+	again := strings.Join(fairHostCmds(c, true, true), "\n")
+	if strings.Contains(again, "root handle") {
+		t.Errorf("restart replaced a root (wipes every guest's class):\n%s", again)
+	}
+	for _, l := range append(fairHostCmds(c, false, false), fairTapCmds(c, "pt-tap-1", "02:42:00:00:01:02", 0x102)...) {
+		for _, never := range []string{"tailscale0", " lo ", "enp", "dport 22"} {
+			if strings.Contains(l, never) {
+				t.Errorf("touches %q: %s", never, l)
+			}
+		}
+	}
+}
+
+// The shape step runs after the link exists and before it joins the bridge;
+// its failure tears the TAP down like any link failure.
+func TestPrepareTapNetworkShapesBeforeJoin(t *testing.T) {
+	f := installTapNetFake(t, 2*time.Millisecond)
+	if linkErr, policyErr := prepareTapNetwork("sbx_t", "pt-tap-5", "02:42:00:00:01:05", "10.42.1.5", nil, false); linkErr != nil || policyErr != nil {
+		t.Fatal(linkErr, policyErr)
+	}
+	before(t, f, "createLink", "shape")
+	before(t, f, "shape", "joinBridge")
+
+	f = installTapNetFake(t, 0)
+	f.fail["shape"] = errors.New("boom")
+	linkErr, _ := prepareTapNetwork("sbx_t", "pt-tap-6", "02:42:00:00:01:06", "10.42.1.6", &egresspolicy.Wire{}, false)
+	if linkErr == nil || f.count("joinBridge") != 0 || f.count("teardown") != 1 {
+		t.Errorf("shape failure: linkErr=%v join=%d teardown=%d", linkErr, f.count("joinBridge"), f.count("teardown"))
+	}
+}
