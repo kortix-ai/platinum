@@ -27,14 +27,14 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
   CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
-import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { applyProxy, launchFlags, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
@@ -513,7 +513,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
-// of Chromium on it. Its refusal (a bad password, an unreachable proxy) fails the create
+// of Chromium on it (none for a quick managed proxy whose switches came with the env). Its refusal (a bad password, an unreachable proxy) fails the create
 // with its own code; the browser is cleaned up either way.
 // With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
 // so the proxy step leaves them alone; without one they follow the exit (geo.ts). A fingerprint
@@ -521,10 +521,10 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
 // for the exit's country and timezone (`follow`), so the whole identity says where the exit is.
 async function setUpProxy(
   auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean,
-  follow?: (geo: Geo) => Fingerprint | null,
+  follow?: (geo: Geo) => Fingerprint | null, launch = true,
 ): Promise<void> {
   let applied: Awaited<ReturnType<typeof applyProxy>>;
-  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow }); }
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted, follow, launch }); }
   catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
@@ -563,8 +563,18 @@ async function initialize(
         : null
       : undefined;
     const restricted = input.cdp_access === 'restricted';
+    // A managed proxy with the fingerprint on and the place known (no follow): the identity is
+    // settled before the browser starts, and all a proxy changes for Chromium is two constant
+    // switches (proxy.ts launchFlags). They ride on the create's env (image.ts LAUNCH_FLAGS_ENV),
+    // so Chromium starts with them: no launch file, no restart (1 s of the supervisor's loop plus a
+    // Chromium start), and the browser takes the restored path. The exit is still checked before
+    // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
+    const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
-    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}) };
+    const envVars = {
+      ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
+    };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
@@ -609,9 +619,11 @@ async function initialize(
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && !proxy && !restricted && await proxyListening(sid);
+      && !input.prepare && (!proxy || quickProxy) && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
+      // The exit check runs while Chromium starts; a dead exit still fails the create.
+      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, false);
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (!exposed && !restricted) {
@@ -619,7 +631,7 @@ async function initialize(
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
         if (restricted) await restrictCdp(auth, id, sid, 'write');
-        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow);
+        if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow, !quickProxy);
       });
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
