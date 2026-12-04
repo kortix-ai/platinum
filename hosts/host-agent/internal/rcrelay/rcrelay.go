@@ -37,10 +37,22 @@ const GuestIPHeader = "X-Platinum-Guest-Ip"
 // results calls open beside them.
 const MaxConns = 64
 
+// MaxIdleUpstream bounds the upstream connections one VM's relay keeps idle
+// for reuse, in total. Each carries 2 MiB of buffers (below), so a relay's
+// idle pool holds at most 16 MiB, and none once the VM is gone (Close). It
+// matches the toolkit's 8 parallel ranges.
+const MaxIdleUpstream = 8
+
+// upstreamKey is the one pool key every upstream request uses. The cache is a
+// single unix socket, so the guest's Host header (which the cache still sees,
+// to build its blob URLs) must not split the pool into one entry per value.
+const upstreamKey = "runner-cache.relay"
+
 // Relay serves one VM's relay socket.
 type Relay struct {
 	ln  net.Listener
 	srv *http.Server
+	tr  *http.Transport
 }
 
 // Serve relays HTTP requests arriving on ln to the cache listening on the
@@ -51,7 +63,12 @@ func Serve(ln net.Listener, guestIP, upstream string) *Relay {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", upstream)
 		},
-		MaxIdleConnsPerHost: 16,
+		// One pool key (upstreamKey), so these bound the whole pool: at most
+		// MaxIdleUpstream idle, and never more open than the guest side may
+		// hold (MaxConns), whatever Host values the guest sends.
+		MaxIdleConns:        MaxIdleUpstream,
+		MaxIdleConnsPerHost: MaxIdleUpstream,
+		MaxConnsPerHost:     MaxConns,
 		IdleConnTimeout:     90 * time.Second,
 		DisableCompression:  true,
 		// Large bodies both ways: 1 MiB buffers instead of the 4 KiB default.
@@ -60,10 +77,11 @@ func Serve(ln net.Listener, guestIP, upstream string) *Relay {
 	}
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			// Host stays what the guest dialled: the cache builds its blob URLs
-			// from it, so they come back through this relay.
+			// The Host header stays what the guest dialled: the cache builds
+			// its blob URLs from it, so they come back through this relay. The
+			// URL's host is only the transport's pool key, and is fixed.
 			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = pr.In.Host
+			pr.Out.URL.Host = upstreamKey
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Del(GuestIPHeader)
 			pr.Out.Header.Set(GuestIPHeader, guestIP)
@@ -79,6 +97,7 @@ func Serve(ln net.Listener, guestIP, upstream string) *Relay {
 		},
 	}
 	r := &Relay{
+		tr: tr,
 		ln: limitListener(ln, MaxConns),
 		srv: &http.Server{
 			Handler:           rp,
@@ -95,8 +114,15 @@ func Serve(ln net.Listener, guestIP, upstream string) *Relay {
 	return r
 }
 
-// Close stops listening and drops the VM's open connections.
-func (r *Relay) Close() error { return r.srv.Close() }
+// Close stops listening, drops the VM's open connections, and closes the
+// upstream pool. srv.Close ends the guest side, which cancels the in-flight
+// requests and so their upstream connections; the idle ones would otherwise
+// wait out IdleConnTimeout, buffers and goroutines included.
+func (r *Relay) Close() error {
+	err := r.srv.Close()
+	r.tr.CloseIdleConnections()
+	return err
+}
 
 type bufPool struct{}
 
