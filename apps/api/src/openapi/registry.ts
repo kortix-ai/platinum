@@ -55,6 +55,83 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
+  RunnerSpec: {
+    type: 'object', additionalProperties: false, required: ['size'],
+    description: 'Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), '
+      + 'pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, '
+      + 'the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, '
+      + 'disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
+      + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply (live runners: 429 runner_limit).',
+    properties: {
+      size: { type: 'string', enum: ['2vcpu', '4vcpu', '8vcpu', '16vcpu', '32vcpu'], description: '4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan\'s) is refused.' },
+      image: { type: 'string', enum: ['ubuntu-2404', 'ubuntu-2204'], default: 'ubuntu-2404' },
+      caches: {
+        type: 'array', maxItems: 8, items: ref('RunnerCacheRequest'),
+        description: 'Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches\' next versions (last finish wins); anything else discards them.',
+      },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.' },
+    },
+  },
+  RunnerCacheRequest: {
+    type: 'object', additionalProperties: false, required: ['tag', 'path'],
+    properties: {
+      tag: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$', description: 'The cache, per organization. Made on first use (empty).' },
+      path: { type: 'string', description: 'Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'Accepted; the cache volume grows on demand within the organization\'s volume limits.' },
+    },
+  },
+  RunnerCache: {
+    type: 'object',
+    properties: {
+      tag: { type: 'string' }, path: { type: 'string' },
+      volume_id: { type: ['string', 'null'], description: 'The cache version this VM\'s copy started from; null when the cache had none (first use).' },
+      fork_volume_id: { type: 'string', description: 'This VM\'s own copy, mounted at path.' },
+    },
+    required: ['tag', 'path', 'volume_id', 'fork_volume_id'],
+  },
+  RunnerInfo: {
+    type: 'object',
+    properties: {
+      size: { type: 'string' }, image: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' },
+      caches: { type: 'array', items: ref('RunnerCache') },
+    },
+    required: ['size', 'image', 'expires_at', 'caches'],
+  },
+  RunnerFinished: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, success: { type: 'boolean' }, deleted: { type: 'boolean' },
+      finished_at: { type: 'string', format: 'date-time' },
+      caches: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            tag: { type: 'string' }, path: { type: 'string' }, fork_volume_id: { type: 'string' },
+            outcome: { type: 'string', enum: ['promoting', 'discarding'], description: 'promoting: becomes the cache\'s next version once the VM\'s mount has saved, unless a later finish already won.' },
+            reason: { type: 'string' },
+          },
+        },
+      },
+      error: { type: 'string' }, code: { type: 'string', description: 'delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.' },
+    },
+    required: ['id', 'success', 'deleted', 'caches'],
+  },
+  RunnerCacheEntry: {
+    type: 'object',
+    properties: {
+      tag: { type: 'string' },
+      volume_id: { type: ['string', 'null'], description: 'The current version; null before a first successful finish.' },
+      size_gb: { type: ['integer', 'null'] }, used_bytes: { type: ['integer', 'null'] },
+      versions: { type: 'integer', description: 'Versions promoted so far.' },
+      open_copies: { type: 'integer', description: 'Copies held by runner VMs, not yet settled.' },
+      last_used_at: { type: 'string', format: 'date-time' },
+      committed_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+  },
   BlockedProtocol: { type: 'string', enum: ['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other'] },
   BlockedVia: {
     type: 'string', enum: ['proxy', 'firewall', 'dns'],
@@ -887,7 +964,8 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
-      expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds: the sandbox is deleted at this time.' },
+      expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.' },
+      runner: ref('RunnerInfo'),
       exposed: { type: 'array', items: ref('ExposedPort') },
       volume_mounts: { type: 'array', items: ref('VolumeMount') },
       mounts_unavailable: { type: 'boolean', description: 'Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.' },
@@ -1587,8 +1665,9 @@ const CreateRequest: JSON = {
     auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
     max_cost_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000000, description: "Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend." },
     backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
-    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime.' },
-    metadata: { type: 'object', additionalProperties: true },
+    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime (3600 for a runner).' },
+    runner: ref('RunnerSpec'),
+    metadata: { type: 'object', additionalProperties: true, description: 'The key `runner` is reserved (set only on runner VMs) and dropped from a caller\'s metadata.' },
     expose: {
       type: 'array', maxItems: 8,
       items: {
@@ -1978,6 +2057,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten).' },
     },
   },
+  'POST /v1/sandboxes/{id}/runner/finish': {
+    type: 'object', additionalProperties: false, required: ['success'],
+    description: 'End a runner VM (one made with `runner`): with success true its cache copies stop cleanly and become the caches\' next versions; otherwise they are discarded. Then the VM is deleted.',
+    properties: { success: { type: 'boolean' } },
+  },
   'PATCH /v1/sandboxes/{id}/env': {
     type: 'object',
     required: ['env'],
@@ -2250,6 +2334,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/workers/{name}/storage-credentials': { '201': ref('WorkerStorageCredentials') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
+  'POST /v1/sandboxes/{id}/runner/finish': { '200': ref('RunnerFinished'), '502': ref('RunnerFinished') },
+  'GET /v1/runners/caches': { '200': { type: 'object', properties: { caches: { type: 'array', items: ref('RunnerCacheEntry') } }, required: ['caches'] } },
+  'DELETE /v1/runners/caches/{tag}': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, tag: { type: 'string' } }, required: ['ok', 'tag'] } },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
   'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },
   'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },

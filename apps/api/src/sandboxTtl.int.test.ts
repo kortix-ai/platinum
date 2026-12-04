@@ -1,5 +1,6 @@
 // A sandbox's hard lifetime against real Postgres: ttl_seconds on create and
-// PATCH (stamped, bounded, shown back as expires_at), and the expiry sweep
+// PATCH (stamped, bounded, shown back as expires_at), the reserved
+// metadata.runner key dropped from a caller's create, and the expiry sweep
 // deleting exactly the live sandboxes past their lifetime, through the real
 // DELETE route.
 
@@ -80,6 +81,15 @@ dbTest('a create without ttl_seconds has no lifetime; GET shows expires_at null'
   expect(b.expires_at).toBeUndefined();
   const g = await (await call('GET', `/${b.id}`)).json() as any;
   expect(g.expires_at).toBeNull();
+});
+
+dbTest('a caller cannot tag a sandbox as an API runner: metadata.runner is dropped, the rest kept', async () => {
+  const r = await create({ metadata: { runner: 'api', team: 'x' } });
+  expect(r.status).toBe(201);
+  const { id } = await r.json() as any;
+  const [row] = await pg`SELECT metadata FROM sandboxes WHERE id=${id}`;
+  expect(row!.metadata.runner).toBeUndefined();
+  expect(row!.metadata.team).toBe('x');
 });
 
 dbTest('an idempotent replay answers the first expires_at', async () => {

@@ -273,6 +273,11 @@ export const runnerStickyLeases = pgTable('runner_sticky_leases', {
   state: text('state').notNull(),
   reason: text('reason'),
   attempts: integer('attempts').notNull().default(0),
+  // A named cache's copy (runners/apiCaches.ts, repo API_CACHE_REPO): where the
+  // runner VM mounts it, and when POST /v1/sandboxes/:id/runner/finish ended
+  // it (conclusion success|failure). Null on a sticky disk's copies.
+  mountPath: text('mount_path'),
+  finishedAt: ts('finished_at'),
   createdAt: ts('created_at').defaultNow().notNull(),
   updatedAt: ts('updated_at').defaultNow().notNull(),
 }, (t) => ({

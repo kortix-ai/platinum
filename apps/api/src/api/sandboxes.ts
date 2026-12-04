@@ -57,7 +57,8 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
-import { expiresAtJson, setExpiry, ttlRefusal, ttlSecondsSchema, withTtlCreate } from '../sandboxTtl';
+import { runnerFinish, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
+import { expiresAtJson, setExpiry, ttlRefusal, ttlSecondsSchema } from '../sandboxTtl';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -852,8 +853,11 @@ const CreateBody = z.object({
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
   // Hard lifetime: past it the sandbox is deleted (sandboxTtl.ts). Stamped by
-  // the create's wrapper (sandboxTtl.ts withTtlCreate).
+  // the create's wrapper (runners/apiRunner.ts withRunnerCreate).
   ttl_seconds:        ttlSecondsSchema.optional(),
+  // The runner shorthand: expanded by the wrapper into the fields above before
+  // this parse, so a body here never carries it (runners/apiRunner.ts planRunner).
+  runner:             z.unknown().optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -2247,6 +2251,8 @@ const UNCARRIED_METADATA = new Set([
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
   'residentialProvider', 'residentialProviderMovedAt',
+  // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
+  'runner', 'runner_size', 'runner_image',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -3976,7 +3982,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -4214,8 +4220,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return next();
   })
 
-  // `ttl_seconds` is the wrapper's (sandboxTtl.ts withTtlCreate): the create below is unchanged.
-  .post('/', (c) => withTtlCreate(c, async () => {
+  // A `runner` body and `ttl_seconds` are the wrapper's (runners/apiRunner.ts): the create below is unchanged.
+  .post('/', (c) => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
@@ -4356,8 +4362,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // other memory image is ever paired with it (rootVolume.ts
         // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
+      // Only the mounts no grant covers are graded: a create whose every mount
+      // is a copy made for it (a runner's cache copies) needs no volumes scope.
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
-      if (!mountScopeAllowed(auth, graded)) {
+      if (graded.length && !mountScopeAllowed(auth, graded)) {
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
@@ -4394,7 +4402,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: raw,
+          b: c.get('runnerCreate')?.hashBody ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -5101,7 +5109,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
     const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
-    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool)) {
+    // A runner create's pool is runners.host_pool, which every org's runner VMs may use (runners/apiRunner.ts).
+    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool) && c.get('runnerCreate')?.pool !== reqPool) {
       return c.json({
         error: `host pool '${reqPool}' is not enabled for this organization`,
         code: 'pool_not_enabled',
@@ -7702,6 +7711,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
     return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
+
+  // POST /v1/sandboxes/:id/runner/finish — end a runner VM made with `runner`:
+  // keep (success) or discard its caches' copies, then delete it (runners/apiRunner.ts).
+  .post('/:id/runner/finish', (c) => runnerFinish(c))
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
   .get('/:id/terminal', async (c) => {

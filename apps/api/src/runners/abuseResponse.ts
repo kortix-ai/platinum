@@ -11,6 +11,9 @@
 //              listed host is only flagged.
 //   suspended  every live runner VM of a suspended org is stopped (a
 //              suspension also catches a miner's other matrix jobs).
+//   api        an API runner VM (apiRunners.ts, a sandbox with metadata
+//              runner=api and no runner_vms row) gets the same response;
+//              stopping one deletes its sandbox (there is no GitHub run).
 //   rate       spawnRoom/grantSpawns: runner VMs a restricted org, and the
 //              whole region, may start per minute. The controller asks
 //              before it starts VMs (it owns the spawn; this module only
@@ -33,6 +36,7 @@ import { invalidateOrgSuspension } from '../orgSuspension';
 import { installationGh, repoPath, type GhFn } from './github';
 import { egressHits, poolAddresses, type Egress } from './blocklist';
 import { runnerAbuseFlags, runnerVms } from './schema';
+import { API_RUNNER_KEY, API_RUNNER_VALUE, apiRunnerVm, deleteApiRunner } from './apiRunners';
 import { ulid } from 'ulid';
 
 const RATE_WINDOW_MS = 60_000;
@@ -183,7 +187,7 @@ export async function suspendForAbuse(orgId: string, reason: string, now = Date.
 
 // ── the response ───────────────────────────────────────────────────────────
 
-export type AbuseVm = { sandbox_id: string; org_id: string; repo: string; repo_id?: string | number | null; label: string; job_id: string | number | null };
+export type AbuseVm = { sandbox_id: string; org_id: string; repo: string; repo_id?: string | number | null; label: string; job_id: string | number | null; api?: boolean };
 
 /**
  * A detection on one VM, already recorded as a flag (abuse.ts). Conclusive
@@ -195,7 +199,8 @@ export async function respond(vm: AbuseVm, kind: 'cpu' | 'egress', why: string):
   const enforce = kind === 'egress' || restricted;
   let runId: number | null = null;
   if (enforce) {
-    ({ runId } = await stopRunnerJob(vm.sandbox_id, `abuse: ${why}`));
+    if (vm.api) await deleteApiRunner(vm.org_id, vm.sandbox_id, `abuse: ${why}`);
+    else ({ runId } = await stopRunnerJob(vm.sandbox_id, `abuse: ${why}`));
     await suspendForAbuse(vm.org_id, `automatic: ${kind === 'egress' ? 'mining-pool egress' : 'sustained mining-like CPU'} on runner ${vm.sandbox_id}`);
   }
   await notify({
@@ -224,9 +229,10 @@ export async function onEgressSample(sandboxId: string, egress: readonly Egress[
   if (!egress.length) return 'none';
   const hits = egressHits(egress, poolAddresses());
   if (!hits.length) return 'none';
-  const [vm] = await sql<AbuseVm[]>`
+  const [ghVm] = await sql<AbuseVm[]>`
     SELECT v.sandbox_id, v.org_id, v.repo, COALESCE(v.repo_id, CASE WHEN j.repo = v.repo THEN j.repo_id END) AS repo_id, v.label, v.job_id
     FROM runner_vms v LEFT JOIN runner_jobs j ON j.org_id = v.org_id AND j.id = v.job_id WHERE v.sandbox_id = ${sandboxId}`;
+  const vm = ghVm ?? await apiRunnerVm(sandboxId);
   if (!vm) return 'none';
   const conclusive = hits.filter(h => h.match !== 'port');
   if (conclusive.length) {
@@ -242,13 +248,18 @@ export async function onEgressSample(sandboxId: string, egress: readonly Egress[
   return 'none';
 }
 
-/** Every live runner VM of a suspended org is stopped. Returns the sandboxes it stopped. */
+/** Every live runner VM of a suspended org is stopped, API runner VMs deleted. Returns the sandboxes it stopped. */
 export async function stopSuspendedOrgs(): Promise<string[]> {
   const rows = await sql<Array<{ sandbox_id: string; reason: string }>>`
     SELECT v.sandbox_id, s.reason FROM runner_vms v JOIN org_suspensions s ON s.org_id = v.org_id AND s.expires_at > now()
     WHERE v.state IN ('booting', 'idle', 'busy')`;
   const out: string[] = [];
   for (const r of rows) if ((await stopRunnerJob(r.sandbox_id, `org suspended: ${r.reason}`)).stopped) out.push(r.sandbox_id);
+  const api = await sql<Array<{ id: string; org_id: string; reason: string }>>`
+    SELECT x.id, x.org_id, o.reason FROM sandboxes x JOIN org_suspensions o ON o.org_id = x.org_id AND o.expires_at > now()
+    WHERE x.deleted_at IS NULL AND x.state NOT IN ('deleted', 'failed-start') AND x.metadata->>${API_RUNNER_KEY} = ${API_RUNNER_VALUE}
+      AND NOT EXISTS (SELECT 1 FROM runner_vms v WHERE v.sandbox_id = x.id)`;
+  for (const r of api) if (await deleteApiRunner(r.org_id, r.id, `org suspended: ${r.reason}`)) out.push(r.id);
   return out;
 }
 

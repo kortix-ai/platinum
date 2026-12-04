@@ -50,7 +50,7 @@
 // exists, dropLease when the create failed for good, and settleSticky once a
 // pass per org.
 
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, ne, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import type { AuthCtx } from '../auth';
@@ -73,6 +73,13 @@ export const MAX_OPEN_LEASES = 20;
 export const LEASE_STALE_MS = 15 * 60_000;
 /** Discards tried per org per sweep. */
 const DISCARD_BATCH = 50;
+/**
+ * The `repo` of a named cache's disk and copies (runners/apiCaches.ts: runner
+ * VMs made through POST /v1/sandboxes {runner}). Never a GitHub repository's
+ * name (those are owner/name), so the GitHub sweep and views below leave them
+ * alone; the promotion and discard rules here are shared.
+ */
+export const API_CACHE_REPO = '@api';
 
 /**
  * Events whose jobs run code that is already on a ref of the repository
@@ -104,7 +111,7 @@ export const leaseVolumeName = (leaseId: string) => `runner-sticky-${leaseId.toL
 
 const now = () => new Date();
 
-async function setLease(id: string, orgId: string, set: Partial<typeof runnerStickyLeases.$inferInsert>, from?: LeaseState[]) {
+export async function setLease(id: string, orgId: string, set: Partial<typeof runnerStickyLeases.$inferInsert>, from?: LeaseState[]) {
   const rows = await db.update(runnerStickyLeases).set({ ...set, updatedAt: now() })
     .where(and(eq(runnerStickyLeases.id, id), eq(runnerStickyLeases.orgId, orgId), from ? inArray(runnerStickyLeases.state, from) : undefined))
     .returning({ id: runnerStickyLeases.id });
@@ -251,7 +258,7 @@ export const newerThan = (finishedAt: Date | null, committedAt: Date | null) =>
   committedAt === null || (finishedAt !== null && finishedAt.getTime() >= committedAt.getTime());
 
 /** Why the fork may not be promoted for want of a clean stop, or null when its VM stopped cleanly. Unreadable counts as not clean. */
-async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
+export async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeId: string | null }, vols: StickyVolumes): Promise<string | null> {
   if (!lease.volumeId) return 'the copy is gone';
   try {
     const at = await vols.fileMtime(orgId, lease.volumeId, CLEAN_STOP);
@@ -265,7 +272,7 @@ async function cleanStopRefusal(orgId: string, lease: { createdAt: Date; volumeI
 }
 
 /** Make the lease's fork the disk's current version, if it is still newer. The replaced version is discarded. */
-async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
+export async function promote(orgId: string, leaseId: string, diskId: string, finishedAt: Date | null): Promise<string | null> {
   return db.transaction(async (tx: any) => {
     const [disk] = await tx.select().from(runnerStickyDisks)
       .where(and(eq(runnerStickyDisks.id, diskId), eq(runnerStickyDisks.orgId, orgId))).limit(1).for('update');
@@ -298,7 +305,7 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
   const open = await db.select({ lease: runnerStickyLeases, vm: { state: runnerVms.state, jobId: runnerVms.jobId } })
     .from(runnerStickyLeases)
     .leftJoin(runnerVms, and(eq(runnerVms.orgId, runnerStickyLeases.orgId), eq(runnerVms.runnerName, runnerStickyLeases.runnerName)))
-    .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased')));
+    .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'leased'), ne(runnerStickyLeases.repo, API_CACHE_REPO)));
   for (const { lease, vm } of open) {
     if (!vm) {
       if (lease.createdAt < stale) await setLease(lease.id, orgId, { state: 'discarding', reason: 'no runner VM has this copy' }, ['leased']);
@@ -329,7 +336,12 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
     if (why) await setLease(lease.id, orgId, { state: 'discarding', reason: why }, ['leased']);
     else promoted++;
   }
+  return { promoted, discarded: await drainDiscards(orgId, vols) };
+}
 
+/** Delete what the org's copies hold that is discarding (a sticky disk's or a named cache's): up to DISCARD_BATCH, oldest first. */
+export async function drainDiscards(orgId: string, vols: StickyVolumes): Promise<number> {
+  let discarded = 0;
   const trash = await db.select().from(runnerStickyLeases)
     .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.state, 'discarding')))
     .orderBy(runnerStickyLeases.updatedAt).limit(DISCARD_BATCH);
@@ -343,7 +355,7 @@ export async function settleSticky(orgId: string, vols: StickyVolumes, at = Date
       console.warn(`[runners] sticky copy ${l.id}: delete failed: ${e?.message ?? e}`);
     }
   }
-  return { promoted, discarded };
+  return discarded;
 }
 
 // ── what the dashboard reads and does ─────────────────────────────────────
@@ -353,8 +365,10 @@ const iso = (d: Date | null) => d?.toISOString() ?? null;
 /** The org's sticky disks and its most recent job copies. */
 export async function stickyView(auth: AuthCtx) {
   const [disks, leases] = await Promise.all([
-    db.select().from(runnerStickyDisks).where(eq(runnerStickyDisks.orgId, auth.orgId)).orderBy(desc(runnerStickyDisks.lastUsedAt)),
-    db.select().from(runnerStickyLeases).where(eq(runnerStickyLeases.orgId, auth.orgId)).orderBy(desc(runnerStickyLeases.createdAt)).limit(50),
+    db.select().from(runnerStickyDisks).where(and(eq(runnerStickyDisks.orgId, auth.orgId), ne(runnerStickyDisks.repo, API_CACHE_REPO)))
+      .orderBy(desc(runnerStickyDisks.lastUsedAt)),
+    db.select().from(runnerStickyLeases).where(and(eq(runnerStickyLeases.orgId, auth.orgId), ne(runnerStickyLeases.repo, API_CACHE_REPO)))
+      .orderBy(desc(runnerStickyLeases.createdAt)).limit(50),
   ]);
   return {
     mount_path: MOUNT_PATH,

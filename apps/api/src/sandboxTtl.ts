@@ -22,9 +22,6 @@ import { z } from 'zod';
 import { db } from './db/client';
 import { auditRaw } from './audit';
 import type { AuthCtx } from './auth';
-import { readTextCapped } from './jsonBodyCap';
-import { servedHere } from './crossRegionProxy';
-import { normalizeToPublicRegion } from './regions';
 
 export const TTL_MIN_S = 60;
 /** One day: the longest lifetime one create or PATCH sets. */
@@ -72,76 +69,6 @@ export async function setExpiry(orgId: string, sandboxId: string, ttlSeconds: nu
 
 /** The wire form of expires_at. */
 export const expiresAtJson = (v: Date | string | null | undefined): string | null => (v == null ? null : new Date(v).toISOString());
-
-// ── the create ──────────────────────────────────────────────────────────────
-
-/** The create's own body cap (api/sandboxes.ts SPAWN_BODY_MAX). */
-const CREATE_BODY_MAX = 1024 * 1024;
-/** Attempts at stamping expires_at before the create fails closed. */
-const STAMP_ATTEMPTS = 3;
-
-/** Delete a sandbox whose lifetime could not be stamped. Best effort. */
-async function failClosed(auth: AuthCtx, id: string): Promise<void> {
-  try {
-    const { internalRequest } = await import('./compat/core/dispatch');
-    await internalRequest(auth, 'DELETE', `/${id}`);
-  } catch (e: any) {
-    console.error(`[ttl] ${id}: could not delete after its lifetime failed to stamp: ${e?.message ?? e}`);
-  }
-}
-
-/**
- * POST /v1/sandboxes around the create itself (`inner`). A body without
- * `ttl_seconds` passes through untouched. With one, it is checked, the create
- * runs unchanged, and on a created sandbox expires_at is stamped (a replay
- * keeps its first) and answered; a sandbox whose stamp does not land is
- * deleted and the create answers 503 ttl_unavailable.
- */
-export async function withTtlCreate(c: any, inner: () => Promise<Response>): Promise<Response> {
-  const auth = c.get('auth') as AuthCtx;
-  if (Object.keys((c.req as any).bodyCache).length === 0) {
-    (c.req as any).bodyCache.text = readTextCapped(c.req.raw, CREATE_BODY_MAX);
-  }
-  let json: unknown;
-  try { json = await c.req.json(); } catch { return inner(); }   // the create answers a bad or oversized body its own way
-  if (!json || typeof json !== 'object' || Array.isArray(json)) return inner();
-  const body = json as Record<string, unknown>;
-  if (body.ttl_seconds === undefined) return inner();
-  // A create for a region another control plane serves is forwarded as sent
-  // (regionalCreate.ts): that region's create runs this wrapper and stamps its own row.
-  const asked = typeof body.region === 'string' ? normalizeToPublicRegion(body.region) : null;
-  if (asked && !servedHere(asked)) return inner();
-  const ttlBad = ttlRefusal(body.ttl_seconds);
-  if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', max: TTL_MAX_S }, 400);
-
-  const t0 = Date.now();
-  const res = await inner();
-  let out: any = null;
-  if (res.status < 300) { try { out = await res.clone().json(); } catch { out = null; } }
-  const id = typeof out?.id === 'string' ? out.id as string : null;
-  if (!id) return res;
-  const ttlSeconds = body.ttl_seconds as number;
-  let expiresAt: Date | null = null;
-  let stamped = false;
-  for (let i = 0; i < STAMP_ATTEMPTS; i++) {
-    try { expiresAt = await stampExpiry(auth.orgId, id, expiresAtFor(ttlSeconds, t0)); stamped = true; break; }
-    catch (e: any) {
-      console.warn(`[ttl] ${id}: stamping expires_at failed (attempt ${i + 1}): ${e?.message ?? e}`);
-      if (i + 1 < STAMP_ATTEMPTS) await Bun.sleep(200 * (i + 1));
-    }
-  }
-  // No row here (a create another region answered, or one already deleted): its own answer stands.
-  if (stamped && !expiresAt && typeof out.expires_at === 'string') expiresAt = new Date(out.expires_at);
-  if (!stamped && !out.replayed) {
-    // A sandbox that asked for a lifetime never outlives it: one whose stamp did not land is removed.
-    await failClosed(auth, id);
-    return c.json({ error: 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry', code: 'ttl_unavailable', sandbox_id: id }, 503);
-  }
-  const headers = new Headers(res.headers);
-  headers.delete('content-length');
-  headers.set('content-type', 'application/json');
-  return new Response(JSON.stringify({ ...out, expires_at: expiresAtJson(expiresAt) }), { status: res.status, headers });
-}
 
 // ── the sweep ───────────────────────────────────────────────────────────────
 

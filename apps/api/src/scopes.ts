@@ -249,6 +249,12 @@ export function requiredScope(method: string, path: string): { resource: Resourc
     if (placed) return { resource: placed, action: 'read' };
   }
   if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
+  // Named runner caches (api/runnerCaches.ts) are written only by runner VMs,
+  // which are sandboxes: graded as sandboxes, so a key that creates runners can
+  // list and drop their caches without '*'.
+  if (resource === null && /^\/v1\/runners\/caches(?:\/[^/]+)?$/.test(path)) {
+    return { resource: 'sandboxes', action: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
+  }
   // Binding a secret to a sandbox arms the egress proxy to write the plaintext
   // onto that sandbox's requests. It is a POST/DELETE, so the generic rule below
   // would grade it `secrets:write` — the exact conflation this scope exists to

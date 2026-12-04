@@ -1,0 +1,266 @@
+// The `runner` shorthand on POST /v1/sandboxes and POST /:id/runner/finish
+// against real Postgres, through the real create route: what the server fills,
+// what it refuses before anything is made, the runner pool without a per-org
+// grant, the live-runner cap, and finish (caches kept or discarded, the VM
+// deleted). Cache copies use a fake copy maker (volumes need object storage).
+
+import { afterAll, beforeAll, expect } from 'bun:test';
+import type postgres from 'postgres';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { sandboxesRoute } from '../api/sandboxes';
+import { K, cfgJson, cfgString, loadConfig, setConfig } from '../config';
+import { runnerTemplateName } from './images/recipe';
+import { sizeFor } from './labels';
+import { DENY_OUT_MAX } from './image';
+import { ORG_MAX_RUNNERS } from './vm';
+import { API_CACHE_REPO } from './sticky';
+import { __finishTest, planDeps, planRunner, withRunnerDeny, RUNNER_TTL_DEFAULT_S, type PlanDeps } from './apiRunner';
+import type { CacheCopy } from './apiCaches';
+
+let pg: ReturnType<typeof postgres>;
+let org = '', host = '', tpl2404 = '', userTpl = '';
+let scopes: string[] = ['*'];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: null, scopes }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+const call = (method: string, path: string, body?: unknown) => app.request(`/v1/sandboxes${path}`, {
+  method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+const near = (iso: string, ms: number, slack = 15_000) => Math.abs(new Date(iso).getTime() - (Date.now() + ms)) < slack;
+const realDeps: PlanDeps = { ...planDeps };
+const realDispatch = __finishTest.dispatch;
+let poolBefore = '';
+let overridesBefore: unknown;
+
+/** A copy maker that records what it was asked and makes lease rows the way leaseCaches does, with fake volume ids. */
+let leased: Array<{ tag: string; path: string }> = [];
+let seq = 0;
+const fakeLease: PlanDeps['lease'] = async (orgId, reqs, group) => {
+  const out: CacheCopy[] = [];
+  for (const r of reqs) {
+    leased.push({ tag: r.tag, path: r.path });
+    const leaseId = `rsl_TEST${Date.now()}${++seq}`;
+    const fork = `vol_fake_${seq}`;
+    await pg`INSERT INTO runner_sticky_leases (id, org_id, repo, key, volume_id, base_generation, runner_name, state, mount_path)
+             VALUES (${leaseId}, ${orgId}, ${API_CACHE_REPO}, ${r.tag}, ${fork}, 0, ${group}, 'leased', ${r.path})`;
+    out.push({ leaseId, tag: r.tag, path: r.path, forkVolumeId: fork, cacheVolumeId: null });
+  }
+  return out;
+};
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(); org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  await pg`UPDATE hosts SET cpu_total=200, ram_total_mb=262144, disk_total_gb=4000,
+    metadata=${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id=${host}`;
+  // The global runner template the pinned recipe names (image.ts RUNNER_TEMPLATES), ready.
+  await pg`DELETE FROM templates WHERE org_id IS NULL AND name = ${runnerTemplateName('2404')}`;
+  tpl2404 = await makeTemplate(pg, { hostId: host });
+  await pg`UPDATE templates SET name = ${runnerTemplateName('2404')}, org_id = NULL WHERE id = ${tpl2404}`;
+  userTpl = await makeTemplate(pg, { hostId: host });
+  await pg`UPDATE templates SET org_id=${org} WHERE id=${userTpl}`;
+  poolBefore = cfgString(K.RUNNERS_HOST_POOL);
+  // A runner pool this org holds no grant for, with no host: the create must still place (fallback any).
+  await setConfig(K.RUNNERS_HOST_POOL, 'rpool', 'apiRunner.int.test');
+  // A paying plan (the runner pool is a paying org's: apiRunners.ts apiRunnerPool) whose per-sandbox
+  // caps fit a 4-vCPU runner (the default plan's do not), with the self-serve runner caps raised past
+  // ORG_MAX_RUNNERS so that cap is the one the live-runner test reaches.
+  overridesBefore = cfgJson<unknown>(K.ORG_OVERRIDES);
+  await setConfig(K.ORG_OVERRIDES, { ...((overridesBefore as object) ?? {}), [org]: {
+    tier: 't2', maxCpu: 16, maxRamMb: 65536, maxDiskGb: 200, apiRunnerMax: ORG_MAX_RUNNERS + 5, apiRunnerMaxCpu: 16,
+  } }, 'apiRunner.int.test');
+  await loadConfig();
+}, 60_000);
+afterAll(async () => {
+  if (!pg) return;
+  Object.assign(planDeps, realDeps);
+  __finishTest.dispatch = realDispatch;
+  await setConfig(K.RUNNERS_HOST_POOL, poolBefore, 'apiRunner.int.test');
+  await setConfig(K.ORG_OVERRIDES, overridesBefore ?? {}, 'apiRunner.int.test').catch(() => {});
+  await loadConfig();
+  await pg`DELETE FROM runner_sticky_leases WHERE org_id=${org}`;
+  await pg`DELETE FROM audit_events WHERE org_id=${org}`;
+  await pg`DELETE FROM host_commands WHERE host_id=${host}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id=${org})`;
+  await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id=${org}`;
+  await pg`DELETE FROM sandboxes WHERE org_id=${org}`.catch(() => {});
+  await pg`DELETE FROM templates WHERE id IN (${tpl2404}, ${userTpl})`.catch(() => {});
+  await cleanupOrg(pg, org); await pg.end();
+}, 60_000);
+
+dbTest('POST {runner}: the server fills template, size, pool, lifecycle, network and metadata, and answers runner + expires_at', async () => {
+  const r = await call('POST', '', { runner: { size: '2vcpu' }, name: `rn-${Date.now()}`, metadata: { job: '42', runner: 'forged' } });
+  expect(r.status, await r.clone().text()).toBe(201);
+  const b = await r.json() as any;
+  expect(b.runner).toEqual({ size: '2vcpu', image: 'ubuntu-2404', expires_at: b.expires_at, caches: [] });
+  expect(near(b.expires_at, RUNNER_TTL_DEFAULT_S * 1000)).toBe(true);
+  expect(b.pool).toBe('rpool');
+  expect(b.pool_fallback).toBe('any');
+  const [row] = await pg`SELECT * FROM sandboxes WHERE id=${b.id}`;
+  const size = sizeFor(2);
+  expect([row!.template_id, row!.cpu, row!.ram_mb, row!.disk_gb]).toEqual([tpl2404, size.vcpu, size.ramMb, size.diskGb]);
+  expect([row!.auto_stop_minutes, row!.auto_archive_days, row!.auto_delete_days, row!.backup_interval_min, row!.auto_resume]).toEqual([0, 0, 0, 0, false]);
+  expect(row!.metadata.runner).toBe('api');
+  expect(row!.metadata.runner_size).toBe('2vcpu');
+  expect(row!.metadata.job).toBe('42');
+  expect(new Date(row!.expires_at).toISOString()).toBe(b.expires_at);
+});
+
+dbTest('POST {runner}: ttl, image and refusals before anything is made', async () => {
+  const t = await call('POST', '', { runner: { size: '2vcpu', ttl_seconds: 600 } });
+  expect(t.status).toBe(201);
+  expect(near((await t.json() as any).expires_at, 600_000)).toBe(true);
+  const top = await call('POST', '', { runner: { size: '2vcpu' }, ttl_seconds: 900 });
+  expect(near((await top.json() as any).expires_at, 900_000)).toBe(true);
+
+  const before = (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org}`)[0]!.n;
+  const refusals: Array<[unknown, number, string]> = [
+    [{ runner: { size: '3vcpu' } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu', extra: 1 } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu' }, cpu: 4 }, 400, 'runner_field_conflict'],
+    [{ runner: { size: '2vcpu' }, template: userTpl }, 400, 'runner_field_conflict'],
+    [{ runner: { size: '2vcpu', ttl_seconds: 600 }, ttl_seconds: 700 }, 400, 'invalid_ttl'],
+    [{ runner: { size: '2vcpu', ttl_seconds: 86_401 } }, 400, 'invalid_ttl'],
+    [{ runner: { size: '2vcpu', caches: [{ tag: 'a', path: '/a' }, { tag: 'a', path: '/b' }] } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu', caches: [{ tag: 'a', path: '/a' }, { tag: 'b', path: '/a/b' }] } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu', caches: [{ tag: 'bad tag', path: '/a' }] } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu', caches: [{ tag: 'a', path: 'rel' }] } }, 400, 'bad_request'],
+    [{ runner: { size: '2vcpu', caches: [{ tag: 'a', path: '/a' }] }, volumes: [{ volume_id: 'v', mount_path: '/v' }] }, 400, 'bad_request'],
+    // The 2204 template is not built in this database.
+    [{ runner: { size: '2vcpu', image: 'ubuntu-2204' } }, 503, 'runner_image_unavailable'],
+  ];
+  for (const [body, status, code] of refusals) {
+    const r = await call('POST', '', body);
+    const j = await r.json() as any;
+    expect([JSON.stringify(body), r.status, j.code]).toEqual([JSON.stringify(body), status, code]);
+  }
+  expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org}`)[0]!.n).toBe(before);
+});
+
+dbTest('caches: volumes off is a refusal; with them on, each copy is mounted at its path and listed on the runner', async () => {
+  Object.assign(planDeps, realDeps);
+  const off = await call('POST', '', { runner: { size: '2vcpu', caches: [{ tag: 'deps', path: '/cache/deps' }] } });
+  expect([503, 404]).toContain(off.status);
+
+  // planRunner with the volume gates open and a fake copy maker: the body it hands the create.
+  leased = [];
+  const plan = await planRunner({ orgId: org, role: 'org', apiKeyId: null, scopes: ['*'] } as any,
+    { runner: { size: '4vcpu', caches: [{ tag: 'deps', path: '/cache/deps' }, { tag: 'build', path: '/cache/build', size_gb: 20 }] }, volumes: { '/data': { volume: 'mine' } } },
+    { lease: fakeLease, volumesRefusal: () => null });
+  expect('status' in plan).toBe(false);
+  const p = plan as Exclude<typeof plan, { status: number }>;
+  expect(leased).toEqual([{ tag: 'deps', path: '/cache/deps' }, { tag: 'build', path: '/cache/build' }]);
+  expect(p.body.volumes).toEqual({ '/data': { volume: 'mine' }, '/cache/deps': { volume: p.copies[0]!.forkVolumeId }, '/cache/build': { volume: p.copies[1]!.forkVolumeId } });
+  expect(p.body.cpu).toBe(4);
+  // A sandbox-scoped key never reaches the org's caches.
+  const scoped = await planRunner({ orgId: org, role: 'org', apiKeyId: 'k', scopes: ['sandbox:sbx_x'] } as any,
+    { runner: { size: '2vcpu', caches: [{ tag: 'deps', path: '/c' }] } }, { lease: fakeLease, volumesRefusal: () => null });
+  expect((scoped as any).status).toBe(403);
+});
+
+dbTest('withRunnerDeny: the mining pools are appended to a caller deny_out, capped, never dropping the caller\'s', () => {
+  const mine = Array.from({ length: 3 }, (_, i) => `10.9.0.${i}/32`);
+  const out = withRunnerDeny({ deny_out: mine, allow_out: ['x'] }) as any;
+  expect(out.allow_out).toEqual(['x']);
+  expect(out.deny_out.slice(0, 3)).toEqual(mine);
+  expect(out.deny_out.length).toBeLessThanOrEqual(Math.max(DENY_OUT_MAX, 3));
+  expect(withRunnerDeny('weird')).toBe('weird');
+});
+
+dbTest('the live-runner cap counts API runners and refuses past it', async () => {
+  const live = (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org} AND deleted_at IS NULL AND metadata->>'runner'='api'`)[0]!.n;
+  const fill: string[] = [];
+  for (let i = live; i < ORG_MAX_RUNNERS; i++) {
+    const id = await makeSandbox(pg, { orgId: org, templateId: userTpl, hostId: host });
+    await pg`UPDATE sandboxes SET metadata = ${pg.json({ runner: 'api' })} WHERE id = ${id}`;
+    fill.push(id);
+  }
+  const r = await call('POST', '', { runner: { size: '2vcpu' } });
+  expect(r.status).toBe(429);
+  expect((await r.json() as any).code).toBe('runner_limit');
+  if (fill.length) await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE id IN ${pg(fill)}`;
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+});
+
+dbTest('creates racing for the last runner slots never leave the org over its cap', async () => {
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], apiRunnerMax: 2 } }, 'apiRunner.int.test');
+  await loadConfig();
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => call('POST', '', { runner: { size: '2vcpu' } })));
+    const codes = await Promise.all(rs.map(async (r) => (r.status < 300 ? r.status : `${r.status} ${(await r.json() as any).code}`)));
+    for (const c of codes) expect([201, '429 runner_limit_reached']).toContain(c);
+    const live = (await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id=${org} AND deleted_at IS NULL
+                            AND state NOT IN ('deleted', 'failed-start', 'deleting') AND metadata->>'runner'='api'`)[0]!.n;
+    expect(live).toBeLessThanOrEqual(2);
+    expect(codes.filter((c) => c === 201).length).toBe(live);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
+dbTest('finish: refuses a non-runner and a bad body; deletes the VM; keeps caches only on a clean success', async () => {
+  const plain = await (await call('POST', '', { template: userTpl, cpu: 1, ram_mb: 512, disk_gb: 2 })).json() as any;
+  expect((await call('POST', `/${plain.id}/runner/finish`, { success: true })).status).toBe(409);
+
+  const vm = await (await call('POST', '', { runner: { size: '2vcpu' } })).json() as any;
+  expect((await call('POST', `/${vm.id}/runner/finish`, {})).status).toBe(400);
+  expect((await call('POST', `/${vm.id}/runner/finish`, { success: 'yes' })).status).toBe(400);
+
+  // No caches: finish is a delete, through the real route.
+  const done = await call('POST', `/${vm.id}/runner/finish`, { success: true });
+  expect(done.status, await done.clone().text()).toBe(200);
+  expect((await done.json() as any)).toMatchObject({ id: vm.id, success: true, deleted: true, caches: [] });
+  expect((await pg`SELECT deleted_at FROM sandboxes WHERE id=${vm.id}`)[0]!.deleted_at).not.toBeNull();
+  expect((await call('POST', `/${vm.id}/runner/finish`, { success: true })).status).toBe(404);
+
+  // With caches (copies bound as the create binds them), the guest calls faked.
+  const asked: string[] = [];
+  let exitCode = 0;
+  __finishTest.dispatch = async (_auth, method, path, body) => {
+    asked.push(`${method} ${path}`);
+    if (method === 'POST') return { status: 200, body: { result: { exit_code: exitCode, stdout: '', stderr: '' }, cmd: (body as any).cmd } };
+    return { status: 200, body: { id: path.slice(1) } };
+  };
+  try {
+    for (const [success, code, outcome] of [[true, 0, 'promoting'], [true, 1, 'discarding'], [false, 0, 'discarding']] as const) {
+      const sbx = await makeSandbox(pg, { orgId: org, templateId: tpl2404, hostId: host });
+      await pg`UPDATE sandboxes SET metadata = ${pg.json({ runner: 'api' })} WHERE id = ${sbx}`;
+      const copies = await fakeLease(org, [{ tag: 'deps', path: '/cache/deps' }], `api:${sbx}`);
+      await pg`UPDATE runner_sticky_leases SET sandbox_id = ${sbx} WHERE id = ${copies[0]!.leaseId}`;
+      exitCode = code; asked.length = 0;
+      const r = await call('POST', `/${sbx}/runner/finish`, { success });
+      expect(r.status).toBe(200);
+      const j = await r.json() as any;
+      expect(j.caches).toHaveLength(1);
+      expect(j.caches[0]).toMatchObject({ tag: 'deps', path: '/cache/deps', fork_volume_id: copies[0]!.forkVolumeId, outcome });
+      expect(asked).toEqual(success ? [`POST /${sbx}/exec`, `DELETE /${sbx}`] : [`DELETE /${sbx}`]);
+      const [l] = await pg`SELECT conclusion, finished_at FROM runner_sticky_leases WHERE id = ${copies[0]!.leaseId}`;
+      expect(l!.conclusion).toBe(outcome === 'promoting' ? 'success' : 'failure');
+      expect(l!.finished_at).not.toBeNull();
+      // A second finish marks nothing again.
+      const again = await (await call('POST', `/${sbx}/runner/finish`, { success: true })).json() as any;
+      expect(again.caches).toEqual([]);
+    }
+  } finally {
+    __finishTest.dispatch = realDispatch;
+  }
+});
+
+dbTest('a GitHub runner VM create carries ttl_seconds = MAX_VM_MS', async () => {
+  const { sandboxSpec } = await import('./image');
+  const { parseLabel } = await import('./labels');
+  const { MAX_VM_MS } = await import('./vm');
+  const spec = sandboxSpec(tpl2404, parseLabel('platinum-2vcpu-ubuntu-2404')!, 'rn', 'o/r') as any;
+  expect(spec.ttl_seconds).toBe(MAX_VM_MS / 1000);
+  expect(spec.auto_delete_days).toBeUndefined();
+  const r = await call('POST', '', spec);
+  expect(r.status, await r.clone().text()).toBe(201);
+  expect(near((await r.json() as any).expires_at, MAX_VM_MS)).toBe(true);
+});

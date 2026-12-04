@@ -193,6 +193,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
   'runnerMaxJobMinutes',
+  // API runner VMs (POST /v1/sandboxes {runner}): live ones at once, vCPUs per VM (apiRunnerCaps).
+  'apiRunnerMax', 'apiRunnerMaxCpu',
   // Volume caches: the bytes one org's entries may hold together (volumeCacheMaxBytes).
   'cacheMaxGiB',
   // Browsers: the idle timeout a create gets when it names none (browserIdleTimeoutDefault).
@@ -258,6 +260,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
+  // API runner VMs: one org's caps (apiRunnerCaps).
+  'apiRunnerMax', 'apiRunnerMaxCpu',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
@@ -1316,6 +1320,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.abuse_notify_url':       { type: 'string', secret: true, default: '', category: 'runners', description: 'Runners abuse notices: a Slack-compatible webhook URL posted a `text` line and the notice. Empty = none.' },
   'runners.spawns_per_min_restricted': { type: 'number', default: 10, min: 0, max: 10000, category: 'runners', description: 'Runners: runner VMs a restricted org (free tier: never deposited) may start per minute (runners/abuse.ts spawnRoom, asked by the controller). 0 = none.' },
   'runners.spawns_per_min_global':  { type: 'number', default: 600, min: 0, max: 100000, category: 'runners', description: 'Runners: runner VMs this region may start per minute across every org (runners/abuse.ts spawnRoom).' },
+  'runners.api_max_concurrent':     { type: 'number', default: 2, min: 0, max: 100000, category: 'runners', description: 'API runner VMs (POST /v1/sandboxes with runner, metadata runner=api): how many one org may have live at once (runners/apiRunners.ts apiRunnerAdmission). Raised for one org (or its tier) with limits.org_overrides[org].apiRunnerMax or limits.tiers[tier].apiRunnerMax; 0 there = none. A self-serve org starts at this.' },
+  'runners.api_max_vcpu':           { type: 'number', default: 4, min: 2, max: 32, category: 'runners', description: 'API runner VMs: the most vCPUs one may have (runners/apiRunners.ts apiRunnerAdmission). Raised for one org (or its tier) with limits.org_overrides[org].apiRunnerMaxCpu or limits.tiers[tier].apiRunnerMaxCpu. The plan\'s per-sandbox cap (overSpecCap) still applies on top.' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
   'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache, only for runners that take one repository\'s jobs (a personal account\'s, or a repository with a sticky disk); the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
@@ -1558,6 +1564,8 @@ export const K = {
   RUNNERS_ABUSE_NOTIFY_URL:          'runners.abuse_notify_url',
   RUNNERS_SPAWNS_PER_MIN_RESTRICTED: 'runners.spawns_per_min_restricted',
   RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
+  RUNNERS_API_MAX_CONCURRENT:        'runners.api_max_concurrent',
+  RUNNERS_API_MAX_VCPU:              'runners.api_max_vcpu',
   RUNNERS_CACHES:                    'runners.caches',
   APPS_ENABLED:     'flags.apps_enabled',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
@@ -2966,6 +2974,26 @@ export function orgMaxRunners(orgId: string, def: number): number {
     if (ok(o?.maxRunners)) return o.maxRunners;
     const fromTier = tierBundle(o?.tier).maxRunners;
     return ok(fromTier) ? fromTier : def;
+  } catch { return def; }
+}
+
+/**
+ * API runner VMs (metadata runner=api): how many one org may have live at
+ * once, and the most vCPUs one may have. The org's apiRunnerMax /
+ * apiRunnerMaxCpu, else its tier's, else runners.api_max_concurrent /
+ * runners.api_max_vcpu. 0 live runners is a real value. Never throws.
+ */
+export function apiRunnerCaps(orgId: string): { maxConcurrent: number; maxVcpu: number } {
+  const def = { maxConcurrent: cfgNumber(K.RUNNERS_API_MAX_CONCURRENT), maxVcpu: cfgNumber(K.RUNNERS_API_MAX_VCPU) };
+  try {
+    const o = resolveOrgEntry(orgId) as { tier?: string; apiRunnerMax?: unknown; apiRunnerMaxCpu?: unknown } | undefined;
+    const tier = tierBundle(o?.tier) as { apiRunnerMax?: unknown; apiRunnerMaxCpu?: unknown };
+    const int = (v: unknown, min: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= min;
+    const pick = (a: unknown, b: unknown, d: number, min: number) => (int(a, min) ? a : int(b, min) ? b : d);
+    return {
+      maxConcurrent: pick(o?.apiRunnerMax, tier.apiRunnerMax, def.maxConcurrent, 0),
+      maxVcpu: pick(o?.apiRunnerMaxCpu, tier.apiRunnerMaxCpu, def.maxVcpu, 1),
+    };
   } catch { return def; }
 }
 
