@@ -14,6 +14,17 @@ package main
 // so another sandbox that dials the port gets misses, exactly as it would on
 // the bridge. Each VM's relay holds at most rcrelay.MaxConns connections.
 //
+// pt_guest_in is not the only gate on the bridge path: every base chain on the
+// input hook sees a guest's connection to the cache, among them the host's own
+// inet platinum_filter input (01-bootstrap.sh), which install-runner-cache.sh
+// opens separately, and any chain an operator adds. An installation that denies
+// guests the cache in any of them denies the relay too: the agent reads the
+// live ruleset (nft -j list ruleset) and serves a VM's relay only when every
+// input base chain would admit that VM's new connection to the cache on the
+// bridge (rcrelay.FirewallAdmits, which denies whatever it cannot evaluate).
+// The ruleset is re-read on every reconcile, so a firewall change reaches the
+// relays within one guard tick: relays the firewall now denies are closed.
+//
 // Lifecycle: bound when a boot or restore gives the VM its address (next to
 // meterBindTap), closed when the VM goes down (volCloseAll), and reconciled
 // against the running VMs at agent start and on the 60 s guard tick, so a
@@ -22,7 +33,9 @@ package main
 import (
 	"log"
 	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -105,19 +118,90 @@ func rcRelayGuestsAllowed(g l2iso.GuestInput, port int) bool {
 	return false
 }
 
+// rcRelayListRuleset reads the host's live ruleset. A var for tests.
+var rcRelayListRuleset = func() ([]byte, error) {
+	return exec.Command("nft", "-j", "list", "ruleset").Output()
+}
+
+// rcRelayRulesetMaxAge: a boot uses the ruleset the last reconcile read (one
+// guard tick, 60 s, old at most) instead of running nft on the boot path; one
+// older than this, or none, is read again first.
+const rcRelayRulesetMaxAge = 3 * time.Minute
+
+var (
+	rcFwMu     sync.Mutex
+	rcFwRaw    []byte
+	rcFwErr    error
+	rcFwAt     time.Time
+	rcFwLogged string
+)
+
+// rcRelayRefreshFirewall re-reads the ruleset (reconcile: agent start and the
+// guard tick).
+func rcRelayRefreshFirewall() {
+	raw, err := rcRelayListRuleset()
+	rcFwMu.Lock()
+	rcFwRaw, rcFwErr, rcFwAt = raw, err, time.Now()
+	rcFwMu.Unlock()
+}
+
+// rcRelayFirewallAdmits: would the host firewall let the VM at ip open the
+// cache on the bridge? No when the ruleset cannot be read or evaluated.
+func rcRelayFirewallAdmits(ip string) bool {
+	src, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	rcFwMu.Lock()
+	stale := rcFwAt.IsZero() || time.Since(rcFwAt) > rcRelayRulesetMaxAge
+	rcFwMu.Unlock()
+	if stale {
+		rcRelayRefreshFirewall()
+	}
+	rcFwMu.Lock()
+	defer rcFwMu.Unlock()
+	ok, why := false, ""
+	if rcFwErr != nil {
+		why = "cannot read the host firewall: " + rcFwErr.Error()
+	} else {
+		ok, why, err = rcrelay.FirewallAdmits(rcFwRaw, rcrelay.Probe{
+			Iface: bridgeName,
+			Src:   src,
+			Dst:   netip.MustParseAddr(hostGwIP),
+			DPort: runnerCachePort(),
+		})
+		if err != nil {
+			ok, why = false, err.Error()
+		}
+	}
+	// Log a change of decision once, not every VM on every tick.
+	if state := strconv.FormatBool(ok) + why; state != rcFwLogged {
+		rcFwLogged = state
+		if ok {
+			log.Printf("[host-agent] runner cache relay: the host firewall admits guests to the cache on the bridge")
+		} else {
+			log.Printf("[host-agent] runner cache relay off: the host firewall denies guests the cache on the bridge (%s)", why)
+		}
+	}
+	return ok
+}
+
 func rcRelaySocketPath(sandboxID string) string {
 	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_"+strconv.Itoa(rcrelay.Port))
 }
 
 // rcRelayEnsure serves the VM's relay socket as guest ip, if it is not
-// already. Never fails a boot: without the relay the VM reaches the cache
-// over the bridge, as before.
+// already, and closes it when the relay is no longer allowed (the cache's
+// socket went away, or the host firewall now denies this guest the cache).
+// Never fails a boot: without the relay the VM reaches the cache over the
+// bridge, as before, or not at all where the firewall says so.
 func rcRelayEnsure(sandboxID, ip string) {
 	if ip == "" || net.ParseIP(ip) == nil {
 		return
 	}
 	upstream := runnerCacheRelaySocket()
-	if upstream == "" {
+	if upstream == "" || !rcRelayFirewallAdmits(ip) {
+		rcRelayStop(sandboxID)
 		return
 	}
 	path := rcRelaySocketPath(sandboxID)
@@ -161,10 +245,13 @@ func rcRelayStop(sandboxID string) {
 	}
 }
 
-// rcRelayReconcile gives every running VM its relay and closes the relays of
-// VMs that are no longer running. Agent start (after recoverRunningVMs) and
-// the guard tick.
+// rcRelayReconcile gives every running VM its relay, closes the relays of VMs
+// that are no longer running, and those the host firewall now denies. Agent
+// start (after recoverRunningVMs) and the guard tick.
 func rcRelayReconcile() {
+	if runnerCacheRelaySocket() != "" {
+		rcRelayRefreshFirewall()
+	}
 	running := map[string]string{}
 	vmsMu.Lock()
 	for id, v := range vms {

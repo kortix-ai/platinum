@@ -71,6 +71,22 @@ limiter:
   so it opens it to no guest the bridge path keeps out. It passes each HTTP request to the relay socket with the VM's guest
   address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
   connections per VM.
+- The host's firewall decides for the relay too. pt_guest_in is one of several
+  chains on the input hook: the host's own `inet platinum_filter input`
+  (01-bootstrap.sh; this installer's `--firewall` adds the cache rule to it)
+  and any chain an operator adds see the bridge connection as well, and any of
+  them can drop it. The agent reads the live ruleset (`nft -j list ruleset`)
+  and serves a VM's relay only when every IPv4 input base chain would admit
+  that VM's new TCP connection to `10.42.0.1:<cache port>` on `pt-br0`
+  (`internal/rcrelay/fwpolicy.go`). Whatever it cannot evaluate (a named set,
+  an `xt` match, a `fib` lookup) counts as a possible drop, so the answer errs
+  towards "no relay" and the job falls back to the bridge. The ruleset is
+  re-read on every 60 s reconcile: a relay the firewall now denies is closed.
+  The agent logs each change of decision with the chain that denies.
+- The relay's upstream pool has one key whatever `Host` the guest sends (the
+  cache still sees that `Host`, for its blob URLs), keeps at most 8 idle
+  connections (2 MiB of buffers each) and never more than 64 open, and is
+  closed with the VM's relay.
 - The cache believes that header on the relay socket only (mode 0600, the
   host agent is its only client); on the bridge listener the TCP peer is the
   VM, as before. Binding, tokens, tenancy and blob signatures are unchanged.
