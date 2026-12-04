@@ -21,8 +21,17 @@ import {
 
 const never = () => new Promise<void>(() => {});   // holds its slot for ever
 const ORG_A = 'org_a', ORG_B = 'org_b', ORG_C = 'org_c';
+// A short wait, so a request the full cap sheds is shed within the test.
+const WAIT = 50;
 
-beforeEach(() => __resetPolicyGateForTest());
+beforeEach(() => __resetPolicyGateForTest({ waitMs: WAIT }));
+
+/** An apply that holds its slot until release() is called. */
+function held(): { run: () => Promise<void>; release: () => void } {
+  let release!: () => void;
+  const done = new Promise<void>((r) => { release = r; });
+  return { run: () => done, release };
+}
 
 describe('policy-apply concurrency cap', () => {
   test('the cap is strictly BELOW the request pool', () => {
@@ -32,12 +41,21 @@ describe('policy-apply concurrency cap', () => {
     expect(policyApplyCounters().max).toBeGreaterThan(0);
   });
 
-  test('past the cap it SHEDS rather than queueing', () => {
-    // Queueing is what makes a starved pool worse: the waiter holds nothing but
-    // the client has already given up. 409 is honest and instantly retryable.
+  test('past the cap it waits a bounded time, then SHEDS', async () => {
+    // A stalled host holds its slots for the full 15s: a request behind it must
+    // get an honest 409 after the bounded wait, not hang with it.
     void withPolicyApplySlot(ORG_A, never);
     void withPolicyApplySlot(ORG_B, never);
-    expect(withPolicyApplySlot(ORG_C, async () => 'third')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    const t0 = Date.now();
+    await expect(withPolicyApplySlot(ORG_C, async () => 'third')).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(WAIT - 5);
+    expect(policyApplyCounters()).toMatchObject({ inFlight: 2, waiting: 0 });
+  });
+
+  test('the production wait is short: well under a client timeout, under the 15s host wait', () => {
+    __resetPolicyGateForTest();
+    expect(policyApplyCounters().waitMs).toBeGreaterThan(0);
+    expect(policyApplyCounters().waitMs).toBeLessThan(15_000);
   });
 
   test('a slot is returned when the body THROWS', async () => {
@@ -55,18 +73,70 @@ describe('policy-apply concurrency cap', () => {
     expect(policyApplyCounters().inFlight).toBe(0);
   });
 
-  test('shedding is counted, so the cap being hit is visible', () => {
+  test('shedding is counted, so the cap being hit is visible', async () => {
     void withPolicyApplySlot(ORG_A, never);
     void withPolicyApplySlot(ORG_B, never);
-    expect(withPolicyApplySlot(ORG_C, async () => 1)).rejects.toBeInstanceOf(PolicyApplyBusyError);
+    await expect(withPolicyApplySlot(ORG_C, async () => 1)).rejects.toBeInstanceOf(PolicyApplyBusyError);
     expect(policyApplyCounters().shed).toBeGreaterThan(0);
+  });
+});
+
+describe('a third concurrent apply waits for a slot instead of a 409', () => {
+  // The release gate's network.daytona_network_settings got 409 policy_apply_busy
+  // because two other checks' POST /network were in flight, each finishing a
+  // few hundred ms later. Fails when the gate sheds the moment the cap is full.
+  test('the third apply runs as soon as one of the two finishes', async () => {
+    __resetPolicyGateForTest();   // the production wait
+    const a = held(), b = held();
+    const pa = withPolicyApplySlot(ORG_A, a.run);
+    const pb = withPolicyApplySlot(ORG_A, b.run);
+    const third = withPolicyApplySlot(ORG_A, async () => 'third ran');
+    expect(policyApplyCounters()).toMatchObject({ inFlight: 2, waiting: 1 });
+    setTimeout(a.release, 30);
+    await expect(third).resolves.toBe('third ran');
+    b.release();
+    await Promise.all([pa, pb]);
+    expect(policyApplyCounters()).toMatchObject({ inFlight: 0, waiting: 0, orgs: 0, shed: 0 });
+  });
+
+  test('waiters are admitted in arrival order, and a newcomer does not overtake them', async () => {
+    __resetPolicyGateForTest();
+    const a = held(), b = held();
+    void withPolicyApplySlot(ORG_A, a.run);
+    void withPolicyApplySlot(ORG_B, b.run);
+    const order: string[] = [];
+    const w1 = withPolicyApplySlot(ORG_C, async () => { order.push('first'); });
+    const w2 = withPolicyApplySlot(ORG_C, async () => { order.push('second'); });
+    a.release();
+    // Arrives while 'first' has been handed the freed slot: it must queue behind 'second'.
+    const w3 = withPolicyApplySlot(ORG_A, async () => { order.push('third'); });
+    await Promise.all([w1, w2, w3]);
+    b.release();
+    expect(order).toEqual(['first', 'second', 'third']);
+  });
+
+  test('the queue is bounded: past it a request is shed at once', async () => {
+    __resetPolicyGateForTest({ waitMs: 60_000 });
+    void withPolicyApplySlot(ORG_A, never);
+    void withPolicyApplySlot(ORG_B, never);
+    const queued: Promise<unknown>[] = [];
+    let first: unknown;
+    for (let i = 0; i < 100 && first === undefined; i++) {
+      const p = withPolicyApplySlot(ORG_C, async () => i);
+      // A shed rejects synchronously-soon; a queued one stays pending.
+      const r = await Promise.race([p.then(() => 'ran', (e) => e), new Promise((res) => setTimeout(() => res('pending'), 1))]);
+      if (r instanceof PolicyApplyBusyError) first = i; else queued.push(p);
+    }
+    expect(first).toBe(policyApplyCounters().waiting);
+    expect(policyApplyCounters().waiting).toBeGreaterThan(0);
+    __resetPolicyGateForTest({ waitMs: WAIT });   // drop the parked waiters
   });
 });
 
 describe('an org may use both slots', () => {
   // A per-org share of one (2026-11-15) shed the second of two concurrent applies in one org: on the lane three
   // concurrent secret binds in one org got 503 policy_apply_failed. Fails with MAX_PER_ORG = 1.
-  test('two concurrent applies of one org both run; a third is shed by the shared cap', async () => {
+  test('two concurrent applies of one org both run; a third waits on the shared cap, then is shed', async () => {
     expect(policyApplyCounters().maxPerOrg).toBe(2);
     void withPolicyApplySlot(ORG_A, never);
     void withPolicyApplySlot(ORG_A, never);

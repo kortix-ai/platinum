@@ -310,7 +310,7 @@ let inFlightPeak = 0;
  * estimate; guessing a threshold from a fresh-boot measurement is exactly how
  * the memory watch got miscalibrated.
  *
- * Sheds rather than queues, the same choice policyApplyGate.ts makes: 503 with
+ * Sheds rather than queues: 503 with
  * Retry-After is a client's cue to back off, whereas a queued request that
  * eventually times out costs the memory anyway and returns nothing.
  */
