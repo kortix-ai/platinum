@@ -202,3 +202,102 @@ func TestFirewallBadRuleset(t *testing.T) {
 		}
 	}
 }
+
+// The bridge path crosses the ingress and prerouting hooks before input, so a
+// drop there closes it as surely as one on input: iptables-nft's raw or mangle
+// PREROUTING (Docker already puts raw drops there), an inet prerouting filter,
+// a netdev ingress chain on the bridge. A mark set before input that an input
+// rule then drops on closes it too.
+func TestFirewallEarlierHooksDenyTheRelay(t *testing.T) {
+	open := []string{vsockRPC, hostInputCacheRule, hostInputHead, hostInputDrop, guestInHead, guestInExtra, guestInDrop, buildIn, ipFilter}
+	rawDrop := `
+{"chain":{"family":"ip","table":"raw","name":"PREROUTING","hook":"prerouting","prio":-300,"policy":"accept","type":"filter"}},
+{"rule":{"family":"ip","table":"raw","chain":"PREROUTING","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":7470}},{"counter":{"packets":0,"bytes":0}},{"drop":null}]}},
+`
+	inetPreDrop := `
+{"chain":{"family":"inet","table":"ops","name":"pre","hook":"prerouting","prio":0,"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"pre","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":{"prefix":{"addr":"10.42.0.0","len":16}}}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[7470]}}},{"reject":null}]}},
+`
+	ingressDrop := `
+{"chain":{"family":"netdev","table":"ops","name":"ing","hook":"ingress","prio":0,"dev":"pt-br0","policy":"accept","type":"filter"}},
+{"rule":{"family":"netdev","table":"ops","chain":"ing","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":7470}},{"drop":null}]}},
+`
+	ingressDropList := `
+{"chain":{"family":"inet","table":"ops","name":"ing","hook":"ingress","prio":0,"dev":["eth0","pt-br0"],"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"ing","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":7470}},{"drop":null}]}},
+`
+	// Marks the probe in prerouting, then drops marked packets on input.
+	markThenDrop := `
+{"chain":{"family":"inet","table":"ops","name":"pre","hook":"prerouting","prio":-150,"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"pre","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"mangle":{"key":{"meta":{"key":"mark"}},"value":7}}]}},
+{"chain":{"family":"inet","table":"ops","name":"in","hook":"input","prio":5,"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"in","expr":[{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":7}},{"drop":null}]}},
+`
+	// Sets the ct mark bit pt_build_in drops on.
+	ctMarkThenBuildIn := `
+{"chain":{"family":"inet","table":"ops","name":"pre","hook":"prerouting","prio":-150,"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"pre","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"mangle":{"key":{"ct":{"key":"mark"}},"value":{"|":[{"ct":{"key":"mark"}},268435456]}}}]}},
+`
+	for _, c := range []struct {
+		name, extra, why string
+	}{
+		{"ip raw PREROUTING drops the cache port", rawDrop, "ip raw PREROUTING (hook prerouting"},
+		{"inet prerouting rejects the cache port", inetPreDrop, "inet ops pre (hook prerouting"},
+		{"netdev ingress on the bridge drops it", ingressDrop, "netdev ops ing (hook ingress"},
+		{"inet ingress on a device list with the bridge", ingressDropList, "inet ops ing (hook ingress"},
+		{"meta mark set in prerouting, dropped on input", markThenDrop, "inet ops in (hook input"},
+		{"ct mark set in prerouting, pt_build_in drops it", ctMarkThenBuildIn, "pt_build_in"},
+	} {
+		ok, why, err := FirewallAdmits(ruleset(append(append([]string{}, open...), c.extra)...), probe)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if ok || !strings.Contains(why, c.why) {
+			t.Errorf("%s: ok=%v why=%q, want denied by %q", c.name, ok, why, c.why)
+		}
+	}
+}
+
+// Earlier hooks that do not touch the probe leave the relay alone: Docker's raw
+// drops for its own addresses, an ingress chain on another device, a mark set
+// on another interface, prerouting nat.
+func TestFirewallEarlierHooksAdmit(t *testing.T) {
+	open := []string{vsockRPC, hostInputCacheRule, hostInputHead, hostInputDrop, guestInHead, guestInExtra, guestInDrop, buildIn, ipFilter}
+	dockerRaw := `
+{"chain":{"family":"ip","table":"raw","name":"PREROUTING","hook":"prerouting","prio":-300,"policy":"accept","type":"filter"}},
+{"rule":{"family":"ip","table":"raw","chain":"PREROUTING","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"172.17.0.2"}},{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"docker0"}},{"counter":{"packets":0,"bytes":0}},{"drop":null}]}},
+{"rule":{"family":"ip","table":"raw","chain":"PREROUTING","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"127.0.0.1"}},{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":39300}},{"drop":null}]}},
+`
+	otherDev := `
+{"chain":{"family":"netdev","table":"ops","name":"ing","hook":"ingress","prio":0,"dev":"eth0","policy":"accept","type":"filter"}},
+{"rule":{"family":"netdev","table":"ops","chain":"ing","expr":[{"drop":null}]}},
+`
+	markElsewhere := `
+{"chain":{"family":"inet","table":"ops","name":"pre","hook":"prerouting","prio":-150,"policy":"accept","type":"filter"}},
+{"rule":{"family":"inet","table":"ops","chain":"pre","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"mangle":{"key":{"ct":{"key":"mark"}},"value":268435456}}]}},
+`
+	nat := `
+{"chain":{"family":"ip","table":"nat","name":"PREROUTING","hook":"prerouting","prio":-100,"policy":"accept","type":"nat"}},
+{"chain":{"family":"ip","table":"nat","name":"DOCKER"}},
+{"rule":{"family":"ip","table":"nat","chain":"PREROUTING","expr":[{"xt":{"type":"match","name":"addrtype"}},{"counter":{"packets":1,"bytes":1}},{"jump":{"target":"DOCKER"}}]}},
+{"rule":{"family":"ip","table":"nat","chain":"DOCKER","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"127.0.0.1"}},{"xt":{"type":"target","name":"DNAT"}}]}},
+`
+	// The rig's jang: iptables-nft CONNMARK --restore-mark for established
+	// connections. It may set the meta mark; pt_build_in tests the ct mark.
+	connmark := `
+{"chain":{"family":"ip","table":"mangle","name":"PREROUTING","hook":"prerouting","prio":-150,"policy":"accept","type":"filter"}},
+{"rule":{"family":"ip","table":"mangle","chain":"PREROUTING","expr":[{"xt":{"type":"match","name":"conntrack"}},{"xt":{"type":"match","name":"connmark"}},{"counter":{"packets":1,"bytes":1}},{"xt":{"type":"target","name":"CONNMARK"}}]}},
+`
+	for _, c := range []struct{ name, extra string }{
+		{"Docker's raw drops", dockerRaw},
+		{"iptables-nft CONNMARK restore in mangle PREROUTING", connmark},
+		{"an ingress drop on another device", otherDev},
+		{"a ct mark set on another interface", markElsewhere},
+		{"prerouting nat", nat},
+	} {
+		ok, why, err := FirewallAdmits(ruleset(append(append([]string{}, open...), c.extra)...), probe)
+		if err != nil || !ok {
+			t.Errorf("%s: ok=%v why=%q err=%v, want admitted", c.name, ok, why, err)
+		}
+	}
+}

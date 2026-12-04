@@ -15,13 +15,15 @@ package main
 // the bridge. Each VM's relay holds at most rcrelay.MaxConns connections.
 //
 // pt_guest_in is not the only gate on the bridge path: every base chain on the
-// input hook sees a guest's connection to the cache, among them the host's own
-// inet platinum_filter input (01-bootstrap.sh), which install-runner-cache.sh
-// opens separately, and any chain an operator adds. An installation that denies
-// guests the cache in any of them denies the relay too: the agent reads the
-// live ruleset (nft -j list ruleset) and serves a VM's relay only when every
-// input base chain would admit that VM's new connection to the cache on the
-// bridge (rcrelay.FirewallAdmits, which denies whatever it cannot evaluate).
+// ingress, prerouting and input hooks sees a guest's connection to the cache,
+// among them the host's own inet platinum_filter input (01-bootstrap.sh),
+// which install-runner-cache.sh opens separately, iptables-nft's raw and
+// mangle PREROUTING, and any chain an operator adds. An installation that
+// denies guests the cache in any of them denies the relay too: the agent reads
+// the live ruleset (nft -j list ruleset) and serves a VM's relay only when
+// every base chain on that path would admit that VM's new connection to the
+// cache on the bridge (rcrelay.FirewallAdmits, which denies whatever it cannot
+// evaluate).
 // The ruleset is re-read on every reconcile, so a firewall change reaches the
 // relays within one guard tick: relays the firewall now denies are closed.
 //

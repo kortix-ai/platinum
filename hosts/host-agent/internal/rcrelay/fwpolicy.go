@@ -1,10 +1,11 @@
 package rcrelay
 
 // The relay is a second path from a guest to the host's runner cache. The first
-// path, the bridge, passes the host's input hook: every base chain hooked on
-// input (pt_guest_in, the host's own inet platinum_filter input from
-// 01-bootstrap.sh, an operator's ip filter INPUT, ...) sees the guest's
-// connection and any one of them can drop it. The relay never crosses that
+// path, the bridge, passes the host's ingress, prerouting and input hooks:
+// every base chain on them (pt_guest_in, the host's own inet platinum_filter
+// input from 01-bootstrap.sh, an operator's ip filter INPUT, iptables-nft's raw
+// and mangle PREROUTING, a netdev ingress chain on the bridge, ...) sees the
+// guest's connection and any one of them can drop it. The relay never crosses that
 // hook (vsock to a unix socket), so it must ask the same question itself: would
 // the host's firewall admit this guest's new TCP connection to the cache on the
 // bridge? If it would not, the installation denies the cache to guests, and the
@@ -14,8 +15,15 @@ package rcrelay
 // probe packet. It is deliberately conservative: an expression it cannot
 // evaluate makes a rule "may match", a rule that may match and drops makes the
 // answer no, and a rule that may match and accepts is not trusted to accept.
-// So it can deny a relay the bridge would have allowed (the job then uses the
-// bridge, as before the relay existed), but never the reverse.
+// A mark a rule on the path may set (meta mark, ct mark) is unknown from then
+// on. So it can deny a relay the bridge would have allowed (the job then uses
+// the bridge, as before the relay existed), but not the reverse, within what it
+// reads. It does not read the bridge family (pt_l2_v1's anti-spoofing sees the
+// guest's frames there, and drops only forged sources, which a relay, bound to
+// the VM, never carries), the parameters of iptables-nft xt statements (an xt
+// match may match; an xt CONNMARK or MARK target makes the meta mark unknown,
+// but an xt CONNMARK that sets the ct mark is not visible in the ruleset), or
+// where a DNAT on prerouting sends the connection.
 
 import (
 	"encoding/json"
@@ -36,8 +44,9 @@ type Probe struct {
 	DPort int        // the cache's port, 7470 by default
 }
 
-// FirewallAdmits reports whether every IPv4 base chain on the input hook in
-// ruleset (nft -j list ruleset) admits p. When it does not, why names a chain
+// FirewallAdmits reports whether every IPv4 base chain the probe crosses in
+// ruleset (nft -j list ruleset) admits p: ip and inet chains on the prerouting
+// and input hooks, and netdev and inet chains on the ingress hook of p.Iface. When it does not, why names a chain
 // that can drop it. An unreadable ruleset is an error (callers deny).
 func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 	var doc struct {
@@ -58,7 +67,7 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 				return false, "", fmt.Errorf("nft chain: %w", err)
 			}
 			ev.chains[c.key()] = true
-			if c.Hook == "input" && (c.Family == "ip" || c.Family == "inet") {
+			if c.sees(p.Iface) {
 				bases = append(bases, c)
 			}
 		}
@@ -76,7 +85,14 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 			ev.rules[k] = append(ev.rules[k], r.Expr)
 		}
 	}
-	sort.Slice(bases, func(i, j int) bool { return bases[i].Prio < bases[j].Prio })
+	// The packet's order: ingress, prerouting, input, each by priority. Marks
+	// set on the way are then unknown to the chains after.
+	sort.SliceStable(bases, func(i, j int) bool {
+		if a, b := hookRank[bases[i].Hook], hookRank[bases[j].Hook]; a != b {
+			return a < b
+		}
+		return bases[i].Prio < bases[j].Prio
+	})
 	for _, c := range bases {
 		out := ev.chain(c.key(), 0)
 		if out&outReturn != 0 {
@@ -88,7 +104,7 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 			}
 		}
 		if out&outDrop != 0 {
-			return false, fmt.Sprintf("%s %s %s (hook input, priority %d) can drop it", c.Family, c.Table, c.Name, c.Prio), nil
+			return false, fmt.Sprintf("%s %s %s (hook %s, priority %d) can drop it", c.Family, c.Table, c.Name, c.Hook, c.Prio), nil
 		}
 	}
 	return true, "", nil
@@ -97,15 +113,45 @@ func FirewallAdmits(ruleset []byte, p Probe) (ok bool, why string, err error) {
 type chainKey struct{ family, table, name string }
 
 type fwChain struct {
-	Family string `json:"family"`
-	Table  string `json:"table"`
-	Name   string `json:"name"`
-	Hook   string `json:"hook"`
-	Prio   int    `json:"prio"`
-	Policy string `json:"policy"`
+	Family string          `json:"family"`
+	Table  string          `json:"table"`
+	Name   string          `json:"name"`
+	Hook   string          `json:"hook"`
+	Prio   int             `json:"prio"`
+	Policy string          `json:"policy"`
+	Dev    json.RawMessage `json:"dev"` // ingress: a device or a list of them
 }
 
 func (c fwChain) key() chainKey { return chainKey{c.Family, c.Table, c.Name} }
+
+var hookRank = map[string]int{"ingress": 0, "prerouting": 1, "input": 2}
+
+// sees: is c a base chain an IPv4 packet arriving on iface for this host
+// crosses?
+func (c fwChain) sees(iface string) bool {
+	switch c.Hook {
+	case "prerouting", "input":
+		return c.Family == "ip" || c.Family == "inet"
+	case "ingress":
+		if c.Family != "netdev" && c.Family != "inet" {
+			return false
+		}
+		var one string
+		if json.Unmarshal(c.Dev, &one) == nil {
+			return one == iface
+		}
+		var list []string
+		if json.Unmarshal(c.Dev, &list) != nil {
+			return true // a device spelling not modelled: assume ours
+		}
+		for _, d := range list {
+			if d == iface {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // outcome is the set of ways a chain can end for the probe.
 type outcome uint8
@@ -132,6 +178,8 @@ type fwEval struct {
 	p      Probe
 	rules  map[chainKey][][]json.RawMessage
 	chains map[chainKey]bool
+	// A rule on the path may have set the mark: no longer known to be 0.
+	metaMarkSet, ctMarkSet bool
 }
 
 func (e *fwEval) chain(k chainKey, depth int) outcome {
@@ -207,9 +255,25 @@ func (e *fwEval) from(k chainKey, rules [][]json.RawMessage, i, depth int) outco
 					switch strings.ToUpper(x.Name) {
 					case "DROP", "REJECT":
 						verdict = func() outcome { return outDrop }
+					case "MARK", "CONNMARK":
+						// CONNMARK --restore-mark sets the meta mark.
+						e.metaMarkSet = true
 					}
 				} else {
 					cond = maybe
+				}
+			case "mangle":
+				var mg struct {
+					Key map[string]struct {
+						Key string `json:"key"`
+					} `json:"key"`
+				}
+				_ = json.Unmarshal(v, &mg)
+				if mg.Key["meta"].Key == "mark" {
+					e.metaMarkSet = true
+				}
+				if mg.Key["ct"].Key == "mark" {
+					e.ctMarkSet = true
 				}
 			case "limit", "quota", "meter", "set", "map", "synproxy":
 				// Conditions or stateful statements this evaluator does not model.
@@ -307,6 +371,9 @@ func (e *fwEval) value(raw json.RawMessage) (v *fwValue, absent bool) {
 			case "protocol":
 				return &fwValue{str: []string{"ip"}, num: []float64{0x0800}}, false
 			case "mark":
+				if e.metaMarkSet {
+					return nil, false
+				}
 				return &fwValue{num: []float64{0}, isNum: true}, false
 			}
 		case "payload":
@@ -345,6 +412,9 @@ func (e *fwEval) value(raw json.RawMessage) (v *fwValue, absent bool) {
 			case "status":
 				return &fwValue{flags: []string{}}, false
 			case "mark":
+				if e.ctMarkSet {
+					return nil, false
+				}
 				return &fwValue{num: []float64{0}, isNum: true}, false
 			case "direction":
 				return &fwValue{str: []string{"original"}, num: []float64{0}}, false

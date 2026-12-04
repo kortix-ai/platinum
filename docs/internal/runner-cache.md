@@ -72,15 +72,21 @@ limiter:
   address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
   connections per VM.
 - The host's firewall decides for the relay too. pt_guest_in is one of several
-  chains on the input hook: the host's own `inet platinum_filter input`
-  (01-bootstrap.sh; this installer's `--firewall` adds the cache rule to it)
-  and any chain an operator adds see the bridge connection as well, and any of
-  them can drop it. The agent reads the live ruleset (`nft -j list ruleset`)
-  and serves a VM's relay only when every IPv4 input base chain would admit
-  that VM's new TCP connection to `10.42.0.1:<cache port>` on `pt-br0`
+  chains the bridge connection crosses: the host's own `inet platinum_filter input`
+  (01-bootstrap.sh; this installer's `--firewall` adds the cache rule to it),
+  iptables-nft's raw and mangle `PREROUTING`, and any chain an operator adds
+  see it as well, and any of them can drop it. The agent reads the live ruleset
+  (`nft -j list ruleset`) and serves a VM's relay only when every IPv4 base
+  chain on the path would admit that VM's new TCP connection to
+  `10.42.0.1:<cache port>` on `pt-br0`: ip and inet chains on prerouting and
+  input, netdev and inet chains on the bridge's ingress
   (`internal/rcrelay/fwpolicy.go`). Whatever it cannot evaluate (a named set,
-  an `xt` match, a `fib` lookup) counts as a possible drop, so the answer errs
-  towards "no relay" and the job falls back to the bridge. The ruleset is
+  an `xt` match, a `fib` lookup) counts as a possible drop, and a mark that a
+  rule on the path may set is unknown from then on, so the answer errs
+  towards "no relay" and the job falls back to the bridge. Not read: the
+  bridge family (pt_l2_v1's anti-spoofing, which drops only forged sources),
+  the parameters of `xt` targets (an xt `CONNMARK` that sets the ct mark is
+  not visible), and where a prerouting DNAT sends the connection. The ruleset is
   re-read on every 60 s reconcile: a relay the firewall now denies is closed.
   The agent logs each change of decision with the chain that denies.
 - The relay's upstream pool has one key whatever `Host` the guest sends (the
