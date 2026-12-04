@@ -35,7 +35,7 @@ import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
 import type { AuthCtx } from '../auth';
 import { BrowserError, cdpUrl } from './service';
-import type { HandoffBlock, LiveMode } from './liveScope';
+import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
 export const LIVE_TTL_MIN_S = 60;
@@ -78,7 +78,7 @@ export function readLiveToken(token: string, nowSec = Math.floor(Date.now() / 10
   let c: any;
   try { c = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')); } catch { return null; }
   const str = (v: unknown) => typeof v === 'string' && v.length > 0 && v.length < 128;
-  if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || (c.m !== 'view' && c.m !== 'control')) return null;
+  if (!c || !str(c.s) || !str(c.b) || !str(c.o) || !str(c.k) || !(LIVE_MODES as readonly unknown[]).includes(c.m)) return null;
   if (!Number.isInteger(c.g) || !Number.isInteger(c.x) || c.x < nowSec) return null;
   if (c.h !== undefined && !str(c.h)) return null;
   return c as LiveClaims;
@@ -267,10 +267,13 @@ export async function endHandoff(
   return ended;
 }
 
-export async function completeHandoff(auth: AuthCtx, id: string, result: HandoffResult, note?: string): Promise<{ handoff: HandoffView }> {
+/** Ends the browser's active handoff, or only `handoffId` when given: a caller that took one (the
+ *  dashboard) never ends the next person's after it missed the end of its own. */
+export async function completeHandoff(auth: AuthCtx, id: string, result: HandoffResult, note?: string, handoffId?: string): Promise<{ handoff: HandoffView }> {
   const row = await getBrowserRow(auth, id);
   await expireHandoff(row.sandboxId!);
-  const ended = await endHandoff(row.sandboxId!, null, result, note, { auth, via: 'api' });
+  const ended = await endHandoff(row.sandboxId!, handoffId ?? null, result, note, { auth, via: 'api' });
+  if (!ended && handoffId) throw new BrowserError(409, 'no_active_handoff', `handoff ${handoffId} is not this browser's active handoff`);
   if (!ended) throw new BrowserError(409, 'no_active_handoff', 'this browser has no active handoff');
   return { handoff: handoffView(ended) };
 }

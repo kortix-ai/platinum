@@ -145,8 +145,11 @@ test('the guest\'s events reach a link through the filter: tunnelled messages ar
   await tagCdpSocket(ws.data, link());
   const client = openLive(ws, s);
   expect(client.send(msg({ method: 'Target.receivedMessageFromTarget', params: { message: '{}' } }))).toBe(1);
-  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBeGreaterThan(1);
-  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Page.screencastFrame']);
+  // A frame of a session this link never attached is not its to see.
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBe(1);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 2 }, sessionId: 'S' }))).toBeGreaterThan(1);
+  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Target.attachedToTarget', 'Page.screencastFrame']);
 });
 
 test('an agent\'s message the gate cannot read is refused while a handoff is active, not forwarded unread', async () => {
@@ -422,4 +425,162 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+test('a drive link opens and moves web pages, steps only to history it was shown, and is never held by a handoff', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  _test.gates.set('sbx_A', handoff());
+  cdpMessage(ws, msg({ id: 1, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+  cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'file:///etc/passwd' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  // The history the guest answers, read on its way back: entry 7 may be stepped to after it.
+  cdpMessage(ws, msg({ id: 5, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  client.send(msg({ id: 5, sessionId: 'S', result: { currentIndex: 1, entries: [{ id: 6, url: 'chrome://newtab/' }, { id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(ws, msg({ id: 6, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 7, method: 'Page.navigateToHistoryEntry', params: { entryId: 6 }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1, 2, 5, 6]);
+  const refusedIds = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error).map((m) => m.id);
+  expect(refusedIds).toEqual([3, 4, 7]);
+  // A control link's answers are not read for history: it steps nowhere, whatever it was shown.
+  const c = socket();
+  await tagCdpSocket(c.ws.data, link({ m: 'control', k: 'lvl_C' }));
+  const cc = openLive(c.ws, c.s);
+  cc.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(c.ws, msg({ id: 1, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  cc.send(msg({ id: 1, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(c.ws, msg({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  expect(c.s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+});
+
+test('frames of a page a link does not watch are dropped and acked by the relay; the stream goes on when the tab is back', async () => {
+  _test.setHoldMs(0);   // the hold after a return has a test of its own
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const run = async (mode: 'control' | 'drive', url: string) => {
+    const { ws, s } = socket();
+    await tagCdpSocket(ws.data, link({ m: mode, k: `lvl_${mode}` }));
+    const client = openLive(ws, s);
+    client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+    const frame = (n: number) => client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: `F${n}`, sessionId: n, metadata: {} } }));
+    frame(1);
+    // A public page redirects the tab (discovery reports the move); its next frames show where it landed.
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+    frame(2);
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/back' } } }));
+    frame(3);
+    const shown = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrame').map((m) => m.params.data);
+    const acked = s.toGuest.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrameAck').map((m) => m.params.sessionId);
+    return { shown, acked };
+  };
+  // The DevTools port: no link shows it.
+  expect(await run('control', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  // A loopback app: a control link watches it (an agent may work there); a drive link, which could send the tab there, does not.
+  expect(await run('control', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F2', 'F3'], acked: [] });
+  expect(await run('drive', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', 'http://192.168.1.10/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+});
+
+test('a link whose mode this process has no policy for takes nothing, not the restricted default', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'owner' as never }));
+  openLive(ws, s);
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigate', params: { url: 'https://a.example/' } }));
+  cdpMessage(ws, msg({ id: 5, method: 'Runtime.evaluate', params: { expression: '1' } }));
+  expect(s.toGuest).toEqual([]);
+  expect(s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id).map((m) => [m.id, m.error?.code])).toEqual([[4, -32601], [5, -32601]]);
+});
+
+test('a still answers where its tab is now: one asked on a public page and answered after a redirect to loopback is an error', async () => {
+  _test.setHoldMs(0);
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_still' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(ws, msg({ id: 7, method: 'Page.captureScreenshot', params: { format: 'png' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 8, method: 'Page.captureScreenshot', params: { format: 'png' }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([7, 8]);
+  // The first is answered while the tab is still public; then a redirect to the DevTools port; then the second.
+  client.send(msg({ id: 7, sessionId: 'S', result: { data: 'PUBLIC' } }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: `http://127.0.0.1:${port}/json/version` } } }));
+  client.send(msg({ id: 8, sessionId: 'S', result: { data: 'DEVTOOLS-JSON' } }));
+  const answers = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id);
+  expect(answers.map((a) => [a.id, a.result?.data ?? a.error?.message])).toEqual([[7, 'PUBLIC'], [8, 'the tab is on a page this live link does not show']]);
+});
+
+test('after a tab was on a hidden page, its frames and stills stay held for holdMs: a tab flipping between a public page and loopback shows neither', async () => {
+  _test.setHoldMs(120);
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_flip' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  const at = (url: string) => client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+  let n = 0;
+  const frame = (tag: string) => client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: tag, sessionId: ++n, metadata: {} } }));
+  frame('A0');
+  for (let i = 0; i < 4; i++) {
+    at('http://127.0.0.1:3000/'); frame(`L${i}`);
+    at('https://a.example/'); frame(`back${i}`);   // discovery says public again; this frame may still be of loopback
+    cdpMessage(ws, msg({ id: 100 + i, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+    client.send(msg({ id: 100 + i, sessionId: 'S', result: { data: `still${i}` } }));
+  }
+  await Bun.sleep(160);
+  frame('A1');
+  const shown = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrame').map((m) => m.params.data);
+  const stills = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id >= 100).map((m) => m.result?.data ?? 'refused');
+  expect(shown).toEqual(['A0', 'A1']);
+  expect(stills).toEqual(['refused', 'refused', 'refused', 'refused']);
+});
+
+test('reusing a still\'s id cannot carry a hidden page\'s picture past the check', async () => {
+  _test.setHoldMs(0);
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_reuse' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  // The review's attack: a still as id 9, then another command under id 9.
+  cdpMessage(ws, msg({ id: 9, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 9, method: 'Browser.getVersion', params: {} }));                    // browser level: another key, goes on
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));  // same session and id: refused while pending
+  expect(s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method])).toEqual([[9, 'Page.captureScreenshot'], [9, 'Browser.getVersion']]);
+  // getVersion's answer comes first and must not clear the still; the tab moves; the still's answer comes.
+  client.send(msg({ id: 9, result: { product: 'Chrome/155' } }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: `http://127.0.0.1:${port}/json/version` } } }));
+  client.send(msg({ id: 9, sessionId: 'S', result: { data: 'DEVTOOLS-JSON' } }));
+  // Any answer that carries picture data is judged by where its tab is, recorded or not.
+  client.send(msg({ id: 4242, sessionId: 'S', result: { data: 'UNASKED' } }));
+  const answers = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id);
+  expect(answers.map((a) => [a.id, a.result?.data ?? a.result?.product ?? a.error?.message])).toEqual([
+    [9, 'id 9 is still waiting for its answer on this session; use another'],
+    [9, 'Chrome/155'],
+    [9, 'the tab is on a page this live link does not show'],
+    [4242, 'the tab is on a page this live link does not show'],
+  ]);
+  // Once answered, the id is free again: the next command under it is judged as any other (here, refused
+  // because the tab is on the DevTools page, not because of its id).
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('which is not a web page');
+});
+
+test('back from a hidden page, a tab\'s stills wait for its first shown frame after the hold', async () => {
+  _test.setHoldMs(30);
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_wait' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  const at = (url: string) => client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+  let id = 300;
+  const still = () => { const i = ++id; cdpMessage(ws, msg({ id: i, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' })); client.send(msg({ id: i, sessionId: 'S', result: { data: `still${i}` } })); };
+  at('http://127.0.0.1:3000/'); at('https://a.example/');
+  await Bun.sleep(50);
+  still();                                                   // the hold is over, but no shown frame yet
+  client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'A', sessionId: 1, metadata: {} } }));
+  still();                                                   // after the first shown frame
+  const stills = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id > 300).map((m) => m.result?.data ?? 'refused');
+  expect(stills).toEqual(['refused', 'still302']);
 });

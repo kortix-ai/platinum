@@ -120,10 +120,11 @@ class SandboxKeyMinted(SandboxKey):
 
 class BrowserLiveMode(Enum):
     """
-    view: watch. control: watch and send mouse, keys and text.
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
     """
     view = 'view'
     control = 'control'
+    drive = 'drive'
 
 
 class BrowserHandoffStatus(Enum):
@@ -1626,6 +1627,7 @@ class Browser(BaseModel):
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str
     updated_at: str
+    started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
 
 

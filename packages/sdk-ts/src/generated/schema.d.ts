@@ -1811,10 +1811,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -1879,6 +1879,8 @@ export interface components {
             proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+            /** @description How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready. */
+            started_in_ms: number | null;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
             metadata: {
                 [key: string]: string;
@@ -7439,6 +7441,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };
@@ -7476,11 +7480,11 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600

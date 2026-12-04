@@ -11,8 +11,11 @@ import { Alert as UiAlert } from '@/components/ui/feedback';
 import { ToneBadge } from '@/components/tone-badge';
 import { AddIcon } from '@/components/add-icon';
 import { reportPageError } from '@/lib/page-error';
-import { keyParams, mouseParams, wheelParams } from './live-session';
-import { useLiveView } from './use-live';
+import {
+  Activity, Fav, LiveCanvas, OpenPage, Svg, TopToasts, badgeClass, blankTab, errText, h, label, noPage, topToast, useBrowserLive,
+} from './browser-parts';
+import { BrowserView } from './BrowserView';
+import { searchWithView, viewIdFromSearch } from './browser-view';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -21,144 +24,48 @@ import { useLiveView } from './use-live';
 // storage or to the console.
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import {
-  ArrowLeft, ArrowRight, ArrowClockwise, ArrowsClockwise, CaretDown, Check, Clock, CopySimple as Copy, CornersOut, Cpu, Crosshair, Cursor,
-  FloppyDisk, Globe, Lock, Memory, Pause, Play, Plus, Trash, X,
-} from '@phosphor-icons/react';
-import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
 import { BusyLabel } from '@/components/busy-label';
 import { NewBrowserPanel } from './NewBrowserPanel';
 import { Button } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
-import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
-import { PAGE_STEP, fetchUpTo, moreLabel, nextStep } from './browser-list';
-
-const h = React.createElement as any;
+import { hostOf, tabName, urlLabel } from './browser-tabs';
+import { PAGE_STEP, fetchUpTo, medianStart, moreLabel, nextStep, startLabel } from './browser-list';
 
 // unresponsive: Chromium restarts by itself within seconds, so it is polled like a transition.
 const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']);
 
-// running = run style, paused = stopped style, failed = error, in flight = muted.
-const badgeClass = (s) =>
-  s === 'running' ? 'b-run' : s === 'paused' ? 'b-stop' : s === 'failed' ? 'b-err' : 'b-mut';
-
-const label = (b) => b.name || b.id;
-
-const errText = (e) => String(e?.body?.error || e?.message || e);
-
-// ── icons: Phosphor, the site's one icon set. `Svg({ n, s })` keeps the old call shape. ──
-const ICONS = {
-  globe: Globe, cpu: Cpu, mem: Memory, clock: Clock, copy: Copy, rotate: ArrowsClockwise, max: CornersOut, lock: Lock,
-  follow: Crosshair, pointer: Cursor, plus: Plus, x: X, arrow: ArrowRight, chev: CaretDown, pause: Pause, play: Play,
-  trash: Trash, check: Check, save: FloppyDisk, back: ArrowLeft, fwd: ArrowRight, reload: ArrowClockwise,
-};
-function Svg({ n, s = 14 }) {
-  return h(ICONS[n], { size: s, 'aria-hidden': true });
-}
-
-// ── top toasts (browser actions only; the dashboard's own toasts stay bottom-right) ──
-let pushTop = null;
-function TopToasts() {
-  const [list, setList] = useState([]);
-  useEffect(() => {
-    pushTop = (text, sub) => {
-      const k = Math.random();
-      setList((l) => [...l, { k, text, sub }]);
-      setTimeout(() => setList((l) => l.map((t) => (t.k === k ? { ...t, out: true } : t))), 2600);
-      setTimeout(() => setList((l) => l.filter((t) => t.k !== k)), 2900);
-    };
-    return () => { pushTop = null; };
-  }, []);
-  if (typeof document === 'undefined') return null;
-  return createPortal(h('div', { className: 'brw-toasts' },
-    list.map((t) => h('div', { key: t.k, className: 'brw-toast' + (t.out ? ' out' : '') },
-      h(Svg, { n: 'check', s: 14 }), h('span', null, t.text), t.sub && h('span', { className: 'sub' }, t.sub)))), document.body);
-}
-const topToast = (text, sub) => pushTop?.(text, sub);
-
 // ── live view ───────────────────────────────────────────────────────────────
-// The viewer is the shared live session (live-session.ts, through use-live.ts), the same one
-// the embeddable page (app/live) runs. It connects with a control live link, not the browser's
-// CDP URL: the panel never holds a credential that can read cookies, and a person driving from
-// here is not held back by a handoff, as the browser's own CDP clients are.
-
-function Fav({ url }) {
-  const host = /^https?:/i.test(url || '') ? hostOf(url) : '';
-  const letter = (host.replace(/^www\./, '')[0] || '•').toUpperCase();
-  return h('span', { className: 'brw-fav' }, letter);
-}
-
-function useLive(api, browser) {
-  return useLiveView({
-    key: browser.id,
-    active: browser.status === 'running',
-    mint: async () => {
-      const r = await api.post(`/v1/browsers/${browser.id}/live-url`, { mode: 'control', ttl_seconds: 900 }, { quiet: true });
-      return { url: r.cdp_url, exp: r.expires_at };
-    },
-  });
-}
-
-// A canvas that receives every frame; a newly mounted one starts on the newest frame.
-function LiveCanvas({ live, innerRef, ...props }) {
-  const ref = useRef(null);
-  useEffect(() => {
-    const el = ref.current, src = live.last.current;
-    if (src && src.width > 1) { el.width = src.width; el.height = src.height; el.getContext('2d').drawImage(src, 0, 0); }
-    live.canvases.current.add(el);
-    if (innerRef) innerRef.current = el;
-    return () => { live.canvases.current.delete(el); };
-  }, [live]);   // eslint-disable-line react-hooks/exhaustive-deps
-  return h('canvas', { ref, ...props });
-}
-
-const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? 'off' : live.state === 'live' ? 'on' : live.state === 'closed' ? 'off' : 'wait');
+// The panel's screen and tab list. The shared pieces (the live session, its canvas, the open-a-page
+// card, the activity list) are in browser-parts.tsx; the full-size view is BrowserView.tsx.
 
 // The screen in the panel: a slim bar naming the watched tab above the whole
-// page, scaled to fit; a click enlarges it.
+// page, scaled to fit; a click opens it full size (BrowserView.tsx).
 function LiveScreen({ live, browser, onOpen }) {
   const running = browser.status === 'running';
   const cur = live.tabs.find((t) => t.id === live.watched);
   const isLive = running && live.state === 'live';
+  const empty = noPage(live, browser), blank = blankTab(live, browser);
   const msg = !running ? (browser.status === 'paused' ? 'paused · resume to watch' : browser.status + '…')
-    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+    : live.state === 'closed' ? (live.note || 'disconnected') : live.state === 'live' ? (live.switching ? 'loading tab…' : '')
+    : empty ? '' : live.note || 'connecting…';
   return h('div', { className: 'brw-view' },
     h('div', { className: 'brw-bar' },
       cur ? h(Fav, { url: cur.url }) : null,
       h('span', { className: 'brw-trunc flex-1' }, cur ? (urlLabel(cur.url) || tabName(cur)) : ''),
       isLive && h('span', { className: 'brw-live' }, h('span', { className: 'brw-dot on' }), 'live')),
     h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
-      'aria-label': isLive ? 'enlarge live view' : undefined,
+      'aria-label': isLive ? 'open the live view full size' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
       h(LiveCanvas, { live, className: 'brw-canvas' }),
-      isLive && !live.switching && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'enlarge'),
+      isLive && !live.switching && !blank && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'open full size'),
+      (empty || blank) && h('div', { className: 'brw-msg' }, h(OpenPage, { live, blank, onOpened: onOpen })),
       msg && h('div', { className: 'brw-msg' },
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
         !running && browser.status === 'paused' && h(Svg, { n: 'pause', s: 13 }),
         h('span', null, msg),
-        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'),
-        noPage(live, browser) && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.openTab().then(() => onOpen()); } }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))));
-}
-
-/** Running and connected, but no page to show: the browser has no tab open yet. */
-const noPage = (live, browser) => browser.status === 'running' && !live.watched && live.note === 'no open page';
-
-const KIND_ICON = { open: 'plus', close: 'x', nav: 'arrow', title: 'globe' };
-function Activity({ trail }) {
-  const [more, setMore] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(t); }, []);
-  if (!trail.length) return h('div', { className: 'text-[12px] text-zinc-500' }, 'Nothing yet. Tabs and page loads appear here.');
-  const rows = more ? trail : trail.slice(0, 6);
-  return h('div', { className: 'brw-tl' },
-    rows.map((r, i) => h('div', { key: r.k, className: 'brw-tl-row' + (i === 0 ? ' first' : '') },
-      h('span', { className: 'brw-tl-ic k-' + r.kind }, h(Svg, { n: KIND_ICON[r.kind] || 'arrow', s: 11 })),
-      h('span', { className: 'brw-trunc flex-1 ' + (i === 0 ? 'text-zinc-100' : 'text-zinc-400') }, r.text,
-        r.host && h('span', { className: 'text-zinc-500' }, '  ' + r.host)),
-      h('span', { className: 'brw-tm' }, ago(r.at, Math.max(now, r.at || 0))))),
-    trail.length > 6 && h('button', { className: 'brw-more', onClick: () => setMore(!more) }, more ? 'Show less' : `${trail.length - 6} earlier`));
+        running && live.state === 'closed' && h(Button, { variant: 'ghost', size: 'sm', onClick: (e) => { e.stopPropagation(); live.restart(); } }, 'Reconnect'))));
 }
 
 // Clicking a row switches the screen to that tab and stops following the agent.
@@ -179,130 +86,6 @@ function TabList({ live }) {
 
 const FollowToggle = ({ live }) => h('button', { className: 'brw-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow,
   title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 12 }), 'Follow agent');
-
-// ── enlarged view: a browser window in the middle, the page blurred behind ──
-// The live view's address bar: back, forward, reload, the shown tab's URL (type another and press
-// Enter to go there, Escape to put the URL back), and a new tab. With no tab open, typing an address
-// opens one on it. Navigation goes over the same socket as the view (live-session.ts), so a
-// restricted browser's filter decides what it may open.
-function AddressBar({ live, enabled, inputRef }) {
-  const cur = live.tabs.find((t) => t.id === live.watched);
-  const shown = cur ? (cur.url === 'about:blank' ? '' : cur.url) : '';
-  const [text, setText] = useState(shown);
-  const [editing, setEditing] = useState(false);
-  useEffect(() => { if (!editing) setText(shown); }, [shown, editing]);
-  const go = async (e) => {
-    e.preventDefault();
-    const ok = await live.navigate(text);
-    if (ok) { setEditing(false); inputRef.current?.blur(); }
-  };
-  const nav = (label, icon, onClick, disabled) => h('button', { type: 'button', className: 'brw-nav', 'aria-label': label, title: label, disabled, onClick }, h(Svg, { n: icon, s: 13 }));
-  return h('form', { className: 'brw-url brw-addr', onSubmit: go },
-    nav('Back', 'back', () => live.history(-1), !enabled || !cur),
-    nav('Forward', 'fwd', () => live.history(1), !enabled || !cur),
-    nav('Reload', 'reload', () => live.reload(), !enabled || !cur),
-    h('input', { ref: inputRef, className: 'brw-addr-input', value: text, disabled: !enabled, spellCheck: false, autoComplete: 'off',
-      'aria-label': 'Address', placeholder: cur ? 'Type a URL and press Enter' : 'Open a page: type a URL and press Enter',
-      onFocus: (e) => { setEditing(true); e.target.select(); },
-      onBlur: () => setEditing(false),
-      onChange: (e) => setText(e.target.value),
-      onKeyDown: (e) => { e.stopPropagation(); if (e.key === 'Escape') { setText(shown); e.currentTarget.blur(); } } }),
-    nav('New tab', 'plus', () => live.openTab().then(() => inputRef.current?.focus()), !enabled));
-}
-
-function LiveWindow({ live, browser, onClose }) {
-  const addrRef = useRef(null);
-  const [interact, setInteract] = useState(false);
-  const [menu, setMenu] = useState(false);
-  const interactRef = useRef(false);
-  interactRef.current = interact;
-  const cvRef = useRef(null);
-  const compact = live.tabs.length > 5;
-  const cur = live.tabs.find((t) => t.id === live.watched);
-  const isLive = live.state === 'live' && browser.status === 'running';
-
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      if (interactRef.current) setInteract(false); else onClose();
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
-
-  // Headless Chromium only takes input in its front tab: input sent to a
-  // background tab never completes. Taking control brings the watched tab
-  // to the front (this also changes the agent's active tab, which is the point).
-  useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Input, scaled from canvas pixels to the remote CSS viewport (live-session.ts).
-  const mouse = (type) => (e) => {
-    if (!interactRef.current) return;
-    if (type !== 'mouseMoved') e.currentTarget.focus();
-    live.cmd('Input.dispatchMouseEvent', mouseParams(type, e, e.currentTarget.getBoundingClientRect(), live.sess.current));
-  };
-  const key = (type) => (e) => {
-    const params = interactRef.current && keyParams(type, e);
-    if (!params) return;
-    e.preventDefault();
-    live.cmd('Input.dispatchKeyEvent', params);
-  };
-  // Wheel must be non-passive so the page behind does not scroll.
-  useEffect(() => {
-    const cv = cvRef.current;
-    if (!cv) return;
-    const onWheel = (e) => {
-      if (!interactRef.current) return;
-      e.preventDefault();
-      live.cmd('Input.dispatchMouseEvent', wheelParams(e, cv.getBoundingClientRect(), live.sess.current));
-    };
-    cv.addEventListener('wheel', onWheel, { passive: false });
-    return () => cv.removeEventListener('wheel', onWheel);
-  }, []);   // eslint-disable-line react-hooks/exhaustive-deps
-
-  const latest = live.trail[0];
-  return createPortal(
-    h('div', { className: 'brw-lb', onClick: (e) => { if (e.target === e.currentTarget) onClose(); } },
-      h('div', { className: 'modal-shell brw-win' },
-        h('div', { className: 'brw-win-tabs' },
-          live.tabs.map((t) => {
-            const mini = compact && t.id !== live.watched;
-            return h('button', { key: t.id, title: tabName(t) + '\n' + t.url, onClick: () => live.show(t.id),
-              className: 'brw-win-tab' + (t.id === live.watched ? ' on' : '') + (mini ? ' mini' : '') },
-              t.id === live.agent && h('span', { className: 'brw-agent-line', title: 'the agent is here' }),
-              h(Fav, { url: t.url }), !mini && h('span', { className: 'brw-trunc' }, tabName(t)));
-          }),
-          h('div', { className: 'flex-1' }),
-          compact && h('div', { className: 'relative', style: { marginBottom: 6 } },
-            h(Button, { variant: 'ghost', size: 'sm', onClick: () => setMenu(!menu) }, `${live.tabs.length} tabs `, h(Svg, { n: 'chev', s: 12 })),
-            menu && h('div', { className: 'brw-menu' }, live.tabs.map((t) => h('button', { key: t.id, className: t.id === live.watched ? 'on' : '',
-              onClick: () => { live.show(t.id); setMenu(false); } },
-              h(Fav, { url: t.url }), h('span', { className: 'brw-trunc flex-1 text-left' }, tabName(t)),
-              t.id === live.agent && h('span', { className: 'brw-agent' }, 'agent'))))),
-          h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close', style: { margin: '0 0 4px' } }, '×')),
-        h('div', { className: 'brw-win-addr' },
-          h(AddressBar, { live, enabled: browser.status === 'running' && live.state !== 'closed', inputRef: addrRef }),
-          h('div', { className: 'brw-seg' },
-            h('button', { className: live.follow ? 'on' : '', title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), 'Follow agent'),
-            h('button', { className: interact ? 'on' : '', disabled: !isLive, title: 'Send your mouse and keyboard to the page', onClick: () => setInteract(!interact) }, h(Svg, { n: 'pointer', s: 13 }), 'Take control'))),
-        h('div', { className: 'relative' },
-          h(LiveCanvas, { live, innerRef: cvRef, tabIndex: 0, className: 'brw-canvas block w-full',
-            style: { cursor: interact ? 'crosshair' : 'default', outline: 'none', opacity: isLive ? 1 : 0.4 },
-            onMouseDown: mouse('mousePressed'), onMouseUp: mouse('mouseReleased'), onMouseMove: mouse('mouseMoved'),
-            onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
-            onKeyDown: key('keyDown'), onKeyUp: key('keyUp') }),
-          interact && h('div', { className: 'brw-driving' }),
-          noPage(live, browser) && h('div', { className: 'brw-msg' },
-            h('span', null, 'No tab is open.'),
-            h(Button, { variant: 'ghost', size: 'sm', onClick: () => live.openTab().then(() => addrRef.current?.focus()) }, h(Svg, { n: 'plus', s: 12 }), 'Open a tab'))),
-        h('div', { className: 'brw-win-foot' },
-          h('span', { className: dotClass(live, browser.status) }),
-          h('span', { className: 'text-zinc-300' }, label(browser)),
-          h('span', { className: 'brw-trunc flex-1' }, latest ? latest.text : ''),
-          h('span', null, interact ? 'you are driving · Esc to stop' : 'Esc to close')))),
-    document.body);
-}
 
 // ── connect ─────────────────────────────────────────────────────────────────
 // The URL is a secret: it is copied straight to the clipboard and only shown
@@ -342,13 +125,12 @@ function Connect({ api, ui, browser, onRotated }) {
 }
 
 // ── detail drawer ───────────────────────────────────────────────────────────
-function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
+function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending, onFull }) {
   const { Drawer } = ui;
   const [b, setB] = useState(null);
   const [sbx, setSbx] = useState(null);
   const [err, setErr] = useState('');
   const [tick, setTick] = useState(0);
-  const [big, setBig] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -373,7 +155,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     return () => clearInterval(t);
   }, [b]);
 
-  const live = useLive(api, b || { id, status: 'starting' });
+  const live = useBrowserLive(api, b || { id, status: 'starting' });
   const busy = pending[id];
   const status = busy ? busy.replace('…', '') : b?.status;
   const ram = sbx ? (sbx.ramMb ?? sbx.ram_mb) : null;
@@ -383,6 +165,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     h('span', null, b ? label(b) : 'Browser'),
     b && h(ToneBadge, { cls: badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
+    b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open full size', 'aria-label': 'open full size', onClick: onFull }, h(Svg, { n: 'max', s: 15 })),
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
     b.status === 'paused' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
@@ -396,20 +179,21 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     err && h('div', { className: 'text-[13px] text-red-300' }, err),
     !b && !err && h('div', { className: 'text-[13px] text-zinc-500' }, 'loading…'),
     b && h(React.Fragment, null,
-      b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: () => setBig(true) }),
+      b.status !== 'failed' && h(LiveScreen, { live, browser: b, onOpen: onFull }),
       b.status === 'failed' && h(UiAlert, { variant: 'destructive' }, b.last_error || 'the browser failed to start'),
       h('div', { className: 'brw-meta' },
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
         sbx?.cpu != null && h('span', null, h(Svg, { n: 'cpu' }), sbx.cpu + ' vCPU'),
         ram != null && h('span', null, h(Svg, { n: 'mem' }), (ram / 1024).toFixed(ram % 1024 ? 1 : 0) + ' GiB'),
-        h('span', null, h(Svg, { n: 'clock' }), ui.fmtDate(b.created_at))),
+        h('span', null, h(Svg, { n: 'clock' }), ui.fmtDate(b.created_at)),
+        b.started_in_ms != null && h('span', { title: 'How long the create took, from the request to taking CDP connections' },
+          h(Svg, { n: 'rotate' }), 'started in ' + startLabel(b.started_in_ms))),
       live.tabs.length > 0 && section('Tabs · ' + live.tabs.length, h(FollowToggle, { live }), h(TabList, { live })),
       b.status !== 'failed' && section('Activity', null, h(Activity, { trail: live.trail })),
       section('Connect', null, h(Connect, { api, ui, browser: b, onRotated: () => { live.restart(); setTick((x) => x + 1); } })),
       h('div', { className: 'brw-ids' },
         h('button', { title: 'copy browser id', onClick: () => copyId('Browser id', b.id) }, h('span', null, b.id), h(Svg, { n: 'copy', s: 12 })),
         b.sandbox_id && h('button', { title: 'copy sandbox id', onClick: () => copyId('Sandbox id', b.sandbox_id) }, h('span', null, b.sandbox_id), h(Svg, { n: 'copy', s: 12 }))),
-      big && h(LiveWindow, { live, browser: b, onClose: () => setBig(false) }),
       saving && h(SaveProfileModal, { api, ui, browser: b, onClose: () => setSaving(false) }),
     ),
   );
@@ -486,6 +270,26 @@ export function BrowsersTab({ api, me, ui }) {
 
   const reload = useCallback(() => setTick((x) => x + 1), []);
 
+  // The full-size view: `?browser=<id>` (browser-view.ts), pushed on open so Back closes it.
+  const [viewId, setViewId] = useState(() => (typeof window === 'undefined' ? null : viewIdFromSearch(window.location.search)));
+  useEffect(() => {
+    const read = () => setViewId(viewIdFromSearch(window.location.search));
+    window.addEventListener('popstate', read);
+    return () => window.removeEventListener('popstate', read);
+  }, []);
+  const openView = useCallback((id) => {
+    setOpenId(null);
+    history.pushState({ ptBrowserView: id }, '', window.location.pathname + searchWithView(window.location.search, id) + window.location.hash);
+    setViewId(id);
+  }, []);
+  const closeView = useCallback(() => {
+    // Opened from here: Back returns to the list as it was. Opened from a link: drop the param.
+    if (history.state?.ptBrowserView) history.back();
+    else history.replaceState(null, '', window.location.pathname + searchWithView(window.location.search, null) + window.location.hash);
+    setViewId(null);
+    reload();
+  }, [reload]);
+
   useEffect(() => {
     let cancelled = false;
     fetchUpTo((url) => api.get(url, { quiet: true }), '/v1/browsers', want)
@@ -522,11 +326,14 @@ export function BrowsersTab({ api, me, ui }) {
     finally { setBusy(b.id, null); reload(); }
   };
 
-  const cols = 5;
+  const cols = 6;
+  const median = medianStart(rows);
   return h(React.Fragment, null,
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1' }),
+      h('div', { className: 'flex-1 text-[13px] text-zinc-500' },
+        median && h('span', { title: 'Median of how long these browsers took to start, from the request to taking CDP connections' },
+          'Median start ', h('span', { className: 'text-zinc-300 tabular-nums' }, startLabel(median.ms)), ` · ${median.n} browser${median.n === 1 ? '' : 's'}`)),
       // An empty list's own empty state carries the one "New browser"; while
       // loading the header keeps its place hidden so nothing flashes or shifts.
       // A failed load keeps it, so there is always a way to create.
@@ -545,7 +352,7 @@ export function BrowsersTab({ api, me, ui }) {
           h('table', { className: 'w-full data-table' },
             h('thead', { className: 'bg-zinc-950 text-zinc-500' },
               h('tr', null,
-                h('th', null, 'browser'), h('th', null, 'status'), h('th', null, 'region'), h('th', null, 'created'),
+                h('th', null, 'browser'), h('th', null, 'status'), h('th', { title: 'How long the create took' }, 'start'), h('th', null, 'region'), h('th', null, 'created'),
                 h('th', { className: 'text-right' }, 'actions'))),
             h('tbody', { className: 'divide-y divide-zinc-900' },
               loading && rows.length === 0
@@ -555,11 +362,13 @@ export function BrowsersTab({ api, me, ui }) {
                     return h('tr', { key: b.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(b.id) },
                       h('td', { className: 'text-zinc-200 ' + (b.name ? '' : 'font-mono text-[13px]') }, label(b)),
                       h('td', null, h(ToneBadge, { cls: badgeClass(b.status) }, busy || b.status)),
+                      h('td', { className: 'text-zinc-400 text-[13px] tabular-nums whitespace-nowrap' }, startLabel(b.started_in_ms)),
                       h('td', { className: 'text-zinc-400 text-[13px]' }, b.region || '—'),
                       h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(b.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                         b.status === 'running' && h(IconBtn, { icon: 'pause', label: 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }),
                         b.status === 'paused' && h(IconBtn, { icon: 'resume', label: 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }),
+                        b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open full size', 'aria-label': 'open ' + label(b) + ' full size', onClick: () => openView(b.id) }, h(Svg, { n: 'max', s: 15 })),
                         h(IconBtn, { icon: 'trash', label: 'delete', danger: true, disabled: busy === 'deleting…', onClick: () => act(b, 'delete') }),
                       ));
                   })))),
@@ -573,7 +382,8 @@ export function BrowsersTab({ api, me, ui }) {
     showNew && h(NewBrowserPanel, { api, ui, me, onClose: () => setShowNew(false),
       // A panel still open closes on the new browser's own panel; one closed while it started stays closed.
       onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) setOpenId(b.id); } reload(); } }),
-    openId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
-      onClose: () => setOpenId(null), onChanged: reload }),
+    openId && !viewId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
+      onClose: () => setOpenId(null), onChanged: reload, onFull: () => openView(openId) }),
+    viewId && h(BrowserView, { api, ui, id: viewId, act, pending, onClose: closeView }),
   );
 }

@@ -7,7 +7,8 @@
 // (performance.timeOrigin), probed once on connect.
 
 export type TargetInfo = { targetId: string; type: string; title?: string; url?: string; attached?: boolean };
-export type Tab = { id: string; title: string; url: string; t: number; attached: boolean };
+/** `by: 'person'`: opened from the live view (its tab strip or address bar), never the agent's tab. */
+export type Tab = { id: string; title: string; url: string; t: number; attached: boolean; by?: 'person' };
 export type Kind = 'open' | 'nav' | 'title' | 'close';
 export type Entry = { kind: Kind; text: string; host: string; at: number | null };
 
@@ -48,7 +49,7 @@ const toTab = (t: TargetInfo, at: number): Tab =>
 /** The tab the agent is on: the newest activity; on a tie, the latest listed. */
 export function agentOf(tabs: Iterable<Tab>): Tab | null {
   let best: Tab | null = null;
-  for (const t of tabs) if (!best || t.t >= best.t) best = t;
+  for (const t of tabs) if (t.by !== 'person' && (!best || t.t >= best.t)) best = t;
   return best;
 }
 
@@ -83,13 +84,16 @@ export function applyEvent(
       const id = t?.targetId, cur = id ? tabs.get(id) : undefined;
       if (!cur) return null;
       // A closing tab turns into type "other" just before targetDestroyed: keep it so the close is logged.
-      if (!isPage(t)) return null;
+      // A listed tab that moves to one of Chromium's own pages (chrome://newtab, an error page) stays,
+      // with that URL: the live view says why it shows nothing there (browser-view.ts hiddenTab).
+      if (t.type !== 'page') return null;
       const url = t.url || '', title = t.title || '';
       const moved = url !== cur.url && !blank(url);
       const titled = !moved && title !== cur.title && !!title && title !== url && title !== 'about:blank';
       const attachedNow = !!t.attached && !cur.attached && !own.has(t.targetId);
       const bumped = moved || titled || attachedNow;
-      tabs.set(t.targetId, { ...cur, title, url, attached: !!t.attached, t: bumped ? now : cur.t });
+      // Another client attaching to a tab the person opened makes it the agent's from then on.
+      tabs.set(t.targetId, { ...cur, title, url, attached: !!t.attached, t: bumped ? now : cur.t, ...(attachedNow ? { by: undefined } : {}) });
       if (moved) return { kind: 'nav', text: 'went to ' + urlLabel(url), host: '', at: now };
       if (titled) return { kind: 'title', text: 'loaded ' + title, host: hostOf(url), at: now };
       return null;

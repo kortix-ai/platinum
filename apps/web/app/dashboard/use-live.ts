@@ -7,7 +7,7 @@
 // under 30 s left.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { openLiveSession, type LiveSession, type LiveSnapshot, type SocketLike } from './live-session';
+import { openLiveSession, ownerChannel, type LiveSession, type LiveSnapshot, type OwnerChannel, type Shot, type SocketLike } from './live-session';
 
 export type Mint = () => Promise<{ url: string; exp?: string | null }>;
 export type LiveView = LiveSnapshot & {
@@ -29,6 +29,16 @@ export type LiveView = LiveSnapshot & {
   /** Back (-1) or forward (+1) in the shown tab. */
   history: (delta: -1 | 1) => void;
   reload: () => void;
+  /** Stop the shown tab's load. */
+  stop: () => void;
+  /** Close a tab; false when the browser refused. */
+  closeTab: (id: string) => Promise<boolean>;
+  /** Frames up to this size (the big view asks for its own box on its own screen). */
+  screencast: (shot: Shot) => void;
+  /** A full-quality PNG of the shown tab (base64), or null. */
+  screenshot: () => Promise<string | null>;
+  /** Bring a tab to the front (shown first); false when it could not. */
+  front: (id: string) => Promise<boolean>;
   canvases: { current: Set<HTMLCanvasElement> };
   /** An offscreen copy of the newest frame, for a canvas mounted later. */
   last: { current: HTMLCanvasElement | null };
@@ -36,7 +46,9 @@ export type LiveView = LiveSnapshot & {
   sess: { readonly current: { w: number; h: number } };
 };
 
-const IDLE: LiveSnapshot = { state: 'idle', note: '', tabs: [], watched: null, switching: false, agent: null, trail: [] };
+const IDLE: LiveSnapshot = {
+  state: 'idle', note: '', tabs: [], watched: null, switching: false, agent: null, trail: [], nav: { back: false, forward: false }, loading: false, navError: '', mode: null,
+};
 
 const b64Blob = (b64: string) => {
   const bin = atob(b64), u8 = new Uint8Array(bin.length);
@@ -51,6 +63,9 @@ export function useLiveView(opts: {
   /** Connected while true (the browser runs). */
   active: boolean;
   mint: Mint;
+  /** The browser's own CDP URL, for opening a tab, going to an address and history (live-session.ts
+   *  OWNER_METHODS, ownerChannel), which a live link refuses. The dashboard has one; the live page does not. */
+  ownerMint?: Mint;
   onPlatinum?: (method: string, params: any) => void;
   /** The socket opened: `call` reaches it (a live page asks Platinum.getLiveInfo). */
   onOpen?: (call: LiveSession['call']) => void;
@@ -63,8 +78,16 @@ export function useLiveView(opts: {
   const secretRef = useRef<{ url: string; exp?: string | null } | null>(null);
   const followRef = useRef(true);
   const genRef = useRef(0);                            // bumps on every start/stop: a stale start gives up
+  const shotRef = useRef<Shot | null>(null);           // the frame size last asked for, kept across reconnects
   const optsRef = useRef(opts);
   optsRef.current = opts;
+  // One owner's connection per browser; its URL is minted only when a call needs it.
+  const ownerRef = useRef<OwnerChannel | null>(null);
+  const ownerKey = useRef<string | null>(null);
+  if (ownerKey.current !== opts.key) {
+    ownerKey.current = opts.key;
+    ownerRef.current = opts.ownerMint ? ownerChannel(() => optsRef.current.ownerMint!(), (u) => new WebSocket(u) as unknown as SocketLike) : null;
+  }
   followRef.current = follow;
 
   const patch = useCallback((p: Partial<LiveSnapshot>) => setSnap((s) => ({ ...s, ...p })), []);
@@ -99,6 +122,7 @@ export function useLiveView(opts: {
         onChange: (p) => { if (sessionRef.current === session) patch(p); },
         onClear: clear,
         following: () => followRef.current,
+        owner: ownerRef.current ?? undefined,
         onPlatinum: (m, p) => optsRef.current.onPlatinum?.(m, p),
         onOpen: () => optsRef.current.onOpen?.((method, params) => session.call(method, params)),
         // A frame decoded after the view moved to another tab is dropped, never painted.
@@ -117,6 +141,7 @@ export function useLiveView(opts: {
       });
     } catch { patch({ state: 'closed', note: 'could not open socket' }); return; }
     sessionRef.current = session;
+    if (shotRef.current) session.screencast(shotRef.current);
   };
 
   // The view is always on: it starts with the panel and again after a resume. A different key,
@@ -145,6 +170,11 @@ export function useLiveView(opts: {
     navigate: (input) => { followRef.current = false; setFollowState(false); return sessionRef.current?.navigate(input) ?? Promise.resolve(false); },
     history: (delta) => sessionRef.current?.history(delta),
     reload: () => sessionRef.current?.reload(),
+    stop: () => sessionRef.current?.stop(),
+    closeTab: (id) => sessionRef.current?.closeTab(id) ?? Promise.resolve(false),
+    screencast: (shot) => { shotRef.current = shot; sessionRef.current?.screencast(shot); },
+    screenshot: () => sessionRef.current?.screenshot() ?? Promise.resolve(null),
+    front: (id) => sessionRef.current?.front(id) ?? Promise.resolve(false),
     canvases,
     last,
     sess: { get current() { return sessionRef.current?.viewport ?? { w: 1920, h: 1080 }; } },

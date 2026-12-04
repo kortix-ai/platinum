@@ -33,14 +33,17 @@ test('/live may be framed by any site; every other path still may not', async ()
 
 test('the dashboard and the live page share one viewer: no second socket loop, no second input mapping', () => {
   const read = (p: string) => readFileSync(join(import.meta.dirname, '..', p), 'utf8');
-  const tab = read('app/dashboard/BrowsersTab.tsx'), page = read('app/live/live-page.tsx');
-  for (const src of [tab, page]) {
-    assert.match(src, /useLiveView\(/);
+  const tab = read('app/dashboard/BrowsersTab.tsx'), view = read('app/dashboard/BrowserView.tsx'), parts = read('app/dashboard/browser-parts.tsx');
+  const page = read('app/live/live-page.tsx');
+  for (const src of [tab, view, parts, page]) {
     assert.doesNotMatch(src, /new WebSocket\(/);
     assert.doesNotMatch(src, /Page\.startScreencast|windowsVirtualKeyCode/);
   }
+  // One hook opens the dashboard's viewer (the panel and the full-size view both call it); the page has its own call.
+  for (const src of [parts, page]) assert.match(src, /useLiveView\(/);
+  for (const src of [tab, view]) { assert.doesNotMatch(src, /useLiveView\(/); assert.match(src, /useBrowserLive\(/); }
   // The dashboard asks for a control live link, never the browser's CDP URL, for its viewer.
-  assert.match(tab, /\/live-url`, \{ mode: 'control'/);
+  assert.match(parts, /\/live-url`, \{ mode: 'control'/);
   // The page connects only to what linkFromFragment accepted, and never stores or logs the link.
   assert.match(page, /linkFromFragment\(window\.location\.hash/);
   assert.doesNotMatch(page, /localStorage|sessionStorage|console\./);

@@ -145,7 +145,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
   // name them too, rather than renumbering every other model's.
-  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control', 'drive'], description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
   BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
   BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
   BrowserLiveUrl: {
@@ -216,9 +216,14 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      started_in_ms: {
+        type: ['integer', 'null'], minimum: 0,
+        description: 'How long the create took, in milliseconds: from the request to the browser taking CDP connections. '
+          + 'null while it starts, and for a browser that never became ready.',
+      },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -1699,7 +1704,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers/{id}/live-url': {
     type: 'object', additionalProperties: false,
     properties: {
-      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
     },
   },
@@ -1716,6 +1721,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
       note: { type: 'string', maxLength: 500 },
+      handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {

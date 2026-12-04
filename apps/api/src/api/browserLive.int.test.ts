@@ -131,6 +131,20 @@ dbTest('live-url: a view link by default, its TTL honoured and bounded; the page
   const c = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
   expect(c.body.mode).toBe('control');
   expect((Date.parse(c.body.expires_at) - Date.now()) / 1000).toBeGreaterThan(3590);
+  // A drive link: its token says drive, and the upgrade takes it as drive (its scope: liveScope.ts POLICIES.drive).
+  const d = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'drive', ttl_seconds: 900 });
+  expect(d.status).toBe(200);
+  expect(d.body.mode).toBe('drive');
+  const dt = new URL(d.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  expect(readLiveToken(dt)).toMatchObject({ m: 'drive', b: browserId, o: orgA });
+  const up = await upgrade(d.body.cdp_url);
+  expect(verdict(up)).toBe('through');
+  expect((up as { link: { m: string } }).link.m).toBe('drive');
+  // A control link's token rewritten to drive no longer verifies.
+  const ct = new URL(c.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  const [p, body, sig] = ct.split('.');
+  const raised = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), m: 'drive' })).toString('base64url');
+  expect(verdict(await upgrade(c.body.cdp_url.replace(ct, `${p}.${raised}.${sig}`)))).toBe('live-bad-token');
 });
 
 dbTest('org scoping: another organization cannot mint, revoke, hand off or read the handoff of this browser', async () => {
@@ -247,7 +261,16 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
   // A new one may start once the last has ended.
   const next = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, {});
   expect(next.status).toBe(200);
-  await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+  // handoff_id ends only that handoff: the one that timed out (t) is not the active one, so the next
+  // person's stays; a malformed id is a 400.
+  const stale = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: t.body.handoff.id });
+  expect(stale.status).toBe(409);
+  expect(stale.body.code).toBe('no_active_handoff');
+  expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff).toMatchObject({ id: next.body.handoff.id, status: 'active' });
+  expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: 'hnd_x' })).status).toBe(400);
+  const own = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: next.body.handoff.id });
+  expect(own.status).toBe(200);
+  expect(own.body.handoff).toMatchObject({ id: next.body.handoff.id, status: 'done' });
 
   await flushAudit();
   const rows = await pg`SELECT action, metadata FROM audit_events WHERE org_id = ${orgA} AND resource_id = ${browserId}

@@ -186,7 +186,7 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser create --cdp-access restricted` | Create a browser whose CDP clients can drive pages but cannot read its cookies. See [Restricted CDP](browsers.md#restricted-cdp). |
-| `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Print a live link's page, or its scoped CDP URL with `--cdp`. See [Live view](browsers.md#live-view). |
+| `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp]` | Print a live link's page, or its scoped CDP URL with `--cdp`. See [Live view](browsers.md#live-view). |
 | `pt browser revoke-live-url <id> <link-id>` | Revoke one live link. Open connections on it close. |
 | `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | Hand the browser to a person and back. `start` prints their control link. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |

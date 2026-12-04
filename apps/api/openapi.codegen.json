@@ -318,9 +318,10 @@
         "type": "string",
         "enum": [
           "view",
-          "control"
+          "control",
+          "drive"
         ],
-        "description": "view: watch. control: watch and send mouse, keys and text."
+        "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
       },
       "BrowserHandoffStatus": {
         "type": "string",
@@ -531,6 +532,14 @@
           "updated_at": {
             "type": "string"
           },
+          "started_in_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready."
+          },
           "metadata": {
             "type": "object",
             "additionalProperties": {
@@ -554,6 +563,7 @@
           "last_error",
           "created_at",
           "updated_at",
+          "started_in_ms",
           "metadata"
         ]
       },
@@ -12185,6 +12195,11 @@
                   "note": {
                     "type": "string",
                     "maxLength": 500
+                  },
+                  "handoff_id": {
+                    "type": "string",
+                    "pattern": "^hnd_[0-9A-HJKMNP-TV-Z]{26}$",
+                    "description": "End only this handoff: 409 no_active_handoff when another one, or none, is active."
                   }
                 }
               }
@@ -12245,10 +12260,11 @@
                     "type": "string",
                     "enum": [
                       "view",
-                      "control"
+                      "control",
+                      "drive"
                     ],
                     "default": "view",
-                    "description": "view: watch. control: watch and send mouse, keys and text."
+                    "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
                   },
                   "ttl_seconds": {
                     "type": "integer",

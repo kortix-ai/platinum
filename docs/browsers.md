@@ -226,6 +226,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
 
+Each browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections. It is `null` while the browser starts and for one that never became ready. The dashboard shows it for each browser and the median above the list.
+
 An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
 ### Browser statuses
@@ -439,8 +441,13 @@ The control plane checks every command on the link against its mode. The page's 
 |---|---|---|
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. Clicks follow the page's own links, back links included. | Run script, read cookies, storage or network traffic, open a URL or a history entry by itself, or act on a tab that has moved to one of Chromium's own pages, a `file://` page or Chromium's DevTools port. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's existing pages, or read cookies, storage or network traffic. Name anything but the public web, `data:` or `about:blank` as an address. Step to a history entry it was not shown, or close anything but a tab. Watch or act in a tab whose address names a loopback or private host, or Chromium's DevTools port. |
 
-A `control` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. Mint control links only for people you would let use the browser.
+A `drive` link judges every address by its name, as written. A public page can still redirect a tab to a private address. The link then shows that tab no frames and no stills, and sends it no input. It also holds that tab's frames and stills for 300 ms after the tab was last there. Its stills then wait for the tab's next frame, for up to one more second. A public name that resolves to a private address is not caught: the link shows and drives that tab. This hiding is best effort, because it relies on Chromium reporting each move of a tab. A `data:` page that a `drive` link opens runs its own script.
+
+The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff.
+
+A `control` or `drive` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. A `drive` link browses as the browser's profile: it opens any public page signed in, an OAuth consent screen included. Mint `control` and `drive` links only for people you would let use the browser.
 
 ### Create a live link
 
@@ -468,7 +475,7 @@ The answer has four fields you use:
 - `expires_at` ends new connections. A connection already open stays open.
 - `id` names the link, so you can revoke it.
 
-`mode` defaults to `view`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
+`mode` defaults to `view`; it also accepts `control` and `drive`. `ttl_seconds` accepts 60 to 86400, and the default is 3600. Mint one link per viewer.
 
 ### Embed the live page
 
@@ -547,7 +554,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff/complete" \
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`.
+The `handoff` field of `GET /v1/browsers/{id}` holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on. Completing a handoff that is not active answers 409 `no_active_handoff`. To end only the handoff you started, pass its id as `handoff_id`. Another person's handoff then stays active, and the call answers 409.
 
 ### Revoke a live link
 
