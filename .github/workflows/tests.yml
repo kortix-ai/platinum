@@ -1065,15 +1065,21 @@ jobs:
         continue-on-error: true # coverage is informational: it never reds the gate
         # From apps/api so --all-sources src matches the cwd-relative SF: paths.
         working-directory: apps/api
+        # Every part by name (--parts): a missing or empty one fails this step and
+        # the comment says "incomplete" instead of a total over the parts that
+        # arrived. Add a part here when a lane or shard is added.
         run: |
-          ls -l "$RUNNER_TEMP/parts"
-          [ "$(ls "$RUNNER_TEMP"/parts/*.info | wc -l)" -eq 3 ] || echo "::warning::a coverage part is missing; the report covers only the parts listed above"
+          ls -l "$RUNNER_TEMP/parts" || true
           mkdir -p "$RUNNER_TEMP/cov"
           bun ../../scripts/merge-lcov.ts \
             --out "$RUNNER_TEMP/cov/merged.info" \
             --summary "$RUNNER_TEMP/cov/summary.md" \
             --all-sources src \
-            "$RUNNER_TEMP"/parts/*.info
+            --parts \
+            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-int-1.info" \
+            "$RUNNER_TEMP/parts/api-int-2.info" ||
+            { echo "::error::apps/api coverage is incomplete (a part is missing; see above): the PR comment says so instead of a number"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
           cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: upload merged lcov
         if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
