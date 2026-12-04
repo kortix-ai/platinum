@@ -6,9 +6,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  API_CREATE_FIELDS, DEFAULT_FORM, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS,
-  apiHas, buildCreateBody, costLine, countriesByName, countryLabel, countryName, durationLabel, fieldCount, flagOf, money,
-  regionChoices, residentialCostLine, residentialNote, runCost, startSeconds, timeoutMinutes, type CreateForm,
+  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS,
+  PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
+  countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
+  runCost, startSeconds, timeoutMinutes, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -351,20 +352,32 @@ test('the residential note shows the live per-GiB prices, and the same words wit
   assert.match(limits, /running_hour_usd: microsPerHour \/ 1_000_000/);
 });
 
-// The footer's line: the most a run of the timeout's length bills, at the API's own price.
-test('the cost line is the timeout times the API\'s running price, and says how billing works without one', () => {
+// The footer's line: the most a run with the timeout bills, at the API's own price, and egress on top.
+test('the cost line is the timeout plus one expiry sweep times the API\'s running price, with egress on top, and says how billing works without one', () => {
   const prices = { residential_gib_usd: 8, egress_gib_usd: 0.04, running_hour_usd: 0.08712 };
-  assert.equal(costLine(prices, 15), 'Up to $0.022 for 15 min · billed per second while it runs');
-  assert.equal(costLine(prices, 5), 'Up to $0.0073 for 5 min · billed per second while it runs');
-  assert.equal(costLine(prices, 30), 'Up to $0.044 for 30 min · billed per second while it runs');
-  assert.equal(costLine(prices, 60), 'Up to $0.087 for 1 h · billed per second while it runs');
-  assert.equal(costLine(prices, 90), 'Up to $0.13 for 1 h 30 min · billed per second while it runs');
-  assert.equal(costLine(prices, MAX_DURATION_MAX), 'Up to $14.64 for 7 days · billed per second while it runs');
-  // An API before running_hour_usd, a failed read, or a price that is not one: the same without a number.
-  for (const p of [null, undefined, {}, { residential_gib_usd: 8, egress_gib_usd: 0.04 }, { running_hour_usd: -1 }, { running_hour_usd: Number.NaN }]) {
-    assert.equal(costLine(p, 15), 'Runs up to 15 min · billed per second while it runs');
+  // 16 min at $0.08712 an hour: the sweep that pauses the browser runs once a minute, so a run bills up to a minute past its timeout.
+  assert.equal(costLine(prices, 15), 'Up to $0.023 with the timeout at 15 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 5), 'Up to $0.0087 with the timeout at 5 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 30), 'Up to $0.045 with the timeout at 30 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 60), 'Up to $0.089 with the timeout at 1 h · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 90), 'Up to $0.13 with the timeout at 1 h 30 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, MAX_DURATION_MAX), 'Up to $14.64 with the timeout at 7 days · plus egress at $0.04 per GiB');
+  for (const m of [1, 5, 15, 60, 1441, MAX_DURATION_MAX]) {
+    assert.ok(costLine(prices, m).startsWith(`Up to ${money(runCost(prices, m + EXPIRY_SWEEP_MINUTES)!)} `), `${m} min`);
   }
-  assert.equal(costLine(prices, null), 'Billed per second while it runs');
+  // The sweep's interval is the API's (apps/api/src/browsers/expiry.ts), not a copy that drifts.
+  const sweep = /export const EXPIRY_SWEEP_MS = ([\d_]+);/.exec(read('../../api/src/browsers/expiry.ts'));
+  assert.ok(sweep, 'expiry.ts names EXPIRY_SWEEP_MS');
+  assert.equal(EXPIRY_SWEEP_MINUTES * 60_000, Number(sweep[1].replace(/_/g, '')));
+  // Egress with no price named: an API that sends none, or one that bills none.
+  assert.equal(costLine({ running_hour_usd: 0.08712 }, 15), 'Up to $0.023 with the timeout at 15 min · plus egress');
+  assert.equal(costLine({ ...prices, egress_gib_usd: 0 }, 15), 'Up to $0.023 with the timeout at 15 min');
+  // An API before running_hour_usd, a failed read, or a price that is not one: the same without a number.
+  for (const p of [null, undefined, {}, { running_hour_usd: -1 }, { running_hour_usd: Number.NaN }]) {
+    assert.equal(costLine(p, 15), 'Timeout 15 min · billed per second while it runs · plus egress');
+  }
+  assert.equal(costLine({ residential_gib_usd: 8, egress_gib_usd: 0.04 }, 15), 'Timeout 15 min · billed per second while it runs · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, null), 'Billed per second while it runs · plus egress at $0.04 per GiB');
   assert.equal(runCost(prices, 0), null);
   assert.ok(Math.abs(runCost(prices, 60)! - 0.08712) < 1e-12);
   assert.equal(residentialCostLine(prices), '+ $8.00 per GiB of residential traffic, both directions');
@@ -377,6 +390,34 @@ test('the cost line is the timeout times the API\'s running price, and says how 
   assert.equal(timeoutMinutes({}), 15);
   assert.equal(timeoutMinutes({ timeout: '60' }), 60);
   assert.equal(timeoutMinutes({ timeout: 'custom', timeoutCustom: '0' }), null);
+});
+
+test('the location warns when the exit has no fingerprint locale data, naming the country the fingerprint presents', () => {
+  const exit = 'AD';
+  assert.ok((PROXY_COUNTRIES as readonly string[]).includes(exit) && !(SUPPORTED_COUNTRIES as readonly string[]).includes(exit));
+  const us = `The fingerprint has no locale data for Andorra, so the browser presents a ${FINGERPRINT_DEFAULT_COUNTRY} desktop.`;
+  const de = 'The fingerprint has no locale data for Andorra. The browser presents the identity’s country: Germany.';
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit }), us);
+  assert.equal(noLocaleNote({ network: 'custom', proxyServer: 'socks5://p.example:1080', proxyCountry: 'ad' }), us);
+  // A custom identity's own country wins over the exit's (the API's order): the note names it, not the US.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'DE' }), de);
+  assert.equal(noLocaleNote({ network: 'custom', proxyServer: 'socks5://p.example:1080', proxyCountry: exit, identity: 'custom', fpCountry: ' de ' }), de);
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'GB' }),
+    'The fingerprint has no locale data for Andorra. The browser presents the identity’s country: United Kingdom.');
+  // A custom identity without a country (a timezone or locale only), or with one the API refuses: the default.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpTimezone: 'Europe/Andorra' }), us);
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'XX' }), us);
+  // Nothing to warn about: the identity off, a country with a table, no country picked, or no proxy.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'off' }), '');
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: 'DE', identity: 'custom', fpCountry: 'FR' }), '');
+  assert.equal(noLocaleNote({ network: 'managed' }), '');
+  assert.equal(noLocaleNote({ network: 'direct', managedCountry: exit }), '');
+  // The API's own default and order (apps/api/src/browsers/fingerprint.ts and service.ts initialize).
+  assert.match(read('../../api/src/browsers/fingerprint.ts'), new RegExp(`const DEFAULT_COUNTRY = '${FINGERPRINT_DEFAULT_COUNTRY}';`));
+  assert.match(read('../../api/src/browsers/service.ts'), /if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\) && !fpIn\.country && /);
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const noTable = noLocaleNote\(form\);/);
+  assert.doesNotMatch(src, /presents a US desktop/);
 });
 
 test('the identity country list holds every supported country once, by English name', () => {

@@ -359,6 +359,27 @@ export function countryLabel(code: string): string {
   return name !== code ? `${code} · ${name}` : code;
 }
 
+/** apps/api/src/browsers/fingerprint.ts DEFAULT_COUNTRY (the test reads it): the country a fingerprint
+ *  presents when nothing names one it has a table for. */
+export const FINGERPRINT_DEFAULT_COUNTRY = 'US';
+
+/**
+ * The location's warning when the proxy exits in a country the fingerprint has no locale table for
+ * (not in SUPPORTED_COUNTRIES), or ''. The fingerprint then presents the identity's own country when
+ * Identity names one (apps/api/src/browsers/service.ts initialize: it wins over the proxy's), else
+ * FINGERPRINT_DEFAULT_COUNTRY. Nothing to warn about with the identity off or no country picked.
+ */
+export function noLocaleNote(form: Partial<CreateForm>): string {
+  const f: CreateForm = { ...DEFAULT_FORM, ...form };
+  const supported = (c: string) => (SUPPORTED_COUNTRIES as readonly string[]).includes(c);
+  const exit = (f.network === 'custom' ? f.proxyCountry : f.network === 'managed' ? f.managedCountry : '').trim().toUpperCase();
+  if (!exit || supported(exit) || f.identity === 'off') return '';
+  const own = f.identity === 'custom' ? f.fpCountry.trim().toUpperCase() : '';
+  return own && supported(own)
+    ? `The fingerprint has no locale data for ${countryName(exit)}. The browser presents the identity’s country: ${countryName(own)}.`
+    : `The fingerprint has no locale data for ${countryName(exit)}, so the browser presents a ${FINGERPRINT_DEFAULT_COUNTRY} desktop.`;
+}
+
 /** The flag for an ISO 3166-1 alpha-2 code: its two regional indicator symbols ('' for anything else).
  *  A system without flag glyphs (Windows) shows the two letters instead, which still reads. */
 export function flagOf(code: string): string {
@@ -400,9 +421,14 @@ export function residentialNote(prices: Partial<GibPrices> | null | undefined): 
   return `Residential IP from Platinum’s proxy: ${perGib(r)} (both directions), plus egress at ${perGib(e)} sent. ${tail}`;
 }
 
-/** GET /v1/browsers/limits `prices`. running_hour_usd (one running browser for an hour: vCPU, memory and
- *  disk) is newer than the per-GiB prices, so an older API sends none and the panel says so without a number. */
+/** GET /v1/browsers/limits `prices`. running_hour_usd (one running browser for an hour: vCPU and memory, and
+ *  disk while disk storage is billed) is newer than the per-GiB prices, so an older API sends none and the
+ *  panel says so without a number. */
 export type BrowserPrices = Partial<GibPrices> & { running_hour_usd?: number };
+
+/** apps/api/src/browsers/expiry.ts EXPIRY_SWEEP_MS, in minutes (the test reads it): the sweep that pauses or
+ *  deletes a browser at its timeout runs this often, so a run can bill up to one interval past the timeout. */
+export const EXPIRY_SWEEP_MINUTES = 1;
 
 /** A run time as the panel shows it: 5 min, 1 h, 1 h 30 min, 2 days. */
 export function durationLabel(minutes: number): string {
@@ -427,15 +453,20 @@ export function runCost(prices: BrowserPrices | null | undefined, minutes: numbe
 }
 
 /**
- * The footer's cost line for a run that may last `minutes` (the timeout): the most it bills, since it
- * bills per second and stops at the timeout. Without a price, or while the timeout is not a number, it
- * says how billing works without a number.
+ * The footer's cost line for a run with a timeout of `minutes`: the most its running time bills, which is
+ * the timeout plus one expiry sweep (EXPIRY_SWEEP_MINUTES), billed per second. Egress (every byte the
+ * browser sends) is billed on top, and named with its price when the API sends one; an egress price of 0
+ * leaves it out. Without a running price, or while the timeout is not a number, it says the same without a
+ * number.
  */
 export function costLine(prices: BrowserPrices | null | undefined, minutes: number | null): string {
-  const tail = 'billed per second while it runs';
-  if (minutes === null) return `Billed per second while it runs`;
-  const usd = runCost(prices, minutes);
-  return usd === null ? `Runs up to ${durationLabel(minutes)} · ${tail}` : `Up to ${money(usd)} for ${durationLabel(minutes)} · ${tail}`;
+  const e = prices?.egress_gib_usd;
+  const egress = priceOk(e) ? (e > 0 ? ` · plus egress at ${perGib(e)}` : '') : ' · plus egress';
+  if (minutes === null) return `Billed per second while it runs${egress}`;
+  const usd = runCost(prices, minutes + EXPIRY_SWEEP_MINUTES);
+  return usd === null
+    ? `Timeout ${durationLabel(minutes)} · billed per second while it runs${egress}`
+    : `Up to ${money(usd)} with the timeout at ${durationLabel(minutes)}${egress}`;
 }
 
 /** The footer's second line while the managed proxy is on: its traffic is billed on top of the run. */

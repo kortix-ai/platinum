@@ -1591,7 +1591,7 @@ class BrowserPrices(BaseModel):
     """
     residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
     egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
-    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour: its vCPUs, memory and disk. Billed per second. A paused browser bills only its disk.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
 
 
 class BrowserSize(BaseModel):

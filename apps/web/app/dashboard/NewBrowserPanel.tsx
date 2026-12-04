@@ -25,9 +25,9 @@ import { Alert } from '@/components/ui/feedback';
 import { Field, Input, InputGroup, NativeSelect } from '@/components/ui/field';
 import { API_ORIGIN, SITE_ORIGIN } from '@/lib/site';
 import {
-  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS,
+  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS,
   apiHas, buildCreateBody, costLine, countriesByName, countryLabel, countryName, durationLabel, flagOf, regionChoices,
-  residentialCostLine, residentialNote, startSeconds, timeoutMinutes,
+  noLocaleNote, residentialCostLine, residentialNote, startSeconds, timeoutMinutes,
 } from './browser-create';
 import { CLIENTS, CLIENT_LABEL, KEY_ENV, LANGS, LANG_LABEL, agentPrompt, clientIn, snippet, unavailable } from './browser-connect';
 import { between, drawGlobe, easeInOut, viewFor } from './browser-globe';
@@ -344,9 +344,8 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated }) {
     : form.network === 'managed'
       ? residentialNote(prices)
       : `The browser uses its data center’s IP${regionLabel ? ` in ${regionLabel}` : ''}. Pick a country for a residential IP there.`;
-  // The fingerprint has a locale table for SUPPORTED_COUNTRIES; elsewhere it presents a US desktop.
-  const noTable = lit && !SUPPORTED_COUNTRIES.includes(lit) && form.identity !== 'off'
-    ? `The fingerprint has no locale data for ${countryName(lit)}, so the browser presents a US desktop.` : '';
+  // The fingerprint has a locale table for SUPPORTED_COUNTRIES; elsewhere it presents the identity's own country, else US.
+  const noTable = noLocaleNote(form);
   const locErr = bad === 'location' && code !== PAYMENT ? err : '';
 
   const location = h('section', { className: 'nb-loc', 'aria-labelledby': `${uid}-loc` },
@@ -550,7 +549,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated }) {
           title: why || undefined, className: 'nb-chip ui-focus', onClick: () => setClient(c), onKeyDown: tabKeys(usable, shownClient, setClient, `${uid}-cl`),
         }, CLIENT_LABEL[c]);
       })),
-    lang === 'curl' && h('p', { className: 'ui-help nb-curl-note' }, 'cURL prints the CDP URL. Connect any client to it: Playwright, Puppeteer, browser-use or raw CDP.'),
+    lang === 'curl' && h('p', { className: 'ui-help nb-curl-note' }, 'cURL prints the browser’s id and a live view URL, and keeps the CDP URL in $cdp_url for any client: Playwright, Puppeteer, browser-use or raw CDP.'),
     h('div', { className: 'nb-install' },
       h('code', null, h('span', { className: 'nb-prompt', 'aria-hidden': true }, '$ '), snip.install),
       h(CopyAction, { text: () => snip.install.replace(/\s+#.*$/, ''), label: 'Copy', icon: CopySimple, bare: true, name: 'Copy the install command' })),

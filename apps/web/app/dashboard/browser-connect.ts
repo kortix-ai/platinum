@@ -1,13 +1,18 @@
 // The New browser panel's Connect column (NewBrowserPanel.tsx): code that starts the browser the form
-// describes, connects to it with the chosen client, prints its CDP URL and a live view URL, and deletes it
-// at the end, whatever happens in between. Pure, so test/browser-connect.test.ts runs every language and
-// client against every kind of body.
+// describes, connects to it with the chosen client, prints its id and a live view URL, and deletes it at the
+// end, whatever happens in between. Pure, so test/browser-connect.test.ts runs every language and client
+// against every kind of body.
+//
+// The code never prints the CDP URL: it controls the browser (without Restricted CDP, its cookies too), so it
+// stays in a variable the client reads, out of terminals and logs. Copy for agents says the same.
 //
 // Written for the clients people can install today (PUBLISHED). Their browsers.create() sends only a few
 // options (name, idle_timeout_minutes, region; Python also profile_id) and neither has live-url, so the code
 // posts the panel's body through the SDK's own request(), which sends any body with the SDK's auth, retries
 // and base URL. Secrets never appear in the code: the API key is read from PLATINUM_API_KEY and a proxy
-// password from PROXY_PASSWORD.
+// password from PROXY_PASSWORD, and every language stops before the create when PROXY_PASSWORD is not set
+// (Python's KeyError, the shell's set -u, a throw in JavaScript), never starting a browser whose proxy
+// cannot authenticate.
 
 import { PASSWORD_ENV, type CreateBody } from './browser-create';
 
@@ -31,7 +36,7 @@ export const BROWSER_USE_MODEL = 'anthropic:claude-opus-5-5';
 const CREATE_WAIT_S = 300;
 const PAGE = 'https://example.com';
 
-/** Why a client has no code in a language, or null. cURL only prints the URL, so every client fits it. */
+/** Why a client has no code in a language, or null. cURL connects no client, so every client fits it. */
 export function unavailable(lang: Lang, client: Client): string | null {
   if (lang === 'python' && client === 'puppeteer') return 'Puppeteer is a Node.js library: pick JavaScript, or Playwright in Python.';
   if (lang === 'javascript' && client === 'browser-use') return 'browser-use is a Python library: pick Python.';
@@ -90,6 +95,8 @@ const JS: Style = {
 const JSON_STYLE: Style = { key: (k) => JSON.stringify(k), leaf: (v) => (isEnv(v) ? PASSWORD_VAR : JSON.stringify(v)), open: '{', close: '}', trailing: false };
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && !isEnv(v);
+/** Whether the body as shown reads the proxy password from the environment. */
+const readsPassword = (body: Record<string, unknown>) => Object.values(body).some((v) => isObject(v) && Object.values(v).some(isEnv));
 
 function inline(v: unknown, st: Style): string {
   if (Array.isArray(v)) return `[${v.map((x) => inline(x, st)).join(', ')}]`;
@@ -176,7 +183,7 @@ function python(client: Client, body: Record<string, unknown>, apiUrl: string | 
     'try:',
     '    live_path = f"/v1/browsers/{browser[\'id\']}/live-url"',
     '    live = pt.request("POST", live_path, json={"mode": "view"})',
-    '    print("cdp_url:", browser["cdp_url"])',
+    '    print("browser:", browser["id"])',
     '    print("live_url:", live["url"])',
     '',
     indent(use.join('\n'), '    '),
@@ -233,10 +240,13 @@ function javascript(client: Client, body: Record<string, unknown>, apiUrl: strin
     'browser-use': [],
   }[client];
   const token = `token: process.env.${KEY_ENV}`;
+  // process.env.X of an unset X is undefined, which JSON drops: the browser would start with a proxy that
+  // fails to authenticate. Stop first, as Python's os.environ[...] and the shell's set -u do.
   return [
     'import { Platinum } from "@platinum-dev/sdk";',
     ...imports,
     '',
+    ...(readsPassword(body) ? [`if (!process.env.${PASSWORD_ENV}) {`, `  throw new Error("Set ${PASSWORD_ENV} to the proxy password.");`, '}'] : []),
     ...(apiUrl ? ['const pt = new Platinum({', `  ${token},`, `  apiUrl: ${JSON.stringify(apiUrl)},`, '});'] : [`const pt = new Platinum({ ${token} });`]),
     '',
     `// ${PUBLISHED.javascript}'s browsers.create() drops most options,`,
@@ -245,7 +255,7 @@ function javascript(client: Client, body: Record<string, unknown>, apiUrl: strin
     'try {',
     '  const livePath = `/v1/browsers/${browser.id}/live-url`;',
     '  const live = await pt.request("POST", livePath, { mode: "view" });',
-    '  console.log("cdp_url:", browser.cdp_url);',
+    '  console.log("browser:", browser.id);',
     '  console.log("live_url:", live.url);',
     '',
     indent(use.join('\n'), '  '),
@@ -257,7 +267,7 @@ function javascript(client: Client, body: Record<string, unknown>, apiUrl: strin
 }
 
 function curl(body: Record<string, unknown>, apiUrl: string): string {
-  const withPassword = Object.values(body).some((v) => isObject(v) && Object.values(v).some(isEnv));
+  const withPassword = readsPassword(body);
   // The body as JSON; with a proxy password, a jq program that builds the same JSON around $password, so
   // the password is escaped as JSON and never typed into the command.
   const json = pretty(body, JSON_STYLE, '', '  ', 0, true);
@@ -274,12 +284,15 @@ function curl(body: Record<string, unknown>, apiUrl: string): string {
     'id=$(jq -er .id <<<"$browser") || { echo "$browser" >&2; exit 1; }',
     `trap 'curl -sS -X DELETE "$API/v1/browsers/$id" -H "$AUTH" >/dev/null' EXIT`,
     '',
-    'echo "cdp_url: $(jq -r .cdp_url <<<"$browser")"',
+    'echo "browser: $id"',
     'curl -sS -X POST "$API/v1/browsers/$id/live-url" -H "$AUTH" \\',
     `  -H "Content-Type: application/json" -d '{"mode": "view"}' |`,
     `  jq -r '"live_url: " + .url'`,
     '',
-    'read -rp "Connect a CDP client to cdp_url, then press Enter to delete it. "',
+    '# cdp_url controls the browser: hand it to your CDP client here,',
+    '# and keep it out of logs.',
+    'cdp_url=$(jq -r .cdp_url <<<"$browser")',
+    'read -rp "Press Enter to delete the browser. "',
     '',
   ].join('\n');
 }
@@ -313,7 +326,7 @@ export function agentPrompt({ snippet: s, minutes, onExpire, restricted, docsUrl
   const fence = s.grammar === 'typescript' ? 'js' : s.grammar;
   const after = minutes < 60 ? `${minutes} min` : minutes % 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes / 60} h`;
   return [
-    'Use a Platinum cloud browser for this task. The code below starts one with the settings I picked, prints its CDP URL and a live view URL, and deletes the browser when it ends.',
+    'Use a Platinum cloud browser for this task. The code below starts one with the settings I picked, prints its id and a live view URL, and deletes the browser when it ends.',
     '',
     `- The API key is in ${KEY_ENV}. Never print it or write it to a file.`,
     ...(s.env.includes(PASSWORD_ENV) ? [`- The proxy password is in ${PASSWORD_ENV}. Never print it either.`] : []),

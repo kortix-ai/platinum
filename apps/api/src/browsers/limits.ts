@@ -38,6 +38,7 @@ import { browsers } from './schema';
 import { BROWSER_SANDBOX } from './image';
 import { K, browserIdleTimeoutDefault } from '../config';
 import { meterPrice } from '../meterCharge';
+import { quotedPrices } from '../billingFinalize';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
 import type { AuthCtx } from '../auth';
 import { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN } from './lifetimeKey';
@@ -144,13 +145,16 @@ export function idleTimeoutFor(auth: AuthCtx, asked: number | undefined): number
  * What a browser bills at now, in dollars. Bytes per GiB: the same config reads the egress meter
  * settles with (egressMetering.ts) and usage.ts estimates with. A managed (residential) proxy's
  * bytes are counted in both directions and charged on top of egress. running_hour_usd is one
- * running browser of BROWSER_SANDBOX's size for an hour: its vCPUs and memory at the per-second
- * prices billingFinalize.ts settles with, and its disk at the per-GB-hour price, which a paused
- * browser keeps paying. A client multiplies it by a run time to show what a browser costs.
+ * running browser of BROWSER_SANDBOX's size for an hour, at the prices billing settles a sandbox's
+ * running time with (billingFinalize.ts quotedPrices): its vCPUs and memory per second, and its
+ * disk per GB-hour, which a paused browser keeps paying, but only while flags.bill_storage meters
+ * disk (off, disk is free and quotedPrices prices it at 0). A client multiplies it by a run time to
+ * show what a browser costs.
  */
 export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: number; running_hour_usd: number } {
-  const perSecond = BROWSER_SANDBOX.cpu * meterPrice(K.CPU_PRICE) + (BROWSER_SANDBOX.ram_mb / 1024) * meterPrice(K.RAM_PRICE);
-  const microsPerHour = perSecond * 3600 + BROWSER_SANDBOX.disk_gb * meterPrice(K.STORAGE_PRICE);
+  const p = quotedPrices();
+  const perSecond = BROWSER_SANDBOX.cpu * p.cpu + (BROWSER_SANDBOX.ram_mb / 1024) * p.ram;
+  const microsPerHour = perSecond * 3600 + BROWSER_SANDBOX.disk_gb * p.storage;
   return {
     residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1_000_000,
     egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1_000_000,
