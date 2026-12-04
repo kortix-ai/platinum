@@ -16,6 +16,7 @@ import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } f
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
+import type { Attribution, OnBehalfOf } from './validate';
 import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
@@ -170,6 +171,9 @@ type SubmitArgs = {
   stats?: Record<string, unknown>;
   authorKind: 'sandbox' | 'api_key' | 'user' | 'system';
   authorId?: string | null;
+  /** Who the author wrote it for, and why (vol/validate.ts Attribution): stored beside the author, never in place of it. */
+  onBehalfOf?: OnBehalfOf | null;
+  message?: string | null;
   /** Kind recorded when the commit lands on the head directly. */
   headKind?: 'fast' | 'api' | 'import';
   /** Kind recorded when it has to be merged. */
@@ -965,6 +969,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const common = {
       id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
+      onBehalfOf: args.onBehalfOf ?? null, message: args.message ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount,
       generation: args.mountId && args.generation != null ? Number(args.generation) : null,
@@ -1117,12 +1122,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 export async function appendHead(tx: Tx, vol: VolumeRecord, c: {
   id: string; kind: 'init' | 'restore' | 'fork'; ref: CommitRef; logicalBytes: number; fileCount: number;
   authorKind: SubmitArgs['authorKind']; authorId: string | null; baseId?: string | null; stats?: Record<string, unknown>;
+  onBehalfOf?: OnBehalfOf | null; message?: string | null;
 }): Promise<CommitRecord> {
   const now = new Date();
   const seq = Number(vol.commitSeq) + 1;
   const [row] = await tx.insert(volumeCommits).values({
     id: c.id, volumeId: vol.id, orgId: vol.orgId, seq, onHead: true, kind: c.kind, parentId: vol.headCommitId,
     baseId: c.baseId ?? vol.headCommitId, authorKind: c.authorKind, authorId: c.authorId,
+    onBehalfOf: c.onBehalfOf ?? null, message: c.message ?? null,
     // '' is refOf's "no index yet" (a fork or restore of a commit whose index
     // has not landed): stored as NULL, never as a sha.
     imageSha: c.ref.imageSha, indexSha: c.ref.indexSha || null, sizeBytes: c.ref.sizeBytes,
@@ -1645,6 +1652,27 @@ type MergeCompleteBody = {
 };
 
 /**
+ * The on_behalf_of and message a merge commit carries: the pair its side
+ * commits carry when every one of them carries the same pair, else none
+ * (null, null). A write that lost the race to head lands through a merge,
+ * and history lists head commits: with one side commit (or several written
+ * for the same party and reason), head shows who and why. Each side commit
+ * keeps its own pair either way (GET /commits?include_side=true).
+ */
+export async function mergedAttribution(tx: Tx, sideCommitIds: string[]): Promise<Attribution> {
+  const none: Attribution = { onBehalfOf: null, message: null };
+  if (!sideCommitIds.length) return none;
+  const rows = await tx.select({ onBehalfOf: volumeCommits.onBehalfOf, message: volumeCommits.message }).from(volumeCommits)
+    .where(inArray(volumeCommits.id, sideCommitIds));
+  if (rows.length !== new Set(sideCommitIds).size) return none;
+  const key = (r: { onBehalfOf: OnBehalfOf | null; message: string | null }) =>
+    JSON.stringify([r.onBehalfOf?.kind ?? null, r.onBehalfOf?.id ?? null, r.onBehalfOf?.label ?? null, r.message ?? null]);
+  const first = rows[0]!;
+  if (rows.some((r: typeof first) => key(r) !== key(first))) return none;
+  return { onBehalfOf: first.onBehalfOf ?? null, message: first.message ?? null };
+}
+
+/**
  * The merge actor's hand-off (contract section 6, "Merge handoff"). The head it
  * merged onto must still be the head: anything else means a fast commit landed
  * while it ran, so its jobs go back to pending and the next batch re-merges
@@ -1717,9 +1745,11 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       .where(eq(volumeCommits.id, vol.headCommitId!)).limit(1);
     const sameTree = !!prev && prev.indexSha === body.indexSha;
     const ordered = [...jobs].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
+    const said = await mergedAttribution(tx, ordered.map((j: any) => j.sideCommitId));
     [written] = await tx.insert(volumeCommits).values({
       id: body.commitId, volumeId, orgId: vol.orgId, seq, onHead: true, kind: 'merge', parentId: vol.headCommitId,
       baseId: vol.headCommitId, mergedFrom: ordered.map((j: any) => j.sideCommitId), authorKind: 'system', authorId: null,
+      onBehalfOf: said.onBehalfOf, message: said.message,
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();

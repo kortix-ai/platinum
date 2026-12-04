@@ -15,7 +15,7 @@ import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author }
 import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
-import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
+import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue, type Attribution, type OnBehalfOf } from './validate';
 import { entryOut, listEntryOut } from './listEntry';
 
 export const MERGE_WAIT_MS = 30_000;
@@ -97,6 +97,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
       imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
       logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
       authorKind: author.kind, authorId: author.id, headKind: 'api',
+      onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null,
     });
   } catch (e) {
     if (onHead) await finishIntent(intent.intentId, 'released').catch(() => {});
@@ -429,7 +430,10 @@ export function missingBytes(plan: Pick<UploadPlan, 'files'>, missing: string[])
   return n + (want.size - seen.size) * BLOCK_BYTES;
 }
 
-type UploadIntent = { id: string; hostId: string; commitId: string; state: string; createdAt: Date; leaseExpiresAt: Date; pendingBytes: number };
+type UploadIntent = {
+  id: string; hostId: string; commitId: string; state: string; createdAt: Date; leaseExpiresAt: Date; pendingBytes: number;
+  onBehalfOf: OnBehalfOf | null; message: string | null;
+};
 
 /**
  * A plan's blocks and its commit must reach the gateway that holds it in
@@ -441,6 +445,7 @@ async function uploadIntent(vol: VolumeRecord, uploadId: string): Promise<Upload
   const [row] = await db.select({
     id: volumeCommitIntents.id, hostId: volumeCommitIntents.hostId, commitId: volumeCommitIntents.commitId, state: volumeCommitIntents.state,
     createdAt: volumeCommitIntents.createdAt, leaseExpiresAt: volumeCommitIntents.leaseExpiresAt, pendingBytes: volumeCommitIntents.pendingBytes,
+    onBehalfOf: volumeCommitIntents.onBehalfOf, message: volumeCommitIntents.message,
   }).from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.volumeId, vol.id), eq(volumeCommitIntents.uploadId, uploadId))).limit(1);
   return row;
@@ -498,8 +503,11 @@ function orgUploadsFull(e: GatewayError): GatewayError {
  * another). A caller that decided what to write from a listing at one
  * commit uses it with commitUpload's, so the files land on exactly that
  * commit or not at all (vol/source/volumeSide.ts).
+ *
+ * `opts.attribution`: the on_behalf_of and message the plan named, kept on
+ * its intent until the commit lands (commitUpload).
  */
-export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string } = {}) {
+export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string; attribution?: Attribution } = {}) {
   // A plan stages its blocks in the org namespace before any commit exists,
   // so it is bounded by what the volume could ever hold, and the blocks it
   // can write are reserved against the stored-bytes budget until it commits
@@ -566,7 +574,10 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     await db.transaction(async (tx: any) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
       await assertStoredBudget(vol, reserve, tx);
-      await tx.update(volumeCommitIntents).set({ uploadId, hostId, pendingBytes: reserve }).where(eq(volumeCommitIntents.id, intentId));
+      await tx.update(volumeCommitIntents).set({
+        uploadId, hostId, pendingBytes: reserve,
+        onBehalfOf: opts.attribution?.onBehalfOf ?? null, message: opts.attribution?.message ?? null,
+      }).where(eq(volumeCommitIntents.id, intentId));
     });
   } catch (e) {
     await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
@@ -606,6 +617,25 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
 /**
  * `opts.baseId`: the commit must land with that commit as its parent, on
  * the head (head_moved otherwise, and nothing changes), never merged.
+ *
+ * The commit records one on_behalf_of and message pair, never a mix: the
+ * commit call's pair when it names either one (a field it leaves out is
+ * then null), else the pair its plan named.
+ *
+ * The answer carries the pair of the commit it names in commit_id, read from
+ * that commit's row on every outcome and never taken from this call:
+ *  - the commit this call landed: the pair above;
+ *  - a commit an earlier call of the same upload landed (a repeated call):
+ *    that call's pair, so a caller that sent another pair sees that it was
+ *    not used;
+ *  - nothing changed: no commit is recorded, and the pair is that of the
+ *    commit left alone (the upload's base).
+ *
+ * Not safe yet: two commit calls of one upload at the same time. Both can
+ * pass the `active` check below, and the gateway builds the commit twice: its
+ * upload commit checks that the upload ended only before it takes the volume
+ * lock, so the second build writes the commit's files again with other image
+ * hashes than the row the first call recorded. A later change closes it.
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
   // The gateway answers with the plan's base and the commit id minted at plan
@@ -620,6 +650,7 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
         commit_id: c.id, outcome: c.onHead ? 'fast' as const : 'queued' as const, head_commit_id: (await headOf(vol)).id,
         // The file count is the gateway's, not recorded: left out.
         overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 0, extra: null as MutationResult | null, files: undefined as number | undefined,
+        ...recordedPair(c),
       };
     }
   }
@@ -651,8 +682,26 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     if (it) await finishIntent(it.id, 'released').catch(() => {});
     throw headMoved(vol);
   }
-  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
-  return { ...res, files: Number(built.files ?? 0) };
+  const named = (author.onBehalfOf ?? null) !== null || (author.message ?? null) !== null;
+  const said = named
+    ? { ...author, onBehalfOf: author.onBehalfOf ?? null, message: author.message ?? null }
+    : { ...author, onBehalfOf: it?.onBehalfOf ?? null, message: it?.message ?? null };
+  const res = await mutate(vol, said, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true }, 0, opts.baseId ? base : undefined);
+  // The pair comes from the row of the commit the answer names, never from
+  // `said`: when that commit id is recorded already, submitCommit answers
+  // from the recorded row, and that row holds the pair it was recorded with.
+  // A commit that changed nothing is the commit it left alone.
+  const rec = await commitById(res.commit_id);
+  // The row was written, or read as the base, a moment ago: it is missing
+  // only when it was deleted in between. The call then fails rather than
+  // answer with a pair that no row holds.
+  if (!rec) throw new VolConflict(503, 'unavailable', 'the commit this upload answers with is missing', { commit_id: res.commit_id });
+  return { ...res, files: Number(built.files ?? 0), ...recordedPair(rec) };
+}
+
+/** The on_behalf_of and message a commit was recorded with, as the API names them. */
+function recordedPair(c: CommitRecord): { on_behalf_of: OnBehalfOf | null; message: string | null } {
+  return { on_behalf_of: (c.onBehalfOf as OnBehalfOf | null) ?? null, message: c.message ?? null };
 }
 
 const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;

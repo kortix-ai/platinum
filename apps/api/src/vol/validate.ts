@@ -5,6 +5,7 @@
 
 import { COMMIT_ID_RE } from './paths';
 import { VolConflict } from './commits';
+import { readTextCapped } from '../jsonBodyCap';
 
 const bad = (m: string) => new VolConflict(400, 'bad_request', m);
 
@@ -70,6 +71,17 @@ export async function jsonObjectBody(req: { text(): Promise<string> }, opts: { a
 }
 
 /**
+ * Largest body a route whose JSON holds only short fields reads (restore, an
+ * upload's commit, copy, move, a new folder): on_behalf_of and message fit
+ * many times over (2,000 + 360 code points, at most 4 UTF-8 bytes each). Read
+ * through readTextCapped, so a larger body is a 413 before it is buffered.
+ */
+export const SMALL_JSON_BODY_MAX_BYTES = 64 * 1024;
+
+/** A request whose body is read through readTextCapped(SMALL_JSON_BODY_MAX_BYTES). */
+export const cappedText = (raw: Request) => ({ text: () => readTextCapped(raw, SMALL_JSON_BODY_MAX_BYTES) });
+
+/**
  * A `Range` header the gateway can answer: one `bytes=a-b`, `bytes=a-` or
  * `bytes=-n`. Anything else (another unit, several ranges, garbage, a range
  * whose end precedes its start) is not a range at all: HTTP says to ignore
@@ -117,6 +129,114 @@ export function unpinDiffCursor(raw: string | undefined): { from: string; to: st
   const m = /^([^.:]+)\.\.([^.:]+):(\/.*)$/s.exec(raw);
   if (!m || !COMMIT_ID_RE.test(m[1]!) || !COMMIT_ID_RE.test(m[2]!)) throw bad('cursor is not one this API returned');
   return { from: m[1]!, to: m[2]!, cursor: m[3]! };
+}
+
+// ── who a commit was written for, and why ────────────────────────────────
+
+/**
+ * The party a caller wrote a commit for, in the caller's own vocabulary
+ * (Kortix sends kinds such as user, agent and system, an opaque id and a
+ * display label). Stored and returned as given, never interpreted. It is
+ * added to the commit's author, never in place of it: `author` stays the
+ * authenticated caller (the API key or user).
+ */
+export type OnBehalfOf = { kind: string; id: string; label: string };
+/** What a write may say about itself. Both null when the caller said nothing. */
+export type Attribution = { onBehalfOf: OnBehalfOf | null; message: string | null };
+
+/** Unicode code points each field may hold. */
+export const ATTRIBUTION_LIMITS = { kind: 32, id: 128, label: 200, message: 2000 } as const;
+
+// Every control character (C0 with \r, DEL, C1). A message may span lines:
+// \n and \t stay allowed there, nowhere else. A lone surrogate is not text
+// Postgres can store.
+const CONTROL = /\p{Cc}/u;
+const MESSAGE_CONTROL = /[^\P{Cc}\n\t]/u;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+// kind, id and label are one line a UI shows as a name: no bidi embedding,
+// override or isolate (U+202A-U+202E, U+2066-U+2069), which can make one
+// name read as another, and no line or paragraph separator (U+2028, U+2029).
+const NAME_FORMAT = /[\u202A-\u202E\u2066-\u2069\u2028\u2029]/;
+// A value must show its reader something: at least one code point that is
+// not invisible. Invisible is every control, format, unassigned, private-use
+// and surrogate code point (general category C), every separator (Z), and
+// five that are a letter or a symbol by category and blank by design: the
+// Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 and the blank braille
+// pattern U+2800. A zero-width space, a word joiner or a soft hyphen alone
+// is blank, as spaces alone are. Beside a visible character they stay
+// allowed: names and emoji use the direction marks (U+200E, U+200F, U+061C)
+// and the joiners (U+200C, U+200D).
+const VISIBLE = /[^\p{C}\p{Z}\u115F\u1160\u3164\uFFA0\u2800]/u;
+
+type FieldRule = { control: RegExp; name: boolean };
+const NAME: FieldRule = { control: CONTROL, name: true };
+const MESSAGE: FieldRule = { control: MESSAGE_CONTROL, name: false };
+
+function textField(v: unknown, field: string, max: number, rule: FieldRule): string {
+  if (typeof v !== 'string') throw bad(`${field} must be a string`);
+  // UTF-16 units first: a code point is 1 or 2 of them, so a string over
+  // 2 * max units is over max code points, refused before it is spread.
+  if (v.length > 2 * max) throw bad(`${field} must be 1 to ${max} characters`);
+  const n = [...v].length;
+  if (n < 1 || n > max) throw bad(`${field} must be 1 to ${max} characters`);
+  if (rule.control.test(v)) throw bad(`${field} must not contain control characters`);
+  if (LONE_SURROGATE.test(v)) throw bad(`${field} must be valid Unicode text`);
+  if (!VISIBLE.test(v)) throw bad(`${field} must not be blank`);
+  if (rule.name && NAME_FORMAT.test(v)) throw bad(`${field} must not contain bidirectional controls or line separators`);
+  return v;
+}
+
+/** `on_behalf_of` as a JSON body sends it: exactly {kind, id, label}, or absent/null. */
+export function parseOnBehalfOf(v: unknown, name = 'on_behalf_of'): OnBehalfOf | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) throw bad(`${name} must be an object {kind, id, label}`);
+  const o = v as Record<string, unknown>;
+  const extra = Object.keys(o).filter((k) => k !== 'kind' && k !== 'id' && k !== 'label');
+  if (extra.length) throw bad(`${name} takes only kind, id and label, not ${extra.map((k) => JSON.stringify(k)).join(', ')}`);
+  return {
+    kind: textField(o.kind, `${name}.kind`, ATTRIBUTION_LIMITS.kind, NAME),
+    id: textField(o.id, `${name}.id`, ATTRIBUTION_LIMITS.id, NAME),
+    label: textField(o.label, `${name}.label`, ATTRIBUTION_LIMITS.label, NAME),
+  };
+}
+
+/** `message` in a JSON body or a query: absent/null, or 1 to 2,000 characters, not blank (lines and tabs allowed). */
+export function parseMessage(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  return textField(v, 'message', ATTRIBUTION_LIMITS.message, MESSAGE);
+}
+
+/** `on_behalf_of` and `message` from a JSON request body. */
+export function attributionFromBody(body: Record<string, unknown>): Attribution {
+  return { onBehalfOf: parseOnBehalfOf(body.on_behalf_of), message: parseMessage(body.message) };
+}
+
+/**
+ * The same two from a query string (PUT files/content, whose body is the
+ * file): on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label, all three
+ * or none, and message.
+ */
+export function attributionFromQuery(query: (name: string) => string | undefined): Attribution {
+  const parts = { kind: query('on_behalf_of_kind'), id: query('on_behalf_of_id'), label: query('on_behalf_of_label') };
+  const given = Object.values(parts).filter((p) => p !== undefined).length;
+  if (given !== 0 && given !== 3) throw bad('on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label go together: send all three or none');
+  return {
+    onBehalfOf: given ? {
+      kind: textField(parts.kind, 'on_behalf_of_kind', ATTRIBUTION_LIMITS.kind, NAME),
+      id: textField(parts.id, 'on_behalf_of_id', ATTRIBUTION_LIMITS.id, NAME),
+      label: textField(parts.label, 'on_behalf_of_label', ATTRIBUTION_LIMITS.label, NAME),
+    } : null,
+    message: parseMessage(query('message')),
+  };
+}
+
+export const hasAttribution = (a: Attribution) => a.onBehalfOf !== null || a.message !== null;
+
+/** A shared volume keeps no commit record to put them on: refused, never dropped. */
+export function assertNoSharedAttribution(a: Attribution): void {
+  if (hasAttribution(a)) {
+    throw new VolConflict(422, 'sharedfs_unsupported', 'a shared volume does not record on_behalf_of or message: leave them out, or write to a block volume');
+  }
 }
 
 /** The mkfs directory every volume image carries at its root: kept on the image, never shown or written through the files API. */

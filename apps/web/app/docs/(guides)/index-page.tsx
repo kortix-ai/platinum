@@ -55,8 +55,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
   {
     label: 'Guides',
     items: [
-      { href: '/docs/code-interpreter', title: 'Build a code interpreter', desc: 'A Python interpreter for a model, with state between calls.' },
-      { href: '/docs/docker', title: 'Run Docker', desc: 'Docker and Compose in a sandbox, with no privileged container.' },
       { href: '/docs/claude-code', title: 'Run Claude Code', desc: 'Claude Code headless, one sandbox per task.' },
       { href: '/docs/codex', title: 'Run Codex', desc: 'The Codex CLI headless, one sandbox per task.' },
       { href: '/docs/dev-sandbox', title: 'Develop inside a sandbox', desc: 'A persistent development machine with an agent inside.' },
@@ -75,6 +73,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     label: 'Agent frameworks',
     items: [
       { href: '/docs/sdk/adk', title: 'Google ADK', desc: 'Shell, code, and file tools for an ADK agent.' },
+      { href: '/docs/sdk/browser-use', title: 'browser-use', desc: 'A browser-use agent on a Platinum browser.' },
       { href: '/docs/sdk/deepagents', title: 'LangChain Deep Agents', desc: 'A sandbox backend for deepagents.' },
       { href: '/docs/sdk/mastra', title: 'Mastra', desc: 'A sandbox provider for a Mastra workspace.' },
       { href: '/docs/sdk/openai-agents', title: 'OpenAI Agents SDK', desc: 'Sandbox agents in Platinum microVMs.' },

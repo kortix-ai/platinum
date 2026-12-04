@@ -36,6 +36,7 @@ const moreTemplates: string[] = [];
 let cdpUp = true;
 let probes = 0;
 let listening = true;
+let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
 // The template builds the browsers module started: each lands a `building` row
 // of its name, as the real route does.
@@ -104,6 +105,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
       guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
       return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
+    // A quick managed proxy's check that Chromium carries its switches (proxy.ts switchesInForceCmd).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('*--disable-quic*')) {
+      guestCalls.push({ op: 'switch-check', sandboxId, argv: cmd });
+      return { ok: true, exit_code: switchesSeen ? 0 : 1, stdout: '' };
     }
     // A restored create's check that the CDP proxy listens (image.ts proxyListeningCmd).
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) {
@@ -270,6 +276,45 @@ dbTest('a browser restored from the template image is handed out without waiting
     for (const b of [warm, slow, cold]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
   } finally { via = 'cold-boot'; cdpUp = true; listening = true; }
 });
+
+dbTest('a restored browser with a managed proxy is handed out without waiting for Chromium, after its exit check, with no restart', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    via = 'restore'; cdpUp = false; probes = 0; listens = 0; listening = true; guestCalls.length = 0; calls.length = 0;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.21","country":"DE","timezone":"Europe/Berlin"}}';
+    const r = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-proxy', proxy: { type: 'managed', country: 'de' } });
+    expect(r.status).toBe(201);
+    expect(r.body.status).toBe('running');
+    expect(r.body.proxy.exit_ip).toBe('198.51.100.21');
+    expect(listens).toBe(1);
+    // The exit was checked before the create answered; Chromium was neither waited for nor restarted.
+    expect(guestCalls.filter((g) => g.op === 'proxy-probe').map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL]);
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'switch-check').length).toBe(1);
+    // A guest whose env never arrived (a restore's best-effort env write): Chromium runs without the
+    // switches, so they go in the old way, a launch file and a restart.
+    guestCalls.length = 0; switchesSeen = false;
+    const bare = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-bare', proxy: { type: 'managed', country: 'de' } });
+    expect(bare.status).toBe(201);
+    expect(guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))?.body).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(true);
+    switchesSeen = true;
+    await call(orgA, 'DELETE', `/v1/browsers/${bare.body.id}`);
+    // A dead exit still fails the restored create, and nothing is left behind.
+    proxyAnswer = '{"ok":false,"error":"timeout"}'; exitCheckAnswer = '{"ok":false,"error":"timeout"}';
+    const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'warm-dead', proxy: { type: 'managed', country: 'de' } });
+    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    // Its failed row would be another file's "the failed browser": this test removes its own.
+    await pg`DELETE FROM browsers WHERE org_id = ${orgA} AND name = 'warm-dead'`;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+  } finally {
+    via = 'cold-boot'; cdpUp = true; listening = true; switchesSeen = true;
+    proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+    exitCheckAnswer = '{"ok":true,"status":200,"body":null}';
+  }
+}, 20_000);
 
 dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
   await setFlag(true);
@@ -544,9 +589,13 @@ dbTest('a managed proxy is the sandbox residential proxy, with the geo of its co
   expect(r.status).toBe(201);
   expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toEqual({ residential_proxy: { country: 'us' } });
   expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago', locale: 'en-US' });
-  const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))!.body!;
-  expect(flags).not.toContain('--proxy-server');
-  expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+  // The fingerprint is on and the place is named: the proxy's two switches ride on the create's env,
+  // Chromium starts with them, and no launch file is written nor Chromium restarted.
+  const env = calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars;
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).toBe('--webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic');
+  expect(env.PT_BROWSER_LAUNCH_FLAGS).not.toContain('--proxy-server');
+  expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
+  expect(guestCalls.some((g) => g.op === 'sh' && /chromium\*/.test(g.argv?.[2] ?? ''))).toBe(false);
   expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
   // The lookup ran straight out: the host carries it through the residential exit. It answered,
   // so it was the only request.
@@ -571,7 +620,9 @@ dbTest('a managed proxy whose lookup fails starts with no exit IP when the exit 
     const probes = guestCalls.filter((g) => g.op === 'proxy-probe');
     expect(probes.map((g) => g.path)).toStrictEqual([GEO_LOOKUP_URL, EXIT_CHECK_URL]);
     expect(probes.every((g) => g.argv!.join(' ').includes('probe direct'))).toBe(true);
-    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(true);
+    // The proxy's switches were in the create's env; nothing is written and Chromium is not restarted.
+    expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.envVars.PT_BROWSER_LAUNCH_FLAGS).toContain('--disable-quic');
+    expect(guestCalls.some((g) => g.op === 'write' && g.path?.endsWith('/flags'))).toBe(false);
     await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
   }
   // ipinfo.io refuses residential addresses: its 403 crossed the exit, so nothing else is asked.

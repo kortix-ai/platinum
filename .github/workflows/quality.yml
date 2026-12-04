@@ -110,6 +110,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' mypy
           python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py
+      - name: mypy --strict (packages/sdk-py platinum/browser_use.py)
+        working-directory: packages/sdk-py
+        run: |
+          # Its own venv: browser-use pins pydantic-ai-slim==2.66.0, which the pydantic-ai extra above cannot share.
+          python -m venv "$RUNNER_TEMP/sdk-py-browser-use"
+          "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m pip install -e '.[browser-use]' mypy
+          "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m mypy platinum/browser_use.py
 
   web:
     needs: changes

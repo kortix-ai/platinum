@@ -432,14 +432,16 @@ test.skipIf(bashMajor < 4)('a held guest waits through the builder env and start
     // Started by a CDP probe when no env arrives.
     const probe = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(a.d, 'go'));
     expect(Bun.spawnSync(['sh', '-c', probe]).exitCode).toBe(0);
-    expect(await exited(a.p, 2000)).toBe(true);
+    // A generous ceiling for what must happen (it returns as soon as it does): on a loaded CI
+    // runner 2 s was not enough and this failed main's deploy (2026-12-03, 862975888).
+    expect(await exited(a.p, 10_000)).toBe(true);
     // Started by the create's env, which the host writes after it reseeds the guest.
     expect(await exited(b.p, 1)).toBe(false);
     writeFileSync(join(b.d, 'pt-env'), 'PT_BROWSER_START=1\n');
-    expect(await exited(b.p, 2000)).toBe(true);
+    expect(await exited(b.p, 10_000)).toBe(true);
   } finally { a.p.kill(9); b.p.kill(9); }
   const d = a.d;
   // A probe of a browser that is not held (no FIFO) neither blocks nor fails.
   const none = cdpProbeCmd(1)[2].split('; exec node')[0].replaceAll('/run/pt-browser/go', join(d, 'absent'));
   expect(Bun.spawnSync(['sh', '-c', `${none}; true`]).exitCode).toBe(0);
-});
+}, 30_000);
