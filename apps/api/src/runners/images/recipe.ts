@@ -84,6 +84,15 @@ const RELEASE_REDIRECT_SRC = '/opt/ci/release-redirect-node.c';
  * ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE points: "Set up job" copies an action
  * from here instead of downloading it from GitHub when the job uses the
  * commit a seed resolved to at build time.
+ *
+ * bake-actions.sh resolves each seed to the commit its tag points at (an
+ * annotated tag's peeled commit, else a branch's) and stores that commit's
+ * codeload archive as <owner>_<repo>/<sha>.tar.gz, the name the runner looks
+ * for. Archives are keyed by commit, so a moved tag only costs the download,
+ * never a wrong action. Each archive is checked (gzip, one top-level
+ * directory, as the runner requires) before it is stored; a ref that does not
+ * resolve or download is a warning, and the build fails only when nothing at
+ * all was stored. Its comments stay short: it rides in the spec (bundle.test.ts).
  */
 export const ACTION_ARCHIVES = '/opt/ci/action-archives';
 /** The actions baked in, at their current majors: the host cache's default seeds (apps/runner-cache actions.ts). */

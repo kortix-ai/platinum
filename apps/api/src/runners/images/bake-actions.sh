@@ -1,23 +1,7 @@
 #!/bin/bash
-# Runners: bakes the most used actions into the image, at build time.
-#
+# Runners: bakes action archives into the image at build time (the full
+# story is at ACTION_ARCHIVES in recipe.ts; this file ships in the spec).
 #   bake-actions.sh DIR owner/repo@ref...
-#
-# Every job's "Set up job" resolves each action to a commit and downloads its
-# archive from GitHub, one after the other, before the first step can run.
-# The runner first looks in ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE for
-# <owner>_<repo>/<sha>.tar.gz and copies it from there when it exists (as on
-# GitHub's own images), so each ref here is resolved to its commit now and
-# that commit's archive is stored under DIR. A job that uses the same commit
-# skips the download; any other commit is downloaded as before. Archives are
-# keyed by commit, so a moved tag only costs the download, never a wrong
-# action.
-#
-# Each archive is checked (gzip, one top-level directory, as the runner
-# requires) before it is stored. A ref that does not resolve or download is
-# a warning; the build fails only when nothing at all was stored.
-# Env (tests): CI_BAKE_GIT_BASE (https://github.com), CI_BAKE_CODELOAD
-# (https://codeload.github.com).
 set -uo pipefail
 dir="${1:?usage: bake-actions.sh DIR owner/repo@ref...}"
 shift
@@ -38,7 +22,8 @@ for seed in "$@"; do
            END { print (p != "" ? p : (t != "" ? t : b)) }')"
   if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "bake-actions: warn: $seed did not resolve"; continue; fi
   rel="${repo/\//_}/$sha.tar.gz"
-  [ -f "$dir/$rel" ] && { echo "bake-actions: $seed = $sha (already stored)"; continue; }
+  # Already there (two seeds at one commit, or a rerun): it counts as stored.
+  if [ -f "$dir/$rel" ]; then n=$((n + 1)); echo "bake-actions: $seed = $sha (already stored)"; continue; fi
   if curl -fsSL --retry 3 --max-time 120 -o "$tmp/a.tar.gz" "$codeload/$repo/tar.gz/$sha" \
     && gzip -t "$tmp/a.tar.gz" 2>/dev/null \
     && [ "$(tar -tzf "$tmp/a.tar.gz" 2>/dev/null | cut -d/ -f1 | sort -u | wc -l)" = 1 ]; then

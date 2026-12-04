@@ -67,7 +67,7 @@ async function bake(args: string[]) {
     stdout: 'pipe', stderr: 'pipe',
   });
   const code = await p.exited;
-  return { code, out, log: await new Response(p.stdout).text() };
+  return { code, out, bin, log: await new Response(p.stdout).text() };
 }
 
 test('each ref is stored at its commit, as the runner names it; bad archives and refs are warnings', async () => {
@@ -84,6 +84,17 @@ test('each ref is stored at its commit, as the runner names it; bad archives and
   expect(r.log).toContain('warn: missing/repo@v1 did not resolve');
   expect(r.log).toContain('warn: not owner/repo@ref: no-ref');
   expect(r.log).toContain('bake-actions: 3 archive(s)');
+});
+
+test('a seed already stored (a rerun, or two refs at one commit) counts as stored', async () => {
+  const r = await bake(['actions/checkout@v4', 'actions/checkout@v4']);
+  expect(r.code).toBe(0);
+  expect(r.log).toContain('(already stored)');
+  expect(r.log).toContain('bake-actions: 2 archive(s)');
+  const again = Bun.spawnSync(['bash', SCRIPT, r.out, 'actions/checkout@v4'], {
+    env: { ...process.env, PATH: `${r.bin}:${process.env.PATH}`, CI_BAKE_CODELOAD: 'http://127.0.0.1:9', CI_BAKE_GIT_BASE: 'https://example.invalid' },
+  });
+  expect(again.exitCode).toBe(0);
 });
 
 test('nothing stored at all fails the build', async () => {

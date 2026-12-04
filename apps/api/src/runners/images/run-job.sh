@@ -89,8 +89,9 @@ ci_runner_cache() {
   # passes artifact calls on to GitHub. Anything else on the port, an older
   # cache that does not, must not become the job's results URL.
   # The runner starts only after this answer, so a missing cache must cost
-  # little: nothing listening (curl 7, refused) is an answer at once, and a
-  # cache that accepts but does not answer gets two tries, not three.
+  # little: nothing listening (curl 7, refused) is an answer at once, a port
+  # the host's firewall drops gives up after 1 s per try, and a cache that
+  # accepts but does not answer gets two tries, not three.
   local body= rc
   for _ in 1 2; do
     rc=0
