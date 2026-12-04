@@ -15,7 +15,7 @@ import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
 import { closeRevokedGrants, makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
-import { forwardWithWakeRetry } from './wakeRetry';
+import { forwardWithWakeRetry, dialWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -603,7 +603,11 @@ const server = Bun.serve<WSData>({
       let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
       try {
         if (justWoke || !GUEST_RECHECK_MS) {
-          prepared = await prepareTo(upstreamUrl, req.signal);
+          // The upgrade that woke the sandbox may beat the guest's listener (wakeRetry.ts). Its
+          // retries outlast Bun's idle timeout after a long wake, so the hold is raised as the
+          // HTTP path does.
+          if (justWoke) { try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {} }
+          prepared = await dialWithWakeRetry(() => prepareTo(upstreamUrl, req.signal), { justWoke, signal: req.signal, log: (l) => console.log(l) });
         } else {
           // A handshake the guest does not answer: is it still the sandbox's guest (staleRoute.ts)?
           const dialledIp = route.internalIp;
@@ -616,7 +620,10 @@ const server = Bun.serve<WSData>({
             const again = await rejudgeStale(parsed.shortId, route, out.fresh, parsed.port, token);
             if (!again.ok) { release(); return again.response; }
             upstreamUrl = `ws://${again.route.internalIp}:${parsed.port}${pathAndQs}`;
-            prepared = await prepareTo(upstreamUrl, req.signal);
+            // The rejudge may have woken it (a CDP client connecting while its browser paused).
+            const woken = again.justWoke === true;
+            if (woken) { try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {} }
+            prepared = await dialWithWakeRetry(() => prepareTo(upstreamUrl, req.signal), { justWoke: woken, signal: req.signal, log: (l) => console.log(l) });
           } else {
             prepared = out.value;
           }

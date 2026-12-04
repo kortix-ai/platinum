@@ -461,6 +461,21 @@ func (v *Volume) coolDur() time.Duration {
 	return 30 * time.Second
 }
 
+// The cooldown row: until (LE unix ns), then the client id whose op made
+// the recall. That client is not refused: it is the one working in the dir
+// now (rm -rf of a tree another mount wrote and still leases), and its ops
+// batch only under a lease. The old holder stays out (client side: hot), so
+// two busy writers settle in shared mode after one hand-over, not a
+// ping-pong. A row of only the time (older metad) refuses everyone.
+func encCool(until int64, by string) []byte { return append(leBytes(until), by...) }
+
+func decCool(v []byte) (int64, string) {
+	if len(v) <= 8 {
+		return leInt(v), "\x00" // no client id is "\x00"
+	}
+	return leInt(v), string(v[8:])
+}
+
 func ebusy(f string, a ...any) error { return fail(wire2.EBUSY, f, a...) }
 
 // DoL executes any request, including the lease ops. A panic fails only
@@ -590,7 +605,7 @@ func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.R
 		if _, err := c.dirInode(inF, dir); err != nil {
 			return nil, err
 		}
-		if until := leInt(must(coolF)); until > c.now && !ignoreCool {
+		if until, by := decCool(must(coolF)); until > c.now && !ignoreCool && by != cid {
 			return nil, ebusy("dir %d cooling for %v after a recall", dir, time.Duration(until-c.now).Round(time.Millisecond))
 		}
 		var anc []uint64
@@ -1140,7 +1155,7 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 			tx.Set(k.rqt(le.dir), encRecallTime(le.l.Gen, time.Now().UnixNano())) // the first recall of this grant
 		}
 		tx.Add(k.rqbell(le.l.Cid, le.l.Ep), 1)
-		tx.Set(k.cool(le.dir), leBytes(time.Now().Add(v.coolDur()).UnixNano()))
+		tx.Set(k.cool(le.dir), encCool(time.Now().Add(v.coolDur()).UnixNano(), by))
 		return nil, nil
 	})
 	if gone == true {
@@ -1311,8 +1326,10 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				return nil, err
 			}
 			fs := make([]*vfut, len(ents))
+			inos := make([]uint64, len(ents))
 			for i, d := range ents {
 				fs[i] = c.vget(kI, d.Ino)
+				inos[i] = d.Ino
 			}
 			ins := make([]wire2.Inode, len(ents))
 			for i, f := range fs {
@@ -1321,7 +1338,7 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				}
 			}
 			c.attachSmallTx(ins)
-			return &wire2.RespL{Resp: wire2.Resp{Dirents: ents, Cursor: next}, Inodes: ins}, nil
+			return &wire2.RespL{Resp: wire2.Resp{Dirents: ents, Cursor: next}, Inodes: ins, HasXattrs: c.xattrsAny(inos)}, nil
 		})
 		var ee *errnoErr
 		if err != nil && !errors.As(err, &ee) && kvTries < 8 { // KV failure: retry
