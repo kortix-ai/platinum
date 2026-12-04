@@ -1819,7 +1819,7 @@ export const volumeCommits = pgTable('volume_commits', {
   // Who the authenticated author wrote this commit for, and why, as the
   // caller sent them (vol/validate.ts parseOnBehalfOf, parseMessage). Added to
   // author_kind/author_id, never in place of them. NULL: the caller said
-  // nothing (every commit before 0217, and every mount commit).
+  // nothing (every commit before 0220, and every mount commit).
   onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
   message: text('message'),
   sandboxId: text('sandbox_id'),
@@ -5093,7 +5093,7 @@ export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecr
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
-export { browsers, browserProfiles } from '../browsers/schema';
+export { browsers, browserProfiles, browserSigningKeys } from '../browsers/schema';
 
 // Runners (GitHub Actions jobs on sandboxes). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the tables.

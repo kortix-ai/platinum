@@ -5,18 +5,22 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
+import { WebBotAuthBody, browserSigningKeysRoute, signingKeyForCreate } from './browserSigningKeys';
 import { profileLoader } from '../browsers/profiles';
 import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
+import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
+import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
+import { MetadataBody, metadataFilter } from '../browsers/metadata';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
-  getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
+  getBrowser, listBrowsers as listBrowsersMatching, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
 
 // The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
@@ -30,19 +34,30 @@ const FingerprintBody = z.union([z.literal(false), z.object({
   platform: z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]).optional(),
 }).strict()]);
 
-const CreateBody = z.object({
+const CreateFields = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
+  cdp_access: z.enum(['full', 'restricted']).optional(),
   fingerprint: FingerprintBody.optional(),
+  // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
+  max_duration_minutes: z.number().int().min(1).max(10080).optional(),
+  on_expire: z.enum(['pause', 'delete']).optional(),
   // Its credentials are never echoed: not in a read, a log, an audit row or an error.
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
-  // Sign every request the browser sends (browsers/webBotAuth.ts).
+  // Sign every request the browser sends (browsers/webBotAuth.ts); widened below to take an org key.
   web_bot_auth: z.boolean().optional(),
+  // Owner tags (browsers/metadata.ts): returned on reads, and what GET /?metadata[k]=v matches.
+  metadata: MetadataBody.optional(),
 }).strict();
+
+// web_bot_auth: true signs under the platform's key, { key_id } under one of the org's own
+// (browsers/signingKeys.ts). Still strict: extend keeps the object's unknown-key refusal.
+const CreateBody = CreateFields.extend({ web_bot_auth: WebBotAuthBody.optional() });
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
 
@@ -87,6 +102,7 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // First, so /profiles is never read as a browser id.
   .route('/', browserProfilesRoute)
+  .route('/signing-keys', browserSigningKeysRoute)
 
   .post('/', async (c) => {
     const auth = c.get('auth');
@@ -96,13 +112,24 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so a create that names a
+    // region this control plane does not serve goes there whole, with the caller's own
+    // credential, before anything is made here. The in-process sandbox create cannot forward it:
+    // its request carries no Authorization and a dispatcher-local URL, so the hop reached the
+    // other region as an unauthenticated POST / and every such create failed.
+    if (parsed.data.region) {
+      const regional = await regionalCreate(c, parsed.data.region);
+      if (regional) return regional;
+    }
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
-      const { profile_id, ...input } = parsed.data;
+      const { profile_id, web_bot_auth, ...input } = parsed.data;
+      // An org key is checked before anything is made: another org's or a retired one is refused here.
+      const wbaKey = typeof web_bot_auth === 'object' ? await signingKeyForCreate(auth, web_bot_auth.key_id) : undefined;
       // A proxy this installation cannot serve is refused before anything is made.
       if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {
@@ -112,10 +139,47 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // X-Total-Running on the list: the org's browsers running here (browsers/limits.ts), one COUNT
+  // beside the list's own read. A middleware, so the list handler is left as it is.
+  .use('/', async (c, next) => {
+    if (c.req.method !== 'GET') return next();
+    const running = import('../browsers/limits')
+      .then(({ runningBrowsers }) => runningBrowsers(c.get('auth').orgId)).catch(() => null);
+    await next();
+    const n = await running;
+    if (c.res.status === 200 && n !== null) c.header('X-Total-Running', String(n));
+  })
+
   .get('/', async (c) => {
+    // metadata[key]=value (browsers/metadata.ts): exact, every pair. Each listBrowsers below runs
+    // with it, and a region asked for its share of the list is sent the same query string.
+    const filter = metadataFilter(c.req.queries());
+    if ('error' in filter) return c.json({ error: filter.error, code: 'bad_request' }, 400);
+    const listBrowsers = (auth: AuthCtx, limit: number, offset: number) => listBrowsersMatching(auth, limit, offset, filter.match);
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50') || 50, 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    // A browser's row lives in its sandbox's region (db/ownership.ts), so this
+    // region's table is only part of the list. Merged exactly as GET
+    // /v1/sandboxes merges (regionFanout.ts): the same peers (multi-region orgs,
+    // or ?regions=all), one global offset applied after the merge, and a region
+    // that did not answer named, never passed off as an empty one. Loaded here,
+    // not at the top: regionFanout pulls in regions and config, and importing
+    // this route must keep needing only browsersEnabled from ../config (route
+    // tests mock it that narrowly).
+    const { mergeRows, regionalSandboxPages, sandboxListPeers } = await import('../regionFanout');
+    const peers = sandboxListPeers(c);
+    if (!peers.length) return c.json(await listBrowsers(c.get('auth'), limit, offset));
+    const prefix = offset + limit;
+    if (prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
+    const [local, replies] = await Promise.all([listBrowsers(c.get('auth'), prefix, 0), regionalSandboxPages(c, peers, prefix)]);
+    const merged = mergeRows(local.rows, replies, { sortKey: 'created_at' });
+    const rows = merged.rows.slice(offset, offset + limit);
+    const total = local.total + replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
+    if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map((r) => r.region).join(','));
+    return c.json({
+      rows, total, has_more: offset + rows.length < total,
+      regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
+    });
   })
 
   // Operator path for the pinned global template (the headful one with
@@ -133,8 +197,24 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
+  // The org's running browsers against how many its pool fits (browsers/limits.ts). Loaded on
+  // use: importing this route must keep needing only browsersEnabled from ../config.
+  .get('/limits', async (c) => {
+    const { browserLimits } = await import('../browsers/limits');
+    return c.json(await browserLimits(c.get('auth')));
+  })
+  // A request another region forwarded (x-pt-proxied, crossRegionProxy.ts PROXY_HEADER) reads no usage.
+  .use('/:id', async (c, next) => {
+    if (c.req.header('x-pt-proxied') !== '1') return next();
+    const { withoutUsage } = await import('../browsers/usage');
+    return withoutUsage(next);
+  })
 
-  .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
+  // With the browser's handoff (browsers/live.ts): the active one, or the last to end.
+  .get('/:id', (c) => answer(c, async () => {
+    const v = await getBrowser(c.get('auth'), c.req.param('id'));
+    return { ...v, handoff: await handoffField(v) };
+  }))
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');

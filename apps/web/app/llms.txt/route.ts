@@ -21,6 +21,7 @@ export const SUMMARY = [
 ];
 const MIGRATIONS: Array<[string, string]> = [
   ['/docs/sdk/daytona', '> From Daytona: the Daytona SDK runs against Platinum unchanged'],
+  ['/docs/sdk/e2b', '> From E2B: the E2B SDK runs against Platinum unchanged'],
   ['/docs/migrate-from-e2b', '> From E2B: a guide maps every E2B SDK call to Platinum'],
   ['/docs/migrate-from-modal', '> From Modal: a guide maps every Modal Sandbox call to Platinum'],
 ];

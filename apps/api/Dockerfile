@@ -116,7 +116,9 @@ WORKDIR /app
 COPY packages/sdk-ts packages/sdk-ts
 RUN cd packages/sdk-ts && bun install --frozen-lockfile && bun run build
 # Not --production: the SDK is a devDependency of the MCP package, but the
-# server runs the MCP source, which imports it.
+# server runs the MCP source, which imports it. So is the CAPTCHA solver
+# (packages/captcha-turnstile, a file: dependency copied in at install).
+COPY packages/captcha-turnstile packages/captcha-turnstile
 COPY packages/mcp/package.json packages/mcp/bun.lock packages/mcp/
 RUN cd packages/mcp && bun install --frozen-lockfile --ignore-scripts
 COPY apps/api/package.json apps/api/bun.lock apps/api/

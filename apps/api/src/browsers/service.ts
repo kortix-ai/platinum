@@ -20,20 +20,27 @@ import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
 import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
+import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
+import { browserUsage, usageWanted } from './usage';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
+import { cfgBool, K } from '../config';
+import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
+  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
+import { type Metadata, metadataView, metadataWhere } from './metadata';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
-type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null } | null;
+type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null;
+  cpu?: number | null; sandboxCreatedAt?: Date | null; lifetime?: unknown } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -81,15 +88,20 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
+    // Its maximum run time (limits.ts): when a running browser is paused, or deleted, by it.
+    ...lifetimeView(sbx, status),
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
+    // The org's own key it signs with; null = the platform's key (or not signing).
+    web_bot_auth_key_id: b.webBotAuthKeyId ?? null,
     web_bot_auth: b.webBotAuthTokenHash !== null,
+    metadata: metadataView(b.metadata),
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
 type BrowserView = ReturnType<typeof view>;
 
-const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name };
+const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name, cpu: sandboxes.cpu, ...LIFETIME_COLS };
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
@@ -146,58 +158,167 @@ async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: 
   return t ?? null;
 }
 
-/** Between automatic retries of a failed build of the current template. */
-const FAILED_BUILD_RETRY_MS = 10 * 60_000;
+// Who builds a browser template: the home region only. The template catalogue is global
+// (db/ownership.ts), and a build stamps its host's region on the global row (templates.ts), which
+// every create that names no region then inherits (sandboxes.ts effectiveRegion). Built from
+// another region, every such create would land there, and an org without that region's grant
+// would get 403 region_not_enabled. Other regions read the replicated row and only wait.
 
-// An upgrade that changed the recipe: a create served by the previous template
-// starts the build of the current one, as the operator. Never two at once per kind
-// (the building row stops a second), and a failed build is retried by the next create
-// once FAILED_BUILD_RETRY_MS has passed since it was made, each failure logged,
-// so a build that failed once does not leave creates on the previous image for good.
+/** The wait after the first failed build of a kind's current template; each further failure in a
+ *  row doubles it, up to FAILED_BUILD_MAX_RETRY_MS. Every attempt pulls a 2-3 GB image. */
+export const FAILED_BUILD_RETRY_MS = 10 * 60_000;
+export const FAILED_BUILD_MAX_RETRY_MS = 6 * 60 * 60_000;
+/** The wait before the next attempt after `failures` failed attempts in a row. */
+export function buildRetryMs(failures: number): number {
+  return Math.min(FAILED_BUILD_RETRY_MS * 2 ** Math.max(0, failures - 1), FAILED_BUILD_MAX_RETRY_MS);
+}
+/** Rows read for the failures in a row: past the count that reaches the cap. */
+const FAILED_ROWS_READ = 8;
+const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
+/** The last line of a build log: what the build said when it stopped. */
+const lastLogLine = (log: string | null) => (log ?? '').trim().split('\n').pop()?.trim().slice(0, 300) || 'no build log';
+
+// An attempt the templates route refused (no healthy build host, for one) leaves no row, so the
+// rows cannot count it: this process does, per kind, until a build is accepted or the template
+// is ready or building. A failed build leaves a failed row, which every control plane can count.
+type Refusals = { count: number; at: number; reason: string };
+const refusals = new Map<BrowserKind, Refusals>();
+
+// The one way a template gets built without an operator asking: the current template of a kind,
+// on the home region, when it is missing (never built, or a recipe this deploy changed), or when
+// the attempts before failed and buildRetryMs of them has passed since the last. A no-op while it
+// is ready or building. Never two at once per kind in this process (the map), nor across control
+// planes (the templates route admits one build per global name). Exactly one log line per attempt,
+// none for a check that waits. The home region leader's keeper calls it at boot and every
+// TEMPLATE_CHECK_MS, switching Browsers on calls it (as the admin who did), and so does a create
+// that finds the current template missing. Resolves once the templates route answered.
 const upgrading = new Map<BrowserKind, Promise<void>>();
-function startUpgradeBuild(kind: BrowserKind): void {
-  if (upgrading.has(kind)) return;
+function startUpgradeBuild(kind: BrowserKind, as?: AuthCtx): Promise<void> {
+  if (!isHomeRegion()) return Promise.resolve();
+  const running = upgrading.get(kind);
+  if (running) return running;
   const name = BROWSER_KINDS[kind].template;
-  upgrading.set(kind, (async () => {
-    const [last] = await db.select({ state: templates.state, createdAt: templates.createdAt }).from(templates)
-      .where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(1);
-    if (last && (last.state !== 'failed' || Date.now() - last.createdAt.getTime() < FAILED_BUILD_RETRY_MS)) return;
-    if (last) console.warn(`[browsers] template ${name}: the last build failed; building it again`);
-    const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' }, kind);
-    if (r.status >= 400) console.warn(`[browsers] template ${name} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
-  })().catch((e) => console.warn(`[browsers] template ${name} build: ${(e as Error).message}`))
-    .finally(() => { upgrading.delete(kind); }));
+  const build = (async () => {
+    const rows = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
+      .from(templates).where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(FAILED_ROWS_READ);
+    if (rows[0] && rows[0].state !== 'failed') { refusals.delete(kind); return; }
+    const failedRows = rows.findIndex((r) => r.state !== 'failed');
+    const refused = refusals.get(kind);
+    const failures = (failedRows === -1 ? rows.length : failedRows) + (refused?.count ?? 0);
+    const lastAt = Math.max(rows[0]?.createdAt.getTime() ?? 0, refused?.at ?? 0);
+    if (failures > 0 && Date.now() - lastAt < buildRetryMs(failures)) return;
+    const last = refused && refused.at >= (rows[0]?.createdAt.getTime() ?? 0) ? refused.reason
+      : rows[0] ? `${rows[0].id}: ${lastLogLine(rows[0].buildLogs)}` : '';
+    let reason: string | null = null;
+    try {
+      const auth: AuthCtx = { ...(as ?? { apiKeyId: null }), orgId: as?.orgId || await getAdminOrgId(), role: 'admin' };
+      const r = await buildTemplate(auth, kind);
+      if (r.status >= 400) reason = `the templates route refused it (${r.status}: ${String(r.body?.error ?? JSON.stringify(r.body)).slice(0, 200)})`;
+    } catch (e) { reason = `the build request failed (${(e as Error).message})`; }
+    if (reason) {
+      refusals.set(kind, { count: (refused?.count ?? 0) + 1, at: Date.now(), reason });
+      console.warn(`[browsers] template ${name}: build attempt ${failures + 1} failed: ${reason}; next attempt in ${minutes(buildRetryMs(failures + 1))}`);
+      return;
+    }
+    refusals.delete(kind);
+    if (failures) console.warn(`[browsers] template ${name}: building it again, attempt ${failures + 1} after ${failures} failed in a row (last: ${last}); if it fails, the next waits ${minutes(buildRetryMs(failures + 1))}`);
+    else console.log(`[browsers] template ${name} is not built; building it`);
+  })().catch((e) => console.warn(`[browsers] template ${name}: could not read its builds: ${(e as Error).message}`))
+    .finally(() => { upgrading.delete(kind); });
+  upgrading.set(kind, build);
+  return build;
 }
 
-// A building template is the normal first minutes after browsers are switched
-// on: the caller only waits. After an upgrade the previous recipe's template
-// serves creates until the current one is ready; browsers made from it keep
-// running on it. A missing one needs an operator, so only an admin reads the
-// template and the route that builds it.
+/** Start the build of every kind's current template that needs one (startUpgradeBuild), as `as`
+ *  when given: switching Browsers on passes its admin, so the build's audit row names them. */
+export async function buildBrowserTemplates(as?: AuthCtx): Promise<void> {
+  await Promise.all((Object.keys(BROWSER_KINDS) as BrowserKind[]).map((kind) => startUpgradeBuild(kind, as)));
+}
+
+/** One pass of the keeper: every kind's current template is built before any create asks for it.
+ *  The home region's leader only (see above): nothing elsewhere, on a follower, or while Browsers
+ *  are off. Whether it ran. */
+export async function ensureBrowserTemplates(isLeader: () => boolean): Promise<boolean> {
+  if (!isHomeRegion() || !isLeader() || !cfgBool(K.BROWSERS_ENABLED)) return false;
+  await buildBrowserTemplates();
+  return true;
+}
+
+/** How often the keeper checks every kind's current template. */
+export const TEMPLATE_CHECK_MS = 10 * 60_000;
+/** How soon a pass follows boot, a won election, or Browsers switched on. A tick that is not due costs nothing. */
+const TEMPLATE_TICK_MS = 15_000;
+
+let templateKeeperStarted = false;
+/** The home region's leader only. A deploy that changed a recipe has both kinds' templates building
+ *  within seconds of that leader coming up, so no create is the one that waits for a build. */
+export function startBrowserTemplateKeeper(isLeader: () => boolean): void {
+  if (templateKeeperStarted) return;
+  templateKeeperStarted = true;
+  let nextAt = 0;
+  const tick = () => {
+    if (Date.now() < nextAt) return;
+    ensureBrowserTemplates(isLeader)
+      .then((ran) => { if (ran) nextAt = Date.now() + TEMPLATE_CHECK_MS; })
+      .catch((e: any) => console.warn(`[browsers] template keeper failed: ${e?.message ?? e}`));
+  };
+  tick();
+  setInterval(tick, TEMPLATE_TICK_MS).unref?.();
+}
+
+/** Why the current template of a kind is not there when its build failed: the newest row of its
+ *  name is a failed one, or (this process's own) the templates route refused the last attempt. */
+async function lastFailure(kind: BrowserKind): Promise<{ id: string | null; reason: string } | null> {
+  const [last] = await db.select({ id: templates.id, state: templates.state, createdAt: templates.createdAt, buildLogs: templates.buildLogs })
+    .from(templates).where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template)))
+    .orderBy(desc(templates.createdAt)).limit(1);
+  const refused = refusals.get(kind);
+  if (refused && refused.at >= (last?.createdAt.getTime() ?? 0)) return { id: null, reason: refused.reason };
+  return last?.state === 'failed' ? { id: last.id, reason: lastLogLine(last.buildLogs) } : null;
+}
+
+/** What a create reads while its kind's current template is not ready and nothing older serves
+ *  it. Nobody is told to build anything: it builds itself (startUpgradeBuild). After a failed
+ *  build, everyone reads that it failed and is retried; an admin also reads why. */
+function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: string | null; reason: string } | null, needsCurrent: boolean) {
+  const what = needsCurrent ? 'Browsers with a proxy, request signing or restricted CDP' : kind === 'headful' ? 'Headful browsers' : 'Browsers';
+  if (!failure) {
+    return new BrowserError(503, 'browser_template_unavailable', needsCurrent
+      ? `${what} are being set up. Try again in a minute.`
+      : `${what} are being set up for this release (a few minutes). Try again in a minute.`, 60);
+  }
+  const why = auth.role !== 'admin' ? ''
+    : ` Last failure: ${failure.reason}${failure.id ? ` (template ${failure.id}; its build log: GET /v1/templates/${failure.id})` : ''}.`;
+  return new BrowserError(503, 'browser_template_unavailable', `${what} are temporarily unavailable: the image build failed; retrying automatically.${why}`, 60);
+}
+
+// A ready current template is the whole hot path: one read, nothing started, nothing waited for.
+// A building one is the first minutes after a deploy that changed the recipe, or after Browsers
+// were switched on: the caller only waits. Meanwhile the previous recipe's template serves
+// creates; browsers made from it keep running on it. A missing one starts its build here too, on
+// the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
 async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false): Promise<{ id: string; name: string }> {
   const name = BROWSER_KINDS[kind].template;
   const t = await currentTemplate(kind);
   if (t?.state === 'ready') return { id: t.id, name };
+  if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
-  if (previous) {
-    if (!t) startUpgradeBuild(kind);
-    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy or request signing are being set up. Try again in a minute.', 60);
-    return previous;
-  }
-  if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
-  const route = kind === 'headful' ? 'POST /v1/browsers/template with {"headful":true}' : 'POST /v1/browsers/template';
-  throw new BrowserError(503, 'browser_template_unavailable', auth.role === 'admin'
-    ? `the browser template ${name} is not built; build it with ${route}`
-    : `${kind === 'headful' ? 'Headful browsers' : 'Browsers'} are not available yet. Ask your administrator to finish setting them up.`);
+  if (previous && !needsCurrent) return previous;
+  throw templateUnavailable(auth, kind, t ? null : await lastFailure(kind), !!previous);
 }
 
-/** The operator path: build the pinned global template of a kind through the real templates route (admin only, checked there too). */
+/** The operator path: build the pinned global template of a kind through the real templates route
+ *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
+ *  only reads it: a build there would pin every create that names no region to that region. */
 export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
   const { template: name, build } = BROWSER_KINDS[kind];
   const t = await currentTemplate(kind);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
+  if (!isHomeRegion()) {
+    return { status: 409, body: { error: `browser templates are built by the home region (${PT_HOME_REGION}), which builds this one by itself`, code: 'not_home_region' } };
+  }
   const { templatesRoute } = await import('../api/templates');
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
@@ -319,24 +440,39 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
+export type CdpAccess = 'full' | 'restricted';
+
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
   /** Omitted: the default fingerprint (fingerprint.ts); false: none. */
   fingerprint?: FingerprintInput | false;
   /** The saved profile the browser starts from: its fingerprint's seed. */
   profileId?: string;
+  /** Paused (or deleted) once it has run this long in one go (limits.ts). */
+  max_duration_minutes?: number; on_expire?: OnExpire;
   /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
   proxy?: ProxyRequest;
+  /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
+  cdp_access?: CdpAccess;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
+  /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
+  web_bot_auth_key?: { kid: string; lineage: string };
   /** Sign every request the browser sends (browsers/webBotAuth.ts). */
   web_bot_auth?: boolean;
+  /** The caller's owner tags (metadata.ts), checked by the route. */
+  metadata?: Metadata;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
 };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
+  // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
+  // timeout gets the org's default.
+  const lifetimeError = lifetimeInputError(input);
+  if (lifetimeError) throw new BrowserError(400, 'bad_request', lifetimeError);
+  input = { ...input, idle_timeout_minutes: idleTimeoutFor(auth, input.idle_timeout_minutes) };
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
   const prior = async () => idemKey
     ? (await db.select().from(browsers).where(and(eq(browsers.orgId, auth.orgId), eq(browsers.actorKey, actorKey), eq(browsers.idempotencyKey, idemKey))).limit(1))[0]
@@ -349,18 +485,20 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
-  if (input.web_bot_auth && !webBotAuthConfigured()) {
+  if (input.web_bot_auth && !input.web_bot_auth_key && !webBotAuthConfigured()) {
     throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
   }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  // A proxy and request signing both need the current recipe's supervisor.
-  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth);
+  // A proxy, request signing and restricted CDP all need the current recipe's guest.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted');
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const wba = input.web_bot_auth ? mintToken(id) : null;
   const inserted = await db.insert(browsers).values({
+    ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
+    metadata: input.metadata ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -399,6 +537,7 @@ async function initialize(
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
+    // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
     // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
@@ -423,20 +562,27 @@ async function initialize(
         ? draw({ ...fpIn, country: geo.country, ...(geo.timezone ? { timezone: geo.timezone } : {}) })
         : null
       : undefined;
-    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}) };
+    const restricted = input.cdp_access === 'restricted';
+    // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
+    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
-      expose: [{ port: BROWSER_PORT, public: false }],
+      // A restricted browser's CDP port is exposed only once its filter is in and proven (the
+      // mint at the end exposes it): a guest restored without the create's env serves full CDP
+      // until the filter is written, and no URL can reach it before then.
+      expose: restricted ? undefined : [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
+      // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
+      ...lifetimeCreateBody(input),
       wait: true,
       ...BROWSER_KINDS[kind].sandbox,
       ...(input.region ? { region: input.region } : {}),
       // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
       // not paid for) comes back before any sandbox exists.
       ...sandboxNetwork(proxy),
-    }, undefined, { browser_id: id });
+    }, undefined, { browser_id: id, ...(input.profileId ? { browser_profile_id: input.profileId } : {}) });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
       // Refused before any sandbox existed: nothing to clean, and a retry with
@@ -460,21 +606,24 @@ async function initialize(
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
     // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
-    // waits for Chromium as before.
+    // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
     const restored = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
-      && !input.prepare && !proxy && await proxyListening(sid);
+      && !input.prepare && !proxy && !restricted && await proxyListening(sid);
     if (restored) {
       void execInvm(sid, cdpProbeCmd(CDP_PROBE_WAIT_MS / 1000), CDP_PROBE_WAIT_MS + CDP_PROBE_EXEC_SLACK_MS).catch(() => {});
     } else {
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
-        if (!exposed) {
+        if (!exposed && !restricted) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
+        if (restricted) await restrictCdp(auth, id, sid, 'write');
         if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null, follow);
       });
     }
+    // Proven before a profile's cookies go in: a client of the proxy cannot read them.
+    if (restricted) await restrictCdp(auth, id, sid, 'prove');
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -483,6 +632,9 @@ async function initialize(
       try { await startSigner(sandboxId, wbaToken); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
     }
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
+
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -497,7 +649,50 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S));
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+}
+
+/** How long the proof waits for a client to get through the filter (Chromium may be starting). */
+const RESTRICT_PROVE_WAIT_S = 20;
+/** The proof's exit when Chromium does not enforce the managed policy (image.ts restrictedCdpProbeCmd). */
+const RESTRICT_POLICY_NOT_IN_FORCE = 4;
+
+// Restricted CDP (guest/cdp-filter.cjs, and the managed policy that is its enforcing layer).
+// `write`: the filter goes into the guest as a temporary file moved into place, so the proxy never
+// loads half of one (the launch directory is the supervisor's, made at boot); then the policy
+// (image.ts writeRestrictedPolicyCmd), which the supervisor also writes when the create's env
+// reaches it, and a guest restored from the template's image may not have had that. `prove`: from
+// inside the guest, Chromium must block its DevTools port and file:// by policy, and a client of
+// the proxy must be refused the cookies. Chromium reads the policy only when it starts, so a proof
+// that finds it not in force restarts Chromium once and asks again. A create that asked for it
+// fails rather than hand out a browser whose CDP is not restricted.
+async function restrictCdp(auth: AuthCtx, id: string, sandboxId: string, step: 'write' | 'prove'): Promise<void> {
+  let ok = false;
+  try {
+    if (step === 'write') {
+      const tmp = `${CDP_FILTER_FILE}.new`;
+      const r0 = await execInvm(sandboxId, ['sh', '-c', `i=0; until [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`], 15_000);
+      if ((r0?.exit_code ?? 1) !== 0) throw new Error('no launch directory');
+      await writeFile(sandboxId, tmp, Buffer.from(CDP_FILTER_JS), 0o644, 15_000);
+      const r = await execInvm(sandboxId, ['sh', '-c', `chown root:root ${tmp} && chmod 644 ${tmp} && mv -f ${tmp} ${CDP_FILTER_FILE}`], 15_000);
+      if ((r?.exit_code ?? 1) !== 0) throw new Error('the filter was not moved into place');
+      const p = await execInvm(sandboxId, writeRestrictedPolicyCmd(), 15_000);
+      ok = (p?.exit_code ?? 1) === 0;
+    } else {
+      const prove = () => execInvm(sandboxId, restrictedCdpProbeCmd(RESTRICT_PROVE_WAIT_S), RESTRICT_PROVE_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+      let r = await prove();
+      if ((r?.exit_code ?? 1) === RESTRICT_POLICY_NOT_IN_FORCE) {
+        await execInvm(sandboxId, RESTART_CHROMIUM_CMD, 15_000);
+        r = await prove();
+      }
+      ok = (r?.exit_code ?? 1) === 0;
+    }
+  } catch { /* reported below */ }
+  if (ok) return;
+  const why = step === 'write' ? 'the restricted CDP filter could not be written into the browser'
+    : 'the browser\'s CDP could not be proven restricted';
+  await failAndClean(auth, id, why);
+  throw new BrowserError(502, 'browser_cdp_restrict_failed', why);
 }
 
 /** Wait for the in-guest signer to intercept before Chromium's first request. */
@@ -532,9 +727,14 @@ async function replay(auth: AuthCtx, b: Row) {
   return withCdp(v, await mintCdp(auth, row.sandboxId, DEFAULT_CDP_TTL_S));
 }
 
-export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView> {
+export async function getBrowser(auth: AuthCtx, id: string): Promise<BrowserView & { usage: Awaited<ReturnType<typeof browserUsage>> | null }> {
   const { row, sbx } = await load(auth, id);
-  return checkedView(row, sbx);
+  // Usage (usage.ts) is two indexed reads, run while the guest is asked whether Chromium answers.
+  // A failed read is `usage: null`, never a failed get; a request another region forwards (its
+  // ownership probe or a forwarded call, usage.ts withoutUsage) skips it.
+  const usage = usageWanted() ? browserUsage(row, sbx?.cpu ?? null).catch(() => null) : Promise.resolve(null);
+  const [v, u] = await Promise.all([checkedView(row, sbx), usage]);
+  return { ...v, usage: u };
 }
 
 /** The view right after an operation that already knows where Chromium stands. */
@@ -543,12 +743,23 @@ async function loadView(auth: AuthCtx, id: string): Promise<BrowserView> {
   return view(row, sbx);
 }
 
-export async function listBrowsers(auth: AuthCtx, limit: number, offset: number) {
-  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
+// Newest first by the created_at reads show (milliseconds), then id: the key GET /v1/browsers
+// merges several regions' pages on (regionFanout.ts mergeRows). Postgres keeps microseconds, and
+// ordering by them would disagree with the merge for two browsers in one millisecond, so a page
+// boundary between them would list one twice and drop the other. No index serves the expression,
+// so Postgres sorts the org's live browsers (top-N) instead of reading browsers_org_created_idx in
+// order; the count beside it reads all of them anyway. Once created_at is stored in milliseconds
+// (#3928), the expression changes nothing and the plain column order is the same order.
+const LIST_ORDER = [desc(sql`date_trunc('milliseconds', ${browsers.createdAt})`), desc(browsers.id)] as const;
+
+/** One page of this region's browsers, newest first. `match`: only browsers whose metadata
+ *  has every pair (metadata.ts). */
+export async function listBrowsers(auth: AuthCtx, limit: number, offset: number, match: Metadata = {}) {
+  const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt), metadataWhere(browsers.metadata, match));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
       .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
-      .where(where).orderBy(desc(browsers.createdAt), desc(browsers.id)).limit(limit).offset(offset),
+      .where(where).orderBy(...LIST_ORDER).limit(limit).offset(offset),
     db.select({ n: count() }).from(browsers).where(where),
   ]);
   return {
@@ -618,4 +829,51 @@ export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: st
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
   return { id, status: 'deleted' };
+}
+
+// ── orphans ─────────────────────────────────────────────────────────────────
+
+/** How long a browser keeps its row after its sandbox was deleted, before the sweep marks it. */
+export const ORPHAN_GRACE_MS = 5 * 60_000;
+/** Rows marked per pass; the next pass takes the rest. */
+const ORPHAN_BATCH = 1000;
+export const ORPHAN_REASON = 'the browser sandbox was deleted outside the browsers API';
+
+/**
+ * A browser whose sandbox was deleted behind its back (through the sandbox API, an
+ * org's cleanup, a reaper) reads as `deleted` (deriveStatus) but kept its row, so it
+ * stayed in every list and in `total` for good. This marks those rows deleted, on
+ * proof only: the sandbox row exists and says it is deleted, for longer than
+ * ORPHAN_GRACE_MS. A missing sandbox row is never proof (production never removes one),
+ * and a browser that never became ready, or failed, is left as it is. The row stays
+ * readable by id with its reason; only lists stop showing it. Regional, like the table.
+ */
+export async function reapOrphanedBrowsers(now = new Date()): Promise<string[]> {
+  const cutoff = new Date(now.getTime() - ORPHAN_GRACE_MS);
+  // DESTROY(browser-orphan-row-deleted): a browsers row only; the sandbox state is read as proof.
+  const rows = await db.execute(sql`
+    UPDATE browsers SET deleted_at = ${now.toISOString()}::timestamptz, updated_at = ${now.toISOString()}::timestamptz,
+                        last_error = COALESCE(browsers.last_error, ${ORPHAN_REASON})
+     WHERE browsers.id IN (
+       SELECT b.id FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
+        WHERE b.deleted_at IS NULL AND b.failed_at IS NULL AND b.ready_at IS NOT NULL
+          AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+          AND COALESCE(s.deleted_at, b.updated_at) < ${cutoff.toISOString()}::timestamptz
+        LIMIT ${ORPHAN_BATCH})
+       AND browsers.deleted_at IS NULL
+    RETURNING browsers.id`) as unknown as { id: string }[];
+  const ids = Array.from(rows, (r) => r.id);
+  if (ids.length) console.log(`[browsers] marked ${ids.length} browser(s) deleted whose sandbox was deleted`);
+  return ids;
+}
+
+let orphanReaperStarted = false;
+/** Region leader only: browsers is regional. Every 5 minutes. */
+export function startBrowserOrphanReaper(isLeader: () => boolean): void {
+  if (orphanReaperStarted) return;
+  orphanReaperStarted = true;
+  setInterval(() => {
+    if (!isLeader()) return;
+    reapOrphanedBrowsers().catch((e: any) => console.warn(`[browsers] orphan reaper failed: ${e?.message ?? e}`));
+  }, 5 * 60_000).unref?.();
 }

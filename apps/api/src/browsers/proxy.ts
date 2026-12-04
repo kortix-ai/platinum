@@ -26,8 +26,10 @@
 // re-originates it). Then Chromium restarts with the proxy, a WebRTC policy that
 // never sends UDP around it, no QUIC, and a timezone and languages that match the
 // exit (geo.ts). A custom proxy that refuses the credentials fails the create with
-// 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable;
-// the browser is cleaned up either way.
+// 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable. A
+// managed one whose lookup gets no answer is asked once more through the same exit
+// (EXIT_CHECK_URL): no answer there either is a dead exit, 502
+// proxy_exit_unreachable. The browser is cleaned up in every case.
 
 import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
@@ -35,11 +37,16 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
-const Country = z.string().regex(/^[A-Za-z]{2}$/, 'an ISO 3166-1 alpha-2 country code, e.g. US').transform((s) => s.toUpperCase());
+// Assigned codes only (isoCountry.ts): `uk` is refused with the code meant, never sent on.
+const Country = z.string().superRefine((s, ctx) => {
+  const why = /^[A-Za-z]{2}$/.test(s) ? isoCountryProblem(s) : 'an ISO 3166-1 alpha-2 country code, e.g. US';
+  if (why) ctx.addIssue({ code: 'custom', message: why });
+}).transform((s) => s.toUpperCase());
 // RFC 1929 caps each at 255 bytes; the same cap holds for every scheme.
 const Cred = z.string().max(255).refine((s) => Buffer.byteLength(s) <= 255 && !/[\u0000-\u001f\u007f]/.test(s), 'at most 255 bytes, no control characters');
 
@@ -168,9 +175,26 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
 // ── the guest step ──────────────────────────────────────────────────────────
 
 /** The HTTPS lookup the check makes through the proxy: the exit IP, its country and timezone.
- *  A lookup that does not answer still passes the check (the tunnel was made); only the geo
- *  falls back to the caller's country, or the defaults. */
+ *  A lookup that does not answer still passes a custom proxy's check (the tunnel was made); only
+ *  the geo falls back to the caller's country, or the defaults. A managed proxy shows the guest
+ *  no tunnel, so a lookup with no answer is followed by EXIT_CHECK_URL. */
 export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
+/**
+ * A managed proxy's second request, made only when the lookup got no HTTP answer at all.
+ *
+ * The guest dials straight out; the host takes every :80/:443 connection, reads the name, and
+ * re-originates it through the residential exit (host-agent egressproxy.go handleTLS, upstream.go
+ * dialForEntry), failing closed. The guest's connect is accepted by the host either way, so a dead
+ * exit only shows as a TLS session that never completes: the probe's ok with status 0. That alone
+ * cannot tell a dead exit from ipinfo.io being down, slow, or dropping residential addresses.
+ *
+ * This request decides. It goes to another operator than the lookup, and its name is not on the
+ * residential bypass list (residentialProxy.ts RESIDENTIAL_DEFAULT_BYPASS, the only bypass a
+ * browser's sandbox gets), so policy.go ViaUpstream sends it through the same exit. Any HTTP
+ * status proves the exit carries traffic, since TLS to the real origin completed through it. No
+ * answer from either fails the create: every page load would fail the same way.
+ */
+export const EXIT_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
 const STEP_TIMEOUT_MS = 45_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
@@ -262,9 +286,12 @@ export async function applyLaunch(sandboxId: string, launch: { flags: string[]; 
   await sh(sandboxId, RESTART_CHROMIUM);
 }
 
-/** The forwarder's check, run as `nobody`: one HTTPS lookup through `conf` (or straight out). */
-const probeCmd = (conf: string) => ['sh', '-c',
-  `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${GEO_LOOKUP_URL}'`];
+/** The forwarder's check, run as `nobody`: one HTTPS GET of `url` through `conf` (or straight out). */
+const probeCmd = (conf: string, url = GEO_LOOKUP_URL) => ['sh', '-c',
+  `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${url}'`];
+
+/** The probe got an HTTP answer from the far end, whatever its status or body. */
+const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'number' && a.status > 0;
 
 /**
  * Put the proxy in place in a running browser's guest, check it, and restart Chromium on it.
@@ -295,9 +322,20 @@ export async function applyProxy(
       throw new BrowserError(502, 'proxy_unreachable', `proxy: ${why}`);
     }
   } else {
-    // The host re-originates the lookup through the residential exit; one that does not
-    // answer only leaves the geo to the caller's country.
-    answer = await execInvm(sandboxId, probeCmd('direct'), STEP_TIMEOUT_MS).then(answerOf).catch(() => ({ ok: false }));
+    // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
+    // why there are two). A lookup that fails only leaves the geo to the caller's country; an
+    // exit that answers neither request is dead, and fails the create.
+    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+      .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
+    answer = await run(GEO_LOOKUP_URL);
+    if (!answered(answer)) {
+      const second = await run(EXIT_CHECK_URL);
+      if (!answered(second)) {
+        const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
+        throw new BrowserError(502, 'proxy_exit_unreachable',
+          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
+      }
+    }
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);

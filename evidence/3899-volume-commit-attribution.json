@@ -40,7 +40,7 @@
       "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH for the stand-in TLS gateway): 17 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with only this commit's 2 test files copied in: merge base c615c7dd5e8c: 0 pass, 17 fail; 1b20259f121b: 6 pass, 11 fail; 23032debed99b: 13 pass, 4 fail (1 of 2 commit calls in flight together answered with its own pair; the folder answer carried the pair in 2 tests; the malformed-values test got 200, not 400); 6dad1de3fd3a: 16 pass, 1 fail (the OpenAPI registry declared no answer for a new folder)"
+      "without_change": "with only this commit's 2 test files copied in: merge base c615c7dd5e8c: 0 pass, 17 fail; 1b20259f121b: 6 pass, 11 fail; 23032debed99b: 13 pass, 4 fail (1 of 2 commit calls the stand-in held answered with its own pair; the folder answer carried the pair in 2 tests; the malformed-values test got 200, not 400); 6dad1de3fd3a: 16 pass, 1 fail (the OpenAPI registry declared no answer for a new folder)"
     },
     {
       "id": "apps/api/src/vol/commitAttribution.test.ts",
@@ -53,7 +53,7 @@
     {
       "id": "verify/giga/checks_volume_attribution.py::volume.attribution.write_upload_restore",
       "kind": "giga",
-      "command": "Benchmaxxer / dynamic on this PR's head, isolated load lane: NOT RUN when this file was committed (on the earlier head fe8e2ebbb669 its status read 'pending: queued on the load lane', set 2026-12-02 17:26Z). check.py accepts only result pass; the Tests gate refuses the merge until that status is success",
+      "command": "Benchmaxxer / dynamic, isolated load lane. On head 25fe7548ebe0, the commit before this file's change: status failure, set 2026-12-03 00:48Z: 'write_upload_restore PASS (refusals_bad 0)', and 2 heavy/destructive checks failing that pass on the reference (proxy, concurrent_files_tree_hash). This file's head: not run when the file was committed",
       "result": "pass",
       "fails_without_change": false
     }
@@ -61,24 +61,45 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "1b20259f121b29bbe80fd33a51780ba7e14d5109",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
       "result": "pass",
-      "detail": "Tests run 46905477027 on an earlier commit of this branch, 7 commits before the measured one: success on changes, feature-evidence, test-guards, api-unit, api-int, sdk, cli, mcp, mastra, infra-sh; skipped: edge, web-unit, native-runtime, runner-cache, go, go-volimg, go-volfs-trixie; gate: failure, and its verdict step names 1 cause, the dynamic test queued on the load lane",
-      "source": "gh run view 46905477027 --repo kortix-ai/platinum --json jobs; gh run view 46905477027 --repo kortix-ai/platinum --job 143554910033 --log (the verdict step)"
+      "detail": "OpenAPI codegen run 47161408292 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: codegen success (emit-openapi --check, generator tests, sdk-ts and sdk-py drift). The merge regenerates OpenAPI, sdk-ts and sdk-py with no change",
+      "source": "gh run view 47161408292 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "DB Migrations run 47161409618 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: shadow-db, immutability, lint and drift, 4 of 4 success. That run applied the migration as 0219; the merge renames it 0220 with the same SQL",
+      "source": "gh run view 47161409618 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "Quality run 47161408467 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: 7 success (api-typecheck, api-coverage and route-coverage among them), 2 skipped (nft-syntax, go-quality)",
+      "source": "gh run view 47161408467 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
+    },
+    {
+      "kind": "ci",
+      "commit": "bedef32ea8212bc32ef1b9a006f9ee2973f37daa",
+      "result": "pass",
+      "detail": "SDK CI run 47161409257 on head bedef32ea821, the branch head before the merge of main that moved the migration to 0220 (702faf87b): conclusion success; jobs: build and parity, 2 of 2 success",
+      "source": "gh run view 47161409257 --repo kortix-ai/platinum --json conclusion,headSha,jobs"
     }
   ],
   "not_measured": [
     {
       "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
-      "why": "not run when this file was committed. The tests[] giga entry says pass only because check.py accepts no other value. The Tests gate refuses the merge until that status is success"
+      "why": "head 25fe7548ebe0: failure; the new check passed, 2 heavy checks failed that pass on the reference (proxy, concurrent_files_tree_hash). Head bedef32ea821: pending, queued on the load lane 2026-12-03 17:23Z to 21:49Z. This file's head: not run. The Tests gate refuses the merge until success"
     },
     {
-      "what": "a Tests run on the measured commit",
-      "why": "none existed when this file was committed. The last Tests run is on 23032debed99b (run 46919336626: sdk cancelled at its 10-minute limit, gate failure). Heads 6dad1de3fd3a (pushed 2026-12-02 17:02Z) and fe8e2ebbb669 (17:23Z) had 0 workflow runs at 17:53Z, in a GitHub Actions incident opened 16:26Z"
+      "what": "a Tests run whose gate job passed",
+      "why": "Tests run 47161408746 on head bedef32ea821 and run 46938048874 on head 25fe7548ebe0: each 14 jobs success, 3 skipped (go, go-volimg, go-volfs-trixie), gate failure on the dynamic test (queued; then failure). This file's head: not run when committed"
     },
     {
       "what": "live-dev eval on Platinum Development",
-      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0217"
+      "why": "not run: no deployed environment was called for this evidence. The PR body lists the calls to run on Platinum Development after the merge deploys migration 0220"
     },
     {
       "what": "pre-prod gate on this commit",
@@ -97,11 +118,11 @@
       "why": "the int test reaches noop through its stand-in gateway, which answers the base's image and index. A scratch run of the gateway's Go code on a real ext4 image (pt-volfs, libext2fs 1.47.2, linux/arm64) saw 0 of 12 file calls return their base's image, equal bytes and a folder that exists among them"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0217 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
+  "rollback": "git revert of this PR. Migration 0220 only adds four nullable columns; the reverted code does not read them. Callers that send the fields get the old behavior: query parameters and body keys are ignored, and the 64 KiB body cap on restore, upload commit, copy, move and folder goes away.",
   "links": [
     "docs/volumes.md",
     "verify/giga/checks_volume_attribution.py",
-    "apps/api/drizzle/migrations/0217_volume_commit_attribution.sql",
+    "apps/api/drizzle/migrations/0220_volume_commit_attribution.sql",
     "apps/api/src/vol/commitAttribution.int.test.ts"
   ]
 }

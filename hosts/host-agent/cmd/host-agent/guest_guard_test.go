@@ -736,6 +736,39 @@ func TestPtGuardKillsTheHeaviestTabWhenANewTabIsThePick(t *testing.T) {
 	}
 }
 
+// A browser's tabs stalled under a full memory stall, beside the image's
+// once-a-second loop whose fresh sleep is still paging itself in: the sleep
+// is the only process that grows (512 KiB), and it is no hog. The pick falls
+// to the biggest, the heaviest tab is killed, and nothing is slowed. Before,
+// the sleep was slowed and the stall went on (release gate
+// browsers.large_screenshot, 2026-11-30: "slowed sleep (pid 1108), which
+// holds 0.0 GB", and the capture hung 90 s).
+func TestPtGuardDoesNotPickASleepPagingIn(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := memRoot(t)
+	proc(t, root, "70", "sh", "1", 256, "0", "666")
+	proc(t, root, "80", "node", "70", 12800, "0", "670")
+	proc(t, root, "90", "chromium", "70", 25600, "0", "680")
+	proc(t, root, "91", "chromium", "90", 12800, "0", "670")
+	proc(t, root, "92", "chromium", "91", 153600, "300", "1010")
+	proc(t, root, "93", "chromium", "91", 179200, "300", "1012")
+	proc(t, root, "96", "sleep", "70", 32, "0", "600")
+	writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "70\n80\n90\n91\n92\n93\n96\n")
+	nap(t, root, decayAfterKill+`; echo "900000 $((32 + (n + 1) * 128)) 10 1 0 0 0" > $R/proc/96/statm`)
+	runGuard(t, root, append([]string{"PT_GUARD_TICKS=2"}, memTicks...)...)
+	if got := readFile(t, root, "run/pt/killed"); got != "KILL 93" {
+		t.Errorf("killed %q, want the browser's heaviest tab (93)", got)
+	}
+	if got := readFile(t, root, "sys/fs/cgroup/pt-hog/cgroup.procs"); got != "" {
+		t.Errorf("pt-hog holds %q: something was slowed", got)
+	}
+	if ev := readFile(t, root, "run/pt/events"); strings.Contains(ev, "sleep") || strings.Contains(ev, "slowed") {
+		t.Errorf("events touch the sleep or slowed something:\n%s", ev)
+	}
+}
+
 // A headful browser in the shape its supervisor runs it: beside Chromium, the
 // display server it draws on (Xvfb, the biggest process here and unmarked)
 // and the window manager. The display is never the pick: slowing it stalls

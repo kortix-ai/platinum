@@ -1,5 +1,17 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Added
+- `pt browser signing-key create|list|get|rotate|rm` manage your organization's own Web Bot Auth keys: generated, or
+  uploaded with `--private-key-file` (a PEM or JWK file, or `-` for stdin), never printed. `pt browser create --web-bot-auth`
+  signs every request under the platform key, `--web-bot-auth-key <id>` under one of your keys.
+- `pt browser create --metadata key=value` and `pt browser profile create <name> --metadata key=value` tag a browser or a
+  saved profile; `pt browser list --metadata key=value` and `pt browser profile list --metadata key=value` show only the
+  rows that carry every pair. Repeat the flag for more pairs.
+- `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
+  it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+
 ## 0.8.2
 
 ### Fixed

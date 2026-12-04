@@ -164,6 +164,17 @@ describe('limits.org_overrides product grants', () => {
     expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProxy')).toBe(true);
   });
 
+  // residentialGrants.ts reads a provider name; the shape only, so a name a newer
+  // control plane knows never invalidates every org's overrides here.
+  test('the residential provider override is a provider name, and patchable', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { residentialProvider: 'brightdata' } });
+    ok(K.ORG_OVERRIDES, { org_a: { residentialProvider: 'someday2', residentialProxy: true } });
+    for (const badValue of [true, 1, '', 'Bright Data', 'iproyal,brightdata', '9lives', null, {}]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { residentialProvider: badValue } })).toContain('residentialProvider must be a provider name');
+    }
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProvider')).toBe(true);
+  });
+
   // orgMaxRunners reads a non-negative integer; a string would read as absent.
   test('the runner cap is a number, and patchable', () => {
     ok(K.ORG_OVERRIDES, { org_a: { maxRunners: 40 } });

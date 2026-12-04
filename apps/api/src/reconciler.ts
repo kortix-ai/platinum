@@ -29,6 +29,7 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { currentBrowserTemplates } from "./browsers/currentTemplates";
 import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
@@ -5085,6 +5086,10 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
+  // The current global browser templates are never "unused": every browser create starts from
+  // one (browsers/currentTemplates.ts). Reaping a quiet one made the next create in that region
+  // wait for a rebuild.
+  const pinned = await currentBrowserTemplates();
   const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
@@ -5095,6 +5100,7 @@ export async function reapNeverUsedTemplates(): Promise<void> {
           AND last_used_at IS NULL
           AND created_at < NOW() - INTERVAL '7 days'
           AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = templates.id)
+          ${pinned.length ? sql`AND NOT (templates.org_id IS NULL AND templates.name IN (${sql.join(pinned.map((n) => sql`${n}`), sql`, `)}))` : sql``}
         ORDER BY created_at ASC
         LIMIT 20)
     RETURNING t.id, t.name, t.org_id`) as any[];

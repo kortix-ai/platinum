@@ -5,13 +5,13 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
-import { inferenceModel, upstreamSession } from '../inferenceModels';
+import { costMicros, inferenceModel, tokenCounts, upstreamRequest, upstreamSession } from '../inferenceModels';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
 // Per upstream: what to answer next. 'ok' serves; a number answers that status;
 // 'frame429' answers 200 with an error as the first SSE data frame.
-let plan: Record<string, 'ok' | number | 'frame429' | 'hang' | 'split'> = {};
+let plan: Record<string, 'ok' | number | 'frame429' | 'hang' | 'split' | 'pause'> = {};
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const usage = { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200, prompt_tokens_details: { cached_tokens: 400 } };
 
@@ -19,7 +19,7 @@ function fakeUpstream(name: string) {
   const server = Bun.serve({ port: 0, async fetch(req) {
     const body = await req.json() as any;
     hits.push({ upstream: name, headers: req.headers, body });
-    const mode = plan[name] ?? 'ok';
+    const mode = plan[`${name}:${body.model}`] ?? plan[name] ?? 'ok';
     if (mode === 'hang') { await Bun.sleep(1_000); return new Response('late', { headers: { 'content-type': 'text/event-stream' } }); }
     if (typeof mode === 'number') return Response.json({ error: { message: `${name} says ${mode}`, code: mode, metadata: { provider_name: 'SomeHost' } } }, { status: mode });
     if (mode === 'frame429') {
@@ -39,6 +39,16 @@ function fakeUpstream(name: string) {
       `data: ${JSON.stringify({ ...tag, model: body.model, choices: [], usage: upstreamUsage })}\n\n`,
       'data: [DONE]\n\n',
     ];
+    if (mode === 'pause') {
+      // A reasoning model that sends its first frame, then nothing while it thinks (Bedrock's Ergo).
+      const [head, ...rest] = frames;
+      return new Response(new ReadableStream({ async start(c) {
+        c.enqueue(new TextEncoder().encode(head));
+        await Bun.sleep(250);
+        c.enqueue(new TextEncoder().encode(rest.join('')));
+        c.close();
+      } }), { headers: { 'content-type': 'text/event-stream' } });
+    }
     if (mode === 'split') {
       // Real upstreams split events across TCP chunks: send 7 bytes at a time.
       const bytes = new TextEncoder().encode(frames.join(''));
@@ -185,44 +195,97 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
     pricing: { input: 0.3, cached_input: 0.006, output: 1.2 },
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
-  // The public named models end the public list, Kimi K3.1 Pro first (the preferred model); an admin also sees the private ones (inference.private.test.ts).
-  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-3)).toEqual(['kimi-k3.1-pro', 'deepseek-v4.1-flash', 'glm-5.3-flash']);
+  // The public named models end the public list, DeepSeek first: Kortix up to v0.16.9 takes the first as its default.
+  // An admin also sees the private ones (inference.private.test.ts).
+  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-3)).toEqual(['deepseek-v4.1-flash', 'ergo-1.0', 'glm-5.3-flash']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
 });
 
-// kimi-k3.1-pro at µ$/1M 3_000_000 in, 350_000 cached, 16_000_000 out.
-const KIMI_COST = (600 * 3 + 400 * 0.35 + 200 * 16) / 1e6;
+// ergo-1.0 at µ$/1M 1_500_000 in, 40_000 cached, 3_750_000 out.
+const ERGO_COST = (600 * 1.5 + 400 * 0.04 + 200 * 3.75) / 1e6;
 
-test('Kimi K3.1 Pro: Zen serves it under its public id; on a Zen 5xx Morph serves morph-kimik31; the caller pays one price above both', async () => {
-  const res = await chat({ model: 'kimi-k3.1-pro' });
+test('Amazon Ergo: Morph serves it as morph-ergo; the caller sees the public id and pays one price above Morph', async () => {
+  const res = await chat({ model: 'ergo-1.0' });
   expect(res.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['zen', 'kimi-k3.1-pro']]);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-ergo']]);
   const j = await res.json() as any;
-  expect(j.model).toBe('kimi-k3.1-pro');
-  expect(j.usage.cost).toBeCloseTo(KIMI_COST, 12);
-
-  hits = []; plan.zen = 503;
-  const failed = await chat({ model: 'kimi-k3.1-pro' });
-  expect(failed.status).toBe(200);
-  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['zen', 'kimi-k3.1-pro'], ['morph', 'morph-kimik31']]);
-  const f = await failed.json() as any;
-  expect(f.model).toBe('kimi-k3.1-pro');
-  expect(f.usage.cost).toBeCloseTo(KIMI_COST, 12);
+  expect(j.model).toBe('ergo-1.0');
+  expect(j.usage.cost).toBeCloseTo(ERGO_COST, 12);
 });
 
-test('Kimi K3.1 Pro is priced above what either vendor charges, so every request earns margin', () => {
-  const kimi = inferenceModel('kimi-k3.1-pro')!;
-  for (const step of kimi.chain) {
-    if (step.upstream === 'openrouter' || step.upstream === 'self') throw new Error(`unexpected step ${step.upstream}`);
-    for (const k of ['input', 'cachedInput', 'output'] as const) expect(kimi.price[k]).toBeGreaterThan(step.cost[k]);
+test('a Bedrock step (wired, in no chain for now) gets only what Bedrock accepts, with the Bedrock API key', () => {
+  process.env.PT_INFERENCE_BEDROCK_API_KEY = 'bedrock-key';
+  try {
+    const step = { upstream: 'bedrock', model: 'us.amazon.ergo-1.0', cost: { input: 1_100_000, cachedInput: 33_000, output: 3_300_000, cacheWrite: 1_375_000 } } as const;
+    // Each of these answered 400 on Bedrock (2026-12-02): `none` effort, top_k, a nonzero penalty, parallel_tool_calls without tools.
+    const req = upstreamRequest(step, {
+      model: 'ergo-1.0', reasoning_effort: 'none', top_k: 20, frequency_penalty: 0.1, presence_penalty: 0.1, parallel_tool_calls: false, reasoning: { effort: 'high' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }], reasoning: 'prior' }],
+    }, 's', '2026-12-03')!;
+    expect(req.url).toBe('https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1/chat/completions');
+    expect(req.headers.authorization).toBe('Bearer bedrock-key');
+    expect(req.body.model).toBe('us.amazon.ergo-1.0');
+    for (const field of ['reasoning', 'top_k', 'frequency_penalty', 'presence_penalty', 'parallel_tool_calls']) expect(req.body[field]).toBeUndefined();
+    // toStrictChat moved reasoning.effort to reasoning_effort ('high'); the explicit 'none' wins first and is dropped.
+    expect(req.body.reasoning_effort).toBeUndefined();
+    expect(req.body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }], reasoning_content: 'prior' }]);
+    const tools = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: {} } } }];
+    expect(upstreamRequest(step, { model: 'ergo-1.0', reasoning_effort: 'xhigh', tools, parallel_tool_calls: false, messages: [] }, 's', '2026-12-03')!.body)
+      .toMatchObject({ reasoning_effort: 'xhigh', parallel_tool_calls: false });
+  } finally {
+    delete process.env.PT_INFERENCE_BEDROCK_API_KEY;
   }
 });
 
-test('/models lists Kimi K3.1 Pro: 1M context, images, thinking always on, $3 / $0.35 / $16', async () => {
+test('a served stream whose upstream goes silent gets SSE keepalive comments, then the rest of the answer', async () => {
+  process.env.PT_INFERENCE_STREAM_KEEPALIVE_MS = '50';
+  try {
+    plan.morph = 'pause';
+    const res = await chat({ model: 'ergo-1.0', stream: true });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const events = text.split('\n\n').filter(Boolean);
+    expect(events.filter((e) => e === ': keepalive').length).toBeGreaterThanOrEqual(2);
+    expect(events.at(-1)).toBe('data: [DONE]');
+    // The usage-only frame is dropped: this caller did not ask for usage.
+    expect(events.filter((e) => e.startsWith('data: {')).map((e) => JSON.parse(e.slice(6)).model)).toEqual(['ergo-1.0']);
+  } finally {
+    delete process.env.PT_INFERENCE_STREAM_KEEPALIVE_MS;
+  }
+});
+
+test('Amazon Ergo is priced above what Morph charges, so every request earns margin', () => {
+  const ergo = inferenceModel('ergo-1.0')!;
+  for (const step of ergo.chain) {
+    if (step.upstream === 'openrouter' || step.upstream === 'self') throw new Error(`unexpected step ${step.upstream}`);
+    for (const k of ['input', 'cachedInput', 'output'] as const) expect(ergo.price[k]).toBeGreaterThan(step.cost[k]);
+  }
+});
+
+test('an upstream that reports cache writes is costed at its cache-write price: what Bedrock reported for an 18,422-token prompt', () => {
+  const bedrockUs = { input: 1_100_000, cachedInput: 33_000, output: 3_300_000, cacheWrite: 1_375_000 };
+  const first = tokenCounts({ prompt_tokens: 18_422, completion_tokens: 75, prompt_tokens_details: { cache_write_tokens: 18_418, cached_tokens: 0 } })!;
+  expect(first).toEqual({ input: 18_422, cachedInput: 0, output: 75, cacheWrite: 18_418 });
+  expect(costMicros(first, bedrockUs)).toBeCloseTo(4 * 1.1 + 18_418 * 1.375 + 75 * 3.3, 6);
+  const second = tokenCounts({ prompt_tokens: 18_422, completion_tokens: 47, prompt_tokens_details: { cache_write_tokens: 0, cached_tokens: 18_418 } })!;
+  expect(second).toEqual({ input: 4, cachedInput: 18_418, output: 47 });
+  expect(costMicros(second, bedrockUs)).toBeCloseTo(4 * 1.1 + 18_418 * 0.033 + 47 * 3.3, 6);
+});
+
+test('/models lists Amazon Ergo: 1M context, text only, thinking always on, $1.50 / $0.04 / $3.75', async () => {
   const j = await (await app.request('/v1/inference/models')).json() as any;
-  expect(j.data.find((m: any) => m.id === 'kimi-k3.1-pro')).toMatchObject({ name: 'Kimi K3.1 Pro', owned_by: 'platinum',
-    context_length: 1_048_576, max_output_tokens: 131_072, pricing: { input: 3, cached_input: 0.35, output: 16 },
-    modalities: { input: ['text', 'image'], output: ['text'] }, reasoning_efforts: ['low', 'high', 'max'], zdr: true, data_collection: 'deny' });
+  expect(j.data.find((m: any) => m.id === 'ergo-1.0')).toMatchObject({ name: 'Amazon Ergo', owned_by: 'platinum',
+    context_length: 1_000_000, max_output_tokens: 131_072, pricing: { input: 1.5, cached_input: 0.04, output: 3.75 },
+    modalities: { input: ['text'], output: ['text'] }, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'], zdr: true, data_collection: 'deny' });
+});
+
+test('Kimi K3.1 Pro and its abliterated twin are no longer served: a request for one answers as for a model that does not exist', async () => {
+  const j = await (await app.request('/v1/inference/models')).json() as any;
+  expect(j.data.map((m: any) => m.id)).not.toContain('kimi-k3.1-pro');
+  expect(j.data.map((m: any) => m.id)).not.toContain('kimi-k3.1-pro-abliterated');
+  const res = await chat({ model: 'kimi-k3.1-pro' });
+  expect(res.status).not.toBe(200);
+  expect(hits).toEqual([]);
 });
 
 test('with no upstream key a named model answers 503 model_unavailable', async () => {

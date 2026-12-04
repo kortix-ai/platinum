@@ -16,9 +16,26 @@
 // A future refinement could source request bodies from a zod-only schema module.
 
 import { API_SANDBOX_STATES } from '../sandboxState';
+import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
+
+// A browser's or a saved profile's owner tags (browsers/metadata.ts).
+const OwnerMetadata = (extra = ''): JSON => ({
+  type: 'object',
+  additionalProperties: { type: 'string', minLength: 1, maxLength: METADATA_VALUE_MAX },
+  maxProperties: METADATA_MAX_KEYS,
+  description: `String tags, such as the id of the end user a platform runs this for. At most ${METADATA_MAX_KEYS} keys of `
+    + `1-${METADATA_KEY_MAX} characters from A-Z a-z 0-9 _ . : -, values of 1-${METADATA_VALUE_MAX} characters, 16 KiB in all.${extra}`,
+});
+// metadata[key]=value on a list: exact match on each pair, all of them.
+const metadataFilterParam = (what: string): JSON => ({
+  name: 'metadata', in: 'query', required: false, style: 'deepObject', explode: true,
+  schema: { type: 'object', additionalProperties: { type: 'string', minLength: 1 }, maxProperties: METADATA_FILTER_MAX_KEYS },
+  description: `metadata[key]=value: only ${what} whose metadata has every pair given, each value exactly. `
+    + `At most ${METADATA_FILTER_MAX_KEYS} keys; any other metadata parameter is a 400.`,
+});
 
 // Inline image spec (mirror of ImageSpecZ input).
 const ImageSpec: JSON = {
@@ -126,6 +143,42 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
     allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
   },
+  // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
+  // name them too, rather than renumbering every other model's.
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
+  BrowserLiveUrl: {
+    type: 'object',
+    description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
+      + 'not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or '
+      + 'network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.',
+    properties: {
+      id: { type: 'string', description: 'lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.' },
+      mode: ref('BrowserLiveMode'),
+      url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
+      cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['id', 'mode', 'url', 'cdp_url', 'expires_at'],
+  },
+  BrowserHandoff: {
+    type: 'object',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
+    properties: {
+      id: { type: 'string', description: 'hnd_<ulid>' },
+      status: ref('BrowserHandoffStatus'),
+      block: ref('BrowserHandoffBlock'),
+      instructions: { type: ['string', 'null'] },
+      started_at: { type: 'string' },
+      expires_at: { type: 'string', description: 'When an active handoff ends by itself, as timeout.' },
+      ended_at: { type: ['string', 'null'] },
+      note: { type: ['string', 'null'], description: 'What the person or the API said when it ended.' },
+    },
+    required: ['id', 'status', 'block', 'instructions', 'started_at', 'expires_at', 'ended_at', 'note'],
+  },
   // ── Platinum Browsers (/v1/browsers) ──
   Browser: {
     type: 'object',
@@ -139,8 +192,22 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       sandbox_id: { type: ['string', 'null'] },
       headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
+      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
+      on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
+      expires_at: {
+        type: ['string', 'null'],
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
+          + 'The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, '
+          + 'a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.',
+      },
+      usage: {
+        type: 'object',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. '
+          + 'null when the usage read failed or another region forwarded the request.',
+      },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
       last_error: { type: ['string', 'null'] },
       proxy: {
@@ -149,8 +216,9 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -174,7 +242,7 @@ export const COMPONENTS: Record<string, JSON> = {
           server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
           username: { type: 'string', maxLength: 255 },
           password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
-          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country. Omitted: the country an exit-IP lookup through the proxy reports.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.' },
         },
         required: ['server'],
       },
@@ -189,8 +257,10 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
-      + '402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
-      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.',
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
+      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
+      + 'a failed lookup alone only leaves exit_ip null.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -203,7 +273,10 @@ export const COMPONENTS: Record<string, JSON> = {
   BrowserWithCdpUrl: {
     allOf: [ref('Browser'), {
       type: 'object',
-      properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
+      properties: {
+        cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
+      },
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
   },
@@ -219,8 +292,14 @@ export const COMPONENTS: Record<string, JSON> = {
       saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      exportable: {
+        type: 'boolean',
+        description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.',
+      },
+      metadata: OwnerMetadata(' `{}` when none was given.'),
     },
-    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata'],
   },
   BrowserStorageState: {
     type: 'object',
@@ -254,6 +333,46 @@ export const COMPONENTS: Record<string, JSON> = {
         },
       },
     },
+  },
+  // Named, so each generated client names them once (an inline enum renumbers every later StatusN in the Python models).
+  BrowserSigningKeyJwk: {
+    type: 'object', description: 'A public key as a JWK, as the key directory lists it.',
+    properties: {
+      kty: { type: 'string', enum: ['OKP'] }, crv: { type: 'string', enum: ['Ed25519'] },
+      x: { type: 'string', description: 'base64url public key.' }, kid: { type: 'string', description: 'Its thumbprint.' },
+    },
+    required: ['kty', 'crv', 'x', 'kid'],
+  },
+  BrowserSigningKeySource: { type: 'string', enum: ['generated', 'uploaded'] },
+  BrowserSigningKeyStatus: {
+    type: 'string', enum: ['active', 'retiring', 'retired'],
+    description: '`retiring`: rotated, still published and signing until retires_at. `retired`: neither.',
+  },
+  BrowserSigningKey: {
+    type: 'object',
+    description: 'An organization\'s own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform\'s key. '
+      + 'Reads show the public key only; the private key is stored sealed and never returned.',
+    properties: {
+      id: { type: 'string', description: 'The key\'s JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.' },
+      name: { type: ['string', 'null'] },
+      public_key: ref('BrowserSigningKeyJwk'),
+      source: ref('BrowserSigningKeySource'),
+      signature_agent: {
+        type: 'string',
+        description: 'The Signature-Agent its signatures carry: Platinum\'s directory for the organization, or the directory URL given at create.',
+      },
+      directory_url: {
+        type: 'string',
+        description: 'Where Platinum serves this key\'s signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: '
+          + 'proxy your /.well-known/http-message-signatures-directory to it.',
+      },
+      status: ref('BrowserSigningKeyStatus'),
+      replaces: { type: ['string', 'null'], description: 'The key this one rotated.' },
+      replaced_by: { type: ['string', 'null'], description: 'The key that rotated this one.' },
+      retires_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
   },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
@@ -1344,6 +1463,77 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
+  // ── Platinum Browsers: cost guardrails (browsers/limits.ts, browsers/usage.ts) ──
+  BrowserUsage: {
+    type: 'object',
+    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
+      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
+      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
+    properties: {
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      since: { type: 'string', description: 'The browser\'s creation.' },
+      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
+      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserCostBreakdown'),
+    },
+    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserCostBreakdown: {
+    type: 'object',
+    description: 'Estimated dollars by what was used.',
+    properties: {
+      compute: { type: 'number', description: 'vCPU and RAM while running.' },
+      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
+      requests: { type: 'number' },
+      egress: { type: 'number' },
+      residential: { type: 'number' },
+    },
+    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
+  },
+  BrowserLimits: {
+    type: 'object',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, in this region. A browser is a sandbox '
+      + 'of browser_size, so its limit is the pool every sandbox create is checked against.',
+    properties: {
+      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running.' },
+      available: { type: 'integer', description: 'Browsers that fit now, beside everything the organization runs (its sandboxes included).' },
+      browser_size: ref('BrowserSize'),
+      pool: ref('BrowserPoolUse'),
+      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+      prices: ref('BrowserPrices'),
+    },
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'max_duration_minutes_max', 'prices'],
+  },
+  BrowserPrices: {
+    type: 'object',
+    description: 'What a browser\'s bytes bill at now, in US dollars per GiB, read from the live pricing configuration.',
+    properties: {
+      residential_gib_usd: { type: 'number', description: 'Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.' },
+      egress_gib_usd: { type: 'number', description: 'Per GiB the browser sends to the internet.' },
+    },
+    required: ['residential_gib_usd', 'egress_gib_usd'],
+  },
+  BrowserSize: {
+    type: 'object',
+    description: 'The sandbox every browser runs in.',
+    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolUse: {
+    type: 'object',
+    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
+    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolResource: {
+    type: 'object',
+    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
+    required: ['used', 'cap'],
+  },
 };
 
 // The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
@@ -1363,7 +1553,7 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit.',
       oneOf: [
         { type: 'boolean' },
         { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
@@ -1463,7 +1653,20 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      max_duration_minutes: {
+        type: 'integer', minimum: 1, maximum: 10080,
+        description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
+      },
+      on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      cdp_access: {
+        type: 'string', enum: ['full', 'restricted'], default: 'full',
+        description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
+          + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
+          + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + '502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+      },
       fingerprint: {
         description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
         oneOf: [
@@ -1471,7 +1674,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default: the proxy\'s country when it names one, else US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: the proxy\'s country, else the exit country a lookup through the proxy finds; else US.' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
@@ -1482,12 +1685,25 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       proxy: ref('BrowserProxy'),
       headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
       web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
     },
   },
   'POST /v1/browsers/profiles': {
     type: 'object',
-    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' },
+      exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+    },
     required: ['name'],
+  },
+  'PATCH /v1/browsers/profiles/{id}': {
+    type: 'object',
+    description: 'Give at least one field.',
+    properties: {
+      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+    },
   },
   'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
   'POST /v1/browsers/{id}/save-profile': {
@@ -1495,11 +1711,55 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/live-url': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
+      timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
+      note: { type: 'string', maxLength: 500 },
+    },
+  },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
     properties: {
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
       rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
+  'POST /v1/browsers/signing-keys': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      signature_agent: { type: 'string', maxLength: 2048, description: 'Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization.' },
+      private_key: {
+        description: 'Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. '
+          + 'Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
+  'POST /v1/browsers/signing-keys/{id}/rotate': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      overlap_seconds: { type: 'integer', minimum: 0, maximum: 2592000, default: 86400, description: 'How long the old key stays published and signing beside the new one.' },
+      private_key: {
+        description: 'The new key, as for create. Omitted: Platinum generates one.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
     },
   },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
@@ -1590,7 +1850,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
-    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} A commit call of an upload that another call committed, earlier or at the same time, records nothing new: it answers that commit, with the pair that commit was recorded with. ${SMALL_BODY}`,
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Send the commit call of one upload one at a time: two calls of one upload at the same time are not supported. A commit call of an upload that an earlier call committed records nothing new: it answers that commit, with the pair that commit was recorded with (outcome fast after fast, queued after queued or merged). After an answer noop the upload has ended: 404 not_found. ${SMALL_BODY}`,
     properties: { on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
@@ -1855,6 +2115,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     };
   })(),
 };
+// web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
+(REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
+  oneOf: [
+    { type: 'boolean', description: 'true: sign under the platform\'s key. 400 web_bot_auth_unavailable when the installation has none.' },
+    {
+      type: 'object', title: 'BrowserWebBotAuthKey', additionalProperties: false,
+      properties: { key_id: { type: 'string', description: 'One of your organization\'s signing keys (GET /v1/browsers/signing-keys).' } },
+      required: ['key_id'],
+    },
+  ],
+  default: false,
+  description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. '
+    + 'true signs under the platform\'s key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization\'s own keys. '
+    + 'An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.',
+};
 
 /** Media-type exceptions to the default JSON overlay. Keeping these keyed in
  * the same live-route namespace makes generated clients honest without
@@ -1875,14 +2150,48 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': {
     '200': {
       type: 'object',
-      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
       required: ['rows', 'total', 'has_more'],
     },
   },
-  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'GET /v1/browsers/{id}': {
+    '200': {
+      allOf: [ref('Browser'), {
+        type: 'object',
+        properties: { handoff: { oneOf: [ref('BrowserHandoff'), { type: 'null' }], description: 'The active handoff, or the last one to end; null when none.' } },
+        required: ['handoff'],
+      }],
+    },
+  },
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
+  'DELETE /v1/browsers/{id}/live-url/{link}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, revoked: { type: 'boolean', enum: [true] } }, required: ['id', 'revoked'] },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    '200': { allOf: [ref('BrowserLiveUrl'), { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] }] },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
   'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
   'GET /v1/browsers/profiles': {
@@ -1893,6 +2202,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
   'DELETE /v1/browsers/profiles/{id}': {
     '200': {
       type: 'object',
@@ -1907,6 +2217,23 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
       required: ['id', 'status'],
+    },
+  },
+  'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
+  'GET /v1/browsers/signing-keys': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserSigningKey') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
+  'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'DELETE /v1/browsers/signing-keys/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
     },
   },
   'POST /v1/inference/chat/completions': {
@@ -2362,7 +2689,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     '200': { allOf: [ref('CommitResult'), { type: 'object', properties: {
       files: { type: 'integer' },
-      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit another call of the same upload landed first (a repeated call, or one in flight at the same time): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
       message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
   },
@@ -2423,8 +2750,12 @@ const ATTRIBUTION_QUERY: JSON[] = [
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
-  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
   'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -2489,6 +2820,9 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean'), ...ATTRIBUTION_QUERY],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
+// Both browser lists take the metadata filter, ahead of their paging parameters.
+QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
+QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],

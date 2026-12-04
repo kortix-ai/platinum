@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
+  or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
+  same methods.
+- `browsers.create(cdp_access="restricted")` creates a browser whose CDP clients can drive pages but cannot read its
+  cookies, request bodies or files. The create's answer carries `cdp_access`. The async client takes it too.
+- `browsers.live_url(id, mode=...)` mints a live link (`url` to show or embed, `cdp_url` for your own viewer) that only
+  watches (`view`) or also sends input (`control`); `browsers.revoke_live_url` cuts one off. `browsers.handoff.start|get|complete`
+  hands the browser to a person and holds the agent's input until it ends. The async client has the same.
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
 - `Volume.retention`: a block volume's own history retention, `{"mode": "never_expire"}` (optional `max_stored_bytes`)
@@ -12,6 +20,14 @@
   `AsyncPlatinum`. A `403 quota_exceeded` with `limit: "stored_bytes"` on a `never_expire` volume names the way out;
   when its `max_stored_bytes` holds the budget down and the budget without it takes the write, the error body's
   `max_without_max_stored_bytes` is that budget.
+- `browsers.create(metadata=...)` and `browsers.profiles.create(name, metadata=...)` tag a browser or a saved profile with
+  string pairs that reads return; `browsers.list(metadata=...)` and `browsers.profiles.list(metadata=...)` keep the rows that
+  carry every pair. A browser and a profile carry `metadata`.
+- `browsers.profiles.create(name, exportable=False)` and `browsers.profiles.update(profile_id, exportable=False)` make a
+  sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
+  `browsers.profiles.update(profile_id, metadata=...)` replaces a profile's metadata. The async client has the same methods.
+- `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
+  `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 
 ## 0.8.0
 
