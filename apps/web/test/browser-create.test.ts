@@ -261,8 +261,8 @@ test('BrowsersTab opens NewBrowserPanel, and the panel launches what browser-cre
   assert.ok(!tab.includes('function NewBrowserPanel('), 'the panel lives in its own file');
   assert.match(tab, /import \{ NewBrowserPanel \} from '\.\/NewBrowserPanel';/);
   assert.match(tab, /showNew && h\(NewBrowserPanel, \{ api, ui, me,/);
-  // Launch & open: the new browser opens once it answers.
-  assert.match(tab, /onCreated: \(b, open\) => \{ if \(open\) \{ setShowNew\(false\); if \(b\?\.id\) setOpenId\(b\.id\); \} reload\(\); \}/);
+  // Launch & open: the new browser opens once it answers, in its panel (setOpenId) or, with #4006, its full-size view (openView).
+  assert.match(tab, /onCreated: \(b, open\) => \{ if \(open\) \{ setShowNew\(false\); if \(b\?\.id\) (setOpenId|openView)\(b\.id\); \} reload\(\); \}/);
   const src = read('../app/dashboard/NewBrowserPanel.tsx');
   const start = src.indexOf('export function NewBrowserPanel(');
   assert.ok(start > 0, 'NewBrowserPanel exists');
@@ -300,9 +300,9 @@ test('controls for fields an open PR adds appear only when the API has them; per
   assert.match(src, /apiHas\('solve_captchas'\) && sw\('solveCaptchas',/);
   // Picking "No profile" turns persist off, so a hidden switch never sends it.
   assert.match(src, /onChange: \(v\) => set\(\{ profileId: v, \.\.\.\(v \? \{\} : \{ persist: false \}\) \}\)/);
-  assert.equal(apiHas('persist'), false);
-  assert.equal(apiHas('solve_captchas'), false);
+  // Whether they show is the API's own CreateBody on this commit (pinned in the contract test above).
   assert.equal(apiHas('max_duration_minutes'), true);
+  assert.equal(apiHas('no_such_field'), false);
 });
 
 test('the location is every country a managed proxy may name, by name with its flag, after No proxy and Any country', () => {
