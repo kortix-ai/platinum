@@ -160,7 +160,9 @@ let proxy: ReturnType<typeof Bun.spawn> | null = null;
 afterAll(() => { proxy?.kill(); chromium?.close(); });
 
 // Ports of our own here: the program's 3000 and 9222 may be taken on the machine running the test.
-const PROXY = 39300 + Math.floor(Math.random() * 500);
+// Below Linux's ephemeral range (32768-60999): an outgoing connection from a test running beside
+// this one takes its local port from that range, and held a port picked there (EADDRINUSE on CI).
+const PROXY = 21000 + Math.floor(Math.random() * 500);
 const CHROME = PROXY + 600;
 
 async function upgrade(path: string, headers: Record<string, string>): Promise<string> {
