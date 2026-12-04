@@ -1481,12 +1481,13 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserPrices: {
     type: 'object',
-    description: 'What a browser\'s bytes bill at now, in US dollars per GiB, read from the live pricing configuration.',
+    description: 'What a browser bills at now, in US dollars, read from the live pricing configuration.',
     properties: {
       residential_gib_usd: { type: 'number', description: 'Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.' },
       egress_gib_usd: { type: 'number', description: 'Per GiB the browser sends to the internet.' },
+      running_hour_usd: { type: 'number', description: 'One running browser of browser_size for an hour: its vCPUs, memory and disk. Billed per second. A paused browser bills only its disk.' },
     },
-    required: ['residential_gib_usd', 'egress_gib_usd'],
+    required: ['residential_gib_usd', 'egress_gib_usd', 'running_hour_usd'],
   },
   BrowserSize: {
     type: 'object',

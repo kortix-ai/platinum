@@ -3218,12 +3218,14 @@ export interface components {
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
         };
-        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
         BrowserPrices: {
             /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
             residential_gib_usd: number;
             /** @description Per GiB the browser sends to the internet. */
             egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour: its vCPUs, memory and disk. Billed per second. A paused browser bills only its disk. */
+            running_hour_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
