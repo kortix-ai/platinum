@@ -166,6 +166,16 @@ describe('client rules follow the server (review fixes)', () => {
     await expect(pt.runners.create({ size: '2vcpu' }, { idempotencyKey: 'short' })).rejects.toThrow(/8-255/);
   });
 
+  test('an idempotency key is checked as the API reads it: trimmed, then 8-255', async () => {
+    // The API trims the header before its 8-255 check, so "abcdefg " (7 once trimmed) is its 400.
+    const { pt, calls } = client(() => created);
+    await expect(pt.runners.create({ size: '2vcpu' }, { idempotencyKey: 'abcdefg ' })).rejects.toThrow(/8-255/);
+    await expect(pt.runners.create({ size: '2vcpu' }, { idempotencyKey: ' '.repeat(12) })).rejects.toThrow(/8-255/);
+    expect(calls).toHaveLength(0);
+    await pt.runners.create({ size: '2vcpu' }, { idempotencyKey: ' job-1234-attempt-2 ' });
+    expect(calls[0].headers.get('idempotency-key')).toBe('job-1234-attempt-2');
+  });
+
   test('finish answers each cache\'s outcome as the server sends it', async () => {
     const answer = {
       id: 'sbx_r1', success: true, deleted: true, finished_at: '2026-12-04T10:00:00Z',

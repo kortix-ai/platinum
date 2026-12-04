@@ -248,6 +248,19 @@ describe('pt runner', () => {
     expect(bad.err).toContain('cache tag');
     expect(seen).toHaveLength(1);
   });
+
+  test('--idempotency-key is checked as the API reads it: trimmed, then 8-255', async () => {
+    seen.length = 0; idemKeys.length = 0;
+    // The API trims the header (sandboxCreate's idempotency-key read) before its 8-255 check:
+    // "abcdefg " is 7 there and would be answered 400 idempotency_key_invalid.
+    const bad = await pt(['runner', 'create', '--size', '2vcpu', '--idempotency-key', 'abcdefg ', '--no-wait']);
+    expect(bad.code).not.toBe(0);
+    expect(bad.err).toContain('8-255');
+    expect(seen).toHaveLength(0);
+    const ok = await pt(['runner', 'create', '--size', '2vcpu', '--idempotency-key', ' job-77-attempt-2 ', '--no-wait']);
+    expect(ok.code).toBe(0);
+    expect(idemKeys[0]).toBe('job-77-attempt-2');
+  });
 });
 
 test('pt sandbox ttl sets a new lifetime from now (PATCH ttl_seconds) and prints the deadline', async () => {

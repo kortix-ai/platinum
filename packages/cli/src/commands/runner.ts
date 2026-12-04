@@ -147,8 +147,11 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const opts = runnerCreateOptions(args, ctx.region);
     const wait = !(args['no-wait'] === true || args.wait === false);
-    const key = args['idempotency-key'] === undefined ? undefined : String(args['idempotency-key']);
-    if (key !== undefined && (key.length < 8 || key.length > 255)) throw new CliError('--idempotency-key must be 8-255 characters');
+    // Checked as the API reads it: trimmed, then 8-255.
+    const key = args['idempotency-key'] === undefined ? undefined : String(args['idempotency-key']).trim();
+    if (key !== undefined && (key.length < 8 || key.length > 255)) {
+      throw new CliError('--idempotency-key must be 8-255 characters (outer whitespace not counted)');
+    }
     const sp = spinner(`creating ${opts.size} runner`);
     let r;
     try {

@@ -148,12 +148,15 @@ export function oidcExchangeBody(token: unknown, opts?: OidcExchangeOptions): { 
   return body;
 }
 
-/** An `Idempotency-Key` as the API takes it (8-255 characters). */
+/** An `Idempotency-Key` as the API reads it: trimmed, then 8-255
+ *  characters (a header value loses its outer whitespace on the wire, and the
+ *  API trims it again before its length check). Returns the trimmed key. */
 export function checkIdempotencyKey(key: unknown): string {
-  if (typeof key !== 'string' || key.length < 8 || key.length > 255) {
-    throw new RangeError('idempotencyKey must be 8-255 characters');
+  const k = typeof key === 'string' ? key.trim() : '';
+  if (k.length < 8 || k.length > 255) {
+    throw new RangeError('idempotencyKey must be 8-255 characters (outer whitespace not counted)');
   }
-  return key;
+  return k;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {

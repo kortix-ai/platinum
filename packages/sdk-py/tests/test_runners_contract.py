@@ -88,6 +88,17 @@ def test_create_sends_idempotency_key_and_reports_a_replay():
     assert plain.runners.create(size="2vcpu").replayed is False
 
 
+def test_idempotency_key_is_checked_as_the_server_reads_it():
+    # The API trims the header before its 8-255 check: "abcdefg " is 7 there and its 400.
+    pt, calls = _client(lambda r: CREATED)
+    for bad in ("abcdefg ", " " * 12):
+        with pytest.raises(ValueError, match="8-255"):
+            pt.runners.create(size="2vcpu", idempotency_key=bad)
+    assert calls == []
+    pt.runners.create(size="2vcpu", idempotency_key=" job-1234-attempt-2 ")
+    assert calls[0][3]["idempotency-key"] == "job-1234-attempt-2"
+
+
 def test_finish_whose_delete_failed_returns_the_verdict():
     pt, _ = _client(lambda r: DELETE_FAILED, status=502)
     assert pt.runners.finish("sbx_r1", success=True) == DELETE_FAILED

@@ -954,12 +954,14 @@ def _check_cache_tag(tag: Any, field: str = "cache tag") -> str:
 
 
 def _idempotency_headers(key: Optional[str]) -> Optional[Dict[str, str]]:
-    """The ``Idempotency-Key`` header (8-255 characters), or None without a key."""
+    """The ``Idempotency-Key`` header, or None without a key. Checked as the
+    API reads it: trimmed, then 8-255 characters."""
     if key is None:
         return None
-    if not isinstance(key, str) or not (8 <= len(key) <= 255):
-        raise ValueError("idempotency_key must be 8-255 characters")
-    return {"idempotency-key": key}
+    k = key.strip() if isinstance(key, str) else ""
+    if not (8 <= len(k) <= 255):
+        raise ValueError("idempotency_key must be 8-255 characters (outer whitespace not counted)")
+    return {"idempotency-key": k}
 
 
 def _finish_verdict(e: "PlatinumError") -> Optional[Dict[str, Any]]:
