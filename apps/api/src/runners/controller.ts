@@ -98,6 +98,7 @@ import { grantSpawns, resetSpawnRate, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
 import { isOrgSuspended } from '../orgSuspension';
+import { capState, endCap, noteCap, resetCapState, seedCapState } from './capWatch';
 
 /** How often a pass covers every org. */
 export const PASS_MS = 10_000;
@@ -699,7 +700,8 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // 5. demand
   if (!leading()) return;
   // A suspended org starts nothing (the guard stops what it runs: abuse.ts).
-  if (await isOrgSuspended(orgId)) return;
+  // Its jobs wait on the suspension, not on its runner cap.
+  if (await isOrgSuspended(orgId)) { endCap(orgId); return; }
   const limits = orgSpecLimits(orgId);
   const refused = new Map<string, string>();
   const demand: Demand[] = [];
@@ -717,8 +719,12 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
   const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
   const plan = planSpawns(demand, rows.length - gone, room, cap);
-  noteCap(orgId, rows.length - gone, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0));
-  grantSpawns(orgId, plan.reduce((n, p) => n + p.n, 0));
+  const planned = plan.reduce((n, p) => n + p.n, 0);
+  // At its cap once this pass's spawns are counted, with jobs still unserved:
+  // those jobs wait on the org's own limit. Counted after the spawns, so a pass
+  // that refills a freed slot does not read as the cap lifting.
+  noteCap(orgId, rows.length - gone + planned, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0) - planned);
+  grantSpawns(orgId, planned);
   const decidedAt = new Date(now);
   for (const p of plan) {
     const l = parseLabel(p.label)!;
@@ -785,19 +791,10 @@ async function pass(orgs: string[]): Promise<string | null> {
 
 export const HEARTBEAT_KEY = 'runners.controller';
 
-/**
- * Orgs whose queued jobs wait only because they hold their whole runner cap:
- * live runner VMs at orgMaxRunners with jobs still unserved. Kept per org across
- * passes (a woken-org pass visits only some) and written with every heartbeat as
- * `capped` { orgId: { live, cap, waiting } }, so alert-cron can tell an org
- * waiting on its own limit from runners that start slowly.
- */
-const capped = new Map<string, { live: number; cap: number; waiting: number }>();
-export function noteCap(orgId: string, live: number, cap: number, waiting: number): void {
-  if (waiting > 0 && live >= cap) capped.set(orgId, { live, cap, waiting });
-  else capped.delete(orgId);
-}
-export const cappedOrgs = (): Record<string, { live: number; cap: number; waiting: number }> => Object.fromEntries(capped);
+// Each finished pass also publishes which orgs wait on their own runner cap
+// and since when (capped, cap_spans: capWatch.ts), so alert-cron can tell a
+// wait on the org's own limit from runners that start slowly.
+
 /** The longest error text kept. */
 const ERROR_MAX = 500;
 
@@ -807,7 +804,7 @@ const ERROR_MAX = 500;
  */
 async function heartbeat(passed: boolean, error: string | null): Promise<void> {
   const at = new Date().toISOString();
-  const v: Record<string, unknown> = passed ? { passed_at: at, capped: cappedOrgs() } : {};
+  const v: Record<string, unknown> = passed ? { passed_at: at, ...capState() } : {};
   if (error) Object.assign(v, { error_at: at, error: error.slice(0, ERROR_MAX) });
   await db.execute(sql`
     INSERT INTO region_state (key, value, updated_by, updated_at)
@@ -815,6 +812,17 @@ async function heartbeat(passed: boolean, error: string | null): Promise<void> {
     ON CONFLICT (key) DO UPDATE SET value = region_state.value || EXCLUDED.value,
       updated_by = EXCLUDED.updated_by, updated_at = now()`)
     .catch((e: any) => console.warn(`[runners] heartbeat not recorded: ${e?.message ?? e}`));
+}
+
+/** A new leader continues the stretches at cap the last one published (capWatch.ts). */
+async function takeOverCapState(): Promise<void> {
+  try {
+    const [r] = await db.execute<{ value: unknown }>(sql`SELECT value FROM region_state WHERE key = ${HEARTBEAT_KEY}`);
+    seedCapState(r?.value ?? null);
+  } catch (e: any) {
+    resetCapState();
+    console.warn(`[runners] runner cap state not taken over: ${e?.message ?? e}`);
+  }
 }
 
 let started = false;
@@ -828,7 +836,7 @@ async function drive(): Promise<void> {
   do {
     again = false;
     try {
-      if (!ledLastPass) { await recover(); ledLastPass = true; fullDue = true; }
+      if (!ledLastPass) { await recover(); await takeOverCapState(); ledLastPass = true; fullDue = true; }
       const full = fullDue;
       fullDue = false;
       const orgs = full ? await orgsToVisit() : [...wokenOrgs];
@@ -950,6 +958,6 @@ export async function spawnsSettled(): Promise<void> {
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
   spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear();
-  resetSafetyPoll(); resetSpawnRate();
+  resetSafetyPoll(); resetSpawnRate(); resetCapState();
   ledLastPass = false; fullDue = true;
 }

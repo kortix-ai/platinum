@@ -1655,10 +1655,10 @@ describe('runner queue p90 alert', () => {
     expect(run(449)!.message).toContain('449s');
   });
   test('an org at its runner cap is its own alert, naming the org and its numbers', () => {
-    const a = evaluate({ ...zero, runnerOrgsAtCap: 1 } as Metrics, cfg, 0, '', '', '', '', '', '', '', '', '', 'org_k: 60/60 runners busy, 14 jobs waiting')
+    const a = evaluate({ ...zero, runnerOrgsAtCap: 1 } as Metrics, cfg, 0, '', '', '', '', '', '', '', '', '', 'org_k: 60/60 live runner VMs, 14 jobs waiting')
       .find((x) => x.key === 'runner_org_at_cap');
     expect(a).toMatchObject({ severity: 'warning', count: 1 });
-    expect(a!.message).toContain('org_k: 60/60 runners busy, 14 jobs waiting');
+    expect(a!.message).toContain('org_k: 60/60 live runner VMs, 14 jobs waiting');
   });
   test('the gate holds a wandering p90 and re-pages when it doubles', () => {
     const first = decideDeliveries([run(449)!], {}, 0);

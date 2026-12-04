@@ -578,9 +578,10 @@ export interface Metrics {
   /** Seconds since the runner controller last finished a pass (region_state 'runners.controller'.passed_at); 0 before the first one. */
   runnerControllerAgeSec: number;
   /** p90 seconds runner jobs waited for a runner in runnerQueueP90WindowMin (started ones, and ones still queued), with at least 3 jobs; else 0.
-   *  Jobs of orgs at their runner cap are left out: they wait on their own limit (runnerOrgsAtCap), not on a slow start. */
+   *  A wait that began while its org was at its runner cap (region_state 'runners.controller' cap_spans) counts only from when that stretch ended:
+   *  until then the job waits on its org's own limit (runnerOrgsAtCap), not on a slow start. A job already waiting when the cap was reached counts in full. */
   runnerQueueP90Sec: number;
-  /** Orgs the runner controller last saw holding their whole runner cap with jobs still waiting (region_state 'runners.controller' capped). */
+  /** Orgs a controller pass saw at their runner cap (live runner VMs at the cap, jobs still waiting) in the last 5 minutes (region_state 'runners.controller' capped, each org's own seen_at). */
   runnerOrgsAtCap: number;
 }
 
@@ -734,7 +735,7 @@ export interface GatherResult {
   capacityDetail: string;
   /** 'org repo label (N queued, oldest Mm)' for up to three stuck runner queues, else ''. */
   runnerQueueDetail: string;
-  /** 'org: L/C runners busy, N jobs waiting' for up to three orgs at their runner cap, else ''. */
+  /** 'org: L/C live runner VMs, N jobs waiting' for up to three orgs at their runner cap, else ''. */
   runnerCapDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
@@ -2085,12 +2086,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // with that job_id: a size over the org's limit, an image not built),
     // which is the org's own config and shows on its dashboard. Past 24 h
     // GitHub cancels the job and the controller stops looking (QUEUE_MAX_MS).
+    // A wait that began while the org was at its runner cap (a stretch in the
+    // controller's cap_spans: capWatch.ts) counts from when that stretch ended,
+    // or not at all while a pass saw it in the last 5 minutes. A job already
+    // waiting when the cap was reached counts in full.
     ['runnerQueueStuck', sql`SELECT count(*)::int AS n FROM runner_jobs j
         JOIN runner_repos r ON r.org_id = j.org_id AND r.full_name = j.repo AND r.enabled
         WHERE j.status = 'queued' AND j.created_at > now() - interval '24 hours'
           AND COALESCE(j.seen_at, j.created_at) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})
           AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
-          AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))`],
+          AND GREATEST(COALESCE(j.seen_at, j.created_at), (SELECT max(c.u) FROM (SELECT x->>'org' AS o, (x->>'since')::timestamptz AS s, CASE WHEN x->>'open' = 'true' AND (x->>'until')::timestamptz > now() - interval '5 minutes' THEN now() ELSE (x->>'until')::timestamptz END AS u FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value->'cap_spans') = 'array' THEN value->'cap_spans' ELSE '[]'::jsonb END) x WHERE key = 'runners.controller') c WHERE c.o = j.org_id AND COALESCE(j.seen_at, j.created_at) >= c.s AND COALESCE(j.seen_at, j.created_at) < c.u)) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})`],
     ['runnerQueueDetail', sql`SELECT COALESCE((SELECT string_agg(x, '; ') FROM (
           SELECT j.org_id || ' ' || j.repo || ' ' || j.label || ' (' || count(*) || ' queued, oldest '
                  || floor(extract(epoch FROM now() - min(COALESCE(j.seen_at, j.created_at))) / 60)::int || 'm)' AS x
@@ -2099,7 +2104,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
            WHERE j.status = 'queued' AND j.created_at > now() - interval '24 hours'
              AND COALESCE(j.seen_at, j.created_at) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})
              AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
-          AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
+          AND GREATEST(COALESCE(j.seen_at, j.created_at), (SELECT max(c.u) FROM (SELECT x->>'org' AS o, (x->>'since')::timestamptz AS s, CASE WHEN x->>'open' = 'true' AND (x->>'until')::timestamptz > now() - interval '5 minutes' THEN now() ELSE (x->>'until')::timestamptz END AS u FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value->'cap_spans') = 'array' THEN value->'cap_spans' ELSE '[]'::jsonb END) x WHERE key = 'runners.controller') c WHERE c.o = j.org_id AND COALESCE(j.seen_at, j.created_at) >= c.s AND COALESCE(j.seen_at, j.created_at) < c.u)) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})
            GROUP BY j.org_id, j.repo, j.label
            ORDER BY min(COALESCE(j.seen_at, j.created_at)) LIMIT 3) s), '')::text AS n`],
     // A spawn that never produced a runner (job_id null; a label refusal
@@ -2134,25 +2139,31 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // (created -> started) and those still queued on an enabled repository
     // (created -> now), so a queue where nothing starts still counts. Jobs
     // queued over a day are GitHub's leftovers, and refused labels are the
-    // org's config: neither counts. p90 in seconds, 0 under 3 jobs.
+    // org's config: neither counts. A wait that began while its org was at
+    // its runner cap counts only past the end of that stretch, as in
+    // runnerQueueStuck. p90 in seconds, 0 under 3 jobs.
     ['runnerQueueP90Sec', sql`SELECT COALESCE((SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY w) FROM (
-          SELECT extract(epoch FROM started_at - created_at) AS w FROM runner_jobs
-           WHERE started_at > now() - make_interval(mins => ${cfg.runnerQueueP90WindowMin}) AND started_at >= created_at
-             AND org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
+          SELECT extract(epoch FROM j.started_at - GREATEST(j.created_at, cv.u)) AS w FROM runner_jobs j
+            LEFT JOIN LATERAL (SELECT max(c.u) AS u FROM (SELECT x->>'org' AS o, (x->>'since')::timestamptz AS s, CASE WHEN x->>'open' = 'true' AND (x->>'until')::timestamptz > now() - interval '5 minutes' THEN now() ELSE (x->>'until')::timestamptz END AS u FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value->'cap_spans') = 'array' THEN value->'cap_spans' ELSE '[]'::jsonb END) x WHERE key = 'runners.controller') c WHERE c.o = j.org_id AND j.created_at >= c.s AND j.created_at < c.u) cv ON true
+           WHERE j.started_at > now() - make_interval(mins => ${cfg.runnerQueueP90WindowMin}) AND j.started_at >= GREATEST(j.created_at, cv.u)
           UNION ALL
-          SELECT extract(epoch FROM now() - j.created_at) FROM runner_jobs j
+          SELECT extract(epoch FROM now() - GREATEST(j.created_at, cv.u)) FROM runner_jobs j
             JOIN runner_repos r ON r.org_id = j.org_id AND r.full_name = j.repo AND r.enabled
+            LEFT JOIN LATERAL (SELECT max(c.u) AS u FROM (SELECT x->>'org' AS o, (x->>'since')::timestamptz AS s, CASE WHEN x->>'open' = 'true' AND (x->>'until')::timestamptz > now() - interval '5 minutes' THEN now() ELSE (x->>'until')::timestamptz END AS u FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value->'cap_spans') = 'array' THEN value->'cap_spans' ELSE '[]'::jsonb END) x WHERE key = 'runners.controller') c WHERE c.o = j.org_id AND j.created_at >= c.s AND j.created_at < c.u) cv ON true
            WHERE j.status = 'queued' AND j.created_at > now() - interval '1 day'
              AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
-             AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
+             AND (cv.u IS NULL OR cv.u < now())
         ) x HAVING count(*) >= 3), 0)::int AS n`],
-    // Orgs the controller saw at their runner cap with jobs waiting, from its
-    // last pass (only if that pass is recent: a stopped controller is
-    // runner_controller_stale's to report).
-    ['runnerOrgsAtCap', sql`SELECT (SELECT count(*) FROM jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))::int AS n`],
+    // Orgs a pass of the controller saw at their runner cap with jobs waiting
+    // in the last 5 minutes: each org carries its own sighting (seen_at), so
+    // an org no pass has revisited since (a suspended org, a failing per-org
+    // pass) drops out rather than being republished as current.
+    ['runnerOrgsAtCap', sql`SELECT count(*)::int AS n FROM jsonb_each(COALESCE((SELECT CASE WHEN jsonb_typeof(value->'capped') = 'object' THEN value->'capped' END FROM region_state WHERE key = 'runners.controller'), '{}'::jsonb)) AS e(k, v)
+          WHERE (v->>'seen_at')::timestamptz > now() - interval '5 minutes'`],
     ['runnerCapDetail', sql`SELECT COALESCE((SELECT string_agg(x, '; ') FROM (
-          SELECT k || ': ' || (v->>'live') || '/' || (v->>'cap') || ' runners busy, ' || (v->>'waiting') || ' jobs waiting' AS x
-            FROM jsonb_each(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)) AS e(k, v)
+          SELECT k || ': ' || (v->>'live') || '/' || (v->>'cap') || ' live runner VMs, ' || (v->>'waiting') || ' jobs waiting' AS x
+            FROM jsonb_each(COALESCE((SELECT CASE WHEN jsonb_typeof(value->'capped') = 'object' THEN value->'capped' END FROM region_state WHERE key = 'runners.controller'), '{}'::jsonb)) AS e(k, v)
+           WHERE (v->>'seen_at')::timestamptz > now() - interval '5 minutes'
            ORDER BY (v->>'waiting')::int DESC LIMIT 3) d), '') AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
@@ -3073,7 +3084,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'runner_queue_stuck', severity: 'critical', count: m.runnerQueueStuck,
       message: `${m.runnerQueueStuck} GitHub Actions job(s) queued over ${cfg.runnerQueueStuckMin}m on a runner label their org can run: `
         + `nothing is starting runners for them.${runnerQueueDetail ? ` ${runnerQueueDetail}.` : ''} The leader CP's '[runners]' lines say why `
-        + `(controller not running, spawns failing). Orgs at their runner cap are left out: runner_org_at_cap reports them. SELECT org_id, repo, label, count(*), min(seen_at) FROM runner_jobs `
+        + `(controller not running, spawns failing). A wait that began while its org was at its runner cap counts only from when the cap ended: runner_org_at_cap reports the cap. SELECT org_id, repo, label, count(*), min(seen_at) FROM runner_jobs `
         + `WHERE status = 'queued' GROUP BY 1, 2, 3` });
   if (m.runnerSpawnFailed >= cfg.runnerSpawnFailCount)
     alerts.push({ key: 'runner_spawn_failed', severity: 'warning', count: m.runnerSpawnFailed,
@@ -3097,18 +3108,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.runnerQueueP90Sec > cfg.runnerQueueP90Sec)
     alerts.push({ key: 'runner_queue_p90', severity: 'warning', count: queueP90Doublings(m.runnerQueueP90Sec, cfg.runnerQueueP90Sec),
       message: `runner jobs wait ${m.runnerQueueP90Sec}s for a runner at p90 over the last ${cfg.runnerQueueP90WindowMin}m `
-        + `(threshold ${cfg.runnerQueueP90Sec}s, orgs at their runner cap left out): runners start, but slowly. The leader CP's '[runners]' lines show spawn times; `
+        + `(threshold ${cfg.runnerQueueP90Sec}s; a wait that began while its org was at its runner cap counts only from when the cap ended): runners start, but slowly. The leader CP's '[runners]' lines show spawn times; `
         + `SELECT label, count(*), percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM started_at - created_at)) FROM runner_jobs `
         + `WHERE started_at > now() - interval '${cfg.runnerQueueP90WindowMin} minutes' GROUP BY 1` });
   // An org at its own runner cap: its jobs start as its runners free up. Not a
-  // slow start (runner_queue_p90 leaves these jobs out) and not broken; the
+  // slow start (runner_queue_p90 leaves out the waits that began at cap) and not broken; the
   // remedy is the org's maxRunners or its CI load. count = orgs at cap, so the
   // gate pages once per org that hits it, not on every tick of the backlog.
   if (m.runnerOrgsAtCap > 0)
     alerts.push({ key: 'runner_org_at_cap', severity: 'warning', count: m.runnerOrgsAtCap,
-      message: `${m.runnerOrgsAtCap} org(s) have every runner VM their cap allows busy and jobs still waiting`
+      message: `${m.runnerOrgsAtCap} org(s) at their runner cap: as many live runner VMs (creating, booting, idle, busy or reaping) as the cap allows, and jobs still waiting`
         + `${runnerCapDetail ? `: ${runnerCapDetail}` : ''}. Jobs start as runners free up. Raise the org's maxRunners `
-        + `(limits.org_overrides[org].maxRunners) if the hosts have room, or cut its CI load; these waits are left out of runner_queue_p90` });
+        + `(limits.org_overrides[org].maxRunners) if the hosts have room, or cut its CI load. Waits that began at cap are left out of runner_queue_p90 and runner_queue_stuck` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
