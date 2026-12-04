@@ -1879,6 +1879,8 @@ export interface components {
             proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+            /** @description How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready. */
+            started_in_ms: number | null;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
             metadata: {
                 [key: string]: string;

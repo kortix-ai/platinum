@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
+  starts, or when it never became ready).
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.

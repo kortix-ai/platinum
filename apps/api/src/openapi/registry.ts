@@ -216,9 +216,14 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      started_in_ms: {
+        type: ['integer', 'null'], minimum: 0,
+        description: 'How long the create took, in milliseconds: from the request to the browser taking CDP connections. '
+          + 'null while it starts, and for a browser that never became ready.',
+      },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
