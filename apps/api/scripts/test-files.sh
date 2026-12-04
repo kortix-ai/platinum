@@ -101,6 +101,7 @@ grep -v '^[[:space:]]*$' > "$list" || true
 n=$(wc -l < "$list" | tr -d ' ')
 [ "$n" -gt 0 ] || { echo "::error::test-files.sh received no test files — a glob or rename slipped"; exit 1; }
 : > "$logdir/failed.txt"
+rm -f "$logdir"/*.done
 printf '%s\n' ${TEST_SERIAL_FILES:-} > "$logdir/serial.txt"
 shard_note=""
 if [ -n "${TEST_SHARD:-}" ]; then
@@ -132,7 +133,10 @@ if [ -n "${TEST_SHARD:-}" ]; then
   others=$(lines "$logdir/deal.tsv")
   n=$(lines "$list")
   # Empty only because the checked deal gave every file to the other shards.
-  [ "$n" -gt 0 ] || { echo "shard $shard of $shards: no files dealt to it; $others file(s) dealt to the other shard(s)"; exit 0; }
+  if [ "$n" -eq 0 ]; then
+    [ ! -s "$logdir/shard.txt" ] || die "shard $shard was dealt $(lines "$logdir/shard.txt") file(s) but selected none of them"
+    echo "shard $shard of $shards: no files dealt to it; $others file(s) dealt to the other shard(s)"; exit 0
+  fi
 fi
 order
 cut -f3 "$logdir/ordered.tsv" > "$logdir/parallel.txt" || die "listing the parallel batch failed"
@@ -160,6 +164,7 @@ run_one() {
   [ -z "$slot" ] || export DATABASE_URL="${TEST_SLOT_DATABASE_URL//\{slot\}/$slot}"
   [ -z "${TEST_COVERAGE_DIR:-}" ] || cov=(--coverage --coverage-reporter=lcov "--coverage-dir=$TEST_COVERAGE_DIR/$name")
   t0=$(date +%s)
+  rm -f "$dir/$name.done"
   : > "$log"
   if [ "$test_database_isolation" -eq 1 ]; then
     if [ -z "$slot" ]; then
@@ -175,6 +180,9 @@ run_one() {
     echo "FAIL $f ($(( $(date +%s) - t0 ))s)"
     echo "$f" >> "$dir/failed.txt"
   fi
+  # Written only once the result is recorded: a worker killed mid-file (OOM,
+  # a signal) leaves a log but no marker, and must not read as a pass.
+  : > "$dir/$name.done"
   [ -z "$slot" ] || rmdir "$dir/slots/$slot"
 }
 export -f run_one
@@ -182,18 +190,27 @@ export -f run_one
 echo "running $n test file(s)$shard_note, $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
 start=$(date +%s)
 tr '\n' '\0' < "$logdir/parallel.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_one "$1" "$2" "$3"' _ "$logdir" "$jobs"
+batch_status=$?
 while IFS= read -r f; do run_one "$logdir" 1 "$f"; done < "$logdir/serial-present.txt"
 
 echo "── full output, in file order ──"
 while IFS= read -r f; do
   log="$logdir/$(printf %s "$f" | tr '/' '_').log"
-  # A file with no log never started (xargs died, say): a failure, not a pass.
-  if [ -f "$log" ]; then cat "$log"; else echo "FAIL $f: never ran"; echo "$f" >> "$logdir/failed.txt"; fi
+  # A file with no log never started (xargs died, say), and one with a log but
+  # no result marker died mid-run: both are failures, not passes.
+  if [ ! -f "$log" ]; then
+    echo "FAIL $f: never ran"; echo "$f" >> "$logdir/failed.txt"
+  else
+    cat "$log"
+    [ -f "$logdir/$(printf %s "$f" | tr '/' '_').done" ] ||
+      { echo "FAIL $f: did not finish (its worker died)"; echo "$f" >> "$logdir/failed.txt"; }
+  fi
 done < "$list"
+[ "$batch_status" -eq 0 ] || echo "::error::test-files.sh: the parallel batch exited $batch_status"
 
 failed=$(wc -l < "$logdir/failed.txt" | tr -d ' ')
 echo "── $n file(s) in $(( $(date +%s) - start ))s, $jobs at a time: $failed failed ──"
-if [ "$failed" -gt 0 ]; then
+if [ "$failed" -gt 0 ] || [ "$batch_status" -ne 0 ]; then
   sort "$logdir/failed.txt" | sed 's/^/  FAIL /'
   exit 1
 fi

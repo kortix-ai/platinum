@@ -134,3 +134,36 @@ test('a shard is empty only when the whole deal leaves it nothing', () => {
   expect(r.out).toContain('no files dealt to it');
   expect(r.out).toContain('1 file(s) dealt to the other shard(s)');
 });
+
+test('a file whose worker dies mid-run is a failure, not a pass', () => {
+  // A worker killed under a file (the OOM killer, a signal) leaves that file's
+  // log behind but records no result; it once counted as passed.
+  const d = join(dir, 'bun-kill');
+  mkdirSync(d);
+  writeFileSync(join(d, 'bun'), '#!/bin/bash\nf="${@: -1}"\necho "ran $f"\necho "$f" >> "$START_LOG"\n[ "$f" != killed.test.ts ] || kill -9 $PPID\n');
+  chmodSync(join(d, 'bun'), 0o755);
+  for (const list of [['killed.test.ts'], ['a.test.ts', 'killed.test.ts']]) {
+    const r = run(list, 1, { PATH: `${d}:${dir}:${process.env.PATH}`, TEST_DURATIONS: '' });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain('FAIL killed.test.ts: did not finish');
+    expect(r.out).not.toContain('0 failed');
+  }
+});
+
+test('a shard whose dealt files select nothing fails instead of passing as empty', () => {
+  // A grep that exits 1 (no match, an accepted status) while selecting the
+  // shard's files: the shard was dealt files, so empty is not a pass.
+  const d = join(dir, 'grep-nomatch');
+  mkdirSync(d);
+  writeFileSync(join(d, 'grep'), '#!/bin/bash\nfor a; do [ "$a" = "$LOGS/shard.txt" ] && exit 1; done\nexec /usr/bin/env -u LOGS PATH=/usr/bin:/bin grep "$@"\n');
+  chmodSync(join(d, 'grep'), 0o755);
+  const id = n + 1;
+  const r = run(['c.test.ts'], 1, {
+    PATH: `${d}:${dir}:${process.env.PATH}`,
+    LOGS: join(dir, `logs-${id}`),
+    TEST_SHARD: '1/1',
+  });
+  expect(r.code).not.toBe(0);
+  expect(r.out).not.toContain('no files dealt to it');
+  expect(r.started).toEqual([]);
+});
