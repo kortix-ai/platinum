@@ -10,7 +10,10 @@ export interface MockJob {
 export interface MockBuild {
   number: number;
   created_at: string;
-  pipeline: { slug: string };
+  /** The REST build's branch and pull request (null when the build is not for one). */
+  branch?: string;
+  pull_request?: { id: string; base?: string; repository?: string } | null;
+  pipeline: { slug: string; default_branch?: string };
   jobs: MockJob[];
 }
 

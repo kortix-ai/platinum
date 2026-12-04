@@ -9,7 +9,8 @@ except the named caches you opt into.
 Buildkite queue ──(poll)──► scaler ──POST /v1/sandboxes {runner:{…}}──► runner VM
                                     ──POST /:id/processes  (agent)──►   buildkite-agent start --acquire-job <id>
                                     ◄──GET /:id/processes/:h (exit)──   job's exit status
-                                    ──POST /:id/runner/finish {success}──► caches promoted or discarded, VM deleted
+                                    ──POST /:id/runner/finish {success}──► caches promoted (passed job of a protected
+                                                                           branch) or discarded, VM deleted
 ```
 
 The scaler is a single process with no dependencies. Run it anywhere that can
@@ -48,6 +49,7 @@ steps:
 | Agent runs | `start --acquire-job <id> --reflect-exit-status` | `start --disconnect-after-job --disconnect-after-idle-timeout 60` |
 | Idle VMs | never | possible for up to `--idle-timeout` when another agent took the job |
 | `{pipeline}` in cache tags | yes | no (the VM does not know its job in advance) |
+| Cache promotion (`--cache-promote protected`, the default) | passed jobs of protected branches | never (the scaler does not know which build a VM ran) |
 | Jobs asking for other tags | skipped (each rule must match the VM's agent tags) | counted (the metrics are per queue) |
 
 To serve several sizes, run one scaler per size on its own queue (or with
@@ -68,7 +70,8 @@ then calls `POST /v1/sandboxes/:id/runner/finish`:
 
 | Outcome | `success` | Caches |
 |---|---|---|
-| job passed (exit 0) | `true` | this VM's forks become the next cache version |
+| job passed (exit 0), build trusted by `--cache-promote` | `true` | this VM's forks become the next cache version |
+| job passed, build not trusted (see below) | `false` | discarded |
 | job failed / cancelled | `false` | discarded |
 | job taken by another agent, locked, or agent idled out | `false` | discarded |
 | agent install or start failed, VM timed out | `false` | discarded |
@@ -81,18 +84,49 @@ picks up the VMs the previous run started and finishes them properly.
 ### Named caches
 
 ```bash
---cache 'deps-{pipeline}:/var/cache/deps:20' \
---cache 'docker-{queue}:/var/lib/docker:60' \
---cache 'git-mirrors:/var/lib/buildkite-git-mirrors:10' \
---agent-env BUILDKITE_GIT_MIRRORS_PATH=/var/lib/buildkite-git-mirrors
+--cache 'deps-{pipeline}:/cache/deps:20' \
+--cache 'git-mirrors:/cache/git-mirrors:10' \
+--agent-env BUILDKITE_GIT_MIRRORS_PATH=/cache/git-mirrors
 ```
 
-`tag:/path[:size_gb]`. Each VM mounts its own fork of the latest version of the
-tag at `path`; a passed job promotes its fork (last writer wins). `{pipeline}`
-and `{queue}` are filled per job. The last example points the agent's git
-mirrors at a cache, so checkouts after the first one fetch only new objects.
-Manage caches with `GET /v1/runners/caches` and `DELETE /v1/runners/caches/:tag`
-(or `pt runner caches ls|rm`).
+`tag:/path[:size_gb]`, at most 8. Each VM mounts its own fork of the latest
+version of the tag at `path`. `{pipeline}` and `{queue}` are filled per job; a
+filled tag longer than the API's 63 characters is shortened and ends in a hash
+of the full tag, so two pipelines never share a cache by accident. The second
+example points the agent's git mirrors at a cache, so checkouts after the first
+one fetch only new objects.
+
+The API mounts no volume under `/bin /boot /dev /etc /lib /lib64 /proc /root
+/run /sbin /sys /usr /var`, so the scaler refuses such a path at startup; mount
+the cache elsewhere and point the tool at it (`npm_config_cache`, `GOMODCACHE`,
+...). Manage caches with `GET /v1/runners/caches` and
+`DELETE /v1/runners/caches/:tag` (or `pt runner caches ls|rm`).
+
+### Who may write a cache
+
+Caches belong to the Platinum organization and are keyed by tag only. The
+cache list is the operator's: it comes from the scaler's own flags, and
+nothing in a pipeline or a job can add, replace or rename a cache. Every job
+the scaler serves reads the caches it is given; what limits the damage a job can
+do is who may write them back:
+
+| `--cache-promote` | A passed job promotes its caches when |
+|---|---|
+| `protected` (default) | acquire mode, the build is not a pull request build, and its branch matches a `--protected-branch` glob (default: the pipeline's default branch) |
+| `always` | always: any branch, pull requests from forks included |
+| `never` | never; caches are read-only |
+
+The decision is made when the VM starts, from the Buildkite REST listing of the
+job's build (`branch`, `pull_request`, `pipeline.default_branch`), and saved in
+the state file with the VM. Nothing inside the VM can change it. A build whose
+listing lacks any of these fields does not promote. In metrics mode the scaler
+does not know which build a VM ran, so `protected` promotes nothing; the
+scaler says so at startup.
+
+Anyone who can create a build of a protected branch on the pipeline (a push,
+the Buildkite UI or API) can write its caches, as with any CI cache. A tag
+without `{pipeline}` is shared by every pipeline on the queue: use one only
+for content every such pipeline may read and write.
 
 ## Configuration
 
@@ -107,7 +141,9 @@ Every flag has an environment equivalent (`--help` lists them all).
 | `--queue` | `BUILDKITE_QUEUE` | `platinum` |
 | `--size` | `PT_BK_SIZE` | `4vcpu` (`2vcpu`…`32vcpu`) |
 | `--image` | `PT_BK_IMAGE` | `ubuntu-2404` (or `ubuntu-2204`) |
-| `--cache` | `PT_BK_CACHES` (comma-separated) | none |
+| `--cache` | `PT_BK_CACHES` (comma-separated) | none; at most 8 |
+| `--cache-promote` | `PT_BK_CACHE_PROMOTE` | `protected` (`protected`, `always` or `never`) |
+| `--protected-branch` | `PT_BK_PROTECTED_BRANCHES` (comma-separated) | the pipeline's default branch; `*` matches anything |
 | `--ttl` | `PT_BK_TTL` | `1h` (60 s to 24 h); the agent is killed 60 s before it |
 | `--max-runners` | `PT_BK_MAX_RUNNERS` | `4` |
 | `--poll-interval` | `PT_BK_POLL_INTERVAL` | `5s` |
@@ -136,7 +172,8 @@ logged and the job is tried again on a later pass.
   `pt auth oidc exchange --token "$(buildkite-agent oidc request-token --audience https://api.platinum.dev)"`
   (needs an OIDC trust for `https://agent.buildkite.com` on the org).
 - Each VM is deleted after one job; a job cannot see another job's files except
-  through a cache it was given.
+  through a cache it was given. Only passed jobs of protected branches write
+  caches back by default (see [Who may write a cache](#who-may-write-a-cache)).
 
 ## Development
 

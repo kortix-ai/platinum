@@ -24,11 +24,11 @@ describe('config', () => {
 
   test('flags win over env; list flags repeat', () => {
     const c = loadConfig([
-      '--size', '8vcpu', '--cache', 'npm:/root/.npm:20', '--cache=docker-{queue}:/var/lib/docker',
+      '--size', '8vcpu', '--cache', 'npm:/cache/npm:20', '--cache=docker-{queue}:/cache/docker',
       '--tag', 'os=linux', '--agent-env', 'BUILDKITE_GIT_MIRRORS_PATH=/cache/git', '--ttl', '90m', '--once',
     ], { ...base, PT_BK_SIZE: '2vcpu', PT_BK_CACHES: 'ignored:/x' });
     expect(c.size).toBe('8vcpu');
-    expect(c.caches).toEqual([{ tag: 'npm', path: '/root/.npm', size_gb: 20 }, { tag: 'docker-{queue}', path: '/var/lib/docker' }]);
+    expect(c.caches).toEqual([{ tag: 'npm', path: '/cache/npm', size_gb: 20 }, { tag: 'docker-{queue}', path: '/cache/docker' }]);
     expect(c.agentTags).toEqual(['os=linux']);
     expect(c.agentEnv).toEqual({ BUILDKITE_GIT_MIRRORS_PATH: '/cache/git' });
     expect(c.ttlSeconds).toBe(5400);
@@ -66,6 +66,56 @@ describe('config', () => {
     expect(parseDuration('2h', 'x')).toBe(7200);
     expect(parseDuration('45', 'x')).toBe(45);
     expect(() => parseDuration('1w', 'x')).toThrow(ConfigError);
+  });
+
+  // REVIEW #4024 (cache trust): the cache list is the operator's, and every
+  // tag the scaler sends must be one the API accepts (runners/apiCaches.ts
+  // CACHE_TAG_RE) at a path the API mounts (vol/paths.ts validateGuestMountPath).
+  test('cache paths the API refuses are refused at startup', () => {
+    for (const p of ['/var/cache/deps', '/var', '/root/.npm', '/usr/local/x', '/etc/x', '/cache/', '/cache//x', '/cache/../etc', '/c ache']) {
+      expect(() => parseCache(`t:${p}`)).toThrow(ConfigError);
+    }
+    expect(parseCache('t:/cache/deps').path).toBe('/cache/deps');
+    expect(parseCache('t:/variable').path).toBe('/variable');
+  });
+
+  test('cache tags the API refuses are refused at startup', () => {
+    for (const t of ['-lead', '.lead', 'x'.repeat(64), '{bogus}-x', 'a{pipeline']) {
+      expect(() => parseCache(`${t}:/cache/x`)).toThrow(ConfigError);
+    }
+    expect(parseCache(`${'x'.repeat(63)}:/cache/x`).tag).toBe('x'.repeat(63));
+    expect(parseCache('{pipeline}-deps:/cache/x').tag).toBe('{pipeline}-deps');
+  });
+
+  test('at most 8 caches (the API limit per runner)', () => {
+    const nine = Array.from({ length: 9 }, (_, i) => `c${i}:/cache/c${i}`).join(',');
+    expect(() => loadConfig([], { ...base, PT_BK_CACHES: nine })).toThrow(ConfigError);
+  });
+
+  test('cache promotion policy: protected by default, always|never, protected branch globs', () => {
+    expect(loadConfig([], base).cachePromote).toBe('protected');
+    expect(loadConfig([], base).protectedBranches).toEqual([]);
+    const c = loadConfig(['--cache-promote', 'always', '--protected-branch', 'release/*', '--protected-branch', 'main'], base);
+    expect(c.cachePromote).toBe('always');
+    expect(c.protectedBranches).toEqual(['release/*', 'main']);
+    expect(loadConfig([], { ...base, PT_BK_CACHE_PROMOTE: 'never', PT_BK_PROTECTED_BRANCHES: 'main,stable' }))
+      .toMatchObject({ cachePromote: 'never', protectedBranches: ['main', 'stable'] });
+    expect(() => loadConfig(['--cache-promote', 'sometimes'], base)).toThrow(ConfigError);
+  });
+
+  test('a resolved tag is always one the API accepts, and distinct pipelines never share one', () => {
+    const API_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+    const long = 'p'.repeat(70);
+    const [a] = resolveCaches([{ tag: '{pipeline}-deps', path: '/c' }], { queue: 'q', pipeline: `${long}-one` });
+    const [b] = resolveCaches([{ tag: '{pipeline}-deps', path: '/c' }], { queue: 'q', pipeline: `${long}-two` });
+    expect(a!.tag).toMatch(API_TAG);
+    expect(b!.tag).toMatch(API_TAG);
+    expect(a!.tag).not.toBe(b!.tag);
+    // A slug that sanitizes to a leading separator still gives a valid tag.
+    const [c] = resolveCaches([{ tag: '{pipeline}', path: '/c' }], { queue: 'q', pipeline: '-x' });
+    expect(c!.tag).toMatch(API_TAG);
+    // Short tags are unchanged.
+    expect(resolveCaches([{ tag: 'deps-{queue}', path: '/c' }], { queue: 'q' })[0]!.tag).toBe('deps-q');
   });
 
   test('resolveCaches fills placeholders and sanitizes', () => {

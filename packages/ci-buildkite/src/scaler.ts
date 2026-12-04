@@ -11,9 +11,13 @@
 // first, so over-provisioning heals itself.
 //
 // Either way a VM runs exactly one job, then the scaler calls
-// POST /runner/finish with the job's outcome: a passed job promotes the VM's
-// cache forks, anything else discards them, and the VM is deleted. Every VM is
-// created with a hard TTL, so a scaler that dies mid-job still leaks nothing.
+// POST /runner/finish: `success: true` makes the VM's cache copies the caches'
+// next version, `false` discards them, and the VM is deleted either way. Only a
+// passed job whose build the promote policy trusts sends true (cachePromotion):
+// by default a non-pull-request build of a protected branch, decided from the
+// Buildkite REST listing when the VM is started, never from inside the VM.
+// Every VM is created with a hard TTL, so a scaler that dies mid-job still
+// leaks nothing.
 
 import { BuildkiteClient, type ScheduledJob } from './buildkite.ts';
 import {
@@ -54,6 +58,41 @@ export function outcomeFor(rec: { exit_code: number; signal?: number; timed_out?
   }
 }
 
+/** How long a job this scaler served is not started again, whatever a
+ *  (possibly lagging) listing says. A Buildkite job runs once: a retry is a new
+ *  job id. */
+export const SERVED_MEMORY_MS = 15 * 60_000;
+
+/** A glob where `*` matches any run of characters (`/` included). */
+function globMatch(glob: string, s: string): boolean {
+  const re = new RegExp('^' + glob.split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+  return re.test(s);
+}
+
+export interface PromoteDecision { promote: boolean; why: string }
+
+/**
+ * May a passed job on this VM write its caches back? Decided once, when the VM
+ * is started, from what the Buildkite REST API says about the job's build: the
+ * job itself can change nothing it reads.
+ */
+export function cachePromotion(cfg: Pick<Config, 'cachePromote' | 'protectedBranches'>, job?: ScheduledJob): PromoteDecision {
+  if (cfg.cachePromote === 'never') return { promote: false, why: 'cache-promote is never' };
+  if (cfg.cachePromote === 'always') return { promote: true, why: 'cache-promote is always' };
+  if (!job) return { promote: false, why: 'metrics mode does not know which build the VM ran' };
+  if (job.pullRequest) return { promote: false, why: 'a pull request build' };
+  if (!job.branch) return { promote: false, why: 'the build has no branch' };
+  if (cfg.protectedBranches.length) {
+    return cfg.protectedBranches.some((g) => globMatch(g, job.branch!))
+      ? { promote: true, why: `branch ${job.branch} is protected` }
+      : { promote: false, why: `branch ${job.branch} is not a protected branch` };
+  }
+  if (!job.defaultBranch) return { promote: false, why: 'the pipeline has no default branch' };
+  return job.branch === job.defaultBranch
+    ? { promote: true, why: `branch ${job.branch} is the pipeline's default branch` }
+    : { promote: false, why: `branch ${job.branch} is not a protected branch (default: ${job.defaultBranch})` };
+}
+
 /** The managed process deadline: the VM's TTL less a minute, so the agent is
  *  killed (and the job marked failed in Buildkite) before the VM vanishes. */
 export function processTimeoutMs(ttlSeconds: number): number {
@@ -79,6 +118,8 @@ export interface ScalerDeps {
 export class Scaler {
   private readonly inflight = new Map<string, Inflight>();
   private readonly cooldown = new Map<string, number>();
+  /** Jobs a VM of this scaler ran (or another agent took): never started again. */
+  private readonly served = new Map<string, number>();
   private readonly log: Logger;
   private readonly now: () => number;
   private stopping = false;
@@ -98,6 +139,15 @@ export class Scaler {
   }
 
   stop(): void { this.stopping = true; }
+
+  /** Called once at startup: a policy that can never promote is said out loud. */
+  describePromotion(): string | undefined {
+    if (!this.cfg.caches.length) return undefined;
+    if (this.cfg.cachePromote === 'protected' && this.cfg.mode === 'metrics') {
+      return 'caches are read but never promoted: metrics mode does not know which build a VM ran (use acquire mode, or --cache-promote always)';
+    }
+    return undefined;
+  }
 
   /** Pick up VMs a previous run of this scaler left running (--state-file). */
   async resume(): Promise<number> {
@@ -126,10 +176,11 @@ export class Scaler {
     const jobs = await this.d.buildkite.scheduledJobs(this.cfg.queue, agentTagMap(this.cfg));
     const now = this.now();
     for (const [id, until] of this.cooldown) if (until <= now) this.cooldown.delete(id);
+    for (const [id, until] of this.served) if (until <= now) this.served.delete(id);
     let started = 0;
     for (const job of jobs) {
       if (started >= free) break;
-      if (this.inflight.has(job.id) || this.cooldown.has(job.id)) continue;
+      if (this.inflight.has(job.id) || this.cooldown.has(job.id) || this.served.has(job.id)) continue;
       this.launch(job.id, job);
       started++;
     }
@@ -169,6 +220,8 @@ export class Scaler {
   private async runOne(entry: Inflight, job?: ScheduledJob): Promise<void> {
     const cfg = this.cfg;
     const caches = resolveCaches(cfg.caches, { queue: cfg.queue, pipeline: job?.pipeline });
+    // With no caches there is nothing to promote, and `success` just reports the job.
+    const decision = caches.length ? cachePromotion(cfg, job) : { promote: true, why: 'no caches' };
     const metadata: Record<string, string> = {
       ci: 'buildkite',
       buildkite_queue: cfg.queue,
@@ -195,11 +248,15 @@ export class Scaler {
       return;
     }
     entry.sandboxId = created.id;
-    const rec: RunnerRecord = { key: entry.key, jobId: entry.jobId, sandboxId: created.id, apiUrl: created.apiUrl, startedAt: entry.startedAt };
+    const rec: RunnerRecord = {
+      key: entry.key, jobId: entry.jobId, sandboxId: created.id, apiUrl: created.apiUrl, startedAt: entry.startedAt,
+      promote: decision.promote, promoteWhy: decision.why,
+    };
     await this.save(rec);
     this.log('info', 'runner created', {
       sandbox: created.id, job: entry.jobId, pipeline: job?.pipeline, build: job?.buildNumber,
       size: cfg.size, expires_at: created.expiresAt, caches: caches.length ? caches.map((c) => c.tag).join(',') : undefined,
+      ...(caches.length ? { promote: decision.promote ? 'if the job passes' : `no (${decision.why})` } : {}),
     });
 
     let outcome: Outcome;
@@ -249,7 +306,9 @@ export class Scaler {
   }
 
   private async finish(rec: RunnerRecord, outcome: Outcome): Promise<void> {
-    const success = outcome.kind === 'passed';
+    // A record from an older state file has no decision: it does not promote.
+    const promote = rec.promote === true;
+    const success = outcome.kind === 'passed' && promote;
     switch (outcome.kind) {
       case 'passed': this.stats.passed++; break;
       case 'failed': this.stats.failed++; break;
@@ -262,12 +321,19 @@ export class Scaler {
     if (outcome.kind === 'error' && rec.jobId) {
       this.cooldown.set(rec.jobId, this.now() + this.cfg.retryCooldownSeconds * 1000);
     }
+    // The job ran here (or another agent has it): it is never scheduled again.
+    if (rec.jobId && (outcome.kind === 'passed' || outcome.kind === 'failed' || (outcome.kind === 'not_taken' && outcome.reason === 'taken'))) {
+      this.served.set(rec.jobId, this.now() + SERVED_MEMORY_MS);
+    }
     const level = outcome.kind === 'error' ? 'error' : 'info';
     this.log(level, 'runner done', {
       sandbox: rec.sandboxId, job: rec.jobId, outcome: outcome.kind,
       ...(outcome.kind === 'failed' ? { exit: outcome.exitCode } : {}),
       ...(outcome.kind === 'not_taken' || outcome.kind === 'error' ? { reason: outcome.reason } : {}),
-      caches: this.cfg.caches.length ? (success ? 'promote' : 'discard') : undefined,
+      caches: !this.cfg.caches.length ? undefined
+        : success ? 'promote'
+        : outcome.kind === 'passed' ? `discard (${rec.promoteWhy ?? 'no promote decision recorded'})`
+        : 'discard',
       secs: Math.round((this.now() - rec.startedAt) / 1000),
     });
     try {

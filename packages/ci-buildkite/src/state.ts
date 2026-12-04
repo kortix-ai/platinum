@@ -12,6 +12,9 @@ export interface RunnerRecord {
   apiUrl: string;
   handle?: string;
   startedAt: number;
+  /** A passed job may promote the VM's caches (the decision made at launch). */
+  promote?: boolean;
+  promoteWhy?: string;
 }
 
 export class StateStore {

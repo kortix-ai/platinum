@@ -26,6 +26,12 @@ export interface ScheduledJob {
   buildNumber?: number;
   label?: string;
   webUrl?: string;
+  /** The build's branch, as Buildkite reports it. */
+  branch?: string;
+  /** The build is for a pull request (from this repo or a fork). */
+  pullRequest: boolean;
+  /** The pipeline's default branch. */
+  defaultBranch?: string;
 }
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -144,7 +150,9 @@ export class BuildkiteClient {
       const builds = (await res.json()) as Array<{
         number?: number;
         created_at?: string;
-        pipeline?: { slug?: string };
+        branch?: string;
+        pull_request?: { id?: unknown } | null;
+        pipeline?: { slug?: string; default_branch?: string };
         jobs?: Array<{ id?: string; type?: string; state?: string; label?: string; name?: string; web_url?: string; agent_query_rules?: string[] }>;
       }>;
       for (const b of Array.isArray(builds) ? builds : []) {
@@ -155,7 +163,14 @@ export class BuildkiteClient {
           seen.add(j.id);
           out.push({
             created: b.created_at ?? '',
-            job: { id: j.id, pipeline: b.pipeline?.slug, buildNumber: b.number, label: j.label ?? j.name, webUrl: j.web_url },
+            job: {
+              id: j.id, pipeline: b.pipeline?.slug, buildNumber: b.number, label: j.label ?? j.name, webUrl: j.web_url,
+              branch: typeof b.branch === 'string' ? b.branch : undefined,
+              // Anything but an explicit null counts as a pull request, so an
+              // unexpected shape never makes a build look protected.
+              pullRequest: b.pull_request !== null,
+              defaultBranch: typeof b.pipeline?.default_branch === 'string' ? b.pipeline.default_branch : undefined,
+            },
           });
         }
       }
