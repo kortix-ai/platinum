@@ -232,18 +232,21 @@ func Progressed(ctx context.Context) {
 }
 
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
-// "index") whose bytes hash to sha. When S3 has no such object yet, a store
-// with a metadata fallback asks the control plane.
+// "index") whose bytes hash to sha. When S3 has no such object yet, or has
+// other bytes under the key (a redaction gave the commit a new image.json
+// that is not flushed yet), a store with a metadata fallback asks the control
+// plane. With nothing held there it returns what S3 has, and the caller
+// reports the mismatch.
 func GetFileSha(ctx context.Context, st BlockStore, key, kind, org, sha string) ([]byte, error) {
 	b, err := st.GetFile(ctx, key)
-	if err == nil || sha == "" || !errors.Is(err, ErrNotFound) {
+	if sha == "" || (err == nil && Sum(b).String() == sha) || (err != nil && !errors.Is(err, ErrNotFound)) {
 		return b, err
 	}
 	fb, ok := st.(interface {
 		metaFallback(ctx context.Context, kind, org, sha string) ([]byte, error)
 	})
 	if !ok {
-		return nil, err
+		return b, err
 	}
 	raw, ferr := fb.metaFallback(ctx, kind, org, sha)
 	if ferr != nil {

@@ -14965,7 +14965,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made.",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A named version whose changed files hold only bytes its base already serves in a file is a 422 nothing_to_redact naming it, its base and added_by (the kept version that added that content). A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made. One redaction checks up to 50,000 kept versions and 64 GiB of distinct data, and the host's answer (a new image.json per kept version) must fit in 112 MiB; past either, a 422 redaction_too_large.",
                 "properties": {
                   "commits": {
                     "type": "array",
@@ -15078,6 +15078,17 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "redaction_failed: the host could not finish it. Nothing changed; the record is in redaction."
                 }
               }
             }

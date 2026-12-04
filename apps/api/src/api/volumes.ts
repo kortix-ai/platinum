@@ -2057,7 +2057,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
-      // The image it was prepared with is still its version's (a redaction may have scrubbed it).
+      // The image it was prepared with is still its version's (a redaction may
+      // have scrubbed it): read behind assertAttachBeside's ownership UPDATE
+      // of the volume row, never ahead of it (mounts.ts mountedImages).
       await assertMountedImagesCurrent(tx, mountedImages([prepared!]));
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
@@ -2154,7 +2156,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
         } else {
           const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
           if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
-          await assertMountedImagesCurrent(tx, mountedImages([prepared]));
+          // The image it was prepared with is checked by assertSingleWriter
+          // below, behind the volume row lock it takes (mounts.ts mountedImages).
           const [row] = await tx.insert(volumeMounts).values({
             id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
             subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,

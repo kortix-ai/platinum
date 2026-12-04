@@ -65,6 +65,12 @@ export function intentLeaseMs(): number {
  */
 export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
+  /**
+   * The base's image sha as the caller read it (a files API write, an upload
+   * plan): a base that has another image now is refused with 409
+   * base_changed, and no intent opens.
+   */
+  baseImageSha?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
   /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
@@ -73,9 +79,17 @@ export async function beginIntent(args: {
   // The base row FOR SHARE, in the transaction that opens the intent: a
   // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
   // it reads the blockers, so this intent is either seen there or opened
-  // after the redaction committed.
+  // after the redaction committed, on the image this read returns. The
+  // intent takes no volume row lock (its row has no foreign key).
   if (args.baseCommitId && ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
-  if (args.baseCommitId) await ex.select({ id: volumeCommits.id }).from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
+  if (args.baseCommitId) {
+    const [b] = await ex.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha }).from(volumeCommits)
+      .where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
+    if (args.baseImageSha && b && b.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${b.id} got a new image since it was read (a redaction scrubbed it); retry`,
+        { commit_id: b.id, retryable: true, retry_after: 1 });
+    }
+  }
   const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);

@@ -12,14 +12,21 @@
 //   - The gateway host (volume.gateway.redact, host-agent volgw/redact.go)
 //     computes the 4 KiB units each version wrote against its base (less
 //     those its base serves in a file), and finds them by their bytes, at
-//     any offset, in every other kept version of the volume (the holders).
-//     A holder that still serves a unit as a file, as an uncheckpointed
-//     journal or as filesystem metadata answers 409 content_still_live,
-//     naming each version and path: a kept version's live file is never
-//     changed. Units that are free in a holder (residue a removed file left)
-//     or in its clean journal are zeroed: the holder gets a new image whose
-//     every file reads as before (the Go test checks each file byte for byte
-//     and fsck).
+//     any offset, in every other kept version of the volume (the holders,
+//     sent oldest first). A holder that still serves a unit as a file, as an
+//     uncheckpointed journal or as filesystem metadata answers 409
+//     content_still_live, naming each version and path: a kept version's
+//     live file is never changed. Units that are free in a holder (residue a
+//     removed file left) or in its clean journal are zeroed: the holder gets
+//     a new image whose every file reads as before (the Go test checks each
+//     file byte for byte and fsck).
+//   - A version that wrote file data all of which its base already serves
+//     in a file has nothing of its own to remove: 422 nothing_to_redact
+//     names it, its base and the oldest kept version that serves the
+//     content (the one that added it, to add to commits), and nothing is
+//     changed. A version
+//     that wrote no file data (a message, a rename) is redacted: its
+//     message is replaced.
 //   - A folder (sub_path) version's image is re-rooted, so no host reads it:
 //     it is redacted only with the volume version(s) its merge made, which
 //     are checked as any version is (422 not_redactable otherwise). A folder
@@ -36,15 +43,30 @@
 // until it is in the bucket), tombstones the named versions and marks the
 // record cleaning; then the bucket work (flush the held image.json, delete
 // the redacted files), retried by the volume loop (resumeRedactions) until it
-// lands; then done. A restore, a fork and a new mount read their version
-// again FOR SHARE in their own transaction, and a files API commit names the
-// base image it was built on (commits.ts baseImageSha): none of them lands on
-// a version this transaction changed.
+// lands; then done.
+//
+// Locks of that transaction, in order: the volume row FOR NO KEY UPDATE,
+// then the rows it changes FOR UPDATE (by id), then the reads. NO KEY UPDATE
+// is the lock every new version takes (commits.ts submitCommit, the merge,
+// a restore's FOR UPDATE), so none lands meanwhile; a mount, tag or replica
+// row's foreign key takes KEY SHARE, which it lets through, so such an insert
+// never waits on it (FOR UPDATE here deadlocked with every mount insert that
+// had read its version FOR SHARE). A restore, a fork, a new mount (each of
+// the 4 mount paths, the held mount retry and a drive conversion's block
+// reattach: mounts.ts mountedImages), an upload intent (commits.ts
+// beginIntent) and a tag read the version again FOR SHARE, after any volume
+// row lock of their own that conflicts with NO KEY UPDATE (a restore's, a
+// single-writer create's, an ownership change's), never before it: the same
+// order as here. Each one either committed before the version was locked
+// here (and is a blocker below) or waits for this transaction and then sees
+// the tombstone or the new image sha (410, 409 version_changed or
+// base_changed); a files API commit names the base image it was built on
+// (commits.ts baseImageSha).
 //
 // Bytes at rest: blocks no image references any more stay in the bucket
 // until the sweep (48 h unreferenced, then 48 h in trash), in shared format 2
 // packs until a repack, and in host block caches until evicted
-// (docs/volumes.md "Redacting versions").
+// (docs/volumes.md "Redact versions").
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { createHash } from 'node:crypto';
@@ -54,6 +76,7 @@ import { enqueueHostCommandUnless } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { myDatacenters } from '../regions';
 import { auditRaw } from '../audit';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { flushCommitMeta } from './meta';
 import { COMMIT_ID_RE } from './paths';
@@ -67,11 +90,37 @@ export const VOL_REDACT_V = 1;
 /** The message every redacted version carries in place of its own. */
 export const REDACTED_MESSAGE = 'This version was redacted.';
 export const MAX_REDACT_COMMITS = 100;
-/** Kept versions one redaction checks on the host; past it a 422. */
-export const MAX_REDACT_HOLDERS = 5000;
+/**
+ * Kept versions one redaction checks; past it a 422 redaction_too_large. It
+ * bounds the payloads, not the work: the host reads each distinct stored
+ * block once, up to 64 GiB (volgw MaxRedactScanBytes), however many versions
+ * share it. One ref per holder goes in the host command (224 bytes: 11.2 MB
+ * at the cap) and one id and sha in the record's plan (129 bytes: 6.5 MB);
+ * volumes.redact.int measures both.
+ */
+export const MAX_REDACT_HOLDERS = 50_000;
+/**
+ * The most the host's answer may need, every holder scrubbed: each one's new
+ * image.json comes back in it (base64), and image.json grows with the
+ * version's size (67 bytes per 4 GiB segment). Refused past 7/8 of the
+ * completion body limit (MAX_REQUEST_BODY_BYTES, 128 MiB: 112 MiB), the rest
+ * left for the paths. A 64 GiB version takes 2,028 bytes, so the count cap
+ * binds first up to there; a 1 TiB version takes 23,468, about 5,000 of them.
+ */
+const maxAnswerBytes = () => Math.floor(MAX_REQUEST_BODY_BYTES * 7 / 8);
+const answerBytesOf = (sizeBytes: number) => 256 + 4 * Math.ceil((256 + 67 * Math.ceil(sizeBytes / (4 * 2 ** 30))) / 3);
 const COMMIT_FILES = ['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE];
 
 export type RedactionRow = typeof volumeCommitRedactions.$inferSelect;
+
+/**
+ * Test seam: the final transaction pauses here, given its transaction:
+ * afterVolumeLock once it holds the volume row and found it unchanged,
+ * beforeCommit once every write is done and the record is cleaning.
+ */
+type RedactFaults = { afterVolumeLock?: (tx: any) => Promise<void> | void; beforeCommit?: (tx: any) => Promise<void> | void };
+let redactFaults: RedactFaults | null = null;
+export function __redactFaults(f: RedactFaults | null): void { redactFaults = f; }
 
 type Blockers = {
   mounts: Array<{ mount_id: string; sandbox_id: string | null; commit_id: string }>;
@@ -84,7 +133,12 @@ type Blockers = {
 
 type HostLive = { path?: string; owner: string; units: number };
 type HostHolder = { commitId: string; live?: HostLive[]; residue: number; journal: number; imageSha?: string; sizeBytes?: number; imageJson?: string };
-type HostResult = { units: number; journalUnits: number; paths: Array<{ commitId: string; paths: string[] }>; holders: HostHolder[]; applied: boolean; code?: string };
+/** A redacted version with nothing of its own to remove (volgw RedactNothing). */
+type HostNothing = { commitId: string; baseId: string; addedBy?: string; units: number };
+type HostResult = {
+  units: number; journalUnits: number; paths: Array<{ commitId: string; paths: string[] }>; holders: HostHolder[];
+  nothing?: HostNothing[]; applied: boolean; code?: string;
+};
 
 type Plan = {
   head_id: string | null;
@@ -103,7 +157,11 @@ type Plan = {
 };
 
 const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
-const ids = (xs: string[]) => sql.join(xs.map((x) => sql`${x}`), sql`, `);
+/**
+ * Ids as one text[] parameter. One parameter per id, a list of
+ * MAX_REDACT_HOLDERS ids passes the 65,535 a statement takes.
+ */
+const idArray = (xs: string[]) => sql`${sql.param(xs)}::text[]`;
 
 /** The public shape of a redaction record. Never file content: paths only. */
 export function serializeRedaction(r: RedactionRow) {
@@ -151,36 +209,36 @@ async function baseOf(c: CommitRecord): Promise<CommitRecord | null> {
 async function blockersOf(volumeId: string, commitIds: string[], ex: any = db): Promise<Omit<Blockers, 'sub_path_versions'>> {
   const out: Omit<Blockers, 'sub_path_versions'> = { mounts: [], replicas: [], uploads: [], merges: [], unflushed: [] };
   if (!commitIds.length) return out;
-  const set = ids(commitIds);
+  const set = idArray(commitIds);
   const mounts = await ex.execute(sql`
     SELECT m.id, m.sandbox_id, x.c AS commit_id FROM volume_mounts m
       CROSS JOIN LATERAL (VALUES (m.base_commit_id), (m.mounted_commit_id), (m.pinned_commit_id), (m.sub_current_commit_id),
                                  (m.prev_mounted_commit_id), (m.prev_base_commit_id), (m.last_commit_id)) AS x(c)
-     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND x.c IN (${set})`) as Array<{ id: string; sandbox_id: string | null; commit_id: string }>;
+     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND x.c = ANY(${set})`) as Array<{ id: string; sandbox_id: string | null; commit_id: string }>;
   const seen = new Set<string>();
   for (const m of mounts) if (!seen.has(m.id)) { seen.add(m.id); out.mounts.push({ mount_id: m.id, sandbox_id: m.sandbox_id, commit_id: m.commit_id }); }
   const replicas = await ex.execute(sql`
     SELECT r.id, r.host_id, x.c AS commit_id FROM volume_node_replicas r
       CROSS JOIN LATERAL (VALUES (r.mounted_commit_id), (r.last_commit_id), (r.open_commit_id)) AS x(c)
-     WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND x.c IN (${set})`) as Array<{ id: string; host_id: string; commit_id: string }>;
+     WHERE r.volume_id = ${volumeId} AND r.closed_at IS NULL AND x.c = ANY(${set})`) as Array<{ id: string; host_id: string; commit_id: string }>;
   seen.clear();
   for (const r of replicas) if (!seen.has(r.id)) { seen.add(r.id); out.replicas.push({ replica_id: r.id, host_id: r.host_id, commit_id: r.commit_id }); }
   const intents = await ex.execute(sql`
-    SELECT id, CASE WHEN commit_id IN (${set}) THEN commit_id ELSE base_commit_id END AS commit_id FROM volume_commit_intents
-     WHERE volume_id = ${volumeId} AND state = 'active' AND (commit_id IN (${set}) OR base_commit_id IN (${set}))`) as Array<{ id: string; commit_id: string }>;
+    SELECT id, CASE WHEN commit_id = ANY(${set}) THEN commit_id ELSE base_commit_id END AS commit_id FROM volume_commit_intents
+     WHERE volume_id = ${volumeId} AND state = 'active' AND (commit_id = ANY(${set}) OR base_commit_id = ANY(${set}))`) as Array<{ id: string; commit_id: string }>;
   out.uploads = intents.map((i) => ({ intent_id: i.id, commit_id: i.commit_id }));
   const jobs = await ex.execute(sql`
-    SELECT j.id, j.state, COALESCE(CASE WHEN j.side_commit_id IN (${set}) THEN j.side_commit_id END,
-                                   CASE WHEN j.result_commit_id IN (${set}) THEN j.result_commit_id END, s.base_id) AS commit_id
+    SELECT j.id, j.state, COALESCE(CASE WHEN j.side_commit_id = ANY(${set}) THEN j.side_commit_id END,
+                                   CASE WHEN j.result_commit_id = ANY(${set}) THEN j.result_commit_id END, s.base_id) AS commit_id
       FROM volume_merge_jobs j LEFT JOIN volume_commits s ON s.id = j.side_commit_id
      WHERE j.volume_id = ${volumeId}
        AND (j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))
-       AND (j.side_commit_id IN (${set}) OR j.result_commit_id IN (${set}) OR s.base_id IN (${set}))`) as Array<{ id: string; state: string; commit_id: string }>;
+       AND (j.side_commit_id = ANY(${set}) OR j.result_commit_id = ANY(${set}) OR s.base_id = ANY(${set}))`) as Array<{ id: string; state: string; commit_id: string }>;
   out.merges = jobs.map((j) => ({ job_id: j.id, state: j.state, commit_id: j.commit_id }));
   const unflushed = await ex.execute(sql`
-    SELECT id FROM volume_commits WHERE id IN (${set}) AND (meta_flushed = false OR index_sha IS NULL)
-    UNION SELECT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL AND commit_id IN (${set})
-    UNION SELECT commit_id FROM volume_pending_commits WHERE volume_id = ${volumeId} AND lost_at IS NULL AND commit_id IN (${set})`) as Array<{ id: string }>;
+    SELECT id FROM volume_commits WHERE id = ANY(${set}) AND (meta_flushed = false OR index_sha IS NULL)
+    UNION SELECT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL AND commit_id = ANY(${set})
+    UNION SELECT commit_id FROM volume_pending_commits WHERE volume_id = ${volumeId} AND lost_at IS NULL AND commit_id = ANY(${set})`) as Array<{ id: string }>;
   out.unflushed = unflushed.map((r) => r.id).sort();
   return out;
 }
@@ -200,7 +258,7 @@ function blockedError(b: Blockers): VolConflict {
 async function forksOf(volumeId: string, commitIds: string[], ex: any = db): Promise<Plan['forks']> {
   if (!commitIds.length) return [];
   const rows = await ex.select({ id: volumes.id, name: volumes.name, at: volumes.forkedFromCommitId }).from(volumes)
-    .where(and(eq(volumes.forkedFromVolumeId, volumeId), inArray(volumes.forkedFromCommitId, commitIds), sql`${volumes.deletedAt} IS NULL`));
+    .where(and(eq(volumes.forkedFromVolumeId, volumeId), sql`${volumes.forkedFromCommitId} = ANY(${idArray(commitIds)})`, sql`${volumes.deletedAt} IS NULL`));
   return rows.map((r: { id: string; name: string; at: string | null }) => ({ volume_id: r.id, name: r.name, commit_id: r.at! }));
 }
 
@@ -250,7 +308,7 @@ export async function startRedaction(vol: VolumeRecord, input: { commits: string
     const merged = await db.execute(sql`
       SELECT j.side_commit_id AS side, j.result_commit_id AS result FROM volume_merge_jobs j
         JOIN volume_commits r ON r.id = j.result_commit_id AND r.purged_at IS NULL
-       WHERE j.volume_id = ${vol.id} AND j.state = 'done' AND j.side_commit_id IN (${ids(folders)})`) as Array<{ side: string; result: string }>;
+       WHERE j.volume_id = ${vol.id} AND j.state = 'done' AND j.side_commit_id = ANY(${idArray(folders)})`) as Array<{ side: string; result: string }>;
     const missing = [...new Set(merged.filter((m) => !wanted.includes(m.result)).map((m) => m.result))].sort();
     if (missing.length) {
       throw new VolConflict(422, 'not_redactable', `folder (sub_path) versions are redacted with the volume version their merge made: add ${missing.join(', ')} to commits`,
@@ -275,15 +333,25 @@ export async function startRedaction(vol: VolumeRecord, input: { commits: string
   // Every kept version holds what it holds, whenever it was made: the same
   // bytes may be in a version older than the named one (a file removed and
   // written again). Folder versions cannot be read here: those made since the
-  // oldest named one are blockers.
-  const kept: CommitRecord[] = await db.select().from(volumeCommits).where(and(
-    eq(volumeCommits.volumeId, vol.id), sql`${volumeCommits.purgedAt} IS NULL`,
-  ));
+  // oldest named one are blockers. Oldest first: volgw names the first holder
+  // that serves a version's content as the one that added it (nothing_to_redact).
+  const kept = await db.select({
+    id: volumeCommits.id, imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha, sizeBytes: volumeCommits.sizeBytes,
+    subPath: volumeCommits.subPath, createdAt: volumeCommits.createdAt,
+  }).from(volumeCommits).where(and(eq(volumeCommits.volumeId, vol.id), sql`${volumeCommits.purgedAt} IS NULL`))
+    .orderBy(volumeCommits.createdAt, volumeCommits.id);
   const holders = kept.filter((c) => !setIds.has(c.id) && !c.subPath);
   const since = new Date(oldest.createdAt).getTime();
   const subOutside = kept.filter((c) => !setIds.has(c.id) && c.subPath && new Date(c.createdAt).getTime() >= since).map((c) => c.id).sort();
   if (holders.length > MAX_REDACT_HOLDERS) {
-    throw new VolConflict(422, 'redaction_too_large', `the volume keeps ${holders.length} other versions; one redaction checks up to ${MAX_REDACT_HOLDERS}`, { versions: holders.length, max: MAX_REDACT_HOLDERS });
+    throw new VolConflict(422, 'redaction_too_large', `the volume keeps ${holders.length} other versions; one redaction checks up to ${MAX_REDACT_HOLDERS}`,
+      { versions: holders.length, max: MAX_REDACT_HOLDERS, retryable: false });
+  }
+  const answerBytes = holders.reduce((n, h) => n + answerBytesOf(Number(h.sizeBytes)), 0);
+  if (answerBytes > maxAnswerBytes()) {
+    throw new VolConflict(422, 'redaction_too_large',
+      `the host's answer for the volume's ${holders.length} other versions could take ${Math.ceil(answerBytes / 2 ** 20)} MiB (one new image.json each); one redaction's answer takes up to ${Math.floor(maxAnswerBytes() / 2 ** 20)} MiB`,
+      { versions: holders.length, answer_bytes: answerBytes, max_answer_bytes: maxAnswerBytes(), retryable: false });
   }
   const forks = await forksOf(vol.id, wanted);
   const involved = [...wanted, ...holders.map((h) => h.id), ...computed.map((x) => x.base.id)];
@@ -395,11 +463,21 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
       ...plan.versions.filter((v) => v.sub_path).map((v) => ({ commit_id: v.commit_id, paths: [] as string[] })),
     ];
     const live = (res.holders ?? []).filter((h) => (h.live ?? []).length);
+    const nothing = res.nothing ?? [];
     // A dry run's plan names the forks of the holders too. A run that applies
     // reads them in the final check, under the volume lock.
     if (rec.dryRun) plan.forks = [...plan.forks, ...await forksOf(rec.volumeId, (res.holders ?? []).map((h) => h.commitId), tx)];
     let refusal: Record<string, unknown> | null = null;
-    if (live.length) {
+    if (nothing.length) {
+      // Named first: the caller named a version that would remove none of
+      // what it was named for, whatever else holds the rest.
+      refusal = {
+        code: 'nothing_to_redact', status: 422,
+        message: `${nothing.length} version(s) wrote only content their base already serves in a file, so redacting them removes none of it: add the version that added it (added_by) to commits`,
+        versions: nothing.map((n) => ({ commit_id: n.commitId, base_id: n.baseId, added_by: n.addedBy || null, units: n.units })),
+        retryable: false,
+      };
+    } else if (live.length) {
       refusal = {
         code: 'content_still_live', status: 409,
         message: `${live.length} kept version(s) still hold the content as live data; add them to commits, or write over the content and redact again`,
@@ -423,20 +501,23 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
     const bad = scrubbed.find((h) => createHash('sha256').update(Buffer.from(h.imageJson!, 'base64')).digest('hex') !== h.imageSha);
     if (bad) { await fail(tx, rec, plan, { code: 'redaction_failed', message: `the host's image.json for ${bad.commitId} does not hash to its sha` }); return; }
     // The final check, under the volume's row lock: nothing changed since the
-    // plan, and nothing holds the versions now.
-    const [v] = await tx.execute(sql`SELECT id, org_id, name, head_commit_id, COALESCE(commit_seq, 0)::bigint AS commit_seq FROM volumes WHERE id = ${rec.volumeId} FOR UPDATE`) as Array<{ id: string; org_id: string; name: string; head_commit_id: string | null; commit_seq: string | number }>;
+    // plan, and nothing holds the versions now. NO KEY UPDATE, as every new
+    // version takes it (the header says why not FOR UPDATE).
+    const [v] = await tx.execute(sql`SELECT id, org_id, name, head_commit_id, COALESCE(commit_seq, 0)::bigint AS commit_seq FROM volumes WHERE id = ${rec.volumeId} FOR NO KEY UPDATE`) as Array<{ id: string; org_id: string; name: string; head_commit_id: string | null; commit_seq: string | number }>;
     if (!v) { await fail(tx, rec, plan, { code: 'volume_not_found', message: 'the volume was deleted' }); return; }
     const [moved] = await tx.execute(sql`SELECT 1 AS x FROM volume_commits WHERE volume_id = ${rec.volumeId} AND created_at > ${plan.latest_at}::timestamptz LIMIT 1`) as Array<{ x: number }>;
     if (v.head_commit_id !== plan.head_id || Number(v.commit_seq) !== plan.commit_seq || moved) {
       await fail(tx, rec, plan, { code: 'volume_changed', status: 409, message: 'the volume got a new version while the redaction ran; retry', retryable: true });
       return;
     }
+    if (redactFaults?.afterVolumeLock) await redactFaults.afterVolumeLock(tx);
     // The rows this transaction changes, locked before the blockers and the
-    // forks are read: a restore, a fork or a mount that reads one of them FOR
-    // SHARE either committed first (and is seen below) or waits for this
-    // transaction and then sees the tombstone or the new image sha.
+    // forks are read: a restore, a fork, a mount, an upload intent or a tag
+    // that reads one of them FOR SHARE either committed first (and is seen
+    // below) or waits for this transaction and then sees the tombstone or the
+    // new image sha.
     const changed = [...new Set([...rec.commits, ...scrubbed.map((h) => h.commitId)])].sort();
-    await tx.execute(sql`SELECT id FROM volume_commits WHERE id IN (${ids(changed)}) ORDER BY id FOR UPDATE`);
+    await tx.execute(sql`SELECT id FROM volume_commits WHERE id = ANY(${idArray(changed)}) ORDER BY id FOR UPDATE`);
     const bases = plan.versions.map((x) => x.base_id).filter((x): x is string => !!x);
     const now = await blockersOf(rec.volumeId, [...new Set([...rec.commits, ...plan.holders.map((h) => h.commit_id), ...bases])], tx);
     if (anyBlocker(now)) {
@@ -451,15 +532,27 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
       return;
     }
     const oldSha = new Map(plan.holders.map((h) => [h.commit_id, h.image_sha]));
-    for (const h of scrubbed) {
-      // The new image.json is held in Postgres until it is in the bucket
-      // (meta.ts): every reader, the sweep included, gets it by its sha.
-      const got = await tx.execute(sql`UPDATE volume_commits SET image_sha = ${h.imageSha!}, s3_written = false, meta_flushed = false
-        WHERE id = ${h.commitId} AND volume_id = ${rec.volumeId} AND image_sha = ${oldSha.get(h.commitId) ?? ''} AND purged_at IS NULL RETURNING id`) as unknown[];
+    if (scrubbed.length) {
+      // Every swap in one statement (up to MAX_REDACT_HOLDERS rows, while
+      // this transaction holds the volume row): a holder only while it still
+      // has the image the host scrubbed and is not purged.
+      const got = await tx.execute(sql`
+        UPDATE volume_commits c SET image_sha = n.sha, s3_written = false, meta_flushed = false
+          FROM unnest(${idArray(scrubbed.map((h) => h.commitId))}, ${idArray(scrubbed.map((h) => h.imageSha!))},
+                      ${idArray(scrubbed.map((h) => oldSha.get(h.commitId) ?? ''))}) AS n(id, sha, old)
+         WHERE c.id = n.id AND c.volume_id = ${rec.volumeId} AND c.image_sha = n.old AND c.purged_at IS NULL
+        RETURNING c.id`) as unknown[];
       // A holder purged (retention) or changed since the plan: nothing of
       // this transaction stays; the failure is written after the rollback.
-      if (!got.length) throw new RolledBack();
-      await tx.insert(volumeCommitMeta).values({ commitId: h.commitId, volumeId: rec.volumeId, orgId: rec.orgId, kind: 'image', sha: h.imageSha!, body: Buffer.from(h.imageJson!, 'base64') }).onConflictDoNothing();
+      if (got.length !== scrubbed.length) throw new RolledBack();
+      // The new image.json is held in Postgres until it is in the bucket
+      // (meta.ts): every reader, the sweep included, gets it by its sha.
+      // 1,000 rows (6,000 parameters) a statement.
+      for (let i = 0; i < scrubbed.length; i += 1000) {
+        await tx.insert(volumeCommitMeta).values(scrubbed.slice(i, i + 1000).map((h) => ({
+          commitId: h.commitId, volumeId: rec.volumeId, orgId: rec.orgId, kind: 'image', sha: h.imageSha!, body: Buffer.from(h.imageJson!, 'base64'),
+        }))).onConflictDoNothing();
+      }
     }
     await tx.update(volumeCommits).set({
       redactedAt: sql`now()`, purgedAt: sql`COALESCE(${volumeCommits.purgedAt}, now())`, expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())`,
@@ -468,7 +561,7 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
     const tags = await tx.delete(volumeTags).where(and(eq(volumeTags.volumeId, rec.volumeId), inArray(volumeTags.commitId, rec.commits))).returning({ name: volumeTags.name });
     await tx.delete(volumeCommitMeta).where(inArray(volumeCommitMeta.commitId, rec.commits));
     const subs = await tx.delete(volumeSubimages).where(and(eq(volumeSubimages.volumeId, rec.volumeId),
-      inArray(volumeSubimages.commitId, [...rec.commits, ...scrubbed.map((h) => h.commitId)]))).returning({ c: volumeSubimages.commitId, p: volumeSubimages.subPath });
+      sql`${volumeSubimages.commitId} = ANY(${idArray(changed)})`)).returning({ c: volumeSubimages.commitId, p: volumeSubimages.subPath });
     const pending = {
       flush: scrubbed.map((h) => h.commitId),
       delete_commits: rec.commits,
@@ -476,6 +569,7 @@ export async function finishRedaction(id: string): Promise<RedactionRow | null> 
       tags: tags.map((t: { name: string }) => t.name),
     };
     await tx.update(volumeCommitRedactions).set({ state: 'cleaning', plan, removedPaths: removed, pending }).where(eq(volumeCommitRedactions.id, id));
+    if (redactFaults?.beforeCommit) await redactFaults.beforeCommit(tx);
   }).catch((e: unknown) => { if (!(e instanceof RolledBack)) throw e; return 'retry' as const; });
   if (after === 'retry') {
     // The swap was rolled back with the failure: write the failure alone.
@@ -507,9 +601,9 @@ async function cleanRedaction(rec: RedactionRow): Promise<RedactionRow> {
   try {
     if (s3 && vol) {
       const del = (k: string) => deleteObject(s3, k).catch((e) => { if (!isNotFound(e)) throw e; });
-      for (const c of p.flush ?? []) {
-        if (!await flushCommitMeta({ id: c, volumeId: rec.volumeId, orgId: rec.orgId })) throw new Error(`the held image.json of ${c} was not flushed`);
-      }
+      // flushCommitMeta throws when a put fails (after its retries); its one
+      // false answer is "no bucket", which the branch above excludes.
+      for (const c of p.flush ?? []) await flushCommitMeta({ id: c, volumeId: rec.volumeId, orgId: rec.orgId });
       for (const c of p.delete_commits ?? []) {
         await Promise.all(COMMIT_FILES.map((f) => del(`${commitDir(s3.cfg, rec.orgId, rec.volumeId, c)}${f}`)));
       }

@@ -1074,11 +1074,14 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
           // As before the claim: a failed delete leaves the commit unpurged
           // and as expired as the read found it (an expired_at the claim
           // wrote, from the same now() as purged_at, is taken back too), for
-          // the next pass to try again.
+          // the next pass to try again. Never a redacted one: a redaction
+          // that tombstoned it since the claim kept the claim's purged_at
+          // (vol/redact.ts COALESCE), and a tombstone is never revived; its
+          // files go with the redaction's cleanup or the reaper.
           if (purgeFaults?.takeBack) await purgeFaults.takeBack(r.id);
           await sdb.execute(sql`UPDATE volume_commits
             SET purged_at = NULL, expired_at = CASE WHEN expired_at = purged_at THEN NULL ELSE expired_at END
-            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
+            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz AND redacted_at IS NULL`);
           throw e;
         }
         n++;

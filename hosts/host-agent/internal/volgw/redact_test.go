@@ -313,6 +313,253 @@ func TestRedactJournalCopy(t *testing.T) {
 	}
 }
 
+// A data=journal guest logs file data in the journal, and a write it
+// overwrote before the commit is then only there. jj writes notes2.txt and
+// its journal holds two intact transactions: one logged the block bitmap of
+// group 0 as c3 has it in place (metadata), one logged a block of notes2.txt
+// with other bytes (journalSecret, overwritten since). h removes notes2.txt
+// and keeps jj's clean journal. The logged file data is jj's content: h's
+// journal copy is zeroed with its residue. The logged metadata is not
+// content: c3 serves those bytes in place, is no holder, and the run
+// applies.
+func TestRedactFindsFileDataInItsJournal(t *testing.T) {
+	r := newRedactRig(t)
+	j := r.write(r.c3, "notes2.txt", benchBytes(11, volimg.FSBlockSize))
+	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, j)
+	r.must(err)
+	img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+	m3, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, r.c3)
+	r.must(err)
+	c3img := volimg.NewLayered(r.ctx, r.st, r.org, m3, 1<<30)
+	bmOff := blockBitmap0(t, c3img)
+	meta := make([]byte, volimg.FSBlockSize)
+	_, err = c3img.ReadAt(meta, bmOff)
+	r.must(err)
+	if volimg.IsZero(meta) {
+		t.Fatal("rig: c3's block bitmap is all zeros")
+	}
+	home := uint64(r.firstOff(j, "notes2.txt") / volimg.FSBlockSize)
+	writeJbd2Txns(t, r.helper, img, [][]jbd2Logged{
+		{{home: uint64(bmOff / volimg.FSBlockSize), data: meta}},
+		{{home: home, data: journalSecret()}},
+	})
+	jj := r.publish(img, r.commitID(), redactIdx(r, j))
+	h := r.mutate(jj, MutateOp{Op: "remove", Path: "/notes2.txt"})
+	if unitsWith(r, h, journalMarker) == 0 {
+		t.Fatal("rig: h's journal lost jj's transaction")
+	}
+	files := r.fileBytes(h)
+	res, err := r.g.Redact(r.ctx, RedactReq{OrgID: r.org, VolumeID: r.vol, Apply: true,
+		Redact: []RedactCommit{{Commit: jj, Base: r.c3}}, Holders: []volimg.CommitRef{r.g0, r.c3, h}})
+	r.must(err)
+	hh := holderOf(res, h.CommitID)
+	if !res.Applied || hh == nil || hh.Journal == 0 || hh.Residue == 0 || len(hh.Live) != 0 {
+		t.Fatalf("applied=%v units=%d holders=%+v, want h's journal copy and residue scrubbed", res.Applied, res.Units, res.Holders)
+	}
+	for _, x := range res.Holders {
+		if x.CommitID != h.CommitID {
+			t.Fatalf("%s holds jj's content: %+v", x.CommitID, x)
+		}
+	}
+	ref := r.putImage(h, *hh)
+	if n := unitsWith(r, ref, journalMarker); n != 0 {
+		t.Fatalf("scrubbed h still holds %d units of the logged write", n)
+	}
+	after := r.fileBytes(ref)
+	for p, b := range files {
+		if !bytes.Equal(after[p], b) {
+			t.Fatalf("%s changed", p)
+		}
+	}
+	r.fsck(ref)
+}
+
+// A data=journal guest that overwrote a base file and then removed it, both
+// before the commit: the new bytes are only in the journal, logged for a
+// block that the base's after.txt used and jj freed. They are jj's content
+// although no file of jj covers that block: h keeps jj's clean journal and
+// gets that copy zeroed.
+func TestRedactFindsALoggedWriteToAFileItRemoved(t *testing.T) {
+	r := newRedactRig(t)
+	home := uint64(r.firstOff(r.c3, "after.txt") / volimg.FSBlockSize)
+	j := r.mutate(r.c3, MutateOp{Op: "remove", Path: "/after.txt"})
+	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, j)
+	r.must(err)
+	img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+	writeJbd2Txns(t, r.helper, img, [][]jbd2Logged{{{home: home, data: removedSecret()}}})
+	jj := r.publish(img, r.commitID(), redactIdx(r, j))
+	h := r.mutate(jj, MutateOp{Op: "remove", Path: "/keep/a"})
+	if unitsWith(r, h, removedMarker) == 0 {
+		t.Fatal("rig: h's journal lost jj's transaction")
+	}
+	files := r.fileBytes(h)
+	res, err := r.g.Redact(r.ctx, RedactReq{OrgID: r.org, VolumeID: r.vol, Apply: true,
+		Redact: []RedactCommit{{Commit: jj, Base: r.c3}}, Holders: []volimg.CommitRef{r.g0, r.c3, h}})
+	r.must(err)
+	hh := holderOf(res, h.CommitID)
+	if !res.Applied || res.Units == 0 || hh == nil || hh.Journal == 0 || len(hh.Live) != 0 {
+		t.Fatalf("applied=%v units=%d holders=%+v, want the logged write as jj's content and h's journal copy scrubbed", res.Applied, res.Units, res.Holders)
+	}
+	ref := r.putImage(h, *hh)
+	if n := unitsWith(r, ref, removedMarker); n != 0 {
+		t.Fatalf("scrubbed h still holds %d units of the logged write", n)
+	}
+	after := r.fileBytes(ref)
+	for p, b := range files {
+		if !bytes.Equal(after[p], b) {
+			t.Fatalf("%s changed", p)
+		}
+	}
+	r.fsck(ref)
+}
+
+var journalMarker = []byte("JOURNAL-ONLY-WRITE-41b7e2c9|")
+
+func journalSecret() []byte {
+	return bytes.Repeat(journalMarker, volimg.FSBlockSize/len(journalMarker)+1)[:volimg.FSBlockSize]
+}
+
+var removedMarker = []byte("LOGGED-THEN-REMOVED-5c0d9a13|")
+
+func removedSecret() []byte {
+	return bytes.Repeat(removedMarker, volimg.FSBlockSize/len(removedMarker)+1)[:volimg.FSBlockSize]
+}
+
+// unitsWith counts the 4 KiB units of a commit's image that hold marker.
+func unitsWith(r *redactRig, ref volimg.CommitRef, marker []byte) int {
+	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, ref)
+	r.must(err)
+	l := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+	buf := make([]byte, volimg.BlockSize)
+	n := 0
+	for i := int64(0); i < m.NumBlocks(); i++ {
+		if _, hole := m.Block(i); hole {
+			continue
+		}
+		_, err := l.ReadAt(buf, i*volimg.BlockSize)
+		r.must(err)
+		for k := 0; k < volimg.BlockSize; k += volimg.FSBlockSize {
+			if bytes.Contains(buf[k:k+volimg.FSBlockSize], marker[:16]) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// blockBitmap0 is the image offset of block group 0's block bitmap, read
+// from the group descriptor table.
+func blockBitmap0(t *testing.T, img *volimg.Layered) int64 {
+	le := binary.LittleEndian
+	sb := make([]byte, 1024)
+	if _, err := img.ReadAt(sb, 1024); err != nil {
+		t.Fatal(err)
+	}
+	bs := uint64(1024) << le.Uint32(sb[24:])
+	desc := make([]byte, 64)
+	if _, err := img.ReadAt(desc, int64((uint64(le.Uint32(sb[20:]))+1)*bs)); err != nil {
+		t.Fatal(err)
+	}
+	blk := uint64(le.Uint32(desc[0:]))
+	if le.Uint32(sb[0x60:])&0x80 != 0 && le.Uint16(sb[0xFE:]) >= 64 { // 64bit descriptors
+		blk |= uint64(le.Uint32(desc[0x20:])) << 32
+	}
+	return int64(blk * bs)
+}
+
+type jbd2Logged struct {
+	home uint64
+	data []byte
+}
+
+// writeJbd2Txns writes transactions into img's journal log, one after the
+// other from 8 blocks past s_first, in the on-disk format of
+// include/linux/jbd2.h: per transaction a descriptor block (header, one tag
+// per logged block: the first carries the journal uuid, the last
+// JBD2_FLAG_LAST_TAG), the logged blocks, and a commit block of the same
+// sequence. The journal superblock is not touched: the log stays clean.
+func writeJbd2Txns(t *testing.T, helper string, img *volimg.Layered, txns [][]jbd2Logged) {
+	at := map[uint64]int64{}
+	for _, x := range journalExtents(t, helper, img) {
+		for k := uint64(0); k*volimg.FSBlockSize < x.Len; k++ {
+			at[x.FileOff/volimg.FSBlockSize+k] = int64(x.ImageOff + k*volimg.FSBlockSize)
+		}
+	}
+	be := binary.BigEndian
+	js := make([]byte, 1024)
+	if _, err := img.ReadAt(js, at[0]); err != nil {
+		t.Fatal(err)
+	}
+	if be.Uint32(js[0:]) != 0xC03B3998 || be.Uint32(js[12:]) != volimg.FSBlockSize {
+		t.Fatalf("rig: journal superblock magic %x block size %d", be.Uint32(js[0:]), be.Uint32(js[12:]))
+	}
+	incompat := be.Uint32(js[40:])
+	is64, csum2, csum3 := incompat&0x2 != 0, incompat&0x8 != 0, incompat&0x10 != 0
+	t.Logf("journal: first %d maxlen %d incompat %#x", be.Uint32(js[20:]), be.Uint32(js[16:]), incompat)
+	put := func(l uint64, b []byte) {
+		off, ok := at[l]
+		if !ok {
+			t.Fatalf("rig: journal block %d is not mapped", l)
+		}
+		if _, err := img.WriteAt(b, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := uint64(be.Uint32(js[20:])) + 8
+	seq := be.Uint32(js[24:]) + 100
+	for _, txn := range txns {
+		d := make([]byte, volimg.FSBlockSize)
+		be.PutUint32(d[0:], 0xC03B3998)
+		be.PutUint32(d[4:], 1)
+		be.PutUint32(d[8:], seq)
+		o := 12
+		for i, x := range txn {
+			flags := uint32(0)
+			if i > 0 {
+				flags |= 2 // JBD2_FLAG_SAME_UUID
+			}
+			if i == len(txn)-1 {
+				flags |= 8 // JBD2_FLAG_LAST_TAG
+			}
+			be.PutUint32(d[o:], uint32(x.home))
+			switch {
+			case csum3: // journal_block_tag3_t
+				be.PutUint32(d[o+4:], flags)
+				be.PutUint32(d[o+8:], uint32(x.home>>32))
+				o += 16
+			default: // journal_block_tag_t
+				be.PutUint16(d[o+6:], uint16(flags))
+				n := 8
+				if is64 {
+					be.PutUint32(d[o+8:], uint32(x.home>>32))
+					n = 12
+				}
+				if csum2 {
+					n += 2
+				}
+				o += n
+			}
+			if i == 0 {
+				copy(d[o:], js[48:64])
+				o += 16
+			}
+		}
+		put(l, d)
+		for _, x := range txn {
+			l++
+			put(l, x.data)
+		}
+		l++
+		c := make([]byte, volimg.FSBlockSize)
+		be.PutUint32(c[0:], 0xC03B3998)
+		be.PutUint32(c[4:], 2)
+		be.PutUint32(c[8:], seq)
+		put(l, c)
+		l++
+		seq++
+	}
+}
+
 func TestRedactRefusesInlineData(t *testing.T) {
 	r := newRedactRig(t)
 	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, r.c1)

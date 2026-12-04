@@ -6,7 +6,7 @@ import { sql } from 'drizzle-orm';
 import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
 import { volLimits } from '../config';
-import { freshMountRow, mountedImages, mountedImagesCheck, mountedImagesSql, volMountPayload, type MountRow, type PreparedMount } from './mounts';
+import { freshMountRow, mountedImages, mountedImagesSql, volMountPayload, type MountRow, type PreparedMount } from './mounts';
 import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
@@ -53,8 +53,14 @@ export type TerminalCreateMountPlan = NonNullable<ReturnType<typeof terminalCrea
  * a failed INSERT and aborted checks, before the connection may be retried. */
 export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan): Promise<void> {
   const ids = [...new Set(plan.rows.map(r => r.volumeId))].sort();
-  // The mounted versions' images read again FOR SHARE (mounts.ts
-  // mountedImages: a redaction may have scrubbed one since it was prepared).
+  // The mounted versions read again FOR SHARE (mounts.ts mountedImages: a
+  // redaction may have scrubbed one since it was prepared). The lock is what
+  // this read is for: a redaction's final transaction that locked the version
+  // first is waited for, and one that comes later waits for this create and
+  // then sees its row. The comparison is the plan check's: it reads the image
+  // sha after this read and refuses a changed one (PTA05 "terminal mount
+  // commit bytes changed"). This create takes no volume row lock of its own
+  // (the rows' foreign key takes KEY SHARE).
   const imagesQ = mountedImagesSql(plan.images);
   const sent = inOrder(tx, [
     sql`SELECT set_config('pt.mount_prior_timeout', current_setting('lock_timeout'), true),
@@ -69,7 +75,5 @@ export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan
   ]);
   const first = Promise.all(sent);
   first.catch(() => {});
-  return Promise.allSettled(sent).then(() => first).then((res) => {
-    if (imagesQ) mountedImagesCheck(plan.images, res[1] as Array<{ id: string; image_sha: string }>);
-  });
+  return Promise.allSettled(sent).then(() => first).then(() => {});
 }

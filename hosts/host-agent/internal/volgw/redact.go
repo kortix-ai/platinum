@@ -15,10 +15,12 @@ import (
 // redacts, each with the commit its content is measured against, and every
 // other commit of the volume that may still hold that content.
 type RedactReq struct {
-	VolumeID string             `json:"volumeId"`
-	OrgID    string             `json:"orgId"`
-	Redact   []RedactCommit     `json:"redact"`
-	Holders  []volimg.CommitRef `json:"holders"`
+	VolumeID string         `json:"volumeId"`
+	OrgID    string         `json:"orgId"`
+	Redact   []RedactCommit `json:"redact"`
+	// Holders: oldest first (the control plane sends them by creation
+	// time); RedactNothing.AddedBy names the first that serves the content.
+	Holders []volimg.CommitRef `json:"holders"`
 	// Apply: scrub the holders' residue and journal units (blocks and map
 	// segments are stored; each new image.json comes back in the result for
 	// the control plane to put in place). False: only report. Nothing is
@@ -46,7 +48,12 @@ type RedactResult struct {
 	JournalUnits int            `json:"journalUnits"`
 	Paths        []RedactPaths  `json:"paths"`
 	Holders      []RedactHolder `json:"holders"`
-	// Applied: the scrubbed images are stored (Apply and no live holder).
+	// Nothing: redacted commits that wrote file data, all of which their
+	// base already serves in a file and no other redacted commit wrote: the
+	// run has nothing of theirs to remove, and is not applied.
+	Nothing []RedactNothing `json:"nothing"`
+	// Applied: the scrubbed images are stored (Apply, no live holder and no
+	// commit in Nothing).
 	Applied bool `json:"applied"`
 	// ScannedBytes: the stored block bytes read and hashed.
 	ScannedBytes int64 `json:"scannedBytes"`
@@ -57,6 +64,17 @@ type RedactResult struct {
 type RedactPaths struct {
 	CommitID string   `json:"commitId"`
 	Paths    []string `json:"paths"`
+}
+
+// RedactNothing is a redacted commit with nothing to redact: Units are the
+// distinct units it wrote, all served by its base (BaseID) in a file;
+// AddedBy is the oldest holder that serves them in a file (the version that
+// added them, when it is kept), or "".
+type RedactNothing struct {
+	CommitID string `json:"commitId"`
+	BaseID   string `json:"baseId"`
+	AddedBy  string `json:"addedBy,omitempty"`
+	Units    int    `json:"units"`
 }
 
 // RedactHolder is one commit that holds redacted units.
@@ -88,7 +106,7 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 	}
 	ctx = volimg.WithVolume(ctx, r.VolumeID)
 	st := g.cfg.Store
-	out := &RedactResult{Paths: []RedactPaths{}, Holders: []RedactHolder{}}
+	out := &RedactResult{Paths: []RedactPaths{}, Holders: []RedactHolder{}, Nothing: []RedactNothing{}}
 	per := make([][]volimg.RedactUnit, len(r.Redact))
 	var all []volimg.RedactUnit
 	for i, c := range r.Redact {
@@ -136,6 +154,30 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 		}
 	}
 	out.Units = len(want)
+	// A commit that wrote units, none of them in the content: its base
+	// serves all of them in a file and no other redacted commit wrote them.
+	// Success would remove none of what the caller named it for.
+	for i, c := range r.Redact {
+		wrote := map[volimg.SHA]bool{}
+		for _, u := range per[i] {
+			wrote[u.Hash] = true
+		}
+		if len(wrote) == 0 || anyIn(wrote, want) {
+			continue
+		}
+		n := RedactNothing{CommitID: c.Commit.CommitID, BaseID: c.Base.CommitID, Units: len(wrote)}
+		for _, h := range r.Holders {
+			hold, err := scan.Holds(ctx, h, wrote)
+			if err != nil {
+				return nil, fmt.Errorf("volgw: redact: holder %s: %w", h.CommitID, err)
+			}
+			if servesFile(hold) {
+				n.AddedBy = h.CommitID
+				break
+			}
+		}
+		out.Nothing = append(out.Nothing, n)
+	}
 	holds := make([]volimg.RedactHold, 0, len(r.Holders))
 	live := false
 	for _, h := range r.Holders {
@@ -154,7 +196,7 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 	for _, h := range r.Holders {
 		byID[h.CommitID] = h
 	}
-	out.Applied = r.Apply && !live
+	out.Applied = r.Apply && !live && len(out.Nothing) == 0
 	for _, hold := range holds {
 		res := RedactHolder{CommitID: hold.CommitID, Live: hold.Live, Residue: len(hold.Residue), Journal: len(hold.Journal)}
 		if out.Applied {
@@ -173,8 +215,26 @@ func (g *Gateway) Redact(ctx context.Context, r RedactReq) (*RedactResult, error
 	}
 	out.ScannedBytes = scan.Scanned
 	out.ElapsedMs = time.Since(start).Milliseconds()
-	g.cfg.Logf("[volgw] redact %s: %d units (%d in journals), %d holders, %d MiB read, applied=%v, %dms", r.VolumeID, out.Units, out.JournalUnits, len(out.Holders), out.ScannedBytes>>20, out.Applied, out.ElapsedMs)
+	g.cfg.Logf("[volgw] redact %s: %d units (%d in journals), %d holders, %d with nothing to redact, %d MiB read, applied=%v, %dms", r.VolumeID, out.Units, out.JournalUnits, len(out.Holders), len(out.Nothing), out.ScannedBytes>>20, out.Applied, out.ElapsedMs)
 	return out, nil
+}
+
+func anyIn(a, b map[volimg.SHA]bool) bool {
+	for h := range a {
+		if b[h] {
+			return true
+		}
+	}
+	return false
+}
+
+func servesFile(h volimg.RedactHold) bool {
+	for _, l := range h.Live {
+		if l.Owner == "file" {
+			return true
+		}
+	}
+	return false
 }
 
 func redactRefs(rs []RedactCommit) []volimg.CommitRef {

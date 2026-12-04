@@ -21,15 +21,43 @@
 //     resolve as a pinned mount does), the history and GET /commits/{id} list
 //     the tombstone, the purge claim refuses it, the GC roots leave it out,
 //     and the purged-commit reaper keeps its row.
+//
+// Further down (each section says what it covers): the host's
+// nothing_to_redact answer, the lock order of the final transaction against
+// every mount path, upload intents, restores, forks and file writes, the
+// count cap, a purge's take-back, and the guards a mutation of each removes.
 import { afterAll, beforeAll, expect } from 'bun:test';
-import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sql } from 'drizzle-orm';
+
+// The volume gateway's address, its CA and the grant signer are read when the
+// API modules load: a files API write below builds through a stand-in
+// gateway served over TLS, as a host serves it.
+const gwDir = mkdtempSync(join(tmpdir(), 'pt-vol-redact-'));
+const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+  '-keyout', join(gwDir, 'key.pem'), '-out', join(gwDir, 'cert.pem'), '-days', '1', '-subj', '/CN=127.0.0.1',
+  '-addext', 'subjectAltName=IP:127.0.0.1']);
+if (gen.exitCode !== 0) throw new Error(`openssl: ${gen.stderr.toString()}`);
+const gwProbe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+const gwPort = gwProbe.port;
+gwProbe.stop(true);
+process.env.PT_VSOCK_PROXY_PORT = String(gwPort);
+process.env.PT_VSOCK_PROXY_CA = join(gwDir, 'cert.pem');
+process.env.PT_CACHE_GRANT_ACTIVE_KID = 'vol-redact-int';
+process.env.PT_CACHE_GRANT_PRIVATE_KEY = Buffer.alloc(32, 46).toString('base64url');
+
+const { dbTest, intPg, DB_READY } = await import('../test/integration');
+const { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } = await import('../test/factories');
 
 const store = new Map<string, Uint8Array>();
 /** One PUT the test holds until it releases it (a restore's or a fork's copy). */
 let hold: { match: (key: string) => boolean; reached: () => void; release: Promise<void> } | null = null;
 /** PUTs the bucket refuses (403: not retried). */
 let refusePut: ((key: string) => boolean) | null = null;
+/** DELETEs the bucket refuses (403). */
+let refuseDelete: ((key: string) => boolean) | null = null;
 /** Wait for the held PUT; a request that answers first fails the test with its answer. */
 async function reachedOrAnswered(held: { reached: Promise<void> }, req: Promise<Response>): Promise<void> {
   await Promise.race([held.reached, req.then(async (r) => { throw new Error(`answered before its copy: ${r.status} ${await r.clone().text()}`); })]);
@@ -45,7 +73,11 @@ const server = Bun.serve({
   port: 0,
   async fetch(req) {
     const key = new URL(req.url).pathname.split('/').slice(2).map(decodeURIComponent).join('/');
-    if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
+    if (req.method === 'DELETE') {
+      if (refuseDelete?.(key)) return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
+      store.delete(key);
+      return new Response(null, { status: 204 });
+    }
     if (req.method === 'PUT') {
       if (refusePut?.(key)) return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
       const src = req.headers.get('x-amz-copy-source');
@@ -69,6 +101,44 @@ process.env.PT_S3_PREFIX = 'it';
 process.env.PT_S3_ACCESS_KEY = 'test';
 process.env.PT_S3_SECRET_KEY = 'test';
 
+/**
+ * The stand-in gateway: builds every write and upload as a new image named
+ * after its commit id. A file write's build is held while `gwHold` is set,
+ * until the test releases it; an upload's commit answers with the base its
+ * plan was given, as volgw does.
+ */
+let gwHold: { reached: () => void; release: Promise<void> } | null = null;
+const gwPlans = new Map<string, { base: unknown; commitId: string }>();
+const gwBuilt = (commitId: string) => {
+  const hex = new Bun.CryptoHasher('sha256').update(commitId).digest('hex');
+  return { commit: { commitId, imageSha: hex, indexSha: hex, sizeBytes: 1024 ** 3 }, logicalBytes: 5, fileCount: 1, stats: {} };
+};
+const gateway = Bun.serve({
+  hostname: '127.0.0.1', port: gwPort,
+  tls: { cert: readFileSync(join(gwDir, 'cert.pem')), key: readFileSync(join(gwDir, 'key.pem')) },
+  async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/v1/vol-gw/write' && req.method === 'PUT') {
+      await req.arrayBuffer();
+      if (gwHold) { const h = gwHold; gwHold = null; h.reached(); await h.release; }
+      return Response.json(gwBuilt(u.searchParams.get('commitId')!));
+    }
+    if (u.pathname === '/v1/vol-gw/uploads' && req.method === 'POST') {
+      const b = await req.json() as { base: unknown; commitId: string };
+      const uploadId = `vu_red_${gwPlans.size + 1}`;
+      gwPlans.set(uploadId, { base: b.base, commitId: b.commitId });
+      return Response.json({ uploadId, missing: [], expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    }
+    const m = /^\/v1\/vol-gw\/uploads\/([^/]+)\/commit$/.exec(u.pathname);
+    if (m && req.method === 'POST') {
+      const p = gwPlans.get(decodeURIComponent(m[1]!));
+      if (!p) return Response.json({ code: 'not_found', error: 'no such upload' }, { status: 404 });
+      return Response.json({ ...gwBuilt(p.commitId), base: p.base, files: 1 });
+    }
+    return Response.json({ code: 'unavailable', error: 'stand-in gateway' }, { status: 503 });
+  },
+});
+
 const { Hono } = await import('hono');
 const pg = intPg();
 const GIB = 1024 ** 3;
@@ -81,7 +151,9 @@ const NEW_SHA = (id: string) => new Bun.CryptoHasher('sha256').update(Buffer.fro
 let org = '';
 let host = '';
 let fp = '';
+let tpl = '';
 const made: string[] = [];
+const sbxs: string[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_redact_test', userId: null, scopes: null }); await next(); });
 const send = (method: string, path: string, body?: unknown) => app.request(`/v1/volumes${path}`, {
@@ -92,20 +164,25 @@ const redact = (v: string, body: Record<string, unknown>) => send('POST', `/${v}
 beforeAll(async () => {
   if (!DB_READY) return;
   await (await import('../config')).loadConfig();
-  const { volumesRoute } = await import('./volumes');
+  const { volumesRoute, sandboxVolumesRoute } = await import('./volumes');
   app.route('/v1/volumes', volumesRoute);
+  app.route('/v1/sandboxes', sandboxVolumesRoute);
   const { volS3, volStorageFingerprint } = await import('../vol/s3');
   fp = volStorageFingerprint(volS3()!.cfg);
   org = await makeOrg(pg);
   // Each test makes a volume; the fork test reaches the count check.
   await (await import('../config')).patchOrgOverride(org, { set: { volMaxCount: 100 } }, 'volumes.redact.int');
   host = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 12, vol_config_fingerprint = ${fp}, last_heartbeat = now() + interval '1 hour',
+  // Also the volume gateway of the files API write below: the stand-in above, over TLS.
+  await pg`UPDATE hosts SET vol_v = 12, vol_config_fingerprint = ${fp}, last_heartbeat = now() + interval '1 hour', internal_ip = '127.0.0.1', proxy_reachable = true,
              metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 3, "volRedactV": 1}'::jsonb WHERE id = ${host}`;
+  tpl = await makeTemplate(pg);
 });
 
 afterAll(async () => {
   server.stop(true);
+  gateway.stop(true);
+  rmSync(gwDir, { recursive: true, force: true });
   if (!DB_READY) return pg.end();
   await pg`DELETE FROM audit_events WHERE org_id = ${org}`;
   if (made.length) {
@@ -114,8 +191,15 @@ afterAll(async () => {
     await pg`DELETE FROM volume_commit_intents WHERE volume_id IN ${pg(made)}`;
     await pg`DELETE FROM volume_tags WHERE volume_id IN ${pg(made)}`;
     await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(made)}`;
+    await pg`UPDATE volumes SET attached_to = NULL WHERE id IN ${pg(made)}`;
     await pg`DELETE FROM volumes WHERE id IN ${pg(made)}`;
   }
+  if (sbxs.length) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxs)}`;
+    await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxs)}`;
+  }
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${host}`;
   await pg`DELETE FROM hosts WHERE id = ${host}`;
   await (await import('../config')).patchOrgOverride(org, { unset: ['volMaxCount'] }, 'volumes.redact.int').catch(() => {});
@@ -642,4 +726,687 @@ dbTest('a host that refuses a scan past its cap: 422 redaction_too_large', async
   const j = await r.json() as any;
   expect(r.status, JSON.stringify(j)).toBe(422);
   expect(j.code).toBe('redaction_too_large');
+}, 60_000);
+
+// ── delta 2: the second review ──────────────────────────────────────────────
+//
+// H1: a version with nothing of its own to remove (nothing_to_redact), and one
+// that wrote no file data at all. M1: the final transaction against each mount
+// path, an upload intent, a tag and a files API write, with the final
+// transaction paused at a known point (vol/redact.ts __redactFaults). M2: the
+// count cap. M3: a purge's take-back. Then the guards a mutation of each
+// removed: a restore or fork of a holder, the image check of each mount path,
+// the blockers read under the row locks, a bad image.json, one audit, and the
+// metadata flush loop.
+
+/** Poll every 10 ms until `probe` returns a value; fail after `ms`. */
+async function until<T>(probe: () => Promise<T | null | undefined | false>, what: string, ms = 5_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const got = await probe();
+    if (got) return got;
+    if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for ${what}`);
+    await new Promise((ok) => setTimeout(ok, 10));
+  }
+}
+/**
+ * The backends waiting on a lock that `pid` holds. A second finishRedaction
+ * of the same record (the command hook and the waiting request both call it)
+ * waits on the record row: not the operation a test watches.
+ */
+const waitersOn = async (pid: number): Promise<number[]> => (await pg`
+  SELECT pid FROM pg_stat_activity
+   WHERE wait_event_type = 'Lock' AND ${pid}::int = ANY(pg_blocking_pids(pid)) AND query NOT LIKE '%volume_commit_redactions%'`).map((r: any) => Number(r.pid));
+const waiterOn = (pid: number, what: string) => until(async () => (await waitersOn(pid))[0], `${what} to wait on backend ${pid}`);
+/** A promise's outcome as a value: what it resolved to, or the error's code, status and message. */
+type Outcome<T> = { ok: true; v: T } | { ok: false; code?: string; status?: number; message: string };
+const settle = <T>(p: Promise<T>): Promise<Outcome<T>> => p.then(
+  (v) => ({ ok: true as const, v }),
+  (e: any) => ({ ok: false as const, code: e?.code ?? e?.cause?.code, status: e?.status, message: [e?.message, e?.cause?.message].filter(Boolean).join(' | ') }));
+const pidOf = async (tx: any): Promise<number> => Number(((await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as Array<{ pid: number }>)[0]!.pid);
+
+/**
+ * A redaction whose final transaction pauses at `at` (vol/redact.ts
+ * __redactFaults), once. Resolves when it paused, with its backend pid;
+ * `release` lets it go on; `run` is the request with the fake host.
+ */
+async function redactPaused(v: Vol, at: 'afterVolumeLock' | 'beforeCommit', body: Record<string, unknown>, answer: Answer) {
+  const { __redactFaults } = await import('../vol/redact');
+  let paused!: (pid: number) => void;
+  let open!: () => void;
+  const reached = new Promise<number>((ok) => { paused = ok; });
+  const gate = new Promise<void>((ok) => { open = ok; });
+  __redactFaults({ [at]: async (tx: any) => { __redactFaults(null); paused(await pidOf(tx)); await gate; } });
+  const release = () => { __redactFaults(null); open(); };
+  const run = withHost(redact(v.name, body), answer);
+  run.catch(() => {});
+  try {
+    const pid = await Promise.race([reached, run.then(async ([r]) => { throw new Error(`answered before its final transaction paused: ${r.status} ${await r.clone().text()}`); })]);
+    return { pid, run, release };
+  } catch (e) { release(); throw e; }
+}
+
+async function sandboxOn(): Promise<string> {
+  const id = await makeSandbox(pg, { orgId: org, templateId: tpl, hostId: host }, { state: 'running' });
+  sbxs.push(id);
+  return id;
+}
+const attach = (sbx: string, body: Record<string, unknown>) => Promise.resolve(app.request(`/v1/sandboxes/${sbx}/volumes/_`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+}));
+const mountRows = async (sbx: string) => (await pg`SELECT id, mounted_commit_id FROM volume_mounts WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`) as any[];
+const mountCommands = async (sbx: string) => Number((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.mount'`)[0]!.n);
+/** The host's side of an attach: each volume.mount command of the sandbox done and its mount mounted, until the attach answers. */
+async function attachAnswered(att: Promise<Response>, sbx: string): Promise<Response> {
+  let done = false;
+  const r = att.finally(() => { done = true; });
+  r.catch(() => {});
+  while (!done) {
+    const cmds = await pg`UPDATE host_commands SET status = 'done', result = '{}'::jsonb, finished_at = now()
+                          WHERE sandbox_id = ${sbx} AND op = 'volume.mount' AND status = 'pending' RETURNING id`;
+    for (const c of cmds) await pg`UPDATE volume_mounts SET state = 'mounted' WHERE command_id = ${c.id} AND state = 'pending'`;
+    await Promise.race([r.then(() => {}, () => {}), new Promise((ok) => setTimeout(ok, 10))]);
+  }
+  return r;
+}
+/** A mount row of the sandbox committed, or a backend waiting on `pid`: which came first. */
+const rowOrWait = (sbx: string, pid: number) => until(async () => {
+  if ((await mountRows(sbx)).length) return 'row' as const;
+  if ((await waitersOn(pid)).length) return 'waited' as const;
+  return null;
+}, `a mount row of ${sbx} or a backend waiting on ${pid}`);
+/** The mount a create, an attach or a terminal plan prepares on `v` at a version, with its image as read then. */
+async function preparedOf(v: Vol, o: { commitId: string; imageSha: string; mountPath?: string; exclusive?: boolean }): Promise<any> {
+  const { resolveVolume } = await import('../vol/service');
+  const vol = (await resolveVolume(org, v.id))!;
+  return {
+    vol, mountPath: o.mountPath ?? '/data', readOnly: false, subPath: '', baseCommitId: o.commitId,
+    commit: { commitId: o.commitId, imageSha: o.imageSha, indexSha: sha('a'), sizeBytes: GIB },
+    ...(o.exclusive ? { exclusive: true } : {}),
+  };
+}
+/** Hold the next files API write at the stand-in gateway until released. */
+function holdWrite(): { reached: Promise<void>; release: () => void } {
+  let reached!: () => void;
+  let release!: () => void;
+  const r = new Promise<void>((ok) => { reached = ok; });
+  gwHold = { reached, release: new Promise<void>((ok) => { release = ok; }) };
+  return { reached: r, release };
+}
+/** volgw's answer for versions whose every unit their base already serves in a file (RedactNothing): nothing applied. */
+const answerNothing = (addedBy: string): Answer => (p) => ({
+  status: 'done',
+  result: {
+    units: 0, journalUnits: 0, applied: false, elapsedMs: 1, scannedBytes: 0, holders: [],
+    paths: p.redact.map((r: any) => ({ commitId: r.commit.commitId, paths: ['settings.json'] })),
+    nothing: p.redact.map((r: any) => ({ commitId: r.commit.commitId, baseId: r.base.commitId, addedBy, units: 3 })),
+  },
+});
+
+dbTest('H1: a version whose every unit its base already serves in a file: 422 nothing_to_redact naming it, its base and the version that added the content; nothing changed; a dry run names the same refusal', async () => {
+  const v = await chain('nothing');
+  // Made between c1 and c2: the holders go to the host oldest first, and
+  // volgw names the first one that serves the content as added_by.
+  const side = await addCommit(v, { baseId: v.c[1]!, at: new Date(Date.now() - 8.5 * MIN) });
+  const before = await rows(v);
+  const [r, payload] = await withHost(redact(v.name, { commits: [v.c[3]] }), answerNothing(v.c[1]!));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(422);
+  expect(j.code).toBe('nothing_to_redact');
+  expect(j.versions).toEqual([{ commit_id: v.c[3], base_id: v.c[2], added_by: v.c[1], units: 3 }]);
+  expect(j.redaction.state).toBe('failed');
+  expect(payload.holders.map((h: any) => h.commitId)).toEqual([v.c[0], v.c[1], side, v.c[2], v.c[4]]);
+  expect(await rows(v)).toEqual(before);
+  for (const c of v.c) for (const k of v.keys(c)) expect(new TextDecoder().decode(store.get(k))).toBe(`${k} original`);
+  const [d] = await withHost(redact(v.name, { commits: [v.c[3]], dry_run: true, confirm_data_loss: undefined }), answerNothing(v.c[1]!));
+  const dj = await d.json() as any;
+  expect(d.status, JSON.stringify(dj)).toBe(200);
+  expect(dj.plan.refusal).toMatchObject({ code: 'nothing_to_redact', status: 422, versions: [{ commit_id: v.c[3], base_id: v.c[2], added_by: v.c[1], units: 3 }] });
+}, 60_000);
+
+dbTest('H1: a version that wrote no file data (a message only) is redacted: 200, its tombstone, no holder scrubbed', async () => {
+  const v = await chain('msgonly');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), (p) => ({
+    status: 'done',
+    result: { units: 0, journalUnits: 0, applied: true, elapsedMs: 1, scannedBytes: 0, holders: [], nothing: [], paths: p.redact.map((x: any) => ({ commitId: x.commit.commitId, paths: [] })) },
+  }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(200);
+  expect(j.plan.scrub).toEqual([]);
+  const after = await rows(v);
+  expect(after.find((x) => x.id === v.c[1]).redacted_at).not.toBeNull();
+  for (const i of [0, 2, 3, 4]) expect(after.find((x) => x.id === v.c[i]).image_sha).toBe(sha(String(i)));
+}, 60_000);
+
+dbTest('M1: an attach of a holder while the final transaction holds the volume row: its mount row lands without waiting on it, and the redaction refuses with 409 redaction_blocked', async () => {
+  const v = await chain('m1attach');
+  const sbx = await sandboxOn();
+  const before = await rows(v);
+  const p = await redactPaused(v, 'afterVolumeLock', { commits: [v.c[1]] }, answerWith({ residue: [v.c[2]!, v.c[3]!, v.c[4]!] }));
+  const att = attach(sbx, { volume: v.name, mount_path: '/data' });
+  att.catch(() => {});
+  let seen: unknown;
+  try { seen = await rowOrWait(sbx, p.pid).catch((e) => e); } finally { p.release(); }
+  const red = await settle(p.run);
+  const a = await attachAnswered(att, sbx);
+  // Before: the row's foreign key waited on the volume row the final
+  // transaction held FOR UPDATE, which then waited on the version the attach
+  // had read FOR SHARE: a deadlock (40P01) one of them lost.
+  expect(seen).toBe('row');
+  expect(red.ok, JSON.stringify(red)).toBe(true);
+  const r = (red as { v: [Response, unknown] }).v[0];
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.blockers.mounts.map((m: any) => m.sandbox_id)).toEqual([sbx]);
+  expect(a.status, await a.clone().text()).toBe(201);
+  expect(await rows(v)).toEqual(before);
+}, 60_000);
+
+dbTest('M1: a shared create of a holder while the final transaction holds the volume row: its row lands without waiting on it, and the redaction refuses with 409 redaction_blocked', async () => {
+  const v = await chain('m1shared');
+  const sbx = await sandboxOn();
+  const before = await rows(v);
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { db } = await import('../db/client');
+  const pm = await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4') });
+  const p = await redactPaused(v, 'afterVolumeLock', { commits: [v.c[1]] }, answerWith({ residue: [v.c[2]!, v.c[4]!] }));
+  const create = settle(db.transaction((tx: any) => writeCreateMounts(tx, sbx, org, host, [pm], tpl, [], false)));
+  let seen: unknown;
+  try { seen = await rowOrWait(sbx, p.pid).catch((e) => e); } finally { p.release(); }
+  const red = await settle(p.run);
+  const c = await create;
+  expect(seen).toBe('row');
+  expect(c.ok, JSON.stringify(c)).toBe(true);
+  expect(red.ok, JSON.stringify(red)).toBe(true);
+  const r = (red as { v: [Response, unknown] }).v[0];
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.blockers.mounts.map((m: any) => m.sandbox_id)).toEqual([sbx]);
+  expect(await rows(v)).toEqual(before);
+}, 60_000);
+
+dbTest('M1: an exclusive create of a holder while the final transaction holds the volume row waits for it, then refuses the scrubbed version with 409 base_changed; the redaction lands', async () => {
+  const v = await chain('m1excl');
+  const sbx = await sandboxOn();
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { db } = await import('../db/client');
+  const pm = await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4'), mountPath: '/work', exclusive: true });
+  const p = await redactPaused(v, 'afterVolumeLock', { commits: [v.c[1]] }, answerWith({ residue: [v.c[2]!, v.c[4]!] }));
+  const create = settle(db.transaction((tx: any) => writeCreateMounts(tx, sbx, org, host, [pm], tpl, [], false)));
+  let waited: unknown;
+  try { waited = await waiterOn(p.pid, 'the exclusive create').catch((e) => e); } finally { p.release(); }
+  const red = await settle(p.run);
+  const c = await create;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(red.ok, JSON.stringify(red)).toBe(true);
+  const r = (red as { v: [Response, unknown] }).v[0];
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(c).toMatchObject({ ok: false, code: 'base_changed', status: 409 });
+  expect(await mountRows(sbx)).toEqual([]);
+  expect((await rows(v)).find((x) => x.id === v.c[4]).image_sha).toBe(NEW_SHA(v.c[4]!));
+}, 60_000);
+
+dbTest('R11d: an attach that read the head before the swap and inserts while the final transaction commits: it waits, then 409 base_changed; no mount row, no volume.mount command', async () => {
+  const v = await chain('attachstale');
+  const sbx = await sandboxOn();
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const att = attach(sbx, { volume: v.name, mount_path: '/data' });
+  att.catch(() => {});
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the attach'), att.then((x) => `answered ${x.status}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const a = await attachAnswered(att, sbx);
+  const b = await a.json() as any;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(a.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('base_changed');
+  expect(await mountRows(sbx)).toEqual([]);
+  expect(await mountCommands(sbx)).toBe(0);
+}, 60_000);
+
+dbTest('a held optional mount retried while the final transaction commits waits for it, then is held again (base_changed): no volume.mount command, no version on its row', async () => {
+  const v = await chain('heldretry');
+  const sbx = await sandboxOn();
+  const { newMountId } = await import('../vol/paths');
+  const mid = newMountId();
+  // Held as a create leaves it (mounts.ts heldRowValues): no version yet, so no blocker; due now.
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state, required, exclusive,
+                                      error_code, error, error_detail, retry_at, attempts)
+           VALUES (${mid}, ${v.id}, ${org}, ${sbx}, ${host}, '/data', '', false, 1, 'pending', false, false,
+                   'volume_locked', 'held', ${pg.json({ request: {} })}, now() - interval '1 second', 0)`;
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const { retryHeldMounts } = await import('../vol/optionalMounts');
+  const retry = settle(retryHeldMounts());
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the held mount retry'), retry.then((x) => `ended ${JSON.stringify(x)}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const got = await retry;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(got.ok, JSON.stringify(got)).toBe(true);
+  expect(await mountCommands(sbx)).toBe(0);
+  const [m] = await pg`SELECT mounted_commit_id, retry_at, error_code FROM volume_mounts WHERE id = ${mid}`;
+  expect(m!.mounted_commit_id).toBeNull();
+  expect(m!.retry_at).not.toBeNull();
+  expect(m!.error_code).toBe('base_changed');
+}, 60_000);
+
+dbTest('a drive conversion\'s block reattach prepared before the swap waits for the final transaction, then 409 base_changed: no mount row, no volume.mount command; one prepared after lands', async () => {
+  const v = await chain('reattach');
+  const { __attachTxForTests: attachTx } = await import('../vol/driveToShared');
+  const { resolveVolume } = await import('../vol/service');
+  const { db } = await import('../db/client');
+  const vol = (await resolveVolume(org, v.id))!;
+  // vol/driveToShared.ts reattachBlock: a mount prepared on the head, then attached in its own transaction.
+  const reattach = async (sbx: string, imageSha: string) => {
+    const pm = await preparedOf(v, { commitId: v.c[4]!, imageSha });
+    const slot = { sandboxId: sbx, hostId: host, mountPath: '/data', subPath: '', readOnly: false, required: null };
+    return settle(db.transaction((tx: any) => attachTx(tx, vol, slot, 'block', pm)));
+  };
+  const raced = await sandboxOn();
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const w = reattach(raced, sha('4'));
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the reattach'), w.then((x) => `ended ${JSON.stringify(x)}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const got = await w;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(got).toMatchObject({ ok: false, code: 'base_changed', status: 409 });
+  expect(await mountRows(raced)).toEqual([]);
+  expect(await mountCommands(raced)).toBe(0);
+  // Prepared before the swap, attached after it.
+  const late = await sandboxOn();
+  expect(await reattach(late, sha('4'))).toMatchObject({ ok: false, code: 'base_changed', status: 409 });
+  expect(await mountRows(late)).toEqual([]);
+  const fresh = await sandboxOn();
+  const ok = await reattach(fresh, NEW_SHA(v.c[4]!));
+  expect(ok.ok, JSON.stringify(ok)).toBe(true);
+  expect((await mountRows(fresh)).length).toBe(1);
+  expect(await mountCommands(fresh)).toBe(1);
+}, 60_000);
+
+dbTest('R11: a mount prepared before the swap and written after it is refused with 409 base_changed on the plain path and in a shared or an exclusive create, and no row lands; one prepared after lands', async () => {
+  const v = await chain('stalemounts');
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[4]!] }));
+  expect(r.status, await r.clone().text()).toBe(200);
+  const { insertMountRows } = await import('../vol/mounts');
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { db } = await import('../db/client');
+  const tries: Array<[string, any, (sbx: string, pm: any) => Promise<unknown>]> = [
+    ['plain rows', await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4') }), (sbx, pm) => db.transaction((tx: any) => insertMountRows(tx, sbx, org, host, [pm], tpl))],
+    ['a shared create', await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4') }), (sbx, pm) => db.transaction((tx: any) => writeCreateMounts(tx, sbx, org, host, [pm], tpl, [], false))],
+    ['an exclusive create', await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4'), mountPath: '/work', exclusive: true }), (sbx, pm) => db.transaction((tx: any) => writeCreateMounts(tx, sbx, org, host, [pm], tpl, [], false))],
+  ];
+  for (const [what, pm, run] of tries) {
+    const sbx = await sandboxOn();
+    const got = await settle(run(sbx, pm));
+    expect(got, what).toMatchObject({ ok: false, code: 'base_changed', status: 409 });
+    expect(await mountRows(sbx), what).toEqual([]);
+  }
+  const sbx = await sandboxOn();
+  const fresh = await preparedOf(v, { commitId: v.c[4]!, imageSha: NEW_SHA(v.c[4]!) });
+  await db.transaction((tx: any) => writeCreateMounts(tx, sbx, org, host, [fresh], tpl, [], false));
+  expect((await mountRows(sbx)).length).toBe(1);
+}, 60_000);
+
+dbTest('R11e: a terminal create plan whose version got a scrubbed image is refused by the plan check (PTA05), whether it raced the final transaction or came after it; one planned on the new image lands', async () => {
+  const v = await chain('terminal');
+  const { terminalCreateMountPlan, writeTerminalCreateMounts } = await import('../vol/terminalCreateMounts');
+  const { db } = await import('../db/client');
+  const planFor = async (sbx: string, imageSha: string) => terminalCreateMountPlan(sbx, org, host, [await preparedOf(v, { commitId: v.c[4]!, imageSha })])!;
+  // Raced: its FOR SHARE read of the version waits for the final transaction, then the check sees the new image.
+  const raced = await sandboxOn();
+  const racedPlan = await planFor(raced, sha('4'));
+  const late = await sandboxOn();
+  const latePlan = await planFor(late, sha('4'));
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const w = settle(db.transaction((tx: any) => writeTerminalCreateMounts(tx, racedPlan)));
+  let waited: unknown;
+  try { waited = await waiterOn(p.pid, 'the terminal create').catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const got = await w;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(got).toMatchObject({ ok: false, code: 'PTA05' });
+  expect((got as { message: string }).message).toMatch(/terminal mount commit bytes changed/);
+  expect(await mountRows(raced)).toEqual([]);
+  // Planned before the swap, written after it.
+  const stale = await settle(db.transaction((tx: any) => writeTerminalCreateMounts(tx, latePlan)));
+  expect(stale).toMatchObject({ ok: false, code: 'PTA05' });
+  expect(await mountRows(late)).toEqual([]);
+  const fresh = await sandboxOn();
+  const freshPlan = await planFor(fresh, NEW_SHA(v.c[4]!));
+  const ok = await settle(db.transaction((tx: any) => writeTerminalCreateMounts(tx, freshPlan)));
+  expect(ok.ok, JSON.stringify(ok)).toBe(true);
+  expect((await mountRows(fresh)).length).toBe(1);
+}, 60_000);
+
+dbTest('R14: the final transaction locks the rows it changes before it reads the blockers: a mount transaction in flight on a holder is waited for, then seen (409 redaction_blocked)', async () => {
+  const v = await chain('inflight');
+  const sbx = await sandboxOn();
+  const before = await rows(v);
+  const { insertMountRows } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  const pm = await preparedOf(v, { commitId: v.c[4]!, imageSha: sha('4') });
+  let gotPid!: (n: number) => void;
+  const pidP = new Promise<number>((ok) => { gotPid = ok; });
+  let commit!: () => void;
+  const gate = new Promise<void>((ok) => { commit = ok; });
+  const mount = settle(db.transaction(async (tx: any) => { await insertMountRows(tx, sbx, org, host, [pm], tpl); gotPid(await pidOf(tx)); await gate; }));
+  const mp = await Promise.race([pidP, mount.then((m) => { throw new Error(`the mount ended first: ${JSON.stringify(m)}`); })]);
+  const red = withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[4]!] }));
+  red.catch(() => {});
+  let waited: unknown;
+  try { waited = await waiterOn(mp, 'the final transaction').catch((e) => e); } finally { commit(); }
+  const m = await mount;
+  const [r] = await red;
+  const j = await r.json() as any;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(m.ok, JSON.stringify(m)).toBe(true);
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.blockers.mounts.map((x: any) => x.sandbox_id)).toEqual([sbx]);
+  expect(await rows(v)).toEqual(before);
+}, 60_000);
+
+dbTest('R13: an upload intent opened on a holder in a transaction still open: the final transaction waits for it, then refuses with 409 redaction_blocked naming it', async () => {
+  const v = await chain('intentopen');
+  const { beginIntent } = await import('../vol/commits');
+  const { newCommitId } = await import('../vol/paths');
+  const { db } = await import('../db/client');
+  let gotPid!: (n: number) => void;
+  const pidP = new Promise<number>((ok) => { gotPid = ok; });
+  let commit!: () => void;
+  const gate = new Promise<void>((ok) => { commit = ok; });
+  let opened = '';
+  const it = settle(db.transaction(async (tx: any) => {
+    opened = (await beginIntent({ volumeId: v.id, orgId: org, hostId: host, commitId: newCommitId(), baseCommitId: v.c[4]! }, tx)).intentId;
+    gotPid(await pidOf(tx));
+    await gate;
+  }));
+  const ip = await Promise.race([pidP, it.then((x) => { throw new Error(`the intent ended first: ${JSON.stringify(x)}`); })]);
+  const red = withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[4]!] }));
+  red.catch(() => {});
+  let waited: unknown;
+  try { waited = await waiterOn(ip, 'the final transaction').catch((e) => e); } finally { commit(); }
+  const o = await it;
+  const [r] = await red;
+  const j = await r.json() as any;
+  await pg`UPDATE volume_commit_intents SET state = 'released', finished_at = now() WHERE id = ${opened}`;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(o.ok, JSON.stringify(o)).toBe(true);
+  expect(r.status, JSON.stringify(j)).toBe(409);
+  expect(j.code).toBe('redaction_blocked');
+  expect(j.blockers.uploads).toEqual([{ intent_id: opened, commit_id: v.c[4] }]);
+}, 60_000);
+
+dbTest('R13: an intent opened on the image read before the swap, while the final transaction commits: it waits, then 409 base_changed and no intent', async () => {
+  const v = await chain('intentsha');
+  const { beginIntent } = await import('../vol/commits');
+  const { newCommitId } = await import('../vol/paths');
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const cid = newCommitId();
+  const it = settle(beginIntent({ volumeId: v.id, orgId: org, hostId: host, commitId: cid, baseCommitId: v.c[4]!, baseImageSha: sha('4') } as any));
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the intent'), it.then((x) => `ended ${JSON.stringify(x)}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const got = await it;
+  expect(typeof waited, String(waited)).toBe('number');
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(got).toMatchObject({ ok: false, code: 'base_changed', status: 409 });
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE commit_id = ${cid}`;
+  expect(n!.n).toBe(0);
+}, 60_000);
+
+dbTest('an upload planned while the final transaction commits waits for it, then refuses the scrubbed head with 409 base_changed', async () => {
+  const v = await chain('uploadrace');
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[4]!] }));
+  const plan = Promise.resolve(send('POST', `/${v.name}/files/upload`, { overwrite: true, files: [{ path: '/u.txt', size: 5, blocks: [sha('b')] }] }));
+  plan.catch(() => {});
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the upload plan'), plan.then((x) => `answered ${x.status}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const res = await plan;
+  const b = await res.json() as any;
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(res.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('base_changed');
+  expect(typeof waited, String(waited)).toBe('number');
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${v.id} AND state = 'active'`;
+  expect(n!.n).toBe(0);
+}, 60_000);
+
+dbTest('an upload whose base got another image between its plan and its commit: 409 base_changed, no new version, its intent released', async () => {
+  const v = await chain('uploadbase');
+  const pl = await send('POST', `/${v.name}/files/upload`, { overwrite: true, files: [{ path: '/u.txt', size: 5, blocks: [sha('b')] }] });
+  const pj = await pl.json() as any;
+  expect(pl.status, JSON.stringify(pj)).toBe(200);
+  // What a scrub of the head between the two does to its row (vol/redact.ts swaps image_sha).
+  await pg`UPDATE volume_commits SET image_sha = ${NEW_SHA(v.c[4]!)} WHERE id = ${v.c[4]!}`;
+  const res = await send('POST', `/${v.name}/files/upload/${pj.upload_id}/commit`, {});
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('base_changed');
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id}`;
+  expect(n!.n).toBe(5);
+  const [it] = await pg`SELECT state FROM volume_commit_intents WHERE volume_id = ${v.id} AND upload_id = ${pj.upload_id}`;
+  expect(it!.state).toBe('released');
+}, 60_000);
+
+dbTest('R12b: a files API write built on the head before the swap: 409 base_changed, no new version', async () => {
+  const v = await chain('writerace');
+  const held = holdWrite();
+  const put = Promise.resolve(app.request(`/v1/volumes/${v.name}/files/content?path=%2Fnew.txt`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: 'hello' }));
+  put.catch(() => {});
+  try { await reachedOrAnswered(held, put); } finally { gwHold = null; }
+  // The write's intent would block the redaction: a lease that lapsed.
+  await pg`UPDATE volume_commit_intents SET state = 'expired', finished_at = now() WHERE volume_id = ${v.id} AND state = 'active'`;
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[4]!] }));
+  expect(r.status, await r.clone().text()).toBe(200);
+  held.release();
+  const res = await put;
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('base_changed');
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id}`;
+  expect(n!.n).toBe(5);
+  const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(vol!.head_commit_id).toBe(v.c[4]);
+}, 60_000);
+
+dbTest('a tag put on the redacted version while the final transaction commits waits for it: 410 version_redacted and no tag', async () => {
+  const v = await chain('tagrace');
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answerWith({ residue: [v.c[2]!] }));
+  const put = Promise.resolve(send('PUT', `/${v.name}/tags/late`, { commit: v.c[1] }));
+  put.catch(() => {});
+  let waited: unknown;
+  try { waited = await Promise.race([waiterOn(p.pid, 'the tag write'), put.then((x) => `answered ${x.status}`)]).catch((e) => e); } finally { p.release(); }
+  const [r] = await p.run;
+  const res = await put;
+  const b = await res.json() as any;
+  expect(r.status, await r.clone().text()).toBe(200);
+  expect(res.status, JSON.stringify(b)).toBe(410);
+  expect(b.code).toBe('version_redacted');
+  expect([...await pg`SELECT name, commit_id FROM volume_tags WHERE volume_id = ${v.id}`]).toEqual([]);
+  expect(typeof waited, String(waited)).toBe('number');
+}, 60_000);
+
+dbTest('R10: a restore of a holder that copied its files before the swap: 409 version_changed, head unchanged', async () => {
+  const v = await chain('restoreholder');
+  const held = holdPut((k) => k.includes(`/${v.id}/`) && k.endsWith('/image.json') && !v.c.some((c) => k.includes(c)));
+  const restore = Promise.resolve(send('POST', `/${v.name}/restore`, { to: v.c[2] }));
+  try { await reachedOrAnswered(held, restore); } finally { hold = null; }
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  expect(r.status, await r.clone().text()).toBe(200);
+  held.release();
+  const res = await restore;
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('version_changed');
+  expect(b.commit_id).toBe(v.c[2]);
+  const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(vol!.head_commit_id).toBe(v.c[4]);
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id}`;
+  expect(n!.n).toBe(5);
+}, 60_000);
+
+dbTest('R10: a fork of a holder that copied its files before the swap: 409 version_changed, no fork volume', async () => {
+  const v = await chain('forkholder');
+  // At the size a new volume is made at: the fork copies, never grows.
+  await pg`UPDATE volume_commits SET size_bytes = ${1024 * GIB} WHERE id = ${v.c[2]!}`;
+  const name = `red-forkholder-copy-${process.pid}`;
+  const held = holdPut((k) => k.endsWith('/image.json') && !k.includes(`/${v.id}/`));
+  const fork = Promise.resolve(send('POST', `/${v.name}/fork`, { name, at: v.c[2] }));
+  try { await reachedOrAnswered(held, fork); } finally { hold = null; }
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  expect(r.status, await r.clone().text()).toBe(200);
+  held.release();
+  const res = await fork;
+  const b = await res.json() as any;
+  expect(res.status, JSON.stringify(b)).toBe(409);
+  expect(b.code).toBe('version_changed');
+  const [n] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${org} AND name = ${name} AND deleted_at IS NULL`;
+  expect(n!.n).toBe(0);
+}, 60_000);
+
+dbTest('R16: a host image.json that does not hash to its sha: 502 redaction_failed naming the holder, nothing changed', async () => {
+  const v = await chain('badimage');
+  const before = await rows(v);
+  const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), (p) => {
+    const a = answerWith({ residue: [v.c[2]!] })(p);
+    (a.result as any).holders[0].imageJson = NEW_IMAGE(v.c[3]!);
+    return a;
+  });
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j)).toBe(502);
+  expect(j.code).toBe('redaction_failed');
+  expect(j.error).toContain(`${v.c[2]} does not hash to its sha`);
+  expect(await rows(v)).toEqual(before);
+  for (const c of v.c) for (const k of v.keys(c)) expect(new TextDecoder().decode(store.get(k))).toBe(`${k} original`);
+}, 60_000);
+
+dbTest('R17b: a final transaction rolled back by a holder purged since the plan: one failed outcome (volume_changed) and one audit entry, however many callers finish it', async () => {
+  const v = await chain('rollback');
+  const before = (await rows(v)).find((x) => x.id === v.c[1]);
+  const { startRedaction, finishRedaction } = await import('../vol/redact');
+  const { resolveVolume } = await import('../vol/service');
+  const rec = await startRedaction((await resolveVolume(org, v.id))!, { commits: [v.c[1]!], reason: 'rollback', dryRun: false }, { apiKeyId: 'key_redact_test', userId: null });
+  const [cmd] = await pg`SELECT id, payload FROM host_commands WHERE id = ${rec.commandId!}`;
+  const a = answerWith({ residue: [v.c[2]!] })(cmd!.payload);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(a.result as any)}, finished_at = now() WHERE id = ${cmd!.id}`;
+  // Retention purged the holder after the plan: its swap matches no row.
+  await pg`UPDATE volume_commits SET expired_at = now(), purged_at = now() WHERE id = ${v.c[2]!}`;
+  await Promise.all(Array.from({ length: 8 }, () => finishRedaction(rec.id)));
+  const [row] = await pg`SELECT state, error FROM volume_commit_redactions WHERE id = ${rec.id}`;
+  expect(row!.state).toBe('failed');
+  expect(row!.error.code).toBe('volume_changed');
+  expect(await auditRows(rec.id)).toBe(1);
+  expect((await rows(v)).find((x) => x.id === v.c[1])).toEqual(before);
+}, 60_000);
+
+dbTest('R20: the bucket refuses the held image.json during cleanup: the metadata flush loop flushes it on its own, and the volume loop then finishes the redaction', async () => {
+  const v = await chain('flushloop');
+  const imageKey = v.keys(v.c[2]!).find((k) => k.endsWith('/image.json'))!;
+  refusePut = (k) => k === imageKey;
+  try {
+    const [r] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+    expect(r.status, await r.clone().text()).toBe(202);
+    const [c] = await pg`SELECT meta_flushed FROM volume_commits WHERE id = ${v.c[2]!}`;
+    expect(c!.meta_flushed).toBe(false);
+  } finally {
+    refusePut = null;
+  }
+  const { flushPendingMeta } = await import('../vol/meta');
+  await flushPendingMeta();
+  expect(Buffer.from(store.get(imageKey)!).toString('base64')).toBe(NEW_IMAGE(v.c[2]!));
+  const [c] = await pg`SELECT meta_flushed FROM volume_commits WHERE id = ${v.c[2]!}`;
+  expect(c!.meta_flushed).toBe(true);
+  const { resumeRedactions } = await import('../vol/redact');
+  await resumeRedactions();
+  const [rec] = await pg`SELECT state FROM volume_commit_redactions WHERE volume_id = ${v.id}`;
+  expect(rec!.state).toBe('done');
+}, 60_000);
+
+/** `n` side versions of `v` (based on its head, made a minute ago), each `size` bytes. */
+async function sides(v: Vol, n: number, size = GIB): Promise<string[]> {
+  const { newCommitId } = await import('../vol/paths');
+  const ids = Array.from({ length: n }, () => newCommitId());
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, author_id, image_sha, index_sha, size_bytes, s3_written, created_at)
+           SELECT id, ${v.id}, ${org}, NULL, false, 'side', ${v.c[4]!}, 'sandbox', 'sbx_writer', ${sha('7')}, ${sha('a')}, ${size}, true, now() - interval '1 minute'
+             FROM unnest(${pg.array(ids)}::text[]) AS id`;
+  return ids;
+}
+const planBytes = async (id: string) => Number((await pg`SELECT octet_length(plan::text) AS n FROM volume_commit_redactions WHERE id = ${id}`)[0]!.n);
+
+dbTest('M2: the count cap bounds the payloads: 5,001 kept versions are checked and redacted; 50,001 are refused with 422 redaction_too_large before any host command; 50,000 are redacted', async () => {
+  const v = await chain('many');
+  await sides(v, 4_997);
+  const [r, payload] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j).slice(0, 500)).toBe(200);
+  expect(payload.holders.length).toBe(5_001);
+  console.log(`[redact.int] 5,001 holders: command payload ${JSON.stringify(payload).length} bytes, ${Math.round(JSON.stringify(payload.holders).length / 5_001)} bytes per holder; plan ${await planBytes(j.id)} bytes`);
+  const w = await chain('toomany');
+  const ws = await sides(w, 49_997);
+  const t = await redact(w.name, { commits: [w.c[1]] });
+  const tj = await t.json() as any;
+  expect(t.status, JSON.stringify(tj)).toBe(422);
+  expect(tj).toMatchObject({ code: 'redaction_too_large', versions: 50_001, max: 50_000 });
+  const [n] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE host_id = ${host} AND payload->>'volumeId' = ${w.id}`;
+  expect(n!.n).toBe(0);
+  // At the cap: every list of the versions goes to Postgres as one parameter
+  // (a statement takes 65,535; the blockers read names the set 4 times).
+  await pg`UPDATE volume_commits SET expired_at = now(), purged_at = now() WHERE id = ${ws[0]!}`;
+  const [a, big] = await withHost(redact(w.name, { commits: [w.c[1]] }), answerWith({ residue: [w.c[2]!] }));
+  const aj = await a.json() as any;
+  expect(a.status, JSON.stringify(aj).slice(0, 500)).toBe(200);
+  expect(big.holders.length).toBe(50_000);
+  console.log(`[redact.int] 50,000 holders: command payload ${JSON.stringify(big).length} bytes; plan ${await planBytes(aj.id)} bytes`);
+}, 240_000);
+
+dbTest('M2: versions whose scrubbed images could not fit in the host\'s answer: 422 redaction_too_large naming answer_bytes, before any host command', async () => {
+  // 2,004 kept versions of 4 TiB: each new image.json is ~92 KB in base64,
+  // 184 MB in all, past 7/8 of the 128 MiB completion body limit.
+  const v = await chain('bigimages');
+  await sides(v, 2_000, 4 * 1024 * GIB);
+  await pg`UPDATE volume_commits SET size_bytes = ${4 * 1024 * GIB} WHERE volume_id = ${v.id}`;
+  const [r, payload] = await withHost(redact(v.name, { commits: [v.c[1]] }), answerWith({ residue: [v.c[2]!] }));
+  const j = await r.json() as any;
+  expect(r.status, JSON.stringify(j).slice(0, 500)).toBe(422);
+  expect(j).toMatchObject({ code: 'redaction_too_large', versions: 2_004, max_answer_bytes: Math.floor(128 * 2 ** 20 * 7 / 8) });
+  expect(j.answer_bytes).toBeGreaterThan(j.max_answer_bytes);
+  expect(payload).toBeNull();
+  const [n] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE host_id = ${host} AND payload->>'volumeId' = ${v.id}`;
+  expect(n!.n).toBe(0);
+}, 120_000);
+
+dbTest('M3: a purge that claimed a version a redaction then tombstoned: its failed bucket delete leaves the tombstone purged', async () => {
+  const v = await chain('purgeclaim');
+  await pg`UPDATE volume_commits SET expired_at = now() - interval '5 days' WHERE id = ${v.c[1]!}`;
+  const { startRedaction, finishRedaction } = await import('../vol/redact');
+  const { resolveVolume } = await import('../vol/service');
+  const { __purgeFaults, runRetention } = await import('../vol/gc');
+  const rec = await startRedaction((await resolveVolume(org, v.id))!, { commits: [v.c[1]!], reason: 'claimed', dryRun: false }, { apiKeyId: 'key_redact_test', userId: null });
+  const [cmd] = await pg`SELECT id, payload FROM host_commands WHERE id = ${rec.commandId!}`;
+  const a = answerWith({ residue: [v.c[2]!] })(cmd!.payload);
+  await pg`UPDATE host_commands SET status = 'done', result = ${pg.json(a.result as any)}, finished_at = now() WHERE id = ${cmd!.id}`;
+  const dir = v.keys(v.c[1]!)[0]!.replace(/[^/]+$/, '');
+  const between: { state: string | null } = { state: null };
+  __purgeFaults({
+    afterClaim: async (id) => {
+      if (id !== v.c[1]) return;
+      // The redaction lands between the purge's claim and its deletes, and the deletes then fail.
+      between.state = (await finishRedaction(rec.id))?.state ?? 'missing';
+      refuseDelete = (k) => k.startsWith(dir);
+    },
+  });
+  try { await runRetention(Date.now(), (async () => 0) as any); } finally { __purgeFaults(null); refuseDelete = null; }
+  expect(between.state).toBe('done');
+  const [c1] = await pg`SELECT redacted_at, purged_at FROM volume_commits WHERE id = ${v.c[1]!}`;
+  expect(c1!.redacted_at).not.toBeNull();
+  expect(c1!.purged_at).not.toBeNull();
 }, 60_000);

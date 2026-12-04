@@ -4,14 +4,28 @@ package volimg
 // found again by content in every other commit of the volume and zeroed
 // where they are residue.
 //
-// A redacted commit's content is measured in 4 KiB filesystem units: the
-// data units of each regular file the commit added or changed against its
-// base (Diff) whose bytes differ from the base's at the same image offset and
-// are not all zeros. A unit whose bytes the base already serves in one of its
-// files is not content the commit wrote (an append keeps the old part, a copy
-// of an existing file is not new). File bytes are never inside an inode or
-// an xattr: pt-volfs mkfs makes every volume without inline_data
-// (ext4features.go), and a commit that carries it is refused.
+// A redacted commit's content is measured in 4 KiB filesystem units, none
+// all zeros (RedactedUnits):
+//
+//   - the data units of each regular file the commit added or changed against
+//     its base (Diff), except a unit the base serves in one of its own files
+//     at the same offset with the same bytes (an append keeps the old part, a
+//     rename keeps every unit). A unit the base holds there as residue or in
+//     its journal counts: writing the same bytes again over a removed copy is
+//     writing them.
+//   - the units of the commit's journal that an intact transaction (its
+//     descriptor tags and its commit block) logged for a block of one of the
+//     commit's regular files, or of a base file the commit freed, and whose
+//     bytes differ from the base's at the same offset. A guest that mounts
+//     with data=journal logs file data there, a write it overwrote before
+//     the commit included. Logged metadata (inode tables, bitmaps,
+//     directories) is not content and is never counted.
+//
+// The run then drops every unit whose bytes the base serves in a file at any
+// offset (a copy of a file the base has is not new): what is left is the
+// content. File bytes are never inside an inode or an xattr: pt-volfs mkfs
+// makes every volume without inline_data (ext4features.go), and a commit that
+// carries it is refused.
 //
 // A holder is any other commit with a unit, at any offset, whose bytes hash
 // to a unit of that content: a copy, a move or a merge lays the same bytes
@@ -83,8 +97,43 @@ var ErrRedactBase = errors.New("volimg: the base of a redacted commit has anothe
 
 const jbd2Magic = 0xC03B3998
 
-// RedactedUnits returns the units commit r wrote against base, and the paths
-// of the files it added or changed (sorted).
+// unitRanges is a sorted set of [lo, hi) image ranges, lo aligned down to a
+// 4 KiB unit: the units the regular files of an index cover.
+type unitRanges [][2]int64
+
+func fileRanges(ctx context.Context, idx *Index) (unitRanges, error) {
+	var out unitRanges
+	err := idx.Walk(ctx, "", func(e *Entry) bool {
+		if e.Type != TypeFile {
+			return true
+		}
+		for _, x := range e.Extents {
+			if x.Len > 0 {
+				out = append(out, [2]int64{int64(x.ImageOff) &^ (FSBlockSize - 1), int64(x.ImageOff + x.Len)})
+			}
+		}
+		return true
+	})
+	sort.Slice(out, func(a, b int) bool { return out[a][0] < out[b][0] })
+	merged := out[:0]
+	for _, x := range out {
+		if n := len(merged); n > 0 && x[0] <= merged[n-1][1] {
+			merged[n-1][1] = max(merged[n-1][1], x[1])
+			continue
+		}
+		merged = append(merged, x)
+	}
+	return merged, err
+}
+
+// covers reports whether a file covers the unit at off.
+func (rs unitRanges) covers(off int64) bool {
+	k := sort.Search(len(rs), func(i int) bool { return rs[i][1] > off })
+	return k < len(rs) && rs[k][0] <= off
+}
+
+// RedactedUnits returns the units commit r wrote against base (see the top of
+// this file), and the paths of the files it added or changed (sorted).
 func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base CommitRef) ([]RedactUnit, []string, error) {
 	rImg, err := LoadImage(ctx, st, org, vol, r)
 	if err != nil {
@@ -120,9 +169,21 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 	if err != nil {
 		return nil, nil, err
 	}
+	rFiles, err := fileRanges(ctx, rIdx)
+	if err != nil {
+		return nil, nil, err
+	}
+	bFiles, err := fileRanges(ctx, bIdx)
+	if err != nil {
+		return nil, nil, err
+	}
 	units := map[int64]RedactUnit{}
 	rbuf, bbuf := make([]byte, FSBlockSize), make([]byte, FSBlockSize)
-	add := func(off int64) error {
+	// add counts the unit at off unless the base has the same bytes there:
+	// in one of its files for a file unit (residue the base left there is
+	// written again), anywhere for a journal unit (a transaction the base's
+	// journal already logged).
+	add := func(off int64, journal bool) error {
 		if _, ok := units[off]; ok || off < 0 || off+FSBlockSize > rImg.Desc.SizeBytes {
 			return nil
 		}
@@ -131,8 +192,9 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 		if !ok {
 			return nil // a hole reads as zeros
 		}
+		same := off+FSBlockSize <= bImg.Desc.SizeBytes && (journal || bFiles.covers(off))
 		bs, bok := bImg.BlockSHA(i)
-		if bok && bs == rs {
+		if same && bok && bs == rs {
 			return nil
 		}
 		if _, err := rl.ReadAt(rbuf, off); err != nil {
@@ -141,7 +203,7 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 		if IsZero(rbuf) {
 			return nil
 		}
-		if bok && off+FSBlockSize <= bImg.Desc.SizeBytes {
+		if same && bok {
 			if _, err := bl.ReadAt(bbuf, off); err != nil {
 				return err
 			}
@@ -160,10 +222,29 @@ func RedactedUnits(ctx context.Context, st BlockStore, org, vol string, r, base 
 		paths = append(paths, ch.Path)
 		for _, x := range ch.M.Extents {
 			for off := int64(x.ImageOff) &^ (FSBlockSize - 1); off < int64(x.ImageOff+x.Len); off += FSBlockSize {
-				if err := add(off); err != nil {
+				if err := add(off, false); err != nil {
 					return nil, nil, err
 				}
 			}
+		}
+	}
+	// File data the commit's journal logged: a block of one of its files, or
+	// of a base file it freed (a file written and removed by the guest).
+	j, err := readJournal(rl)
+	if err != nil {
+		return nil, nil, err
+	}
+	bm := newBlockMap(rl, FSBlockSize)
+	logged, err := j.loggedFileData(rl, func(blk uint64) bool {
+		off := int64(blk) * FSBlockSize
+		return rFiles.covers(off) || (bFiles.covers(off) && !bm.used(blk))
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, off := range logged {
+		if err := add(off, true); err != nil {
+			return nil, nil, err
 		}
 	}
 	out := make([]RedactUnit, 0, len(units))
@@ -403,16 +484,169 @@ type journal struct {
 	log   []int64        // image offsets of every other journal unit
 	set   map[int64]bool // log as a set
 	clean bool           // the superblock says the log is empty (s_start 0)
+	at    map[uint64]int64
 }
 
 func (j journal) has(off int64) bool { return j.set[off] }
+
+// jbd2 block types and tag flags (include/linux/jbd2.h).
+const (
+	jbd2Descriptor = 1
+	jbd2Commit     = 2
+	jbd2Revoke     = 5
+	jbd2SameUUID   = 2
+	jbd2LastTag    = 8
+	jbd2Feat64     = 0x2
+	jbd2FeatCsum2  = 0x8
+	jbd2FeatCsum3  = 0x10
+	jbd2FeatFC     = 0x20
+)
+
+// loggedFileData returns the image offsets of the journal blocks that an
+// intact transaction logged for a home block (filesystem block number) that
+// keep accepts. Intact: a descriptor block, the blocks its tags name, more
+// descriptors of the same sequence and then a commit block of that sequence,
+// each where the log puts it. A transaction a later one overwrote in part is
+// skipped whole, so a block is never taken for another block's copy.
+func (j journal) loggedFileData(img ImageIO, keep func(blk uint64) bool) ([]int64, error) {
+	if j.super < 0 || len(j.at) == 0 {
+		return nil, nil
+	}
+	js := make([]byte, 1024)
+	if _, err := img.ReadAt(js, j.super); err != nil {
+		return nil, err
+	}
+	be := binary.BigEndian
+	if be.Uint32(js[0:]) != jbd2Magic || be.Uint32(js[12:]) != FSBlockSize {
+		return nil, nil
+	}
+	first, last := uint64(be.Uint32(js[20:])), uint64(be.Uint32(js[16:]))
+	incompat := be.Uint32(js[40:])
+	if incompat&jbd2FeatFC != 0 {
+		fc := uint64(be.Uint32(js[84:]))
+		if fc == 0 {
+			fc = 256
+		}
+		if fc >= last {
+			return nil, nil
+		}
+		last -= fc
+	}
+	if first == 0 || first >= last {
+		return nil, nil
+	}
+	is64, csum3, csum2 := incompat&jbd2Feat64 != 0, incompat&jbd2FeatCsum3 != 0, incompat&jbd2FeatCsum2 != 0
+	tagBytes := 16
+	if !csum3 {
+		tagBytes = 12
+		if csum2 {
+			tagBytes += 2
+		}
+		if !is64 {
+			tagBytes -= 4
+		}
+	}
+	tail := 0
+	if csum2 || csum3 {
+		tail = 4
+	}
+	next := func(l uint64) uint64 {
+		if l++; l >= last {
+			return first
+		}
+		return l
+	}
+	buf := make([]byte, FSBlockSize)
+	read := func(l uint64) (blockType, seq uint32, ok bool, err error) {
+		off, mapped := j.at[l]
+		if !mapped {
+			return 0, 0, false, nil
+		}
+		if _, err := img.ReadAt(buf, off); err != nil {
+			return 0, 0, false, err
+		}
+		if be.Uint32(buf[0:]) != jbd2Magic {
+			return 0, 0, false, nil
+		}
+		return be.Uint32(buf[4:]), be.Uint32(buf[8:]), true, nil
+	}
+	var out []int64
+	n := last - first
+	for p := first; p < last; p++ {
+		bt, seq, ok, err := read(p)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || bt != jbd2Descriptor {
+			continue
+		}
+		var got []int64
+		q, steps, intact := p, uint64(0), false
+	walk:
+		for steps < n {
+			// buf is a descriptor block of seq at q.
+			var homes []uint64
+			for o := 12; o+tagBytes <= FSBlockSize-tail; {
+				blk := uint64(be.Uint32(buf[o:]))
+				var flags uint32
+				if csum3 {
+					flags = be.Uint32(buf[o+4:])
+				} else {
+					flags = uint32(be.Uint16(buf[o+6:]))
+				}
+				if is64 {
+					blk |= uint64(be.Uint32(buf[o+8:])) << 32
+				}
+				homes = append(homes, blk)
+				o += tagBytes
+				if flags&jbd2SameUUID == 0 {
+					o += 16
+				}
+				if flags&jbd2LastTag != 0 {
+					break
+				}
+			}
+			for _, h := range homes {
+				q, steps = next(q), steps+1
+				if off, mapped := j.at[q]; mapped && keep(h) {
+					got = append(got, off)
+				}
+			}
+			for steps < n {
+				q, steps = next(q), steps+1
+				bt, s, ok, err := read(q)
+				if err != nil {
+					return nil, err
+				}
+				if !ok || s != seq {
+					break walk
+				}
+				switch bt {
+				case jbd2Commit:
+					intact = true
+					break walk
+				case jbd2Descriptor:
+					continue walk
+				case jbd2Revoke:
+					continue
+				default:
+					break walk
+				}
+			}
+		}
+		if intact {
+			out = append(out, got...)
+		}
+	}
+	return out, nil
+}
 
 // readJournal finds the journal inode's data units from the superblock, the
 // inode table and the inode's extent tree. An image it cannot read that way
 // has no journal units (nothing is zeroed in it as journal; a unit there that
 // the bitmap counts in use is reported live).
 func readJournal(img ImageIO) (journal, error) {
-	j := journal{super: -1, set: map[int64]bool{}}
+	j := journal{super: -1, set: map[int64]bool{}, at: map[uint64]int64{}}
 	sb := make([]byte, 1024)
 	if _, err := img.ReadAt(sb, 1024); err != nil {
 		return j, err
@@ -451,6 +685,7 @@ func readJournal(img ImageIO) (journal, error) {
 	leaves(img, iblock[:], 5, func(logical, phys, n uint64) {
 		for k := uint64(0); k < n; k++ {
 			off := int64((phys + k) * FSBlockSize)
+			j.at[logical+k] = off
 			if logical+k == 0 {
 				j.super = off
 				continue

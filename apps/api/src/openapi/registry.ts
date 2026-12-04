@@ -1858,7 +1858,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'POST /v1/volumes/{v}/redactions': {
     type: 'object',
-    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made.`,
+    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A named version whose changed files hold only bytes its base already serves in a file is a 422 nothing_to_redact naming it, its base and added_by (the kept version that added that content). A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made. One redaction checks up to 50,000 kept versions and 64 GiB of distinct data, and the host's answer (a new image.json per kept version) must fit in 112 MiB; past either, a 422 redaction_too_large.`,
     properties: {
       commits: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: 'Commit ids of the volume. Never the head.' },
       reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Why; kept on the record and the audit entry.' },
@@ -2667,7 +2667,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/redactions': {
     '200': ref('VolumeRedaction'),
     '202': { ...ref('VolumeRedaction'), description: 'Still running after 600 s: poll GET …/redactions/{id}.' },
-    '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '422': ref('ApiError'), '503': ref('ApiError'),
+    '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '422': ref('ApiError'),
+    '502': { ...ref('ApiError'), description: 'redaction_failed: the host could not finish it. Nothing changed; the record is in redaction.' }, '503': ref('ApiError'),
   },
   'GET /v1/volumes/{v}/redactions/{id}': { '200': ref('VolumeRedaction'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files': {

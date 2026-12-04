@@ -5,8 +5,9 @@
 ### Added
 - `volume.redact(commits, { reason, dryRun?, confirmDataLoss? })` removes, for good, the content block volume versions added
   or changed; every other version reads as before. `dryRun: true` returns the plan and changes nothing. A kept version that
-  still serves the content is a 409 `content_still_live` naming it and the path. `volume.redaction(id)` reads a redaction
-  back (`VolumeRedaction`). `VolumeCommit.redacted_at` marks a redacted version's tombstone; every other read of it is a
+  still serves the content is a 409 `content_still_live` naming it and the path. A named version that changed only content
+  its base already serves is a 422 `nothing_to_redact` naming `added_by`, the version to add. `volume.redaction(id)` reads a
+  redaction back (`VolumeRedaction`). `VolumeCommit.redacted_at` marks a redacted version's tombstone; every other read of it is a
   410 `version_redacted`.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries

@@ -1104,6 +1104,14 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
   const max = maxTags();
   const row = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`voltags:${vol.id}`}))`);
+    // The version again, FOR SHARE: a redaction's final transaction locks it
+    // FOR UPDATE and deletes its tags (vol/redact.ts). One that committed
+    // since `commit` was read is seen here (410); one in flight is waited
+    // for, or waits for this tag and then deletes it. The tag row's foreign
+    // key takes KEY SHARE on the volume row, which the redaction's NO KEY
+    // UPDATE lets through: this read is what orders the two.
+    const [cur] = await tx.execute(sql`SELECT redacted_at FROM volume_commits WHERE id = ${commit.id} FOR SHARE`) as Array<{ redacted_at: Date | string | null }>;
+    if (cur?.redacted_at) throw versionRedacted(vol, { id: commit.id, redactedAt: new Date(cur.redacted_at) });
     const [{ n }] = await tx.execute(sql`
       SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
     `) as any[];
@@ -1815,6 +1823,8 @@ export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded
  */
 export async function reserveStoredBytes(vol: VolumeRecord, adding: number, intent: {
   hostId: string; commitId: string; baseCommitId: string; leaseMs?: number;
+  /** The base's image sha as the caller read it (commits.ts beginIntent: 409 base_changed). */
+  baseImageSha?: string | null;
 }): Promise<{ intentId: string }> {
   const { beginIntent } = await import('./commits');
   return db.transaction(async (tx: Tx) => {
