@@ -1,0 +1,58 @@
+// One volume S3 whole-file write, for volumeS3.write.test.ts: the parts sizes
+// in argv, a block volume behind a stand-in files API that lacks every block.
+// Exits 0 when every block of the file was sent and the plan committed.
+//
+// A child process because the failure it guards is a write that never ends
+// and holds the event loop: no timer in that process fires, so only a parent
+// can see the deadline pass.
+import { createHash } from 'node:crypto';
+import { __writeToVolumeForTests } from '../api/volumeS3';
+import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
+
+const MiB = 1024 * 1024;
+const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const sizes = process.argv.slice(2).map(Number);
+
+function source(n: number, seed: number): Uint8Array {
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i++) b[i] = (i * 31 + seed + (i >>> 20)) & 0xff;
+  return b;
+}
+
+const parts = sizes.map((n, i) => source(n, i));
+const all = new Uint8Array(sizes.reduce((a, b) => a + b, 0));
+let o = 0;
+for (const p of parts) { all.set(p, o); o += p.byteLength; }
+if (all.byteLength <= SINGLE_PUT_MAX_BYTES) { console.error('the file must be past one single PUT'); process.exit(2); }
+const want = new Set<string>();
+for (let i = 0; i < all.byteLength; i += MiB) want.add(sha(all.subarray(i, i + MiB)));
+
+const got = new Set<string>();
+let committed = false;
+const dispatch = async (req: Request): Promise<Response> => {
+  const p = new URL(req.url).pathname.replace(/^\/v1\/volumes\/vol/, '');
+  if (req.method === 'POST' && p === '/files/upload') {
+    const { files } = await req.json() as { files: Array<{ blocks: string[] }> };
+    return Response.json({ upload_id: 'up1', missing: files[0]!.blocks });
+  }
+  const put = /^\/files\/upload\/up1\/blocks\/([0-9a-f]{64})$/.exec(p);
+  if (req.method === 'PUT' && put) {
+    const b = new Uint8Array(await req.arrayBuffer());
+    if (sha(b) !== put[1]) return new Response('block does not match its hash', { status: 400 });
+    got.add(put[1]!);
+    return new Response(null, { status: 204 });
+  }
+  if (req.method === 'POST' && p === '/files/upload/up1/commit') { committed = true; return new Response(null, { status: 204 }); }
+  if (req.method === 'GET' && p === '/files/stat') return Response.json({ type: 'file', size: all.byteLength, version: 'v-new' });
+  return new Response(`unexpected ${req.method} ${p}`, { status: 500 });
+};
+
+const segments = parts.map((p) => ({ open: () => new Response(p).body!, size: p.byteLength }));
+const version = await __writeToVolumeForTests(dispatch, { fsType: 'ext4' }, '/f.bin', segments, null);
+const missing = [...want].filter((s) => !got.has(s)).length;
+if (version !== 'v-new' || !committed || missing || got.size !== want.size) {
+  console.error(`version=${version} committed=${committed} missing=${missing} sent=${got.size}/${want.size}`);
+  process.exit(1);
+}
+console.log('ok');
+process.exit(0);
