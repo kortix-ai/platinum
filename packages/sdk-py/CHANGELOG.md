@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- `Volume.redact(commits, reason=..., dry_run=False, confirm_data_loss=False)` removes, for good, the content block volume
+  versions added or changed; every other version reads as before. `dry_run=True` returns the plan and changes nothing. A
+  kept version that still serves the content raises a 409 `content_still_live` naming it and the path.
+  `Volume.redaction(id)` reads a redaction back. A commit carries `redacted_at` on a redacted version's tombstone; every
+  other read of it is a 410 `version_redacted`. The async client has the same.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

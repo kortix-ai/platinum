@@ -3837,6 +3837,13 @@
               "type": "string"
             }
           },
+          "redacted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text \"This version was redacted.\", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise."
+          },
           "stats": {
             "type": "object",
             "additionalProperties": true
@@ -3862,6 +3869,222 @@
           "on_head",
           "kind",
           "created_at"
+        ]
+      },
+      "VolumeRedaction": {
+        "type": "object",
+        "description": "One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "cleaning",
+              "done",
+              "failed"
+            ],
+            "description": "running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed."
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requested_by": {
+            "type": "object",
+            "properties": {
+              "api_key_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed_paths": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "commit_id": {
+                  "type": "string"
+                },
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "plan": {
+            "type": "object",
+            "properties": {
+              "versions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "commit_id": {
+                      "type": "string"
+                    },
+                    "base_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The version its content is measured against."
+                    },
+                    "sub_path": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "holders": {
+                "type": "array",
+                "description": "Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "commit_id": {
+                      "type": "string"
+                    },
+                    "live": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "owner": {
+                            "type": "string",
+                            "enum": [
+                              "file",
+                              "journal",
+                              "metadata"
+                            ]
+                          },
+                          "units": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
+                    "residue_units": {
+                      "type": "integer"
+                    },
+                    "journal_units": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "scrub": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The holders that get a new image with the units zeroed; every file reads as before."
+              },
+              "units": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "4 KiB units of redacted content."
+              },
+              "journal_units": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "forks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "volume_id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "commit_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "blockers": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": true,
+                "description": "mounts, replicas, uploads, merges, unflushed, sub_path_versions."
+              },
+              "refusal": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": true,
+                "description": "The refusal the redaction would get (dry run) or got."
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "id",
+          "volume_id",
+          "state",
+          "dry_run",
+          "commits",
+          "reason",
+          "created_at",
+          "plan"
         ]
       },
       "CommitResult": {
@@ -11734,6 +11957,59 @@
         }
       }
     },
+    "/v1/volumes/{v}/redactions/{id}": {
+      "get": {
+        "operationId": "getV1VolumesVRedactionsId",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeRedaction"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/source/runs": {
       "get": {
         "operationId": "getV1VolumesVSourceRuns",
@@ -14667,6 +14943,154 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/redactions": {
+      "post": {
+        "operationId": "postV1VolumesVRedactions",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Removes the content the named versions added or changed, for good. Every other version reads as before: a kept version that still serves the content as a live file is a 409 content_still_live naming it and the path, and the request changes nothing.",
+                "properties": {
+                  "commits": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "description": "Commit ids of the volume. Never the head."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000,
+                    "description": "Why; kept on the record and the audit entry."
+                  },
+                  "confirm_data_loss": {
+                    "type": "boolean",
+                    "enum": [
+                      true
+                    ],
+                    "description": "Required (true) unless dry_run."
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "description": "Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing."
+                  }
+                },
+                "required": [
+                  "commits",
+                  "reason"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeRedaction"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeRedaction",
+                  "description": "Still running after 600 s: poll GET …/redactions/{id}."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }

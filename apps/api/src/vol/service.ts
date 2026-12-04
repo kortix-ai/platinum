@@ -8,7 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
-import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeTags } from '../db/schema';
@@ -76,8 +76,13 @@ export async function resolveVolume(orgId: string, v: string, ex: Tx = db, forUp
   return row ?? null;
 }
 
-/** `head`, a commit id of this volume, or a tag name. Purged commits are gone. */
-export async function resolveRef(vol: VolumeRecord, ref: string | undefined | null, ex: Tx = db): Promise<CommitRecord | null> {
+/**
+ * `head`, a commit id of this volume, or a tag name. Purged commits are gone.
+ * A redacted one (vol/redact.ts) is a 410 version_redacted for every read,
+ * mount, tag, restore and fork that names it; `redacted: 'tombstone'` returns
+ * its row instead (GET /commits/{ref} only).
+ */
+export async function resolveRef(vol: VolumeRecord, ref: string | undefined | null, ex: Tx = db, opts: { redacted?: 'tombstone' } = {}): Promise<CommitRecord | null> {
   // `head` in any case: a tag may not be spelled like it (validTagName), so
   // `HEAD` can never mean a stale tag in one place and the head in another.
   const r = !ref || ref.toLowerCase() === 'head' ? vol.headCommitId : ref;
@@ -89,8 +94,19 @@ export async function resolveRef(vol: VolumeRecord, ref: string | undefined | nu
     id = tag.commitId;
   }
   const c = await commitById(id, ex);
-  if (!c || c.volumeId !== vol.id || c.purgedAt) return null;
+  if (!c || c.volumeId !== vol.id) return null;
+  if (c.redactedAt) {
+    if (opts.redacted === 'tombstone') return c;
+    throw versionRedacted(vol, c);
+  }
+  if (c.purgedAt) return null;
   return c;
+}
+
+/** The 410 for a redacted version: it and its files are gone for good. */
+export function versionRedacted(vol: Pick<VolumeRecord, 'name'>, c: Pick<CommitRecord, 'id' | 'redactedAt'>): VolConflict {
+  return new VolConflict(410, 'version_redacted', `version ${c.id} of volume ${vol.name} was redacted: its files are deleted and it cannot be read, mounted, tagged, restored or forked`,
+    { commit_id: c.id, redacted_at: iso(c.redactedAt) });
 }
 
 // ── projections ───────────────────────────────────────────────────────────
@@ -131,6 +147,8 @@ export function serializeCommit(c: CommitRecord, tags: string[] = [], withOverwr
     on_behalf_of: c.onBehalfOf ?? null, message: c.message ?? null,
     created_at: iso(c.createdAt), logical_bytes: Number(c.logicalBytes), file_count: Number(c.fileCount),
     overwritten_count: c.overwrittenCount, tags,
+    // A redacted version (vol/redact.ts): its tombstone, with the time.
+    redacted_at: iso(c.redactedAt),
     stats: {
       changed_paths: Number(st.changedPaths ?? st.changed_paths ?? 0), deleted_paths: Number(st.deletedPaths ?? st.deleted_paths ?? 0),
       dirty_blocks: Number(st.dirtyBlocks ?? st.dirty_blocks ?? 0), uploaded_blocks: Number(st.uploadedBlocks ?? st.uploaded_blocks ?? 0),
@@ -1017,7 +1035,8 @@ export async function history(vol: VolumeRecord, opts: { limit: number; before?:
   const rows = await db.select().from(volumeCommits).where(and(
     eq(volumeCommits.volumeId, vol.id),
     opts.includeSide ? sql`true` : eq(volumeCommits.onHead, true),
-    isNull(volumeCommits.expiredAt),
+    // A redacted version stays listed, as its tombstone (redacted_at set).
+    or(isNull(volumeCommits.expiredAt), isNotNull(volumeCommits.redactedAt)),
     // Commit ids are minted by writers when a commit starts, so they do not
     // order the chain; (created_at, id) does, and the cursor is the last id seen.
     opts.before
@@ -1032,7 +1051,7 @@ export async function history(vol: VolumeRecord, opts: { limit: number; before?:
   };
 }
 
-async function rewriteTagsJson(vol: VolumeRecord): Promise<void> {
+export async function rewriteTagsJson(vol: VolumeRecord): Promise<void> {
   const s3 = volS3();
   if (!s3) return;
   const rows = await db.select().from(volumeTags).where(eq(volumeTags.volumeId, vol.id));
