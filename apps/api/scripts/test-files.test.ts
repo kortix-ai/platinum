@@ -2,7 +2,7 @@
 // and the printed output keeps input order. A stub `bun` on PATH stands in for
 // `bun test`, recording which file each process ran.
 import { afterAll, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -76,4 +76,61 @@ test('the deal does not depend on the job count: shards on unequal runners still
   const id = (o: string) => o.match(/deal (\S+)\)/)?.[1];
   expect(id(s1.out)).toBeTruthy();
   expect(id(s1.out)).toBe(id(s2.out));
+});
+
+// A planner whose pipeline breaks must not read as an empty shard. A `sort`
+// first on PATH that fails (an I/O error, say) or drops lines stands in for it.
+function brokenSort(name: string, body: string) {
+  const d = join(dir, `sort-${name}`);
+  mkdirSync(d);
+  writeFileSync(join(d, 'sort'), `#!/bin/bash\n${body}\n`);
+  chmodSync(join(d, 'sort'), 0o755);
+  return `${d}:${dir}:${process.env.PATH}`;
+}
+
+test('a failed assignment fails every shard instead of passing it as dealt nothing', () => {
+  const PATH = brokenSort('fail', 'cat > /dev/null; echo "sort: write failed: standard output: Input/output error" >&2; exit 2');
+  for (const shard of ['1/2', '2/2']) {
+    const r = run(files, 1, { PATH, TEST_SHARD: shard, TEST_SHARD_SLOTS: '1' });
+    expect(r.code).not.toBe(0);
+    expect(r.out).not.toContain('no files dealt to it');
+    expect(r.started).toEqual([]);
+  }
+});
+
+test('an assignment that loses files fails, even when every command exits 0', () => {
+  // Passes on only the first line: a short read the exit status alone misses.
+  const PATH = brokenSort('short', 'head -n1; cat > /dev/null');
+  for (const shard of ['1/2', '2/2']) {
+    const r = run(files, 1, { PATH, TEST_SHARD: shard, TEST_SHARD_SLOTS: '1' });
+    expect(r.code).not.toBe(0);
+    expect(r.out).not.toContain('no files dealt to it');
+    expect(r.started).toEqual([]);
+  }
+});
+
+test('without shards, a failed ordering fails the run instead of running nothing and passing', () => {
+  const r = run(files, 1, { PATH: brokenSort('unsharded', 'cat > /dev/null; exit 2') });
+  expect(r.code).not.toBe(0);
+  expect(r.started).toEqual([]);
+});
+
+test('a file that never ran is a failure, not a pass', () => {
+  // An xargs that exits 0 without starting anything.
+  const d = join(dir, 'xargs-noop');
+  mkdirSync(d);
+  writeFileSync(join(d, 'xargs'), '#!/bin/bash\ncat > /dev/null\n');
+  chmodSync(join(d, 'xargs'), 0o755);
+  const r = run(['a.test.ts', 'b.test.ts'], 1, { PATH: `${d}:${dir}:${process.env.PATH}` });
+  expect(r.code).toBe(1);
+  expect(r.out).toContain('FAIL a.test.ts: never ran');
+  expect(r.out).toContain('2 failed');
+});
+
+test('a shard is empty only when the whole deal leaves it nothing', () => {
+  // One file over two shards: shard 2 is legitimately empty, and says the deal.
+  const r = run(['c.test.ts'], 1, { TEST_SHARD: '2/2', TEST_SHARD_SLOTS: '1' });
+  expect(r.code).toBe(0);
+  expect(r.out).toContain('no files dealt to it');
+  expect(r.out).toContain('1 file(s) dealt to the other shard(s)');
 });
