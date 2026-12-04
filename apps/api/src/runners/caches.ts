@@ -35,7 +35,7 @@
 //            repository's gets no lint results it is not opted in for.
 //   docker   the Docker Hub mirror the templates were built with, when set.
 
-import { and, eq, gt, isNotNull, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { K, RUNNER_CACHES_DEFAULT, cfgJson, validateRunnerCaches, type RunnerCacheMode, type RunnerCaches } from '../config';
@@ -126,12 +126,24 @@ export function eslintCacheMode(r: { repoId: number | null; ownerId: number | nu
  * Whether any repository of the org may have a mirror: an organization's
  * runner does not know its job's repository until the job starts, so it asks
  * then (and the cache's answer for that repository is gitMirrorSource's).
+ * A list counts only when it names one of this org's repositories or owners:
+ * the lists are region-wide, and every other org's runners would otherwise
+ * ask at every job start for a mirror that is never there.
  */
-export function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches()): boolean {
+export async function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches()): Promise<boolean> {
   if (!c.git.on) return false;
-  if (c.git.repos.length || c.git.owners.length) return true;
+  const listed = c.git.repos.length > 0 || c.git.owners.length > 0;
+  if (listed) {
+    const conds = [
+      ...(c.git.repos.length ? [inArray(runnerRepos.repoId, c.git.repos)] : []),
+      ...(c.git.owners.length ? [inArray(runnerRepos.ownerId, c.git.owners)] : []),
+    ];
+    const [hit] = await db.select({ one: sql<number>`1` }).from(runnerRepos)
+      .where(and(eq(runnerRepos.orgId, orgId), or(...conds))).limit(1);
+    if (hit) return true;
+  }
   if (c.git.autoMinJobs > 0) return [...busy?.keys ?? []].some((k) => k.startsWith(`${orgId}/`));
-  return true;
+  return !listed;
 }
 
 /**
@@ -144,7 +156,7 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise
   const out: Record<string, string> = {};
   if (c.git.on) {
     if (c.git.autoMinJobs > 0) await refreshGitBusy();
-    if (r.repoOnly ? gitMirrorMode(r, c) : orgMayMirror(r.orgId, c)) out.CI_GIT_MIRROR = r.repoOnly ? '1' : 'job';
+    if (r.repoOnly ? gitMirrorMode(r, c) : await orgMayMirror(r.orgId, c)) out.CI_GIT_MIRROR = r.repoOnly ? '1' : 'job';
   }
   if (c.actions.on) out.CI_ACTION_CACHE = '1';
   if (c.releases.on) {

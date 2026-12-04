@@ -149,11 +149,17 @@ describe('cacheSwitches: what run-job.sh is sent', () => {
     await caches({ git: { on: true, repos: [12] } });
     expect(await cacheSwitches(repoVm())).toEqual({});
     expect(await cacheSwitches({ ...repoVm(), repoId: 12 })).toEqual({ CI_GIT_MIRROR: '1' });
+    // A list names repositories of some orgs: only their organization runners ask at job start.
+    expect(await cacheSwitches({ ...repoVm(), repoOnly: false })).toEqual({ CI_GIT_MIRROR: 'job' });
+    expect(await cacheSwitches({ ...repoVm(), orgId: 'org_without_repos', repoOnly: false })).toEqual({});
+    await caches({ git: { on: true, repos: [999999] } });
+    expect(await cacheSwitches({ ...repoVm(), repoOnly: false })).toEqual({});
     await caches({ git: { on: true, owners: [900] } });
     expect(await cacheSwitches(repoVm())).toEqual({ CI_GIT_MIRROR: '1' });
     expect(await cacheSwitches({ ...repoVm(), repoId: 21, ownerId: 901 })).toEqual({});
     // A list may name any of the org's repositories: the job's is checked at job start.
     expect(await cacheSwitches({ ...repoVm(), repoId: 21, ownerId: 901, repoOnly: false })).toEqual({ CI_GIT_MIRROR: 'job' });
+    expect(await cacheSwitches({ ...repoVm(), orgId: 'org_without_repos', repoOnly: false })).toEqual({});
     await caches({ git: { on: false, owners: [900] } });
     expect(await cacheSwitches(repoVm())).toEqual({});
     expect(await cacheSwitches({ ...repoVm(), repoOnly: false })).toEqual({});
