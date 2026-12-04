@@ -48,7 +48,7 @@ test('a copy replaces the version only if its job finished no earlier', () => {
 
 test('which copy replaces the version: one push\'s last job; never an older push\'s, never an older fork', () => {
   const T = (m: number) => new Date(Date.UTC(2026, 11, 4, 10, m));
-  const c = (o: Partial<Candidate>): Candidate => ({ base: 3, finishedAt: T(30), sha: 'b'.repeat(40), runAt: T(10), ...o });
+  const c = (o: Partial<Candidate>): Candidate => ({ base: 3, finishedAt: T(30), sha: 'b'.repeat(40), runAt: T(10), forkedAt: T(11), ...o });
   const version = c({ base: 3, finishedAt: T(20), sha: 'a'.repeat(40), runAt: T(5) });
   // No version yet: the first that finished after nothing (or after the last commit).
   expect(replaceRefusal(c({}), null, null)).toBeNull();
@@ -64,8 +64,17 @@ test('which copy replaces the version: one push\'s last job; never an older push
   // An older fork (a standby's): never, whatever push its job is of.
   expect(replaceRefusal(c({ base: 2 }), version, T(20)))
     .toBe('the copy is older than the disk\'s version: it was forked from generation 2, the version from 3');
-  // The same commit (one push's jobs): the last to finish, whatever it forked.
+  // The same commit (one push's jobs): the last to finish, whatever version
+  // it forked since that commit's first run started.
   expect(replaceRefusal(c({ sha: 'a'.repeat(40), base: 1 }), version, T(20))).toBeNull();
+  // ...but not a fork made before then (a VM left idle by an earlier push that
+  // ran this push's job): it can be many versions old.
+  expect(replaceRefusal(c({ sha: 'a'.repeat(40), base: 1, forkedAt: T(4) }), version, T(20)))
+    .toBe('the copy is older than the disk\'s version: it was forked from generation 1 before this commit\'s first run started, the version from 3');
+  expect(replaceRefusal(c({ sha: 'a'.repeat(40), base: 1, forkedAt: null }), version, T(20)))
+    .toBe('the copy is older than the disk\'s version: it was forked from generation 1 before this commit\'s first run started, the version from 3');
+  // A fork that old but of the version's own generation or later is still one of this push's.
+  expect(replaceRefusal(c({ sha: 'a'.repeat(40), base: 3, forkedAt: T(4) }), version, T(20))).toBeNull();
   expect(replaceRefusal(c({ sha: 'a'.repeat(40), finishedAt: T(19) }), version, T(20))).toBe('a job of the same commit that finished later was kept');
   // Commit or push not known: the last to finish, from no older a fork.
   expect(replaceRefusal(c({ sha: null }), version, T(20))).toBeNull();

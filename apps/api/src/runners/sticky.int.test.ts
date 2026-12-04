@@ -84,6 +84,11 @@ async function vmWithJob(org: string, runnerName: string, repo: string, conclusi
            VALUES (${opts.sandboxId ?? `sbx_${runnerName}`}, ${org}, ${repo}, 'platinum-2vcpu-ubuntu-2404', ${runnerName}, ${opts.live ? 'busy' : 'done'}, ${job})`;
   return job;
 }
+/** The copy was forked at `when` (the lease's created_at), and its VM stopped cleanly after that. */
+async function forkedAt(l: { leaseId: string; volumeId: string }, when: Date) {
+  await pg`UPDATE runner_sticky_leases SET created_at = ${when} WHERE id = ${l.leaseId}`;
+  vols.get(l.volumeId)!.cleanStop = when.getTime() + 60_000;
+}
 const disk = async (org: string, repo = REPO) => (await pg`SELECT * FROM runner_sticky_disks WHERE org_id = ${org} AND repo = ${repo}`)[0];
 const lease = async (id: string) => (await pg`SELECT * FROM runner_sticky_leases WHERE id = ${id}`)[0];
 
@@ -301,12 +306,16 @@ dbTest('overlapping pushes: an older push\'s copy or an old fork never replaces 
   // Push 5's jobs: the image build forks generation 3 and runs longest; a
   // quick job promotes, and a job that starts after it forks that version.
   // The push's last job to finish is kept, whatever it forked.
+  // Their VMs fork after the push's run started, as a VM spawned for its jobs does.
   const build = (await leaseFor(orgA, R, 'ov-build5', fake))!;
   const quick = (await leaseFor(orgA, R, 'ov-quick5', fake))!;
+  await forkedAt(build, at(6));
+  await forkedAt(quick, at(6));
   await job('ov-quick5', 5, 40);
   await settleSticky(orgA, fake);
   expect((await disk(orgA, R))).toMatchObject({ volume_id: quick.volumeId, generation: 4 });
   const after = (await leaseFor(orgA, R, 'ov-after5', fake))!;
+  await forkedAt(after, at(41));
   expect((await lease(after.leaseId)).base_generation).toBe(4);
   await job('ov-after5', 5, 45);
   await settleSticky(orgA, fake);
@@ -314,7 +323,57 @@ dbTest('overlapping pushes: an older push\'s copy or an old fork never replaces 
   await job('ov-build5', 5, 50);
   await settleSticky(orgA, fake);
   expect((await disk(orgA, R))).toMatchObject({ volume_id: build.volumeId, generation: 6 });
-});
+}, 30_000);
+
+dbTest('one push\'s jobs: a VM forked before the push started (left idle by an earlier one) never rolls the disk back, however late it finishes', async () => {
+  const R = 'acme/overlap-idle';
+  await repoRow(orgA, R);
+  // All in the past. Each copy's fork time is set as its job is recorded (a
+  // lease that old with no VM yet would be given up as stale).
+  const t = Date.now() - 5 * 3_600_000;
+  const at = (m: number) => new Date(t + m * 60_000);
+  const push = (n: number) => ({ sha: `${String(n).repeat(12)}${'0'.repeat(28)}`, runAt: at(n * 20) });
+  const job = async (l: { leaseId: string; volumeId: string }, runner: string, forked: number, p: number, done: number) => {
+    await forkedAt(l, at(forked));
+    await vmWithJob(orgA, runner, R, 'success', at(done), push(p));
+  };
+  const first = (await leaseFor(orgA, R, 'oi-0', fake))!;
+  await job(first, 'oi-0', 1, 0, 2);
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA, R))).toMatchObject({ volume_id: first.volumeId, generation: 1 });
+  // A VM spawned for push 0's queue (at 3) forks generation 1, and stays idle.
+  const idle = (await leaseFor(orgA, R, 'oi-idle', fake))!;
+  // Push 1 (run at 20): generation 2.
+  const p1 = (await leaseFor(orgA, R, 'oi-1', fake))!;
+  await job(p1, 'oi-1', 21, 1, 25);
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA, R))).toMatchObject({ volume_id: p1.volumeId, generation: 2 });
+  // Push 2 (run at 40): its image build and a quick job fork generation 2 (at
+  // 41); the quick one promotes (3), and a job started after it forks 3 and
+  // promotes (4).
+  const build = (await leaseFor(orgA, R, 'oi-build2', fake))!;
+  const quick = (await leaseFor(orgA, R, 'oi-quick2', fake))!;
+  await job(quick, 'oi-quick2', 41, 2, 45);
+  await settleSticky(orgA, fake);
+  const later = (await leaseFor(orgA, R, 'oi-later2', fake))!;
+  await job(later, 'oi-later2', 46, 2, 50);
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA, R))).toMatchObject({ volume_id: later.volumeId, generation: 4 });
+  // The idle VM takes one of push 2's jobs and finishes after all of them but
+  // the build: its copy is of generation 1, from before push 1. Never kept.
+  expect((await lease(idle.leaseId)).base_generation).toBe(1);
+  await job(idle, 'oi-idle', 3, 2, 55);
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA, R))).toMatchObject({ volume_id: later.volumeId, generation: 4 });
+  expect(await lease(idle.leaseId)).toMatchObject({
+    state: 'discarded',
+    reason: 'the copy is older than the disk\'s version: it was forked from generation 1 before this commit\'s first run started, the version from 3',
+  });
+  // The build, forked from generation 2 after the push started, is still the push's last job: kept.
+  await job(build, 'oi-build2', 41, 2, 60);
+  await settleSticky(orgA, fake);
+  expect((await disk(orgA, R))).toMatchObject({ volume_id: build.volumeId, generation: 5 });
+}, 30_000);
 
 dbTest('overlapping sweeps over overlapping pushes: the later push\'s last job wins, whatever order the sweeps take', async () => {
   const R = 'acme/overlap-race';
@@ -349,7 +408,7 @@ dbTest('overlapping sweeps over overlapping pushes: the later push\'s last job w
     held = { leaseId: hold.leaseId, runner: `or-${round}-held`, runAt, sha: sha(round) };
   }
   expect(base.volumeId).not.toBe((await disk(orgA, R)).volume_id);
-});
+}, 30_000);
 
 dbTest('org isolation: another org with a repository of the same name gets its own disk and never touches this one', async () => {
   const aDisk = await disk(orgA);

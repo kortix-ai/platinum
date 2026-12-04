@@ -17,8 +17,10 @@
 //            writes are flushed: a fork without a fresh one is a VM cut off
 //            mid-write), and the current version does not outrank it
 //            (replaceRefusal(), a compare-and-swap under the disk row's lock):
-//            among the jobs of one commit the last to finish wins, whole; a
-//            copy of another commit replaces only an earlier run's version,
+//            among the jobs of one commit the last to finish wins, whole,
+//            unless its VM forked an older version before that commit's first
+//            run started (an idle VM an earlier push left); a copy of another
+//            commit replaces only an earlier run's version,
 //            and never from an older fork than that version's, so an
 //            overlapping older push or a VM that held an old fork never rolls
 //            the disk back. Copies never merge, so a version is always
@@ -264,6 +266,8 @@ export type Candidate = {
   finishedAt: Date | null;
   /** The commit its job ran, and when its run started (runner_runs.created_at: run_started_at, else created_at); null when not known. */
   sha: string | null; runAt: Date | null;
+  /** When the copy was forked (its lease's created_at); a copy's only. */
+  forkedAt?: Date | null;
 };
 
 /**
@@ -276,8 +280,13 @@ export type Candidate = {
  *    the one that finished last, whole. That is the push's slowest job, in
  *    this repository the image build, whose BuildKit state is the copy worth
  *    keeping. Its jobs may fork different versions (one of them promoted while
- *    others were starting), so the base is not compared here: all of them
- *    started from this push's versions or the one before it.
+ *    others were starting), so a copy forked from an older version than the
+ *    current one is still kept when it was forked once this commit's first
+ *    run had started: it then holds this push's versions or the one before
+ *    it. One forked before that (a VM an earlier push left idle, which then
+ *    ran this push's job) can be any number of versions old, and is refused.
+ *    Run times are GitHub's and fork times the database's: a skew between
+ *    them can only refuse a copy, never keep an older one.
  *  - Of another commit: only one whose run started no earlier than the
  *    version's, and only a copy forked from no older a version than the
  *    current one was. An overlapping older push that finishes last, or a VM
@@ -289,6 +298,12 @@ export type Candidate = {
 export function replaceRefusal(copy: Candidate, version: Candidate | null, committedAt: Date | null): string | null {
   if (!version) return newerThan(copy.finishedAt, committedAt) ? null : 'a job that finished later was kept';
   if (copy.sha && version.sha && copy.sha === version.sha) {
+    if (copy.base < version.base) {
+      const runs = [copy.runAt, version.runAt].filter((d): d is Date => d != null).map((d) => d.getTime());
+      if (!copy.forkedAt || runs.length === 0 || copy.forkedAt.getTime() < Math.min(...runs)) {
+        return `the copy is older than the disk's version: it was forked from generation ${copy.base} before this commit's first run started, the version from ${version.base}`;
+      }
+    }
     return newerThan(copy.finishedAt, committedAt) ? null : 'a job of the same commit that finished later was kept';
   }
   if (copy.base < version.base) {
@@ -339,7 +354,7 @@ async function promote(orgId: string, leaseId: string, diskId: string, copy: Omi
       .where(and(eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.diskId, diskId), eq(runnerStickyLeases.state, 'current')))
       .limit(1).for('update', { of: runnerStickyLeases });
     const version: Candidate | null = cur ? { base: cur.base, finishedAt: disk.committedAt, sha: cur.sha ?? null, runAt: cur.runAt ?? null } : null;
-    const why = replaceRefusal({ ...copy, base: lease.baseGeneration }, version, disk.committedAt);
+    const why = replaceRefusal({ ...copy, base: lease.baseGeneration, forkedAt: lease.createdAt }, version, disk.committedAt);
     if (why) return why;
     const finishedAt = copy.finishedAt;
     const t = now();
