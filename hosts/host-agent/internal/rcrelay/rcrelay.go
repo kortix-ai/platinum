@@ -8,7 +8,7 @@
 // over vsock moved at 600-700 MB/s. The vsock device has no limiter.
 //
 // How: the guest dials vsock CID 2 port Port (run-job.sh runs socat from
-// 127.0.0.1:7470 to it); Cloud Hypervisor forwards each connection to the
+// <VM address>:7470 to it); Cloud Hypervisor forwards each connection to the
 // host unix socket "<vsock socket>_<Port>", where a Relay serves HTTP and
 // passes every request to the cache's own unix socket. The cache knows a VM
 // by its guest address; over vsock there is none, so the relay, which knows

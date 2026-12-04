@@ -165,10 +165,17 @@ const server = Bun.serve({
 if (relayPath) {
   try {
     rmSync(relayPath, { force: true });
-    relay = Bun.serve({ unix: relayPath, maxRequestBodySize: 1024 ** 3, fetch: rc.fetch });
+    // The bridge listener's limits. Bun's default idle timeout (10 s) would
+    // close the host agent's pooled connections under it, and a request sent
+    // on one as it closes fails as a 502. Bun's types leave idleTimeout off
+    // unix servers, but it applies there: a kept-alive connection idle for
+    // 12 s is closed without it and still open at 30 s with it (Bun 1.4.5).
+    const idle: object = { idleTimeout: 255 };
+    relay = Bun.serve({ unix: relayPath, maxRequestBodySize: 1024 ** 3, ...idle, fetch: rc.fetch });
     // The host agent (root) is the only client; guests never see this file.
     chmodSync(relayPath, 0o600);
   } catch (e) {
+    relay?.stop(true);
     relay = undefined;
     log('vsock relay socket not listening; VMs reach the cache over the bridge only', { path: relayPath, err: String(e).slice(0, 200) });
   }

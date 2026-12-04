@@ -65,7 +65,10 @@ limiter:
 - The host agent serves `<jail>/vsock.sock_18060` for every VM on a host
   whose cache has its relay socket (`PT_RUNNER_CACHE_RELAY_SOCKET`, default
   `/var/platinum/data/runner-cache/relay.sock`, `0` turns it off on either
-  side). It passes each HTTP request to the relay socket with the VM's guest
+  side) and whose `pt_guest_in` lets guests open the cache's port
+  (`PT_GUEST_HOST_TCP_PORTS` holds `PT_RUNNER_CACHE_PORT`, default 7470, or
+  `PT_GUEST_INPUT=audit`). The relay is another way to the same host service,
+  so it opens it to no guest the bridge path keeps out. It passes each HTTP request to the relay socket with the VM's guest
   address in `X-Platinum-Guest-Ip`, replacing any the guest sent, at most 64
   connections per VM.
 - The cache believes that header on the relay socket only (mode 0600, the

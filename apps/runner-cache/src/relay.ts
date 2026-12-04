@@ -8,8 +8,8 @@
 // So the host agent listens on each VM's vsock port 18060 (CH forwards the
 // guest's connections to "<vsock socket>_18060") and passes each HTTP request
 // to this cache's unix socket, with the VM's guest address in
-// GUEST_IP_HEADER. run-job.sh points the job at http://127.0.0.1:7470/, where
-// socat carries it to that vsock port.
+// GUEST_IP_HEADER. run-job.sh points the job at http://<VM address>:7470/,
+// where socat carries it to that vsock port.
 //
 // The header is believed on the relay socket only: that socket is this
 // service's own file, which the host agent (root) opens and guests cannot
