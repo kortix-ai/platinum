@@ -1103,7 +1103,12 @@ jobs:
             const marker = '<!-- pt-ci-coverage -->';
             let body;
             try { body = fs.readFileSync(process.env.SUMMARY_PATH, 'utf8'); }
-            catch { core.warning('no coverage summary produced; skipping comment'); return; }
+            catch {
+              // No summary (the merge never ran): still replace the comment, so
+              // it cannot keep showing an earlier head's percentage.
+              core.warning('no coverage summary produced; the comment says incomplete');
+              body = `${marker}\n## apps/api coverage: incomplete\n\nThis run produced no coverage summary, so it has no coverage number.\n`;
+            }
             try {
               // paginate: a >100-comment PR must still find the marker, not duplicate
               const comments = await github.paginate(github.rest.issues.listComments, {

@@ -75,3 +75,49 @@ test("tests.yml names one coverage part per api-int shard, and the shard count m
   const parts = [...yml.matchAll(/"\$RUNNER_TEMP\/parts\/(api-[\w-]+\.info)"/g)].map((m) => m[1]);
   expect(parts).toEqual(['api-unit.info', ...shards.map((s) => `api-int-${s}.info`)]);
 });
+
+// The sticky comment step itself (tests.yml), run with a stub GitHub client.
+async function postComment(summaryPath: string, existing: { id: number; body: string }[]) {
+  const yml = Bun.YAML.parse(readFileSync(join(import.meta.dir, '../../../.github/workflows/tests.yml'), 'utf8')) as {
+    jobs: Record<string, { steps?: { name?: string; with?: { script?: string } }[] }>;
+  };
+  const step = Object.values(yml.jobs)
+    .flatMap((j) => j.steps ?? [])
+    .find((s) => s.name === 'sticky PR coverage comment');
+  const calls: { op: string; body: string }[] = [];
+  const github = {
+    paginate: async () => existing,
+    rest: {
+      issues: {
+        listComments: () => {},
+        updateComment: async (a: { body: string }) => void calls.push({ op: 'update', body: a.body }),
+        createComment: async (a: { body: string }) => void calls.push({ op: 'create', body: a.body }),
+      },
+    },
+  };
+  const core = { warning: () => {} };
+  const context = { repo: { owner: 'o', repo: 'r' }, issue: { number: 1 } };
+  const prev = process.env.SUMMARY_PATH;
+  process.env.SUMMARY_PATH = summaryPath;
+  try {
+    const run = new Function('require', 'github', 'core', 'context', `return (async () => {\n${step!.with!.script}\n})()`);
+    await run(require, github, core, context);
+  } finally {
+    if (prev === undefined) delete process.env.SUMMARY_PATH;
+    else process.env.SUMMARY_PATH = prev;
+  }
+  return calls;
+}
+
+test('with no summary at all, the sticky comment is replaced with "incomplete", not left at an old percentage', async () => {
+  const old = [{ id: 7, body: '<!-- pt-ci-coverage -->\n## apps/api coverage: 67.3%\n' }];
+  const calls = await postComment(join(dir, 'no-such-summary.md'), old);
+  expect(calls.length).toBe(1);
+  expect(calls[0].op).toBe('update');
+  expect(calls[0].body).toContain('<!-- pt-ci-coverage -->');
+  expect(calls[0].body).toContain('incomplete');
+  expect(calls[0].body).not.toMatch(/\d+\.\d%/);
+  // A summary that exists is posted as written.
+  const s = part('summary-ok.md', '<!-- pt-ci-coverage -->\n## apps/api coverage: 70.0%\n');
+  expect((await postComment(s, old))[0].body).toContain('70.0%');
+});
