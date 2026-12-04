@@ -6,7 +6,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Rollback with the flag unset must keep the IFB (and pt-br0's HTB) whenever
@@ -69,6 +71,80 @@ func TestFairOffCleanupKeepsIFBUnlessCertain(t *testing.T) {
 				t.Errorf("removed the IFB = %v, want %v", removed, tc.remove)
 			}
 		})
+	}
+}
+
+// Rollback with guests still live: pt-br0's RX root goes at once (it drops
+// nothing, and kept it would hold every guest booted after the rollback in
+// its one default class), the IFB stays while a TAP redirects into it, and it
+// goes once the last such TAP is torn down, without an agent restart.
+func TestFairOffRollbackDropsRxRootAndRetriesIFB(t *testing.T) {
+	redirect := "filter protocol all pref 1 matchall chain 0 handle 0x1\n  action order 2: mirred (Egress Redirect to device pt-fair-tx) stolen\n"
+	setFairEnv(t, "", "", "", "", "500")
+	fakeTC(t, nil)
+	fairActive.Store(nil)
+	var mu sync.Mutex
+	links := map[string]string{"lo": "", "pt-br0": "", "pt-fair-tx": "", "pt-tap-1": redirect}
+	rxRemoved, ifbRemoved := 0, make(chan struct{}, 1)
+	fairRemoveRxRoot = func() { mu.Lock(); rxRemoved++; mu.Unlock() }
+	fairRemoveHost = func() {
+		mu.Lock()
+		delete(links, fairTxDev)
+		mu.Unlock()
+		ifbRemoved <- struct{}{}
+	}
+	fairListLinks = func() ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		var ns []string
+		for n := range links {
+			ns = append(ns, n)
+		}
+		return ns, nil
+	}
+	fairLinkExists = func(n string) bool { mu.Lock(); defer mu.Unlock(); _, ok := links[n]; return ok }
+	tcShowErr = func(args ...string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(args) == 5 && args[0] == "filter" && args[2] == "dev" {
+			return links[args[3]], nil
+		}
+		return "", nil
+	}
+	oldEvery := fairOffRetryEvery
+	fairOffRetryEvery = time.Hour // only a teardown can wake it here
+	t.Cleanup(func() { fairOffRetryEvery = oldEvery; fairOffPending.Store(false) })
+
+	fairShareStartup()
+	mu.Lock()
+	rx := rxRemoved
+	mu.Unlock()
+	if rx == 0 {
+		t.Error("rollback kept pt-br0's RX root while a guest still redirects")
+	}
+	select {
+	case <-ifbRemoved:
+		t.Fatal("rollback removed the IFB while pt-tap-1 redirects into it")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !fairOffPending.Load() {
+		t.Fatal("IFB kept but no retry pending")
+	}
+	// The guest goes: its TAP is deleted, then torn down.
+	mu.Lock()
+	delete(links, "pt-tap-1")
+	mu.Unlock()
+	fairShareDetachTap("pt-tap-1")
+	select {
+	case <-ifbRemoved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the IFB stayed after the last redirecting TAP was torn down")
+	}
+	for i := 0; i < 50 && fairOffPending.Load(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fairOffPending.Load() {
+		t.Error("retry still pending after the IFB was removed")
 	}
 }
 

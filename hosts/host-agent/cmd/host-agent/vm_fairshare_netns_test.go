@@ -122,23 +122,28 @@ func TestFairShareNetns(t *testing.T) {
 	}
 	sh("ip", "link", "del", bad)
 
-	// 3) Rollback with the flag unset keeps the IFB while a TAP redirects,
-	// and when the links cannot be listed.
-	fairActive.Store(nil)
-	fairShareOffCleanup()
-	if !linkExists(fairTxDev) {
-		t.Fatal("rollback deleted the IFB while 18 TAPs redirect into it")
-	}
-	fairActive.Store(c)
-	// Detach all: classes go, floors rise back.
-	for _, name := range taps {
+	// 3) Detach all but one: classes go, floors rise back.
+	for _, name := range taps[1:] {
 		sh("ip", "link", "del", name)
 		fairShareDetachTap(name)
 	}
-	if _, by := floors(fairTxDev); len(by) != 1 || by["1:2"] != 50 {
-		t.Errorf("after every detach: %v, want only the default class at 50", by)
+	if _, by := floors(fairTxDev); len(by) != 2 || by["1:2"] != 50 || by["1:10a"] != 50 {
+		t.Errorf("after 17 detaches: %v, want the default class and 1:10a at 50", by)
 	}
+
+	// 4) Rollback (the flag unset, the agent restarted) with one guest still
+	// redirecting: its TX keeps the IFB, but pt-br0's RX root goes at once
+	// (dropping it loses no packet; kept, it would hold every guest booted
+	// after the rollback in its one default class).
 	fairActive.Store(nil)
+	setFairEnv(t, "", "", "", "", "500")
+	fairShareStartup()
+	if !linkExists(fairTxDev) {
+		t.Fatal("rollback deleted the IFB while a TAP redirects into it")
+	}
+	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), "htb 2:") {
+		t.Error("rollback kept pt-br0's RX HTB: guests booted after it share its default class")
+	}
 	oldList := fairListLinks
 	fairListLinks = func() ([]string, error) { return nil, fmt.Errorf("EIO") }
 	fairShareOffCleanup()
@@ -146,12 +151,16 @@ func TestFairShareNetns(t *testing.T) {
 	if !linkExists(fairTxDev) {
 		t.Fatal("rollback deleted the IFB although the links could not be listed")
 	}
-	// Certain: nothing redirects. Now it goes.
-	fairShareOffCleanup()
+	// 5) The last guest goes, with no agent restart: the IFB goes with it.
+	sh("ip", "link", "del", taps[0])
+	fairShareDetachTap(taps[0])
+	for i := 0; i < 50 && linkExists(fairTxDev); i++ {
+		exec.Command("sleep", "0.1").Run()
+	}
 	if linkExists(fairTxDev) {
-		t.Error("rollback kept the IFB with nothing redirecting")
+		t.Error("the IFB is still there 5 s after the last redirecting guest went (no restart)")
 	}
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), "htb 2:") {
-		t.Error("rollback kept pt-br0's HTB with nothing redirecting")
+		t.Error("pt-br0's HTB is still there with nothing redirecting")
 	}
 }

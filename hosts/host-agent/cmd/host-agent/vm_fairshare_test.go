@@ -24,7 +24,7 @@ func fakeTC(t *testing.T, fail error) *[][]string {
 	t.Helper()
 	var calls [][]string
 	oldRun, oldRunAll, oldActive, oldExists := tcRun, tcRunAll, fairActive.Load(), fairLinkExists
-	oldShow, oldList, oldRemove := tcShowErr, fairListLinks, fairRemoveHost
+	oldShow, oldList, oldRemove, oldRemoveRx := tcShowErr, fairListLinks, fairRemoveHost, fairRemoveRxRoot
 	fairLinkExists = func(string) bool { return true } // the fake TAPs are "live"
 	tcRun = func(lines []string) ([]byte, error) {
 		calls = append(calls, lines)
@@ -37,13 +37,14 @@ func fakeTC(t *testing.T, fail error) *[][]string {
 	tcShowErr = func(...string) (string, error) { return "", errors.New("no tc in tests") }
 	fairListLinks = func() ([]string, error) { return nil, errors.New("no links in tests") }
 	fairRemoveHost = func() { t.Error("fairRemoveHost called without a fake") }
+	fairRemoveRxRoot = func() {}
 	fairMu.Lock()
 	oldTaps, oldFloor, oldStartup := fairTaps, fairFloorSet, fairStartupGuests
 	fairTaps, fairFloorSet, fairStartupGuests = map[string]uint16{}, 0, 0
 	fairMu.Unlock()
 	t.Cleanup(func() {
 		tcRun, tcRunAll = oldRun, oldRunAll
-		tcShowErr, fairListLinks, fairRemoveHost = oldShow, oldList, oldRemove
+		tcShowErr, fairListLinks, fairRemoveHost, fairRemoveRxRoot = oldShow, oldList, oldRemove, oldRemoveRx
 		fairLinkExists = oldExists
 		fairActive.Store(oldActive)
 		fairMu.Lock()

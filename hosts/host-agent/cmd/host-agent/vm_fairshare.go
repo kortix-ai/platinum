@@ -51,9 +51,13 @@ package main
 // feature stays off (CH keeps PT_VM_NET_MBPS); if a TAP cannot be attached the
 // TAP fails and so does that boot, rather than run with only CH's larger
 // bucket, and whatever part of the attach did apply is undone. Turning it off
-// (unset the flag, restart the agent) removes the host qdiscs only when it is
-// certain no link still redirects into the IFB; if the links cannot be listed
-// or one's filters cannot be read, everything stays.
+// (unset the flag, restart the agent) removes pt-br0's RX root at once:
+// dropping it loses no packet, it only stops shaping downloads, and a stale
+// one would squeeze every guest booted after the rollback into its one
+// default class. The IFB goes only when it is certain no link still redirects
+// into it; if a guest still does, or the links cannot be listed or one's
+// filters cannot be read, the IFB stays and its removal is retried on every
+// TAP teardown and every minute until it is done.
 //
 // What this does not do: download (guest RX) shaping happens on pt-br0, after
 // the traffic has already crossed the uplink. It decides how guests share what
@@ -70,6 +74,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -433,6 +438,14 @@ func fairShareDetachTap(tap string) {
 	id, ok := fairTaps[tap]
 	delete(fairTaps, tap)
 	c := fairActive.Load()
+	if c == nil && fairOffPending.Load() {
+		// Off, with an IFB left to remove: this TAP may have been the last
+		// one redirecting into it.
+		select {
+		case fairOffWake <- struct{}{}:
+		default:
+		}
+	}
 	if !ok || c == nil {
 		return
 	}
@@ -468,7 +481,10 @@ var fairLinkExists = linkExists
 func fairShareStartup() {
 	c := fairShareFromEnv()
 	if c == nil {
-		fairShareOffCleanup()
+		if !fairShareOffCleanup() {
+			fairOffPending.Store(true)
+			go fairOffRetryLoop()
+		}
 		return
 	}
 	if err := fairShareInstallHost(c); err != nil {
@@ -531,20 +547,59 @@ func fairShareInstallHost(c *fairShareCfg) error {
 	return nil
 }
 
-// fairShareOffCleanup removes what an earlier ON run left, only when it is
-// certain no link still redirects into the IFB. Otherwise everything stays:
-// removing the IFB would black-hole that guest's TX, and removing only its
-// filter would lift its TX ceiling.
-func fairShareOffCleanup() {
+// fairShareOffCleanup removes what an earlier ON run left and reports whether
+// nothing is left. pt-br0's RX root always goes: removing it drops nothing,
+// and kept, it would hold every guest booted after the rollback in its single
+// default class. The IFB goes only when it is certain no link still redirects
+// into it. Otherwise it stays: removing the IFB would black-hole that guest's
+// TX, and removing only its filter would lift its TX ceiling.
+func fairShareOffCleanup() bool {
+	fairRemoveRxRoot()
 	if !fairLinkExists(fairTxDev) {
-		return
+		return true
 	}
 	if why := fairIFBInUse(); why != "" {
-		log.Printf("[host-agent] fair-share is OFF but %s: leaving the host qdiscs (the next agent start checks again)", why)
-		return
+		if why != fairOffLastWhy {
+			log.Printf("[host-agent] fair-share is OFF but %s: keeping the IFB (retried on every TAP teardown and every minute)", why)
+			fairOffLastWhy = why
+		}
+		return false
 	}
 	fairRemoveHost()
 	log.Printf("[host-agent] fair-share OFF: removed the host qdiscs an earlier run left")
+	return true
+}
+
+var (
+	// fairOffPending is set while fair sharing is off and an IFB an earlier
+	// run left still has to go; fairShareDetachTap then wakes the retry loop.
+	fairOffPending atomic.Bool
+	fairOffWake    = make(chan struct{}, 1)
+	// fairOffRetryEvery is the retry loop's period. A var for tests.
+	fairOffRetryEvery = time.Minute
+	// fairOffLastWhy is the reason last logged, so a retry logs only a change.
+	// Written only by fairShareOffCleanup's single caller at a time
+	// (fairShareStartup, then the retry loop).
+	fairOffLastWhy string
+)
+
+// fairOffRetryLoop retries the cleanup after a TAP teardown and every
+// fairOffRetryEvery until nothing is left, so a host rolled back with guests
+// still live sheds the IFB once the last of them goes, without a restart.
+func fairOffRetryLoop() {
+	defer guard("fairOffRetryLoop")
+	t := time.NewTicker(fairOffRetryEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-fairOffWake:
+		case <-t.C:
+		}
+		if fairShareOffCleanup() {
+			fairOffPending.Store(false)
+			return
+		}
+	}
 }
 
 // fairIFBInUse returns "" only when every link was listed and read and none
@@ -591,10 +646,15 @@ var fairListLinks = func() ([]string, error) {
 	return names, nil
 }
 
-// fairRemoveHost deletes the RX root and the IFB. A var for tests.
-var fairRemoveHost = func() {
+// fairRemoveRxRoot deletes pt-br0's RX root, if it is ours. A var for tests.
+var fairRemoveRxRoot = func() {
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), fmt.Sprintf("htb %d:", fairRxMajor)) {
 		exec.Command("tc", "qdisc", "del", "dev", bridgeName, "root").Run()
 	}
+}
+
+// fairRemoveHost deletes the RX root and the IFB. A var for tests.
+var fairRemoveHost = func() {
+	fairRemoveRxRoot()
 	exec.Command("ip", "link", "del", fairTxDev).Run()
 }
