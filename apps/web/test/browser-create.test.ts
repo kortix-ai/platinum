@@ -40,7 +40,7 @@ const FULL: Partial<CreateForm> = {
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
   region: 'eu-west', idle: '15', webBotAuth: true,
-  timeout: 'custom', timeoutCustom: '90', onExpire: 'delete', cdpRestricted: true,
+  timeout: 'custom', timeoutCustom: '90', onExpire: 'delete', cdpRestricted: true, consoleEvents: true,
   metadata: [{ key: 'user.id', value: 'u_1' }, { key: '', value: '  ' }, { key: 'tier', value: 'pro' }],
 };
 
@@ -82,6 +82,7 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(full({ timeout: 'custom', timeoutCustom: ` ${MAX_DURATION_MAX} ` }), { max_duration_minutes: MAX_DURATION_MAX });
   assert.deepEqual(body({ onExpire: 'delete' }), { on_expire: 'delete' });
   assert.deepEqual(body({ cdpRestricted: true }), { cdp_access: 'restricted' });
+  assert.deepEqual(body({ consoleEvents: true }), { console_events: true });
   assert.deepEqual(body({ metadata: [{ key: ' user.id ', value: ' u 1 ' }] }), { metadata: { 'user.id': ' u 1 ' } });
   // A key that names Object.prototype's accessor is a tag like any other.
   assert.equal(JSON.stringify(body({ metadata: [{ key: '__proto__', value: 'x' }] })), '{"metadata":{"__proto__":"x"}}');
@@ -130,9 +131,9 @@ test('fingerprint off with a proxy and the rest: every option at once', () => {
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
     region: 'eu-west', idle_timeout_minutes: 15, max_duration_minutes: 90, on_expire: 'delete', cdp_access: 'restricted',
-    metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true,
+    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true,
   });
-  assert.equal(fieldCount(all), 12);
+  assert.equal(fieldCount(all), 13);
 });
 
 test('the checks refuse what the API would, and name the field', () => {

@@ -679,7 +679,7 @@ func (c *txc) read() (any, error) {
 		q := c.tx.SnapGet(quotaKey(c.v.srv.cfg.Prefix, c.v.name))
 		// never below 0: a volume's xattrs written before they were counted
 		// take off bytes that were never put on when removed (xattr.go)
-		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: leInt(must(q))}}, nil
+		return &wire2.Resp{Statfs: &wire2.Statfs{Files: leInt(must(f)), Bytes: max(0, leInt(must(b))), Max: max(0, quotaOf(must(q)))}}, nil
 	}
 	return nil, fail(wire2.EINVAL, "op %s", r.Op)
 }
@@ -961,6 +961,16 @@ func (c *txc) rename() (*wire2.Resp, error) {
 		return nil, err
 	}
 	dIno, dTyp, dOk := c.dent(dF)
+	if r.IfDest != "" {
+		if !dOk {
+			return nil, fail(wire2.ESTALE, "%d/%s does not exist", r.Parent2, r.Name2)
+		}
+		if r.IfDest != "*" {
+			if in := c.inode(dIno); in == nil || fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+				return nil, fail(wire2.ESTALE, "%d/%s is not at %s", r.Parent2, r.Name2, r.IfDest)
+			}
+		}
+	}
 	if r.Parent == r.Parent2 && r.Name == r.Name2 {
 		return nil, noop(&wire2.Resp{})
 	}
@@ -1277,7 +1287,7 @@ func (c *txc) withBytes(in *wire2.Inode) *wire2.Inode {
 	cp := *in
 	if c1Only(in) && in.Size <= wire2.InlineMax {
 		if raw, err := hex.DecodeString(in.C1); err == nil && len(raw) == 32 {
-			if b := must(c.tx.SnapGet(c.v.srv.blobKey(raw))); b != nil {
+			if b := c.blobSnap(raw); b != nil {
 				if data, err := dedupe.Verify(in.C1, b); err == nil && int64(len(data)) == in.Size {
 					cp.Inline = data
 				}

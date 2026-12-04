@@ -65,6 +65,7 @@ const create = defineCommand({
     'web-bot-auth-key': { type: 'string', description: 'Sign every request under one of your signing keys (its id)' },
     region: { type: 'string', description: 'Region' },
     'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
+    'console-events': { type: 'boolean', description: 'CDP clients get the page\'s console calls and uncaught errors; pages can then tell a client is attached (default off)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
@@ -89,6 +90,7 @@ const create = defineCommand({
       if (args['cdp-access'] !== 'full' && args['cdp-access'] !== 'restricted') throw new CliError('--cdp-access must be full or restricted');
       body.cdp_access = args['cdp-access'];
     }
+    if (args['console-events']) body.console_events = true;
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });

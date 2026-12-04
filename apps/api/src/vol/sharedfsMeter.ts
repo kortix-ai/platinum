@@ -44,11 +44,21 @@ const BILL_EVERY_MS = 60 * 60_000;
 
 type Row = { id: string; org_id: string; max_bytes: number | null; size_gb: number; logical_bytes: number; unique_bytes: number; swept_at: string | null };
 
-/** The byte quota a shared volume's mounts enforce. `room`: what its org's budget has left (null = no budget). */
-export function sharedfsQuota(v: { maxBytes: number | null; sizeGb: number; logicalBytes: number }, room: number | null): number {
+/**
+ * The byte quota a shared volume's mounts enforce. `room`: what its org's
+ * budget has left (null = no budget). 0 is a quota (an empty volume of an
+ * org with nothing left takes no bytes); null is none (no size, no budget).
+ */
+export function sharedfsQuota(v: { maxBytes: number | null; sizeGb: number; logicalBytes: number }, room: number | null): number | null {
   const cap = volumeSizeCap({ maxBytes: v.maxBytes, sizeGb: v.sizeGb } as any);
-  if (room === null) return cap;
-  return Math.max(0, Math.min(cap, Number(v.logicalBytes) + Math.max(0, room)));
+  const left = room === null ? null : Math.max(0, Number(v.logicalBytes) + Math.max(0, room));
+  if (!(cap > 0)) return left;
+  return left === null ? cap : Math.min(cap, left);
+}
+
+/** A quota as the metadata service's batch takes it: max_bytes (0 = no room), or no_limit. */
+export function quotaItem(q: number | null): { max_bytes: number } | { no_limit: true } {
+  return q === null ? { no_limit: true } : { max_bytes: Math.max(0, Math.trunc(q)) };
 }
 
 /** Whether a measured stored figure should be written to unique_bytes (the bill). */
@@ -93,7 +103,7 @@ export async function meterSharedfs(opts: { now?: number; batch?: typeof sfsMete
     }
     const items = rows.map((r) => ({
       id: r.id, org: r.org_id,
-      max_bytes: sharedfsQuota({ maxBytes: r.max_bytes === null ? null : Number(r.max_bytes), sizeGb: Number(r.size_gb), logicalBytes: Number(r.logical_bytes) }, room.get(r.org_id) ?? null),
+      ...quotaItem(sharedfsQuota({ maxBytes: r.max_bytes === null ? null : Number(r.max_bytes), sizeGb: Number(r.size_gb), logicalBytes: Number(r.logical_bytes) }, room.get(r.org_id) ?? null)),
     }));
     const res = await batch(items);
     out.errors += Object.keys(res.errors).length;
@@ -151,7 +161,7 @@ async function recordSharedfsBill(bills: Array<{ id: string; bytes: number }>): 
 }
 
 /** A new shared volume's quota, as the metering pass would set it: its size, lowered to its org's stored-bytes room. */
-export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | null; sizeGb: number }): Promise<number> {
+export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | null; sizeGb: number }): Promise<number | null> {
   const gib = volLimits(orgId).volMaxStoredGiB;
   const room = gib === null ? null : gib * GIB - await orgStoredBytes(orgId, db, { bounded: true });
   return sharedfsQuota({ ...v, logicalBytes: 0 }, room);
@@ -165,8 +175,9 @@ export async function newSharedfsQuota(orgId: string, v: { maxBytes: number | nu
  * Best effort: the metering pass names every live volume's org and quota
  * again within a minute.
  */
-export async function registerSharedfsOrg(id: string, orgId: string, maxBytes?: number, batch: typeof sfsMeterBatch = sfsMeterBatch): Promise<void> {
+export async function registerSharedfsOrg(id: string, orgId: string, maxBytes?: number | null, batch: typeof sfsMeterBatch = sfsMeterBatch): Promise<void> {
   if (batch === sfsMeterBatch && !sharedfsFilesConfigured()) return;
-  const item = { id, org: orgId, ...(maxBytes !== undefined && maxBytes > 0 ? { max_bytes: Math.trunc(maxBytes) } : {}) };
+  // 0 is sent: a volume made with no room left takes nothing from its first mount
+  const item = { id, org: orgId, ...(maxBytes !== undefined ? quotaItem(maxBytes) : {}) };
   await batch([item]).catch((e: any) => console.warn(`[sharedfs] org of ${id} not registered yet: ${e?.message ?? e}`));
 }

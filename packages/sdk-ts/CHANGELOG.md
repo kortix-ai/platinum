@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
 - `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an

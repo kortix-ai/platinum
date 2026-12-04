@@ -228,7 +228,7 @@ func (c *txc) setxattr() (*wire2.Resp, error) {
 		return nil, fail(wire2.ENOSPC, "xattrs of ino %d would exceed %d bytes", r.Ino, wire2.XattrListMax)
 	}
 	grow := int64(total+len(r.Name)+len(r.Data)) - xattrBytes(cur)
-	if max := c.v.quotaMax(); grow > 0 && max > 0 {
+	if max := c.v.quotaMax(); grow > 0 && max >= 0 {
 		// against the volume's bytes as committed (a snapshot read: no
 		// conflict with every write that moves them), as a grant is
 		used := leInt(must(c.tx.SnapGet(c.k.stat("bytes")))) + c.dBytes

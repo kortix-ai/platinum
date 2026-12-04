@@ -70,7 +70,7 @@ export const METADATA_MAX_BYTES = 16 * 1024;
  */
 export const API_CREATE_FIELDS = [
   'name', 'idle_timeout_minutes', 'region', 'profile_id', 'cdp_access', 'fingerprint',
-  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata',
+  'max_duration_minutes', 'on_expire', 'proxy', 'headful', 'web_bot_auth', 'metadata', 'console_events',
 ] as const;
 export const apiHas = (field: string) => (API_CREATE_FIELDS as readonly string[]).includes(field);
 
@@ -119,6 +119,8 @@ export type CreateForm = {
   onExpire: OnExpire;
   /** cdp_access "restricted": CDP clients drive pages but cannot read cookies or stored data. */
   cdpRestricted: boolean;
+  /** console_events: CDP clients get the page's console calls and uncaught errors (pages can then tell a client is attached). */
+  consoleEvents: boolean;
   metadata: MetaRow[];
   webBotAuth: boolean;
   /** The browser clicks Cloudflare Turnstile checkboxes itself (solve_captchas). */
@@ -148,6 +150,7 @@ export const DEFAULT_FORM: Readonly<CreateForm> = Object.freeze({
   timeoutCustom: '',
   onExpire: 'pause',
   cdpRestricted: false,
+  consoleEvents: false,
   metadata: Object.freeze([]) as unknown as MetaRow[],
   webBotAuth: false,
   solveCaptchas: false,
@@ -171,6 +174,7 @@ export type CreateBody = {
   max_duration_minutes?: number;
   on_expire?: OnExpire;
   cdp_access?: 'restricted';
+  console_events?: boolean;
   metadata?: Record<string, string>;
   web_bot_auth?: boolean;
   solve_captchas?: boolean;
@@ -302,6 +306,7 @@ export function buildCreateBody(form: Partial<CreateForm>): BuildResult {
   if (f.onExpire === 'delete') body.on_expire = 'delete';
 
   if (f.cdpRestricted) body.cdp_access = 'restricted';
+  if (f.consoleEvents) body.console_events = true;
 
   // A Map, then fromEntries: a key such as __proto__ is a tag like any other, never the prototype.
   const tagMap = new Map<string, string>();

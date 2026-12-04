@@ -213,7 +213,7 @@ const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
-  'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'metadata', 'cdpRestricted', 'webBotAuth', 'solveCaptchas']);
+  'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth', 'solveCaptchas']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
 
 // ── the panel ───────────────────────────────────────────────────────────────
@@ -430,7 +430,8 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       // solve_captchas (#3996) exists only once the API takes it.
       apiHas('solve_captchas') && sw('solveCaptchas', 'Solve CAPTCHAs', 'Clicks Cloudflare Turnstile checkboxes by itself. Best headful. Some sites’ terms forbid automated solving.'),
       sw('cdpRestricted', 'Restricted CDP', 'Clients drive pages but cannot read cookies or stored data. Turn it on before you hand the CDP URL to an AI agent.'),
-      sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.')));
+      sw('webBotAuth', 'Web Bot Auth', 'Signs every request with Platinum’s key (RFC 9421), so sites that verify agents recognise this one.'),
+      sw('consoleEvents', 'Console events', 'CDP clients get the page’s console calls and uncaught errors. Off by default: with it on, a page can tell that a client is attached.')));
 
   // ── custom proxy ──
   const proxy = h(Section, { title: 'Proxy', id: `${uid}-px` },

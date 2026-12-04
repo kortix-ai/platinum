@@ -41,6 +41,9 @@ const CreateFields = z.object({
   profile_id: z.string().min(1).max(64).optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
+  // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
+  // client is attached (browsers/guest/cdp-proxy.cjs part 4). Off by default.
+  console_events: z.boolean().optional(),
   fingerprint: FingerprintBody.optional(),
   // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
   max_duration_minutes: z.number().int().min(1).max(10080).optional(),
