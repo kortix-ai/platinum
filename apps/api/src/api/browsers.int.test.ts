@@ -8,6 +8,7 @@
 //
 // Installs module mocks: run in its own process (scripts/test-isolated.sh does).
 
+import { withEnvSum } from '../browsers/service';
 import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -38,9 +39,9 @@ let probes = 0;
 let listening = true;
 let switchesSeen = true;   // whether the running Chromium carries a quick managed proxy's switches
 let listens = 0;
-// The template builds the browsers module started: each lands a `building` row
-// of its name, as the real route does.
-const builds: { body: any; id: string }[] = [];
+// The template builds the browsers module started, with the templates route each
+// went to: each lands a `building` row of its name, as the real route does.
+const builds: { route: string; body: any; id: string }[] = [];
 
 // The sandbox layer as the browsers module sees it: create lands a row with the
 // private port-3000 exposure the real create writes; delete tombstones it.
@@ -128,15 +129,14 @@ mock.module('../invmAgent', () => ({
 }));
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
-  return {
-    templatesRoute: new H().post('/from-image', async (c: any) => {
-      const body = await c.req.json();
-      const id = await makeTemplate(pg);
-      await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
-      builds.push({ body, id });
-      return c.json({ id, state: 'building' }, 202);
-    }),
+  const build = (route: string) => async (c: any) => {
+    const body = await c.req.json();
+    const id = await makeTemplate(pg);
+    await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
+    builds.push({ route, body, id });
+    return c.json({ id, state: 'building' }, 202);
   };
+  return { templatesRoute: new H().post('/from-image', build('/from-image')).post('/from-spec', build('/from-spec')) };
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
@@ -204,7 +204,9 @@ dbTest('a fingerprint follows the caller\'s country, false sends none of it, and
   const none = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-none', fingerprint: false });
   expect(none.status).toBe(201);
   // Only the env that releases a browser restored from the template's image.
-  expect(calls[0].body.envVars).toEqual({ PT_BROWSER_START: '1' });
+  // No fingerprint: only the release line, with the sum of the lines it sends (image.ts ENV_COMPLETE_WAIT).
+  expect(calls[0].body.envVars).toEqual(withEnvSum({ PT_BROWSER_START: '1' }));
+  expect(calls[0].body.envVars.PT_BROWSER_START).toBe('2');
   calls.length = 0;
   for (const fingerprint of [{ country: 'XX' }, { timezone: 'Mars/Base' }, { platform: 'beos' }, { extra: 1 }, true]) {
     const bad = await call(orgA, 'POST', '/v1/browsers', { fingerprint });
@@ -227,8 +229,11 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   // The current image takes the fingerprint, drawn from the browser (no profile), and the env
   // that releases a browser restored from its image.
   const env = calls[0].body.envVars;
-  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
-  expect(env.PT_BROWSER_START).toBe('1');
+  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_START', 'PT_BROWSER_SUM', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW', 'PT_BROWSER_WINDOW_POS']);
+  // The sum is of exactly these lines: the guest exports them only once the file it reads matches.
+  const { PT_BROWSER_SUM: _sum, ...rest } = env;
+  expect(withEnvSum(rest).PT_BROWSER_SUM).toBe(env.PT_BROWSER_SUM);
+  expect(env.PT_BROWSER_START).toBe('2');
   expect(env.PT_BROWSER_UA).not.toContain('Headless');
   expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString())).toEqual(fingerprintFor(created.body.id));
   const id = created.body.id;
@@ -330,6 +335,22 @@ dbTest('a create while the template builds says to wait, without naming it or th
   }
 });
 
+dbTest('a browser read shows how long its create took: ready_at less created_at, on a get and a list', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'timed' });
+  expect(r.status).toBe(201);
+  const [row] = await pg`SELECT created_at, ready_at FROM browsers WHERE id = ${r.body.id}`;
+  const want = new Date(row.ready_at).getTime() - new Date(row.created_at).getTime();
+  expect(want).toBeGreaterThanOrEqual(0);
+  expect(r.body.started_in_ms).toBe(want);
+  const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+  expect(got.body.started_in_ms).toBe(want);
+  const list = await call(orgA, 'GET', '/v1/browsers?limit=50');
+  expect(list.body.rows.find((b: any) => b.id === r.body.id)?.started_in_ms).toBe(want);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
 dbTest('a failed start deletes its sandbox and the browser ends failed', async () => {
   await setFlag(true);
   bootState = 'failed-start';
@@ -347,6 +368,8 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
   expect(got.body.status).toBe('failed');
   expect(got.body.last_error).toContain('failed to start');
+  // It never became ready: no start time.
+  expect(got.body.started_in_ms).toBeNull();
 }, 20_000);
 
 dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {
@@ -683,7 +706,7 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
       expect(c.body.envVars.CHROME_USER_DATA_DIR).toBe('/var/lib/platinum-browser/profile');
     }
     // Once: the first build's row stops the second create from starting another.
-    expect(builds.map((b) => b.body)).toEqual([BROWSER_TEMPLATE_BUILD]);
+    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-spec', BROWSER_TEMPLATE_BUILD]]);
 
     // A failed build is not retried at once; one older than the retry interval is.
     await pg`UPDATE templates SET state = 'failed' WHERE id = ${builds[0].id}`;
@@ -737,6 +760,9 @@ dbTest('a headful create runs on the headful template alone and reads back headf
   const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
   expect(creates.map((c) => c.body.template)).toEqual([headfulId, templateId]);
   expect(creates[0].body).toMatchObject({ cpu: HEADFUL_SANDBOX.cpu, ram_mb: HEADFUL_SANDBOX.ram_mb, disk_gb: HEADFUL_SANDBOX.disk_gb });
+  // The headful fingerprint is the display's: its screen, a top bar's work area, and the window maximized below it.
+  const headfulFp = JSON.parse(Buffer.from(creates[0].body.envVars.PT_BROWSER_FP, 'base64').toString());
+  expect([headfulFp.screen, headfulFp.workArea, headfulFp.window]).toEqual([{ width: 1920, height: 1080 }, { top: 32, bottom: 0 }, { width: 1920, height: 1048 }]);
   expect(creates[1].body).toMatchObject({ cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb });
 
   expect((await call(orgA, 'GET', `/v1/browsers/${r.body.id}`)).body.headful).toBe(true);
@@ -763,7 +789,7 @@ dbTest('the operator builds the headful template with {"headful": true}, once', 
     expect((await asAdmin({ headful: 'yes' })).status).toBe(400);
     const first = await asAdmin({ headful: true });
     expect(first.status).toBe(202);
-    expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
+    expect(builds.map((b) => [b.route, b.body])).toEqual([['/from-image', HEADFUL_TEMPLATE_BUILD]]);
     const again = await asAdmin({ headful: true });
     expect(again.body).toMatchObject({ name: HEADFUL_TEMPLATE, state: 'building' });
     // No body is the headless template, as before: already there, nothing built.

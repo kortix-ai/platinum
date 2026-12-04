@@ -1,82 +1,93 @@
 ---
 icon: Map
 title: Regions
-description: List available regions and select one when you create a sandbox.
+description: List the regions your organization can use and pick one when you create a sandbox.
 ---
 
-A region is the location where a sandbox runs. Each region pools one or more datacenters. Select a region to place a sandbox near your users or your data.
+A region is the place where a sandbox runs. Pick one near your users or your data when you create a sandbox.
+
+Platinum has two regions: `eu-west` (EU West) and `us-east` (US East). Every organization can use `eu-west`. `us-east` must be turned on for your organization.
+
+## Quickstart
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+
+const regions = await client.regions.list();
+// [{ region: "eu-west", label: "EU West", gpuAvailable: false }]
+const sbx = await client.sandboxes.create({ template: "pt-base", region: "eu-west" });
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+
+regions = client.regions.list()
+sbx = client.sandboxes.create(template="pt-base", region="eu-west")
+```
+
+The list holds only the regions your organization can use and that have room now.
 
 ## List regions
-
-The response includes regions enabled for your organization with ready capacity. EU remains enabled by default. US requires an organization grant.
-
-A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, `apps` or `browsers` to list regions. `sandboxes:read` is enough.
 
 ```ts
 const regions = await client.regions.list();
 ```
-
 ```python
 regions = client.regions.list()
 ```
-
 ```bash
 pt regions
 ```
-
 ```curl
-curl -s "$PT_API_URL/v1/regions" \
-  -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/regions" -H "Authorization: Bearer $PT_TOKEN"
+# [{"region":"eu-west","label":"EU West","gpuAvailable":false}]
 ```
 
-| Field | Type | Meaning |
-|---|---|---|
-| `region` | string | Key to pass as `region` at create |
-| `label` | string | Display name |
-| `gpuAvailable` | boolean | Region has GPU capacity |
+| Field | Meaning |
+|---|---|
+| `region` | The key to pass as `region` at create. |
+| `label` | The display name. |
+| `gpuAvailable` | Whether the region has GPU capacity. |
 
-## Select a region at create
+A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, `apps` or `browsers` to list regions.
 
-The region is fixed at create. You cannot move a sandbox to another region.
+## Pick a region at create
 
-If the region has no capacity for the requested shape, create fails. Retry with another region or a smaller shape.
-
-Pass `region` on [sandbox create](sandboxes.md).
+Pick a region by passing `region` on [create](sandboxes.md#create-a-sandbox). Without it, the sandbox goes to its template's region, else to the region of the API that serves the call.
 
 ```ts
-const sbx = await client.sandboxes.create({ template: "pt-base", region: "eu-west" });
+const sbx = await client.sandboxes.create({ template: "pt-base", region: "us-east" });
 ```
-
 ```python
-sbx = client.sandboxes.create(template="pt-base", region="eu-west")
+sbx = client.sandboxes.create(template="pt-base", region="us-east")
 ```
-
 ```bash
-pt sandbox create -t pt-base --region eu-west
+pt sandbox create -t pt-base --region us-east
 ```
-
 ```curl
-curl -s -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
-  -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"template":"pt-base","region":"eu-west"}'
+curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","region":"us-east"}'
 ```
 
-| You pass | Placement |
-|---|---|
-| A known region | Any datacenter in that region with capacity |
-| Nothing | The template's region if set, else the serving region |
+The sandbox record names its `region`. A sandbox stays in its region for life: you cannot move it.
 
-The sandbox object carries the assigned `region`. Read it with [sandbox get](sandboxes.md).
+A create that names a region also needs a template that is available there. See [Templates](templates.md).
 
-## One client across regions
+## Use one client for every region
 
-Use the same dashboard, API entry point, and credentials for both regions. Select US when you create a sandbox or build a template.
+Use the same API address, API key and dashboard for both regions. The create answers with the sandbox's `api_url`. The SDK handle sends later calls for that sandbox there. A raw HTTP or WebSocket client should do the same.
 
-Organizations enabled for multiple regions receive a combined sandbox list and a combined browser list. The dashboard names regions that fail to respond. EU-only lists stay local.
+An organization that uses both regions sees one combined sandbox list and one combined browser list. The sandbox list pages up to 10,000 sandboxes deep.
 
-SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region.
+## Errors
 
-For build-context uploads, pass the same `region` to `/v1/templates/from-build/presign` and `/v1/templates/from-build`.
-
-Full endpoint schemas: [API reference](/docs/api).
+| Status | Body | Fix |
+|---|---|---|
+| `400` | `unknown region 'mars'`, with `valid_regions` | Pass a key from the list. |
+| `403` | `code: "region_not_enabled"` | Use `eu-west`, or ask support to turn the region on for your organization. |
+| `400` | `code: "pagination_limit"` | `offset` plus `limit` passed 10,000. Filter the list instead. |

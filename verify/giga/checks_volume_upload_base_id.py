@@ -1,5 +1,5 @@
-"""base_id on a block-volume upload (docs/volumes.md, "Save only on the version you read"): the plan and
-the commit name the commit the writer read. The plan answer echoes base_id. Two uploads planned on one
+"""base_id on a block-volume upload (docs/volumes-files.md, "Save only on the version you read"): the plan
+and the commit name the commit the writer read. The plan answer echoes base_id. Two uploads planned on one
 head: the first commit lands, the second answers 409 head_moved with upload_released and no merge is
 made. A plan on a stale base answers 409 head_moved, and a commit naming another base than its plan's
 answers 400 base_mismatch."""

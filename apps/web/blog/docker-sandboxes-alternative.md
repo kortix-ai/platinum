@@ -61,7 +61,7 @@ Check `restore` on every start, because some stops save disk only ([what a stop 
 
 ## Run the same agents
 
-Claude Code and Codex have their own guides on Platinum ([Claude Code](/docs/claude-code), [Codex](/docs/codex)), and a real `dockerd` runs inside a sandbox ([managed processes](/docs/processes)). Keys work the way Docker's proxy does: the egress proxy writes an org [secret](/docs/secrets) into the allowed hosts' headers, and an [egress allowlist](/docs/networking) denies everything else.
+Claude Code and Codex run headless inside a sandbox, and so does a real `dockerd` ([managed processes](/docs/processes)). Keys work the way Docker's proxy does: the egress proxy writes an org [secret](/docs/secrets) into the allowed hosts' headers, and an [egress allowlist](/docs/networking) denies everything else.
 
 ## When to pick each
 

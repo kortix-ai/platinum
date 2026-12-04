@@ -52,7 +52,8 @@ let refuse: number | null = null;
 const realTemplates = await import('../api/templates');
 mock.module('../api/templates', () => ({
   ...realTemplates,
-  templatesRoute: new Hono<any>().post('/from-image', async (c) => {
+  // The headless template builds from a spec, the headful one from its image (image.ts BROWSER_KINDS).
+  templatesRoute: ['/from-spec', '/from-image'].reduce((app, route) => app.post(route, async (c: any) => {
     const body = await c.req.json();
     requests.push(body.name);
     if (refuse) return c.json({ error: 'no healthy host available for build', code: 'unavailable' }, refuse as 503);
@@ -61,7 +62,7 @@ mock.module('../api/templates', () => ({
              VALUES (${id}, ${body.name}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, 'building', now())`;
     builds.push({ name: body.name, id, auth: c.get('auth') });
     return c.json({ id, state: 'building' }, 202);
-  }),
+  }), new Hono<any>()),
 }));
 
 const {

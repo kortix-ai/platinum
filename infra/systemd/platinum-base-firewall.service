@@ -1,0 +1,23 @@
+[Unit]
+Description=Platinum FoundationDB box base firewall (input default drop)
+# /etc/platinum/base-firewall.nft is rendered by infra/fdb/install-fdb-box.sh:
+# its own table (inet platinum_base), input policy drop; established traffic,
+# ICMP, DHCP replies, SSH from --ssh-from and the FDB and metad ports from
+# --allow-cidr are let in. Loaded after nftables.service (whose `flush ruleset`
+# would drop it) and before fdbserver or metad listen. foundationdb.service
+# (its platinum.conf drop-in) and platinum-sharedfs-metad-fdb.service Require=
+# this unit, so neither starts when the ruleset fails to load. To apply a
+# changed ruleset, use `systemctl reload`: a restart restarts them too.
+After=nftables.service
+Before=foundationdb.service platinum-sharedfs-metad-fdb.service network-pre.target
+Wants=network-pre.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/platinum/base-firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/platinum/base-firewall.nft
+
+[Install]
+WantedBy=multi-user.target

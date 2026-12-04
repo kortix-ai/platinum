@@ -612,7 +612,8 @@ class _AsyncBrowsers:
                web_bot_auth: Union[bool, dict[str, str], None] = None,
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
-               on_expire: Optional[str] = None) -> dict[str, Any]:
+               on_expire: Optional[str] = None,
+               console_events: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -622,12 +623,17 @@ class _AsyncBrowsers:
         ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
         (http, https or socks5; credentials may instead ride in the URL), or Platinum's
         residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
-        languages follow the exit country (with a fingerprint on, its ``country`` defaults to
-        the proxy's) and WebRTC never sends UDP around the proxy.
+        languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
+        its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
+        For your own proxy, ``country`` routes nothing: your proxy picks the exit.
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
         (httpOnly included), request bodies or the browser's files. Default ``"full"``.
+        ``console_events=True``: CDP clients (Playwright, Puppeteer) get the page's console calls and
+        uncaught errors, and pages can tell a client is attached. Off by default: pages cannot tell,
+        ``page.on("pageerror")`` never fires and ``page.on("console")`` hears only Chrome's own log
+        entries. Fixed at create.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
@@ -643,7 +649,8 @@ class _AsyncBrowsers:
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
-                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire}),
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
+                           "console_events": console_events}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

@@ -7,6 +7,13 @@ describe('a guest that cannot mount shares', () => {
     expect(guestSharesFromCaps(['vol1', 'vol1.nodefs'])).toBe(true);
     expect(guestSharesFromCaps(null)).toBeNull();
   });
+  test('an agent that takes agent_upgrade shares once every host moves it onto its own', () => {
+    const old = ['proc', 'upgrade', 'vol1', 'vol1.sync'];
+    expect(guestSharesFromCaps(old)).toBe(false);
+    expect(guestSharesFromCaps(old, true)).toBe(true);
+    expect(guestSharesFromCaps(['proc', 'vol1'], true)).toBe(false);
+    expect(guestSharesFromCaps(null, true)).toBeNull();
+  });
   test('its failed attach reads the same from a host with the code and one without', () => {
     expect(isGuestLacksShare('template_lacks_shared_volume_support', null)).toBe(true);
     expect(isGuestLacksShare(undefined, 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);

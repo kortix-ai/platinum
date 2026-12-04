@@ -622,7 +622,7 @@ export function registerBrowserTools(
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
         + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
-        + 'user gave you for this. The timezone and languages follow the exit country; WebRTC cannot leak around it. '
+        + 'user gave you for this. The timezone and languages follow the proxy country, else the exit country; WebRTC cannot leak around it. '
         + 'Reads never show the credentials.'),
       headful: z.boolean().optional()
         .describe('Run a real Chromium window on a virtual 1920x1080 display instead of headless Chromium: a page sees a '
@@ -631,15 +631,17 @@ export function registerBrowserTools(
         + 'verify signed agents recognise it as an automated agent. It says the browser is automated: leave it off unless the user asks.'),
       cdp_access: z.enum(['full', 'restricted']).optional().describe('restricted: every CDP client of the browser, these tools '
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
+      console_events: z.boolean().optional().describe('true: CDP clients get the page\'s console calls and uncaught errors, and pages can '
+        + 'tell a client is attached (sites flag "developer tools open"). Off by default, so sites cannot tell. Fixed at create.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);

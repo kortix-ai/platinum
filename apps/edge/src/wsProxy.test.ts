@@ -45,7 +45,11 @@ test('edge server prepares the guest leg before it upgrades the client — tcp t
   // Every WebSocket guest leg is awaited before that upgrade, including the
   // one re-dialled after a stale route (staleRoute.ts).
   const branch = source.slice(upgrades[0]!, upgrades[1]!);
-  expect(branch.match(/prepared = await prepareTo\(/g)?.length).toBe(2);
+  // Both the first dial and the stale-route redial go through the wake retry (wakeRetry.ts
+  // dialWithWakeRetry), awaited before the upgrade; the dial the stale check races is out.value.
+  expect(branch.match(/prepared = await prepareTo\(/g)).toBeNull();
+  expect(branch.match(/prepared = await dialWithWakeRetry\(\(\) => prepareTo\(/g)?.length).toBe(2);
+  expect(branch).toContain('justWoke: woken');
   expect(branch).toContain('prepared = out.value;');
 });
 

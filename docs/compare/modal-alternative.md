@@ -14,12 +14,11 @@ This comparison is published by Platinum. Rival features and prices below were c
 
 | Requirement | Platinum | Modal Sandboxes — checked November 2026 |
 |---|---|---|
-| Isolation | Cloud Hypervisor microVMs on bare metal ([Platinum](https://www.platinum.dev)) | gVisor or a VM with its own Linux kernel; set `runtime` explicitly or let Modal choose ([runtimes](https://modal.com/docs/guide/sandbox)) |
-| Resume memory | Stop/start retains memory and processes in the same sandbox when memory saving succeeds ([sandboxes](/docs/sandboxes)) | Alpha memory snapshots restore a new sandbox, with limitations ([snapshots](https://modal.com/docs/guide/sandbox-snapshots)) |
-| Copy a workspace | Snapshots, clones, and forks copy disk, not memory ([snapshots](/docs/snapshots)) | Filesystem snapshots create Images for new sandboxes; mounted Volumes are excluded ([snapshots](https://modal.com/docs/guide/sandbox-snapshots)) |
+| Isolation | Cloud Hypervisor microVMs on KVM ([Firecracker vs Cloud Hypervisor](/blog/firecracker-vs-cloud-hypervisor)) | gVisor or a VM with its own Linux kernel; set `runtime` explicitly or let Modal choose ([runtimes](https://modal.com/docs/guide/sandbox)) |
+| Resume memory | Stop/start retains memory and processes in the same sandbox when memory saving succeeds ([sandbox lifecycle](/docs/sandboxes-lifecycle#check-what-a-stop-kept)) | Alpha memory snapshots restore a new sandbox, with limitations ([snapshots](https://modal.com/docs/guide/sandbox-snapshots)) |
+| Copy a workspace | Snapshots, clones, and forks copy disk, not memory ([snapshots](/docs/snapshots#pick-an-operation)) | Filesystem snapshots create Images for new sandboxes; mounted Volumes are excluded ([snapshots](https://modal.com/docs/guide/sandbox-snapshots)) |
 | Session limit | No maximum lifetime; configure idle stop and retention ([migration differences](/docs/migrate-from-modal)) | Five-minute default timeout, configurable up to 24 hours; use snapshots across sessions ([timeouts](https://modal.com/docs/guide/sandbox)) |
 | GPU | Not generally available ([migration differences](/docs/migrate-from-modal)) | GPU Sandboxes require `runtime="gvisor"` ([runtimes](https://modal.com/docs/guide/sandbox)); choose GPU types through Modal's [GPU API](https://modal.com/docs/guide/gpu) |
-| On-premises | Offered as a supported deployment, not self-serve ([Platinum](https://www.platinum.dev)) | The cited Sandbox docs describe Modal's managed service, not a self-host installation ([Sandbox guide](https://modal.com/docs/guide/sandbox)) |
 
 Platinum uses Cloud Hypervisor microVMs and supports memory-preserving stop/start of the same sandbox; Modal offers gVisor or VMs and alpha memory snapshots into a new sandbox. Platinum lists $0.0324/vCPU-hour and $0.0108/GiB-hour in [billing](/docs/billing). Modal lists $0.141912/physical-core-hour and $0.024012/GiB-hour for Sandboxes after converting its per-second [prices](https://modal.com/pricing), checked November 2026. One Modal physical core is two equivalent vCPUs; the units are not interchangeable performance guarantees.
 
@@ -27,7 +26,7 @@ Do not infer isolation from an SDK's shape. Modal's Python API can select a VM, 
 
 ## Separate memory resume from disk copies
 
-A paused interpreter and a copied project directory are different requirements. In Platinum, `stop` saves memory, CPU state, and running processes for the same sandbox. Check `memory_saved` on the stop response and `restore` on start. A disk-only stop keeps files but loses anything held only in RAM. Sandboxes booted from a root volume never save memory. Other disk-only cases are listed under [stop and start](/docs/sandboxes#stop-and-start).
+A paused interpreter and a copied project directory are different requirements. In Platinum, `stop` saves memory, CPU state, and running processes for the same sandbox. Check `memory_saved` on the stop response and `restore` on start. A disk-only stop keeps files but loses anything held only in RAM. Sandboxes booted from a root volume never save memory. Other disk-only cases are listed under [check what a stop kept](/docs/sandboxes-lifecycle#check-what-a-stop-kept).
 
 A Platinum [snapshot or fork](/docs/snapshots) boots a fresh sandbox from disk. It does not duplicate a running interpreter. Detach mounted volumes before cloning or forking; they are not included in that copy. Keep durable agent checkpoints in files or a volume when a new branch must continue work independently.
 
@@ -59,8 +58,6 @@ Pick Modal for GPU agents; pick Platinum for CPU-only agent sessions that must c
 Pick Modal when the agent needs a GPU in its execution environment. Its [GPU guide](https://modal.com/docs/guide/gpu), checked November 2026, supports selecting accelerator types and counts. Platinum's [migration guide](/docs/migrate-from-modal) says GPU Sandboxes are not generally available, so a general-purpose GPU migration is not a drop-in replacement.
 
 Pick Modal when your application already uses Python-native image definitions and Functions. Its [Sandbox guide](https://modal.com/docs/guide/sandbox), checked November 2026, shows creating Sandboxes from a Modal Function and defining images in Python. Keeping that orchestration together may matter more than changing the sandbox resource rate. Moving sandbox execution does not port a Function deployment automatically.
-
-For self-hosting, distinguish supported on-premises deployment from installing a managed service yourself. Platinum's [homepage](https://www.platinum.dev) offers an on-premises deployment scoped with its team. Modal's cited public guide supplies no self-host installation procedure; confirm any private deployment requirement directly rather than assuming it is available.
 
 ## Migrate the lifecycle before the workload
 

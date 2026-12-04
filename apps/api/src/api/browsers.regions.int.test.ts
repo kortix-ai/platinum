@@ -37,7 +37,7 @@ mock.module('../config', () => ({
 }));
 const regions = await import('../regions');
 mock.module('../regions', () => ({ ...regions, myDatacenters: () => ['eu-west'] }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({ audit: async () => {}, auditRaw: async () => {} }));
 
 const { browsersRoute } = await import('./browsers');
 

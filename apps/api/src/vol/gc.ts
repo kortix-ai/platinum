@@ -47,6 +47,7 @@ import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
 import { sharedfsReach } from './sharedfsReach';
+import { flushChainShas, FlushChainUnreadable } from './flushChainHeld';
 import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles';
 
 const HOUR = 3_600_000;
@@ -1273,6 +1274,30 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       for (const x of h.shas) out.add(x);
       for (const m of h.maps) for (const b of parseMapSegment(m)) out.add(b);
       for (const x of await dbRetry(`${org} pending blocks`, () => pendingBlockShas(org))) out.add(x);
+      // What `peer` mounts acknowledged and no commit holds yet: their flush
+      // chains name it (flushChainHeld.ts). Only volumes that run, or ran,
+      // fsync-class have chains.
+      const fsync = await dbRetry(`${org} fsync volumes`, () => sdb.execute(sql`
+        SELECT v.id FROM volumes v WHERE v.org_id = ${org} AND v.deleted_at IS NULL AND v.fs_type = 'block'
+           AND (v.durability = 'fsync' OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.opened_durability = 'peer'))`)) as Array<{ id: string }>;
+      const chainIO = {
+        list,
+        get: (key: string) => getObject(s3, key),
+        readBlock: (sha: string) => readObj('blocks', sha),
+        async newestLanded(volumeId: string, ids: string[]) {
+          const [row] = await dbRetry(`${org} landed commits of ${volumeId}`, () => sdb.select({ id: volumeCommits.id }).from(volumeCommits)
+            .where(and(eq(volumeCommits.volumeId, volumeId), inArray(volumeCommits.id, ids))).orderBy(sql`${volumeCommits.createdAt} DESC`).limit(1));
+          return row?.id ?? null;
+        },
+      };
+      for (const v of fsync) {
+        try {
+          await flushChainShas(chainIO, v.id, `${orgPrefix(s3.cfg, org)}${v.id}/`, out);
+        } catch (e) {
+          if (e instanceof FlushChainUnreadable) throw new SweepAbort(`flush chain of ${v.id}: ${e.message}`);
+          throw e;
+        }
+      }
       return out;
     },
     async oldestIntentMs() {
