@@ -297,13 +297,17 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
   // This process forgets everything, as a second control-plane process would never have known, and
   // its last read is fresh: the handoff's link still opens (one more read before refusing it).
+  // (Each poll's after-work round is awaited first: a poll that lands while one runs leaves its own out.)
+  await _test.tidied();
   _test.reset();
   _test.markFresh();
   expect(_test.gates.has(sandboxId)).toBe(false);
   expect(verdict(await upgrade(h.body.cdp_url))).toBe('through');
   expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
+  await _test.tidied();
   _test.reset();
   await _test.pollOnce();
+  await _test.tidied();
   expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
   // A page open on a view link of this browser, on this process.
   const v = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, {});

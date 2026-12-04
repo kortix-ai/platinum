@@ -301,7 +301,7 @@ export async function insertHandoff(rec: HandoffRecord): Promise<boolean> {
 export async function openHandoffInput(sandboxId: string, handoffId: string): Promise<{ input_at: string; written_at: string } | null> {
   const set = rowsOf(await db.execute(sql`
     UPDATE region_state
-       SET value = value || jsonb_build_object('written_at', ${DB_TIME('now()')},
+       SET value = value || jsonb_build_object('written_at', ${DB_TIME('now()')}::text,
              'input_at', to_char((now() + ${sql.raw(`interval '${HANDOFF_SETTLE_MS} milliseconds'`)}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
            updated_at = now()
      WHERE key = ${handoffKey(sandboxId)} AND value->>'id' = ${handoffId} AND value->>'status' = 'active'
