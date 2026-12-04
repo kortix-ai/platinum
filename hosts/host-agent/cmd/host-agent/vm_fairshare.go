@@ -72,6 +72,14 @@ const (
 	fairRootMinor    = 1 // the guests' class (rate = ceil = guest budget)
 	fairDefaultMinor = 2 // unclassified traffic
 
+	// The per-direction NIC flags of the split cap. Fair sharing and the split
+	// cap both own the TAP's ingress filter (pref 1, matchall), and a matchall
+	// filter cannot be replaced in place: with both on, every TAP attach fails
+	// with EEXIST and so does every boot. So either flag being set keeps fair
+	// sharing OFF, and the split cap alone applies.
+	envSplitRxMbps = "PT_VM_NET_RX_MBPS"
+	envSplitTxMbps = "PT_VM_NET_TX_MBPS"
+
 	fairDefaultPct   = 85
 	fairDefaultFloor = 50
 	// fairQuantum is every class's DRR quantum: equal quanta give equal shares
@@ -94,6 +102,13 @@ func fairShareFromEnv() *fairShareCfg {
 	link := vmRateEnv(envNetFairLinkMbps, vmRateMaxNetMbps)
 	if link == 0 {
 		return nil
+	}
+	for _, n := range []string{envSplitRxMbps, envSplitTxMbps} {
+		if strings.TrimSpace(os.Getenv(n)) != "" {
+			log.Printf("[host-agent] WARN %s is set with %s: fair sharing stays OFF (both use the TAP's ingress filter); unset %s to use it",
+				envNetFairLinkMbps, n, n)
+			return nil
+		}
 	}
 	pct := vmRateEnv(envNetFairGuestPct, 100)
 	if pct == 0 {
@@ -192,7 +207,9 @@ func fairHostCmds(c *fairShareCfg, haveTx, haveRx bool) []string {
 }
 
 // fairTapCmds attaches one guest: its two classes, its RX filter, and its
-// TAP's ingress redirect. Every line is a replace, so it is idempotent.
+// TAP's ingress redirect, in that order (fairAttach drops the last two for a
+// TAP that already redirects). Every line is a replace, but the last is not
+// idempotent: a matchall filter that exists cannot be replaced (EEXIST).
 func fairTapCmds(c *fairShareCfg, tap, mac string, id uint16) []string {
 	return []string{
 		fmt.Sprintf("class replace dev %s parent %d:%d classid %d:%x htb %s", fairTxDev, fairTxMajor, fairRootMinor, fairTxMajor, id, htbRates(c.FloorMbps, c.TxMbps)),
@@ -235,7 +252,22 @@ var (
 )
 
 // fairShareAttachTap shapes a new TAP. A no-op while sharing is off.
-func fairShareAttachTap(tap, mac string) error {
+func fairShareAttachTap(tap, mac string) error { return fairAttach(tap, mac, false) }
+
+// fairTapRedirects reports whether a TAP's ingress already redirects into the
+// IFB (a guest recovered after an agent restart). A var for tests.
+var fairTapRedirects = func(tap string) bool {
+	return strings.Contains(tcShow("filter", "show", "dev", tap, "ingress"), fairTxDev)
+}
+
+// fairAttach is fairShareAttachTap. recovered is a TAP an earlier agent run may
+// already have attached: a matchall filter cannot be replaced in place (tc
+// says EEXIST), so its existing redirect is kept and only the classes and the
+// RX filter are re-set. A fresh TAP (createTapLink, setupTAPDetached) never has
+// one. fairMu is held across tc so a detach of the same class id (a guest
+// address reused before the old TAP's teardown) cannot delete the classes
+// between this tc run and the bookkeeping below.
+func fairAttach(tap, mac string, recovered bool) error {
 	c := fairActive.Load()
 	if c == nil {
 		return nil
@@ -244,13 +276,13 @@ func fairShareAttachTap(tap, mac string) error {
 	if err != nil {
 		return err
 	}
-	// fairMu is held across tc so a concurrent detach of an older TAP with the
-	// same id (an address released before its TAP's teardown finished) either
-	// runs first or sees this TAP in fairTaps; it can never delete the classes
-	// between this batch and the bookkeeping below.
+	cmds := fairTapCmds(c, tap, mac, id)
+	if recovered && fairTapRedirects(tap) {
+		cmds = cmds[:len(cmds)-2] // the TAP's clsact and redirect are there
+	}
 	fairMu.Lock()
 	defer fairMu.Unlock()
-	if out, err := tcRun(fairTapCmds(c, tap, mac, id)); err != nil {
+	if out, err := tcRun(cmds); err != nil {
 		return fmt.Errorf("fair-share: attach %s: %w: %s", tap, err, strings.TrimSpace(string(out)))
 	}
 	fairTaps[tap] = id
@@ -259,6 +291,8 @@ func fairShareAttachTap(tap, mac string) error {
 
 // fairShareDetachTap drops a torn-down TAP's classes, unless another live TAP
 // holds the same id (a guest address reused before the old TAP's teardown).
+// An entry whose link is gone (the orphan-TAP reaper deletes links without
+// teardownTAP) does not count as live, and is dropped here.
 func fairShareDetachTap(tap string) {
 	fairMu.Lock()
 	defer fairMu.Unlock()
@@ -267,15 +301,23 @@ func fairShareDetachTap(tap string) {
 	if !ok || fairActive.Load() == nil {
 		return
 	}
-	for _, other := range fairTaps {
-		if other == id {
-			return
+	for other, oid := range fairTaps {
+		if oid != id {
+			continue
 		}
+		if !fairLinkExists(other) { // reaped without teardownTAP
+			delete(fairTaps, other)
+			continue
+		}
+		return
 	}
 	// Under fairMu, like attach, so a new TAP on this id cannot attach between
 	// the check above and the delete.
 	tcRun(fairUntapCmds(id)) // best effort: a leaked class carries no traffic
 }
+
+// fairLinkExists is linkExists, a var for tests.
+var fairLinkExists = linkExists
 
 // fairShareStartup installs (or, after a restart, keeps and re-sets) the host
 // qdiscs and attaches every recovered guest. Called once, after
@@ -306,7 +348,7 @@ func fairShareStartup() {
 		if !linkExists(t.tap) {
 			continue
 		}
-		if err := fairShareAttachTap(t.tap, t.mac); err != nil {
+		if err := fairAttach(t.tap, t.mac, true); err != nil {
 			log.Printf("[host-agent] WARN fair-share: recovered %s: %v", t.tap, err)
 		}
 	}
@@ -343,7 +385,10 @@ func fairShareOffCleanup() {
 	ents, _ := os.ReadDir(netClassDir)
 	for _, e := range ents {
 		n := e.Name()
-		if !strings.HasPrefix(n, "pt-tap") {
+		// Every guest TAP: boots and resumes (pt-tap-), clone restores
+		// (pt-clo-) and forks (pt-fork-). Missing one would delete the IFB
+		// under a guest still redirecting into it and black-hole its TX.
+		if !strings.HasPrefix(n, "pt-tap-") && !strings.HasPrefix(n, "pt-clo-") && !strings.HasPrefix(n, "pt-fork-") {
 			continue
 		}
 		if strings.Contains(tcShow("filter", "show", "dev", n, "ingress"), fairTxDev) {

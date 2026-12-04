@@ -23,7 +23,8 @@ func setFairEnv(t *testing.T, link, pct, floor, tx, old string) {
 func fakeTC(t *testing.T, fail error) *[][]string {
 	t.Helper()
 	var calls [][]string
-	oldRun, oldActive := tcRun, fairActive.Load()
+	oldRun, oldActive, oldExists := tcRun, fairActive.Load(), fairLinkExists
+	fairLinkExists = func(string) bool { return true } // the fake TAPs are "live"
 	tcRun = func(lines []string) ([]byte, error) {
 		calls = append(calls, lines)
 		if fail != nil {
@@ -37,6 +38,7 @@ func fakeTC(t *testing.T, fail error) *[][]string {
 	fairMu.Unlock()
 	t.Cleanup(func() {
 		tcRun = oldRun
+		fairLinkExists = oldExists
 		fairActive.Store(oldActive)
 		fairMu.Lock()
 		fairTaps = oldTaps
@@ -277,5 +279,104 @@ func TestFairShareDetachRacingAttachKeepsClasses(t *testing.T) {
 	defer mu.Unlock()
 	if untaps != 0 {
 		t.Errorf("detach of the old TAP deleted the classes the new TAP holds (%d untap batches)", untaps)
+	}
+}
+
+// The split cap's per-direction flags keep fair sharing OFF: both own the TAP's
+// ingress matchall at pref 1, which cannot be replaced, so with both on every
+// TAP attach (and boot) would fail.
+func TestFairShareOffWhenSplitCapFlagsSet(t *testing.T) {
+	for _, n := range []string{envSplitRxMbps, envSplitTxMbps} {
+		setFairEnv(t, "1050", "", "", "", "500")
+		t.Setenv(envSplitRxMbps, "")
+		t.Setenv(envSplitTxMbps, "")
+		t.Setenv(n, "700")
+		if c := fairShareFromEnv(); c != nil {
+			t.Errorf("%s set: fair sharing on (%+v), want off", n, c)
+		}
+	}
+	setFairEnv(t, "1050", "", "", "", "500")
+	t.Setenv(envSplitRxMbps, " ")
+	t.Setenv(envSplitTxMbps, "")
+	if fairShareFromEnv() == nil {
+		t.Error("blank split flags turned fair sharing off")
+	}
+}
+
+// A recovered TAP that already redirects keeps its filter (matchall replace is
+// EEXIST) and gets its classes and RX filter re-set; a fresh TAP always gets
+// the redirect, and a recovered TAP without one gets it too.
+func TestFairAttachRecoveredKeepsExistingRedirect(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	t.Setenv(envSplitRxMbps, "")
+	t.Setenv(envSplitTxMbps, "")
+	calls := fakeTC(t, nil)
+	fairActive.Store(fairShareFromEnv())
+	old := fairTapRedirects
+	t.Cleanup(func() { fairTapRedirects = old })
+	has := true
+	fairTapRedirects = func(string) bool { return has }
+
+	if err := fairAttach("pt-tap-9", "02:42:00:00:0a:0b", true); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join((*calls)[0], "\n")
+	if strings.Contains(got, "matchall") || strings.Contains(got, "clsact") {
+		t.Errorf("recovered TAP with a redirect got its filter re-added:\n%s", got)
+	}
+	if !strings.Contains(got, "classid 1:a0b") || !strings.Contains(got, "flower dst_mac 02:42:00:00:0a:0b") {
+		t.Errorf("recovered TAP lacks its classes or RX filter:\n%s", got)
+	}
+	has = false
+	if err := fairAttach("pt-tap-9", "02:42:00:00:0a:0b", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join((*calls)[1], "\n"), "mirred egress redirect dev pt-fair-tx") {
+		t.Error("recovered TAP without a redirect did not get one")
+	}
+	has = true
+	if err := fairShareAttachTap("pt-tap-10", "02:42:00:00:0a:0c"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join((*calls)[2], "\n"), "mirred egress redirect dev pt-fair-tx") {
+		t.Error("fresh TAP did not get its redirect")
+	}
+}
+
+// A TAP the orphan reaper deleted (no teardownTAP) does not hold a class id
+// forever: the next detach of that id drops it and removes the classes.
+func TestFairDetachIgnoresGoneLinks(t *testing.T) {
+	setFairEnv(t, "1050", "", "", "", "500")
+	t.Setenv(envSplitRxMbps, "")
+	t.Setenv(envSplitTxMbps, "")
+	calls := fakeTC(t, nil)
+	fairActive.Store(fairShareFromEnv())
+	fairLinkExists = func(n string) bool { return n != "pt-tap-gone" } // fakeTC restores it
+
+	for _, tap := range []string{"pt-tap-gone", "pt-tap-live"} {
+		if err := fairShareAttachTap(tap, "02:42:00:00:0a:0b"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := len(*calls)
+	fairShareDetachTap("pt-tap-live")
+	if len(*calls) != n+1 || !strings.Contains(strings.Join((*calls)[n], "\n"), "class del dev pt-fair-tx classid 1:a0b") {
+		t.Errorf("detach next to a gone TAP: %q, want the classes removed", (*calls)[n:])
+	}
+	fairMu.Lock()
+	left := len(fairTaps)
+	fairMu.Unlock()
+	if left != 0 {
+		t.Errorf("%d stale entries left", left)
+	}
+}
+
+// fairShareOffCleanup must see every guest TAP kind, not only pt-tap-.
+func TestFairOffCleanupSeesEveryGuestTapKind(t *testing.T) {
+	body := funcBody(t, srcOf(t, "vm_fairshare.go"), "func fairShareOffCleanup(")
+	for _, p := range []string{`"pt-tap-"`, `"pt-clo-"`, `"pt-fork-"`} {
+		if !strings.Contains(body, p) {
+			t.Errorf("fairShareOffCleanup does not check %s TAPs", p)
+		}
 	}
 }

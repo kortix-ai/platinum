@@ -52,6 +52,8 @@ cmd_setup() {
   [ -n "$old" ] && [ "$old" -gt 0 ] && [ "$tx" -gt "$old" ] && tx=$old
   [ "$tx" -gt "$guest" ] && tx=$guest
   [ "$floor" -gt "$tx" ] && floor=$tx
+  grep -qE '^PT_VM_NET_(RX|TX)_MBPS=.' /etc/platinum/host.env 2>/dev/null &&
+    die "PT_VM_NET_RX_MBPS/PT_VM_NET_TX_MBPS is set: the split cap owns the TAP ingress filter; unset it first"
   ip link show "$BR" >/dev/null 2>&1 || die "$BR missing"
   ip link show "$IFB" >/dev/null 2>&1 || ip link add "$IFB" type ifb
   ip link set "$IFB" up
@@ -96,7 +98,10 @@ rates() { # rates RATE CEIL -> htb args; bursts are 5 ms of the rate, at least 6
   echo "rate ${r}mbit ceil ${c}mbit burst $br cburst $bc quantum $Q"
 }
 
-taps() { ls /sys/class/net | grep "^${PT_FAIR_TAP_PREFIX:-pt-tap}" || true; }
+# Every guest TAP: pt-tap- (boots, resumes), pt-clo- (clone restores), pt-fork-
+# (forks). teardown must see them all, or it deletes the IFB under a guest that
+# still redirects into it and black-holes that guest's TX.
+taps() { ls /sys/class/net | grep -E "^${PT_FAIR_TAP_PREFIX:-pt-(tap|clo|fork)-}" || true; }
 
 case "${1:-}" in
   setup) shift; cmd_setup "$@" ;;
