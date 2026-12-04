@@ -618,7 +618,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
   }
   if (plan.removes.length && maxBytes > 0) {
     try {
-      assertFits(vol, plan, total, Number(r.removedBytes ?? 0));
+      assertFits(vol, plan, total, Number(r.removedBytes ?? 0), r.removedBytesPartial === true);
     } catch (e) {
       await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
       await finishIntent(intentId, 'released').catch(() => {});
@@ -657,18 +657,22 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
 
 /**
  * The size check of a plan without overwrite: what the volume holds, less
- * what its removes free (`freed`, a floor its gateway counted at the plan's
- * base), plus what it writes, must fit. A floor of freed bytes can refuse a
- * plan that would fit, never admit one that would not; the commit's own
- * filesystem bounds what lands either way.
+ * what its removes free (`freed`), plus what it writes, must fit. `freed` is
+ * a floor its gateway counted at the plan's base, in the unit of the held
+ * bytes (the filesystem's allocated blocks): a sparse file's holes free
+ * nothing, and a hardlinked file counts nothing. So the check may refuse a
+ * plan that would fit, and never admits one that it would refuse with the
+ * exact count; the commit's own filesystem bounds what lands either way.
+ * `partial`: a bound stopped the gateway's count, and the removes free at
+ * least `freed`.
  */
-function assertFits(vol: VolumeRecord, plan: UploadPlan, total: number, freed: number) {
+function assertFits(vol: VolumeRecord, plan: UploadPlan, total: number, freed: number, partial = false) {
   const maxBytes = Number(vol.maxBytes ?? 0);
   const used = Number(vol.logicalBytes ?? 0);
   if (maxBytes <= 0 || plan.overwrite || Math.max(0, used - freed) + total <= maxBytes) return;
   throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
-    freed > 0
-      ? `the volume holds ${used} of ${maxBytes} bytes; the upload frees ${freed} and adds ${total}. Remove files or use another volume`
+    freed > 0 || partial
+      ? `the volume holds ${used} of ${maxBytes} bytes; the upload frees ${partial ? 'at least ' : ''}${freed} and adds ${total}. Remove files or use another volume`
       : `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
 }
 

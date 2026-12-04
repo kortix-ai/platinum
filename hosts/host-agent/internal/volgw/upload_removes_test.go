@@ -12,10 +12,9 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// uploadOf plans files (path -> bytes) and removes on base, stores every
-// missing block and returns the upload id.
-func uploadOf(r *mergeRig, g *Gateway, base volimg.CommitRef, removes []string, dirs []string, files map[string][]byte) (*PlanResp, string) {
-	r.t.Helper()
+// filesOf is a plan's files (path -> bytes), and the bytes of each block
+// they name.
+func filesOf(files map[string][]byte) ([]UploadFile, map[string][]byte) {
 	var plan []UploadFile
 	byShaData := map[string][]byte{}
 	for p, data := range files {
@@ -28,6 +27,14 @@ func uploadOf(r *mergeRig, g *Gateway, base volimg.CommitRef, removes []string, 
 		}
 		plan = append(plan, UploadFile{Path: p, Size: int64(len(data)), Mtime: time.Now().UnixMilli(), Blocks: blocks})
 	}
+	return plan, byShaData
+}
+
+// uploadOf plans files (path -> bytes) and removes on base, stores every
+// missing block and returns the upload id.
+func uploadOf(r *mergeRig, g *Gateway, base volimg.CommitRef, removes []string, dirs []string, files map[string][]byte) (*PlanResp, string) {
+	r.t.Helper()
+	plan, byShaData := filesOf(files)
 	planned := r.commitID()
 	resp, err := g.UploadPlan(r.ctx, PlanReq{Org: r.org, Volume: r.vol, Base: base, CommitID: planned, Overwrite: true,
 		Files: plan, Dirs: dirs, Removes: removes})
@@ -373,6 +380,212 @@ func TestUploadPlanCountsBytesItsRemovesFree(t *testing.T) {
 	}
 	if got := plan(true).RemovedBytes; got != 0 {
 		t.Fatalf("removedBytes with overwrite = %d, want 0", got)
+	}
+}
+
+// usedBytesAt is the used bytes of the volume's filesystem at ref: what a
+// commit answers as its logical bytes, which the control plane records.
+func usedBytesAt(r *mergeRig, ref volimg.CommitRef) int64 {
+	r.t.Helper()
+	bm, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, ref)
+	r.must(err)
+	fs, err := volimg.StartVolfs(r.ctx, volimg.VolfsOptions{Helper: r.helper}, volimg.NewLayered(r.ctx, r.st, r.org, bm, 4<<30))
+	r.must(err)
+	defer fs.Kill()
+	s, err := fs.StatFS()
+	r.must(err)
+	return s.UsedBytes()
+}
+
+// planKeep plans files and removes on base without overwrite (the plan
+// whose size the control plane checks) and sends no block: it returns the
+// bytes of each block the plan names.
+func planKeep(r *mergeRig, g *Gateway, base volimg.CommitRef, removes []string, files map[string][]byte) (*PlanResp, map[string][]byte) {
+	r.t.Helper()
+	plan, byShaData := filesOf(files)
+	resp, err := g.UploadPlan(r.ctx, PlanReq{Org: r.org, Volume: r.vol, Base: base, CommitID: r.commitID(), Files: plan, Removes: removes})
+	r.must(err)
+	return resp, byShaData
+}
+
+// A sparse file frees only the blocks it holds. A 64 MiB volume holds a
+// 36 MiB file, a 1 GiB file without a block and a 1 GiB file with 1 MiB of
+// blocks. A plan without overwrite that removes either sparse file counts
+// the blocks the file holds, never its size, and no more than its commit
+// frees. So the control plane's check (held - freed + written <= size)
+// refuses, before any block is sent, the plan that also writes 36 MiB,
+// which the volume cannot hold: sent anyway, its commit fails with 403
+// quota_exceeded. (Before: the count was the file's size, 1 GiB; the check
+// admitted that plan, every block was sent, and the commit failed.)
+func TestUploadPlanSparseRemoveCountsOnlyItsBlocks(t *testing.T) {
+	r := newMergeRig(t, 0)
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: func(string, ...any) {}})
+	r.must(err)
+	const size = 64 << 20 // the volume's size: the control plane's limit
+	base := r.genesis(size, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "fill.bin", benchBytes(1, 36<<20))
+		_, err := fs.Create("sparse.bin", volimg.Attrs{Mode: 0o644}, 1<<30, nil)
+		r.must(err)
+		_, err = fs.Create("holey.bin", volimg.Attrs{Mode: 0o644}, 1<<30, []volimg.AllocRun{{LBlk: 0, NBlk: 256, Phase: volimg.NoPhase}})
+		r.must(err)
+	})
+	held := usedBytesAt(r, base)
+	data := benchBytes(2, 36<<20)
+	for _, c := range []struct {
+		path string
+		want int64
+	}{{"/sparse.bin", 0}, {"/holey.bin", 1 << 20}} {
+		resp, _ := planKeep(r, g, base, []string{c.path}, nil)
+		if resp.RemovedBytes != c.want || resp.RemovedBytesPartial {
+			t.Fatalf("%s: removedBytes = %d (partial %v), want %d", c.path, resp.RemovedBytes, resp.RemovedBytesPartial, c.want)
+		}
+		out, err := g.UploadCommit(r.ctx, resp.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol})
+		r.must(err)
+		freed := held - out.LogicalBytes
+		if resp.RemovedBytes > freed {
+			t.Fatalf("%s: counted %d freed, the commit frees %d", c.path, resp.RemovedBytes, freed)
+		}
+
+		plan, blocks := planKeep(r, g, base, []string{c.path}, map[string][]byte{"/new.bin": data})
+		est := max(0, held-plan.RemovedBytes) + int64(len(data))
+		t.Logf("%s: held %d, counted %d, the commit frees %d; with 36 MiB written: %d of %d", c.path, held, plan.RemovedBytes, freed, est, size)
+		if est <= size {
+			t.Fatalf("%s: the control plane's check admits the plan: %d - %d + %d <= %d", c.path, held, plan.RemovedBytes, len(data), size)
+		}
+		for _, s := range plan.Missing {
+			r.must(g.UploadBlock(r.ctx, r.org, r.vol, plan.UploadID, s, "", bytes.NewReader(blocks[s])))
+		}
+		if _, err := g.UploadCommit(r.ctx, plan.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol}); codeOf(err) != "quota_exceeded" {
+			t.Fatalf("%s: the refused plan's commit = %#v, want 403 quota_exceeded: the volume cannot hold it", c.path, err)
+		}
+	}
+}
+
+// freedIndex is an index in st of the folder d holding files, beside the
+// siblings "d-old/f" and "d.bak" (they sort between "d" and "d/…" and hold
+// blocks of their own) and the rows of more.
+func freedIndex(t *testing.T, st volimg.BlockStore, files []volimg.Entry, more ...volimg.Entry) *volimg.Index {
+	t.Helper()
+	ops := []volimg.EntryOp{
+		{Entry: &volimg.Entry{Path: "d", Type: volimg.TypeDir, Ino: 2, Igen: 1, Nlink: 2}},
+		{Entry: &volimg.Entry{Path: "d-old", Type: volimg.TypeDir, Ino: 3, Igen: 1, Nlink: 2}},
+		{Entry: &volimg.Entry{Path: "d-old/f", Type: volimg.TypeFile, Ino: 4, Igen: 1, Nlink: 1, Size: 4096,
+			Extents: []volimg.Extent{{ImageOff: 900 << 20, Len: 4096}}}},
+		{Entry: &volimg.Entry{Path: "d.bak", Type: volimg.TypeFile, Ino: 5, Igen: 1, Nlink: 1, Size: 4096,
+			Extents: []volimg.Extent{{ImageOff: 901 << 20, Len: 4096}}}},
+	}
+	for i := range files {
+		e := files[i]
+		e.Path = "d/" + e.Path
+		ops = append(ops, volimg.EntryOp{Entry: &e})
+	}
+	for i := range more {
+		ops = append(ops, volimg.EntryOp{Entry: &more[i]})
+	}
+	x, err := volimg.WriteIndex(context.Background(), st, "org", nil, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return x
+}
+
+// indexBase is a commit of r's volume that holds the index x and no image:
+// enough for a plan without files, which reads only its base's index.
+func indexBase(r *mergeRig, x *volimg.Index) volimg.CommitRef {
+	id := r.commitID()
+	r.must(r.st.PutFile(r.ctx, volimg.CommitDir(r.org, r.vol, id)+"/index.bin", x.Raw))
+	return volimg.CommitRef{CommitID: id, IndexSha: x.Sha}
+}
+
+// fileRow is an index row of a regular file.
+func fileRow(path string, ino uint64, nlink uint32, size uint64, extents ...volimg.Extent) volimg.Entry {
+	return volimg.Entry{Path: path, Type: volimg.TypeFile, Mode: 0o100644, Ino: ino, Igen: 1, Nlink: nlink, Size: size, Extents: extents}
+}
+
+// What a remove of d counts as freed, one case per way a file's blocks can
+// differ from its size or be shared: the bytes its extents map (whole
+// blocks), at most its size, for a file with one link, and no image byte
+// twice. The siblings that sort between d and its files count nothing.
+func TestFreedBytesCountsEachBlockOnce(t *testing.T) {
+	const mib = 1 << 20
+	at := func(fileOff, imageOff, n uint64) volimg.Extent {
+		return volimg.Extent{FileOff: fileOff, ImageOff: imageOff, Len: n}
+	}
+	for _, c := range []struct {
+		name  string
+		files []volimg.Entry
+		more  []volimg.Entry
+		want  int64
+	}{
+		{name: "a file counts the blocks it maps, at most its size",
+			files: []volimg.Entry{fileRow("a", 20, 1, 10000, at(0, 1*mib, 12288)), fileRow("b", 21, 1, 6, at(0, 2*mib, 4096))},
+			want:  10000 + 6},
+		{name: "a sparse file counts the blocks it holds, never its size",
+			files: []volimg.Entry{fileRow("s", 20, 1, 1<<30, at(0, 1*mib, 4096), at(512*mib, 2*mib, 8192)), fileRow("none", 21, 1, 1<<30)},
+			want:  4096 + 8192},
+		{name: "a file kept inside its inode counts nothing",
+			files: []volimg.Entry{fileRow("i", 20, 1, 50)},
+			want:  0},
+		{name: "a file with two links counts nothing, a file with one link counts",
+			files: []volimg.Entry{fileRow("two", 20, 2, 4096, at(0, 1*mib, 4096)), fileRow("one", 21, 1, 4096, at(0, 2*mib, 4096))},
+			more:  []volimg.Entry{fileRow("z", 20, 2, 4096, at(0, 1*mib, 4096))},
+			want:  4096},
+		{name: "one inode at two paths counts once",
+			files: []volimg.Entry{fileRow("p", 20, 1, 8192, at(0, 1*mib, 8192)), fileRow("q", 20, 1, 8192, at(0, 1*mib, 8192))},
+			want:  8192},
+		{name: "blocks two inodes claim count once",
+			files: []volimg.Entry{fileRow("u", 20, 1, 8192, at(0, 1*mib, 8192)), fileRow("v", 21, 1, 8192, at(0, 1*mib+4096, 8192))},
+			want:  8192},
+		{name: "a file whose own extents overlap counts nothing",
+			files: []volimg.Entry{fileRow("w", 20, 1, 16384, at(0, 1*mib, 8192), at(8192, 1*mib+4096, 8192))},
+			want:  0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n, partial, err := freedBytes(context.Background(), freedIndex(t, volimg.NewMemStore(), c.files, c.more...), []string{"d"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != c.want || partial {
+				t.Fatalf("freed = %d (partial %v), want %d", n, partial, c.want)
+			}
+		})
+	}
+}
+
+// The count stops at its bounds, and the plan's answer says so:
+// maxRemovedRows index rows read, or maxRemovedExtents extents held. Under
+// both it is whole. (The base holds an index only: a plan without files reads
+// nothing else.)
+func TestUploadPlanFreedBytesStopAtTheirBounds(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		n, extents int
+		want       int64
+		partial    bool
+	}{
+		{"under both bounds", 1000, 4, 1000 * 4 * 4096, false},
+		// d's own row is the first of the maxRemovedRows read.
+		{"past the row bound", maxRemovedRows + 10, 1, (maxRemovedRows - 1) * 4096, true},
+		{"past the extent bound", maxRemovedExtents/4 + 10, 4, maxRemovedExtents * 4096, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newMergeRig(t, 0)
+			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: func(string, ...any) {}})
+			r.must(err)
+			files := make([]volimg.Entry, c.n)
+			for i := range files {
+				x := make([]volimg.Extent, c.extents)
+				for j := range x {
+					x[j] = volimg.Extent{FileOff: uint64(j) * 4096, ImageOff: uint64(i*c.extents+j) * 8192, Len: 4096}
+				}
+				files[i] = fileRow(fmt.Sprintf("f%06d", i), uint64(100+i), 1, uint64(c.extents)*4096, x...)
+			}
+			resp, _ := planKeep(r, g, indexBase(r, freedIndex(t, r.st, files)), []string{"/d"}, nil)
+			g.uploads.remove(resp.UploadID)
+			if resp.RemovedBytes != c.want || resp.RemovedBytesPartial != c.partial {
+				t.Fatalf("removedBytes = %d (partial %v), want %d (partial %v)", resp.RemovedBytes, resp.RemovedBytesPartial, c.want, c.partial)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"sort"
 	"sync"
 	"syscall"
@@ -79,17 +80,27 @@ type PlanResp struct {
 	// without this field, so a caller that sent removes and reads no count
 	// knows they would be dropped and cancels the plan.
 	Removes int `json:"removes"`
-	// RemovedBytes is a floor of the file bytes the removes free at the
-	// plan's base, counted only for a plan without overwrite (whose size the
-	// caller checks against the volume's): regular files with one link,
-	// under a bound on the index rows read. 0 when not counted.
+	// RemovedBytes is a floor of what the removes free at the plan's base, in
+	// the unit of the volume's used bytes (see freedBytes), counted only for
+	// a plan without overwrite (whose size the caller checks against the
+	// volume's). 0 when not counted.
 	RemovedBytes int64 `json:"removedBytes"`
+	// RemovedBytesPartial says a bound stopped the count before the last of
+	// the removes (maxRemovedRows, maxRemovedExtents): they free at least
+	// RemovedBytes.
+	RemovedBytesPartial bool `json:"removedBytesPartial,omitempty"`
 }
 
-// maxRemovedRows bounds the index rows a plan reads to count RemovedBytes.
-// Past it the count stops: a floor, so a size check built on it may refuse
-// a plan that would fit, never admit one that would not.
-const maxRemovedRows = 100_000
+// maxRemovedRows bounds the index rows a plan reads to count RemovedBytes,
+// and maxRemovedExtents the extents it holds (24 bytes each) to find blocks
+// two removed files map. Past either the count stops (RemovedBytesPartial).
+// It is still a floor, so a size check built on it may refuse a plan that
+// would fit, and never admits one that the same check would refuse with the
+// exact count.
+const (
+	maxRemovedRows    = 100_000
+	maxRemovedExtents = 1 << 18
+)
 
 // BlockCodecDeflateRaw is a block sent as a raw DEFLATE stream (RFC 1951,
 // the browser's CompressionStream("deflate-raw")).
@@ -468,12 +479,13 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 	}
 	st.removes, st.removeRoots = removes, roots
 	var removedBytes int64
+	var removedPartial bool
 	if !r.Overwrite && (len(st.files) > 0 || len(roots) > 0) {
 		idx, err := g.index(ctx, r.Org, r.Volume, r.Base)
 		if err != nil {
 			return nil, err
 		}
-		if removedBytes, err = freedBytes(ctx, idx, roots); err != nil {
+		if removedBytes, removedPartial, err = freedBytes(ctx, idx, roots); err != nil {
 			return nil, err
 		}
 		var exists []string
@@ -540,7 +552,7 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		return nil, firstErr
 	}
 	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires, Codecs: []string{BlockCodecDeflateRaw},
-		Removes: len(r.Removes), RemovedBytes: removedBytes}
+		Removes: len(r.Removes), RemovedBytes: removedBytes, RemovedBytesPartial: removedPartial}
 	for s := range st.missing {
 		resp.Missing = append(resp.Missing, s.String())
 	}
@@ -591,28 +603,88 @@ func planRemoves(in []string, seen map[string]bool) (all, roots []string, err er
 	return out, roots, nil
 }
 
-// freedBytes is a floor of the file bytes removing roots frees at idx:
-// regular files with one link (a hardlinked file may keep its data through
-// a link outside the removes), reading at most maxRemovedRows index rows.
-func freedBytes(ctx context.Context, idx *volimg.Index, roots []string) (int64, error) {
-	var n int64
-	rows := 0
+// freedBytes is a floor of what removing roots frees at idx, in the unit the
+// control plane checks a plan's size in: the volume's used bytes, which count
+// its filesystem's allocated blocks. pt-volfs frees an inode's blocks when
+// its last link goes (every block its extents map, and its extent tree), so
+// a regular file with one link frees at least the bytes its index extents
+// map, in whole blocks. That is what it counts, at most the file's size:
+//
+//   - a hole maps no block, and neither does a file kept inside its inode: a
+//     sparse file counts the blocks it holds, never its size;
+//   - pt-volfs leaves an unwritten (fallocated) extent out of the index: its
+//     blocks are freed and not counted;
+//   - a file with another link counts nothing: a link outside the removes
+//     keeps its blocks;
+//   - a block is freed once, so no image byte counts twice: a file with an
+//     extent over bytes that an extent sorted before it maps counts nothing.
+//     Two paths of one inode (a link count a guest left wrong) and blocks two
+//     inodes claim (an image written around its filesystem) are those cases.
+//
+// Two files with the same bytes share them only in the store (a block is
+// named by its sha): in the filesystem each holds its own blocks and frees
+// them. An image written around its filesystem (an extent over blocks its
+// bitmap holds free) is outside this floor: the commit's allocation still
+// refuses what does not fit. It reads at most maxRemovedRows index rows and
+// holds at most maxRemovedExtents extents; partial says a bound stopped it.
+func freedBytes(ctx context.Context, idx *volimg.Index, roots []string) (n int64, partial bool, err error) {
+	var (
+		counts []uint64   // per counted file: its mapped bytes, at most its size
+		spans  []fileSpan // the image bytes the counted files' extents map
+		rows   int
+	)
 	for _, p := range roots {
 		err := idx.Walk(ctx, p, func(e *volimg.Entry) bool {
 			rows++
-			if e.Type == volimg.TypeFile && e.Nlink <= 1 {
-				n += int64(e.Size)
+			if e.Type == volimg.TypeFile && e.Nlink == 1 {
+				if len(spans)+len(e.Extents) > maxRemovedExtents {
+					partial = true
+					return false
+				}
+				var mapped uint64
+				for _, x := range e.Extents {
+					end := x.ImageOff + x.Len
+					if end < x.ImageOff {
+						end = math.MaxUint64
+					}
+					spans = append(spans, fileSpan{off: x.ImageOff, end: end, file: len(counts)})
+					mapped += x.Len
+				}
+				counts = append(counts, min(mapped, e.Size))
 			}
-			return rows < maxRemovedRows
+			if rows >= maxRemovedRows {
+				partial = true
+				return false
+			}
+			return true
 		})
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		if rows >= maxRemovedRows {
+		if partial {
 			break
 		}
 	}
-	return n, nil
+	sort.Slice(spans, func(i, j int) bool { return spans[i].off < spans[j].off })
+	var reach uint64 // the end of the furthest span so far
+	for _, s := range spans {
+		if s.off < reach {
+			counts[s.file] = 0
+		}
+		reach = max(reach, s.end)
+	}
+	for _, c := range counts {
+		// Saturating: an inode a guest crafted never turns it negative.
+		n += int64(min(c, uint64(math.MaxInt64-n)))
+	}
+	return n, partial, nil
+}
+
+// fileSpan is the image bytes [off, end) that one extent of counted file
+// number file maps.
+type fileSpan struct {
+	off, end uint64
+	file     int
 }
 
 // underAny reports whether p is one of dirs or inside one of them.

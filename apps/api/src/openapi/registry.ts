@@ -2659,7 +2659,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['upload_id', 'missing', 'expires_at'],
     },
     '400': ref('ApiError'),
+    '403': { ...ref('ApiError'), description: 'quota_exceeded, limit names which. bytes: the plan\'s files are larger than the volume, or, without overwrite, what the volume holds less what the plan\'s removes free, plus what it writes, is (used, max, requested; the message says what the removes free, "at least" when the gateway\'s count stopped at a bound: 100,000 paths or 262,144 extents). stored_bytes: the volume\'s or the organization\'s stored-bytes budget (scope). organization_suspended: the organization is suspended. Nothing was planned.' } as JSON,
     '409': { ...ref('ApiError'), description: 'path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
+    '413': { ...ref('ApiError'), description: 'file_too_large: a file of the plan is larger than the volume (limit file_bytes; path names it). payload_too_large: the request body is over the API\'s cap (max_request_body_bytes in GET /v1/volumes/limits). Nothing was planned.' } as JSON,
+    '429': { ...ref('ApiError'), description: 'rate_limited, with Retry-After. The organization holds every upload in progress its volume gateway allows (reason org_uploads; uploads names them; next_lapse_seconds; upload.max_in_progress in GET /v1/volumes/limits), or it is past its volume file request rate (retry_after; file_requests_per_second) or its write request rate (bucket org_mutation). Nothing was planned.' } as JSON,
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/files/upload': {

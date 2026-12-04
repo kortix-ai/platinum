@@ -23,6 +23,8 @@
 //     releases the plan: the first call's commit is recorded;
 //   - a plan without overwrite subtracts what its removes free before the
 //     volume's size check;
+//   - its refusal says what the removes free, and "at least" when a bound
+//     stopped the gateway's count;
 //   - cancelling an upload whose commit changed nothing answers 200;
 //   - a call refused as committed waits at most COMMITTED_WAIT_MS for the
 //     commit to be recorded (a fake clock).
@@ -82,6 +84,9 @@ let noopNext = false;
 // records a commit.
 let releasedToo = false;
 let committedOnly = false;
+// `freedPartial`: a plan's count of freed bytes stopped at the gateway's
+// bound (removedBytesPartial).
+let freedPartial = false;
 let holdFirst: null | { gate: Promise<void> } = null;
 const building = new Map<string, Promise<void>>();
 const built = (commitId: string) => ({
@@ -121,6 +126,7 @@ const gateway = Bun.serve({
           if ((b.removes ?? []).some((r) => k === r || k.startsWith(`${r}/`))) freed += Buffer.byteLength(v);
         }
         answer.removedBytes = freed;
+        if (freedPartial) answer.removedBytesPartial = true;
       }
       return Response.json(answer);
     }
@@ -532,6 +538,26 @@ dbTest('a plan without overwrite: what its removes free counts before the size c
     expect([plain.status, plain.answer.code]).toEqual([403, 'quota_exceeded']);
     expect(planned).toBe(plansBefore);
   } finally {
+    await pg`UPDATE volumes SET logical_bytes = 100 WHERE id = ${volId}`;
+  }
+});
+
+dbTest('a refused plan says what its removes free, and "at least" that when a bound stopped the gateway\'s count', async () => {
+  const a = await app();
+  expect((await put(a, '/ten.bin', 't'.repeat(10))).status).toBe(201);
+  await pg`UPDATE volumes SET logical_bytes = ${10 * GIB - 50} WHERE id = ${volId}`;
+  try {
+    // Holds max-50: remove 10, write 100: max+40 does not fit.
+    const whole = await plan(a, { overwrite: false, removes: ['/ten.bin'], files: [fileOf('/t1.bin', 'T'.repeat(100))] });
+    expect([whole.status, whole.answer.code]).toEqual([403, 'quota_exceeded']);
+    expect(whole.answer.error).toContain('the upload frees 10 and adds 100.');
+    freedPartial = true;
+    const partial = await plan(a, { overwrite: false, removes: ['/ten.bin'], files: [fileOf('/t2.bin', 'U'.repeat(100))] });
+    expect([partial.status, partial.answer.code]).toEqual([403, 'quota_exceeded']);
+    expect(partial.answer.error).toContain('the upload frees at least 10 and adds 100.');
+    expect(cancelled).toContain(`vu_removes_${planned}`);
+  } finally {
+    freedPartial = false;
     await pg`UPDATE volumes SET logical_bytes = 100 WHERE id = ${volId}`;
   }
 });
