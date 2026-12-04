@@ -1160,6 +1160,10 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// clone's kill could never confirm its prefault and every kill gate
 	// (chkill_prefault.go) would wait out its whole budget. The jail is fresh,
 	// so the extra log stays this session's.
+	// A jail that already existed (a retry) may hold an earlier session's ch.log, whose
+	// "prefault done" would confirm this session's prefault to pauseAndSave's gate. One session
+	// per ch.log, as loadAndResume rotates it.
+	_ = os.Rename(filepath.Join(jailDir, "ch.log"), filepath.Join(jailDir, "ch.log.prev"))
 	args := []string{
 		"-v",
 		"--api-socket", apiSock,
