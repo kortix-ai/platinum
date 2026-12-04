@@ -26,6 +26,7 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Inference | per model | The tokens of each request. See [Inference](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
+| Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
 
 GPU attachments are not charged. Requests that the sandbox proxy serves are metered at $0.
 

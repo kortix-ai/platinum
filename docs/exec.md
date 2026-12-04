@@ -40,6 +40,8 @@ sbx.delete()
 
 The call waits for the command to finish, then returns `stdout`, `stderr` and `exit_code`.
 
+The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to that, and the response carries `timeout_ms_clamped: true`.
+
 ## Pick the right call
 
 | | `exec` | `run-code` | [Managed process](processes.md) | [Terminal](terminal.md) |
