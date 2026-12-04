@@ -13,6 +13,8 @@ export interface MockBuild {
   /** The REST build's branch and pull request (null when the build is not for one). */
   branch?: string;
   pull_request?: { id: string; base?: string; repository?: string } | null;
+  /** What created the build: webhook, schedule, ui, api, trigger_job. */
+  source?: string;
   pipeline: { slug: string; default_branch?: string };
   jobs: MockJob[];
 }

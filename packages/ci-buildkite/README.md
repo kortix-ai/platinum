@@ -112,14 +112,22 @@ do is who may write them back:
 
 | `--cache-promote` | A passed job promotes its caches when |
 |---|---|
-| `protected` (default) | acquire mode, the build is not a pull request build, and its branch matches a `--protected-branch` glob (default: the pipeline's default branch) |
+| `protected` (default) | acquire mode, the build is not a pull request build, a `--protected-source` made it (default: a webhook, a schedule, the UI or the REST API), and its branch matches a `--protected-branch` glob (default: the pipeline's default branch) |
 | `always` | always: any branch, pull requests from forks included |
 | `never` | never; caches are read-only |
 
 The decision is made when the VM starts, from the Buildkite REST listing of the
-job's build (`branch`, `pull_request`, `pipeline.default_branch`), and saved in
-the state file with the VM. Nothing inside the VM can change it. A build whose
-listing lacks any of these fields does not promote. In metrics mode the scaler
+job's build (`branch`, `pull_request`, `source`, `pipeline.default_branch`),
+and saved in the state file with the VM. Nothing inside the VM can change it. A
+build whose listing lacks any of these fields does not promote, nor does a job
+whose build has no pipeline slug when a tag uses `{pipeline}`.
+
+A job can make a new build of any branch and commit with a trigger step
+(`buildkite-agent pipeline upload`), so a pull request's job could make a
+build that is not a pull request build and is on the default branch. Such a
+build's `source` is `trigger_job`, which `protected` does not trust unless you
+add it with `--protected-source trigger_job` (and every source you trust must
+be listed: the flag replaces the default). In metrics mode the scaler
 does not know which build a VM ran, so `protected` promotes nothing; the
 scaler says so at startup.
 
@@ -144,6 +152,7 @@ Every flag has an environment equivalent (`--help` lists them all).
 | `--cache` | `PT_BK_CACHES` (comma-separated) | none; at most 8 |
 | `--cache-promote` | `PT_BK_CACHE_PROMOTE` | `protected` (`protected`, `always` or `never`) |
 | `--protected-branch` | `PT_BK_PROTECTED_BRANCHES` (comma-separated) | the pipeline's default branch; `*` matches anything |
+| `--protected-source` | `PT_BK_PROTECTED_SOURCES` (comma-separated) | `webhook,schedule,ui,api` (also `trigger_job`) |
 | `--ttl` | `PT_BK_TTL` | `1h` (60 s to 24 h); the agent is killed 60 s before it |
 | `--max-runners` | `PT_BK_MAX_RUNNERS` | `4` |
 | `--poll-interval` | `PT_BK_POLL_INTERVAL` | `5s` |

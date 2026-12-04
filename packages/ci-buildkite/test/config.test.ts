@@ -101,6 +101,9 @@ describe('config', () => {
     expect(loadConfig([], { ...base, PT_BK_CACHE_PROMOTE: 'never', PT_BK_PROTECTED_BRANCHES: 'main,stable' }))
       .toMatchObject({ cachePromote: 'never', protectedBranches: ['main', 'stable'] });
     expect(() => loadConfig(['--cache-promote', 'sometimes'], base)).toThrow(ConfigError);
+    expect(loadConfig([], base).protectedSources).toEqual(['webhook', 'schedule', 'ui', 'api']);
+    expect(loadConfig([], { ...base, PT_BK_PROTECTED_SOURCES: 'webhook,trigger_job' }).protectedSources).toEqual(['webhook', 'trigger_job']);
+    expect(() => loadConfig(['--protected-source', 'carrier-pigeon'], base)).toThrow(ConfigError);
   });
 
   test('a resolved tag is always one the API accepts, and distinct pipelines never share one', () => {

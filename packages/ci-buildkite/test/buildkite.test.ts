@@ -81,7 +81,7 @@ describe('buildkite client', () => {
 
   test('scheduled jobs carry what the promote decision reads: branch, pull request, default branch', async () => {
     bk.builds = [
-      { number: 1, created_at: '2026-12-03T11:00:00Z', branch: 'main', pull_request: null,
+      { number: 1, created_at: '2026-12-03T11:00:00Z', branch: 'main', pull_request: null, source: 'webhook',
         pipeline: { slug: 'p', default_branch: 'main' }, jobs: [{ id: 'push', state: 'scheduled', agent_query_rules: ['queue=platinum'] }] },
       { number: 2, created_at: '2026-12-03T11:01:00Z', branch: 'someone:main', pull_request: { id: '7', base: 'main', repository: 'https://example.com/someone/fork' },
         pipeline: { slug: 'p', default_branch: 'main' }, jobs: [{ id: 'pr', state: 'scheduled', agent_query_rules: ['queue=platinum'] }] },
@@ -90,10 +90,10 @@ describe('buildkite client', () => {
         pipeline: { slug: 'p' }, jobs: [{ id: 'unknown', state: 'scheduled', agent_query_rules: ['queue=platinum'] }] },
     ];
     const jobs = await client().scheduledJobs('platinum');
-    expect(jobs.map((j) => ({ id: j.id, branch: j.branch, pullRequest: j.pullRequest, defaultBranch: j.defaultBranch }))).toEqual([
-      { id: 'push', branch: 'main', pullRequest: false, defaultBranch: 'main' },
-      { id: 'pr', branch: 'someone:main', pullRequest: true, defaultBranch: 'main' },
-      { id: 'unknown', branch: 'main', pullRequest: true, defaultBranch: undefined },
+    expect(jobs.map((j) => ({ id: j.id, branch: j.branch, pullRequest: j.pullRequest, defaultBranch: j.defaultBranch, source: j.source }))).toEqual([
+      { id: 'push', branch: 'main', pullRequest: false, defaultBranch: 'main', source: 'webhook' },
+      { id: 'pr', branch: 'someone:main', pullRequest: true, defaultBranch: 'main', source: undefined },
+      { id: 'unknown', branch: 'main', pullRequest: true, defaultBranch: undefined, source: undefined },
     ]);
   });
 
