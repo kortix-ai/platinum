@@ -62,9 +62,12 @@ export type JobIdentity = {
   auth: 'oidc' | 'key';
   /** The token's project_id claim; null under the executor's key. */
   projectId: string | null;
-  /** The token's project_path claim as GitLab slugs it (CI_PROJECT_PATH_SLUG); null under the key. */
+  /** The token's project_path claim as GitLab slugs it (CI_PROJECT_PATH_SLUG), for the job log only; null under the key. */
   projectSlug: string | null;
-  /** The token's ref_protected claim said true, or the operator declared PLATINUM_PROTECTED_RUNNER. */
+  /**
+   * The token's ref_protected claim said true, or the operator declared
+   * PLATINUM_PROTECTED_RUNNER and the token (if any) did not say false.
+   */
   refProtected: boolean;
   /** Where refProtected came from, for the job log. */
   protectedBy: 'token' | 'runner' | null;
@@ -153,11 +156,12 @@ export function parseDuration(v: string, what: string): number {
 
 /**
  * "tag:/path[:size_gb],tag2:/other" -> CacheSpec[]. `{project}` in a tag is the
- * project's path slug, so one executor config can give every project its own
- * cache (caches are per organization, keyed by tag). A null slug (the job's
- * project is not verified) refuses `{project}` rather than guess it.
+ * project's name (projectTag: p<verified project id>), so one executor config
+ * can give every project its own cache (caches are per organization, keyed by
+ * tag). A null name (the job's project is not verified) refuses `{project}`
+ * rather than guess it.
  */
-export function parseCaches(v: string, what: string, projectSlug: string | null): CacheSpec[] {
+export function parseCaches(v: string, what: string, projectName: string | null): CacheSpec[] {
   const out: CacheSpec[] = [];
   const seenTag = new Set<string>();
   const seenPath = new Set<string>();
@@ -167,12 +171,12 @@ export function parseCaches(v: string, what: string, projectSlug: string | null)
     const i = item.indexOf(':');
     if (i <= 0) throw new ConfigError(`${what}: '${item}' is not tag:/path[:size_gb]`);
     const rawTag = item.slice(0, i);
-    if (rawTag.includes('{project}') && projectSlug === null) {
-      throw new ConfigError(`${what}: '{project}' in '${rawTag}' needs the job's verified project, and this job has none: ` +
-        `only a job that authenticated with its OIDC token has one (a job can set its own CI_PROJECT_PATH_SLUG). ` +
+    if (rawTag.includes('{project}') && projectName === null) {
+      throw new ConfigError(`${what}: '{project}' in '${rawTag}' needs the job's verified project id, and this job has none: ` +
+        `only a job that authenticated with an OIDC token carrying project_id has one (a job can set its own CI_PROJECT_PATH_SLUG). ` +
         `Give the job an id token, or name the tag literally`);
     }
-    const tag = projectSlug === null ? rawTag : rawTag.replaceAll('{project}', projectSlug);
+    const tag = projectName === null ? rawTag : rawTag.replaceAll('{project}', projectName);
     let path = item.slice(i + 1);
     let size_gb: number | undefined;
     const sm = /^(.*):(\d+)$/.exec(path);
@@ -357,13 +361,27 @@ export function jobIdentity(s: Pick<Settings, 'protectedRunner'>, acceptedToken:
   const projectId = str(c?.project_id);
   const path = str(c?.project_path);
   const tokenProtected = c?.ref_protected === 'true' || c?.ref_protected === true;
+  // A verified "not protected" outranks the operator's word about the runner:
+  // a protected runner only ever gets protected refs, so a token saying
+  // otherwise means the runner is not what PLATINUM_PROTECTED_RUNNER claims.
+  const tokenUnprotected = c?.ref_protected === 'false' || c?.ref_protected === false;
+  const byRunner = s.protectedRunner && !tokenUnprotected;
   return {
     auth: acceptedToken ? 'oidc' : 'key',
     projectId: projectId && /^\d+$/.test(projectId) ? projectId : null,
     projectSlug: path ? projectSlug(path) : null,
-    refProtected: tokenProtected || s.protectedRunner,
-    protectedBy: tokenProtected ? 'token' : s.protectedRunner ? 'runner' : null,
+    refProtected: tokenProtected || byRunner,
+    protectedBy: tokenProtected ? 'token' : byRunner ? 'runner' : null,
   };
+}
+
+/**
+ * What `{project}` becomes: p<verified project id>. Not the path slug: GitLab's
+ * slug maps every non-alphanumeric to '-' and cuts at 63 bytes, so distinct
+ * projects (grp/sub/app and grp/sub-app) share one, and so would their cache.
+ */
+export function projectTag(id: Pick<JobIdentity, 'projectId'>): string | null {
+  return id.projectId ? `p${id.projectId}` : null;
 }
 
 /**
@@ -377,7 +395,7 @@ export function resolveCaches(s: Settings, id: JobIdentity): CacheSpec[] {
   if (s.jobCaches !== null && isNone(s.jobCaches)) return [];
   if (!id.refProtected && s.unprotectedCaches === 'none') return [];
   const what = 'job variable PLATINUM_RUNNER_CACHES';
-  const out = isNone(s.operatorCaches) ? [] : parseCaches(s.operatorCaches, 'PLATINUM_RUNNER_CACHES', id.projectSlug);
+  const out = isNone(s.operatorCaches) ? [] : parseCaches(s.operatorCaches, 'PLATINUM_RUNNER_CACHES', projectTag(id));
   if (s.jobCaches !== null) {
     let mine: CacheSpec[];
     if (s.jobCachePolicy === 'none') {
@@ -393,7 +411,7 @@ export function resolveCaches(s: Settings, id: JobIdentity): CacheSpec[] {
         if (!CACHE_TAG_RE.test(c.tag)) throw new ConfigError(`${what}: cache tag '${c.tag}' (with this project's p<id>. prefix) is longer than 63 characters`);
       }
     } else {
-      mine = parseCaches(s.jobCaches, what, id.projectSlug);
+      mine = parseCaches(s.jobCaches, what, projectTag(id));
     }
     for (const c of mine) {
       const clash = out.find((o) => o.tag === c.tag || pathsOverlap(o.path, c.path));

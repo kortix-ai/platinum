@@ -104,7 +104,30 @@ describe('a job cannot choose another project\'s cache', () => {
     setup({ oidc: { token: tok, key: 'pt_minted' } });
     const e = env({ PLATINUM_API_KEY: undefined, CUSTOM_ENV_PLATINUM_ID_TOKEN: tok, PLATINUM_RUNNER_CACHES: '{project}-deps:/d', CUSTOM_ENV_CI_PROJECT_PATH_SLUG: 'victim-app' });
     await prepareStage(ctx(e));
-    expect(createdCaches()).toEqual([[{ tag: 'acme-app-deps', path: '/d' }]]);
+    expect(createdCaches()).toEqual([[{ tag: 'p43-deps', path: '/d' }]]);
+  });
+
+  test('{project} names one project only: two paths with the same GitLab slug get different caches', async () => {
+    // GitLab's slug maps every non-alphanumeric to '-', so grp/sub/app and
+    // grp/sub-app are both grp-sub-app: a slug-named cache would be shared by
+    // two projects. The verified project id is unique.
+    const tags: string[] = [];
+    for (const [path, pid] of [['grp/sub/app', '101'], ['grp/sub-app', '202']] as const) {
+      const tok = idToken({ project_path: path, project_id: pid, ref: 'main' });
+      setup({ oidc: { token: tok, key: 'pt_minted' } });
+      await prepareStage(ctx(env({ PLATINUM_API_KEY: undefined, CUSTOM_ENV_PLATINUM_ID_TOKEN: tok, PLATINUM_RUNNER_CACHES: '{project}-deps:/d' })));
+      tags.push(createdCaches()[0]![0]!.tag);
+      api.stop();
+      rmSync(join(dir, 'state'), { recursive: true, force: true });
+    }
+    expect(tags).toEqual(['p101-deps', 'p202-deps']);
+  });
+
+  test('{project} needs the token\'s project_id: a token without one is refused before any VM', async () => {
+    const tok = idToken({ project_path: 'acme/app', ref: 'main' });
+    setup({ oidc: { token: tok, key: 'pt_minted' } });
+    await expect(prepareStage(ctx(env({ PLATINUM_API_KEY: undefined, CUSTOM_ENV_PLATINUM_ID_TOKEN: tok, PLATINUM_RUNNER_CACHES: '{project}-deps:/d' })))).rejects.toThrow(/\{project\}/);
+    expect(api.callsTo('POST', /^\/v1\/sandboxes$/)).toHaveLength(0);
   });
 
   test("PLATINUM_JOB_CACHES=project: a job adds caches namespaced to its verified project id, beside the operator's", async () => {
@@ -162,6 +185,12 @@ describe('promotion needs a protected ref, or the operator saying so', () => {
   test('PLATINUM_PROTECTED_RUNNER=1 (a runner GitLab only gives protected refs) promotes', async () => {
     setup();
     expect(await passingJob(env({ PLATINUM_PROTECTED_RUNNER: '1', PLATINUM_RUNNER_CACHES: 'ops:/ops' }))).toEqual({ success: true });
+  });
+
+  test("a verified ref_protected=false is not overridden by PLATINUM_PROTECTED_RUNNER (a misregistered runner promotes nothing for that job)", async () => {
+    const tok = idToken({ ...ACME_APP, ref_protected: 'false' });
+    setup({ oidc: { token: tok, key: 'pt_minted' } });
+    expect(await passingJob(env({ PLATINUM_API_KEY: undefined, CUSTOM_ENV_PLATINUM_ID_TOKEN: tok, PLATINUM_PROTECTED_RUNNER: '1', PLATINUM_RUNNER_CACHES: 'ops:/ops' }))).toEqual({ success: false });
   });
 
   test('PLATINUM_CACHE_PROMOTE=always is the explicit operator policy', async () => {

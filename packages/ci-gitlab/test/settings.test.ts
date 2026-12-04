@@ -37,7 +37,7 @@ describe('settings', () => {
     expect(s.size).toBe('8vcpu');
     expect(s.image).toBe('ubuntu-2204');
     const verified = { auth: 'oidc', projectId: '43', projectSlug: 'grp-app', refProtected: false, protectedBy: null } as const;
-    expect(resolveCaches(s, verified)).toEqual([{ tag: 'grp-app-npm', path: '/ci-cache/npm', size_gb: 20 }, { tag: 'docker', path: '/opt/docker-cache' }]);
+    expect(resolveCaches(s, verified)).toEqual([{ tag: 'p43-npm', path: '/ci-cache/npm', size_gb: 20 }, { tag: 'docker', path: '/opt/docker-cache' }]);
     expect(s.ttlSeconds).toBe(7200);
     expect(() => loadSettings({ ...base, PLATINUM_MAX_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '16vcpu' })).toThrow(/ceiling/);
   });

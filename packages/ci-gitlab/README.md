@@ -129,6 +129,8 @@ whether it may update it. It trusts only:
   (`project_id`, `project_path`, `ref_protected`);
 * `PLATINUM_PROTECTED_RUNNER=1`, set by you for a runner registered in GitLab as
   *protected*, which GitLab only gives jobs from protected branches and tags.
+  A job whose verified token says `ref_protected: false` is not protected even
+  then: the token outranks the setting.
 
 **Who names the caches.** Your `PLATINUM_RUNNER_CACHES` always applies. A job can
 turn caches off with `PLATINUM_RUNNER_CACHES: none`. It can add caches of its
@@ -143,11 +145,13 @@ own only when `PLATINUM_JOB_CACHES` allows it:
   project that can run on this runner is trusted with every cache.
 
 A job's caches are added to yours (a clashing tag or path fails the job), up to
-8 per VM. `{project}` in a tag becomes the verified project's path slug (as
-`CI_PROJECT_PATH_SLUG` spells it), so one executor-wide list gives every project
-its own cache. A job under the shared key has no verified project, so a
-`{project}` tag fails it: use OIDC, or name the tag literally on a runner that
-serves one project.
+8 per VM. `{project}` in a tag becomes `p<id>`, the `project_id` of the
+verified token (project 43 gets `p43-deps` from `{project}-deps`), so one
+executor-wide list gives every project its own cache. It is the id, not the
+path slug: GitLab's slug turns every non-alphanumeric into `-`, so `grp/sub/app`
+and `grp/sub-app` share one. A job under the shared key, or with a token that
+has no `project_id`, has no verified project, so a `{project}` tag fails it: use
+OIDC, or name the tag literally on a runner that serves one project.
 
 **Who may update them.** `PLATINUM_CACHE_PROMOTE` (executor only):
 
