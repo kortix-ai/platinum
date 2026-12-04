@@ -148,6 +148,27 @@ describe('/git/v1', () => {
     expect((await rc.get('/git/v1/manifest?wait=10', REPO_VM)).status).toBe(200);
   });
 
+  test("an organization's runner naming repositories: no control-plane lookup once its job is known, one at a time before", async () => {
+    const u = upstream();
+    const rc = await start({ up: u.url });
+    const ORG_VM = '10.42.0.16';
+    let asked = 0;
+    const resolve = rc.bindings.resolve.bind(rc.bindings);
+    rc.bindings.resolve = async (ip: string) => { asked++; await Bun.sleep(20); return resolve(ip); };
+    // Before its job: concurrent requests share each lookup.
+    const started = binding({ repoOnly: false, jobId: null, enriched: false, event: null });
+    rc.bindings.set(ORG_VM, started);
+    asked = 0;
+    const rs = await Promise.all(Array.from({ length: 20 }, () => rc.get(`/git/v1/pack/pack-${'a'.repeat(40)}.pack?repo=${OTHER_REPO}`, ORG_VM)));
+    expect(rs.every((r) => r.status === 404)).toBe(true);
+    expect(asked).toBeLessThan(20 + 3);
+    // Its job is REPO's: asking for any other repository costs no lookup beyond the VM's own.
+    rc.bindings.set(ORG_VM, { ...started, jobId: 7, enriched: true, event: 'push' });
+    asked = 0;
+    for (const r of [OTHER_REPO, 997, 998, 999]) expect((await rc.get(`/git/v1/manifest?wait=1&repo=${r}`, ORG_VM)).status).toBe(404);
+    expect(asked).toBe(4);
+  });
+
   test('refresh: new commits land; a repack keeps the old packs downloadable', async () => {
     const u = upstream();
     const rc = await start({ up: u.url, maxPacks: 2 });

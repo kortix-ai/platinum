@@ -477,13 +477,27 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
   //
   // No runtime token: the VM asks before its job starts (git, actions) or
   // from tools that send no header (release mirrors, the ESLint preload). The
-  // binding at the caller's address is the whole authority, and nothing in a
-  // request names a repository: a VM only ever reads what belongs to the
-  // (org, repository) it is bound to, or public files.
+  // binding at the caller's address is the whole authority. The one request
+  // that names a repository (git's `repo`) is only a selector the binding
+  // must agree with: a VM only ever reads what belongs to the (org,
+  // repository) it is bound to, or public files.
 
   const plain = (status: number, msg: string, headers: Record<string, string> = {}) =>
     new Response(`${msg}\n`, { status, headers: { 'content-type': 'text/plain', ...headers } });
   const tenantOf = (b: VmBinding): Tenant => ({ orgId: b.orgId, repoId: b.repoId });
+
+  // Fresh binding lookups for the git warm cache, one in flight per address:
+  // however many requests a VM makes while it waits for its job, the
+  // control plane is asked at most once per round trip for it.
+  const freshInFlight = new Map<string, Promise<VmBinding | null>>();
+  function freshBinding(ip: string): Promise<VmBinding | null> {
+    let p = freshInFlight.get(ip);
+    if (!p) {
+      p = cfg.bindings.resolve(ip, { fresh: true }).catch(() => null).finally(() => freshInFlight.delete(ip));
+      freshInFlight.set(ip, p);
+    }
+    return p;
+  }
 
   /**
    * The VM's binding once GitHub has said which job its runner took and that
@@ -495,11 +509,14 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     const ok = (x: VmBinding | null): boolean =>
       !!x && x.jobId != null && x.repoId === repo && x.sandboxId === b.sandboxId && x.orgId === b.orgId;
     if (ok(b)) return b;
+    // A job is final: one of another repository is no reason to ask the
+    // control plane again (the VM chooses `repo`, and could ask in a loop).
+    if (b.jobId != null) return null;
     const ip = addressOf(req, server);
     if (!ip) return null;
     const deadline = Date.now() + waitMs;
     for (;;) {
-      const fresh = await cfg.bindings.resolve(normalizeIp(ip), { fresh: true });
+      const fresh = await freshBinding(normalizeIp(ip));
       if (fresh && ok(fresh)) return fresh;
       // A job is final (a runner takes one): another repository's stays so.
       if (!fresh || fresh.sandboxId !== b.sandboxId || fresh.jobId != null || Date.now() >= deadline) return null;
