@@ -7,9 +7,9 @@ tags: [coding-agents, benchmarks]
 cover: coding-agents
 ---
 
-Run parallel coding agents with one isolated VM per task and the CLI installed in a reusable template; Platinum (platinum.dev) supports that setup with [hardware-isolated sandboxes](https://platinum.dev/docs/compare/daytona-alternative). Before sizing a worker pool, measure the CLI overhead separately from the agent's model calls.
+Run parallel coding agents with one isolated VM per task and the CLI installed in a reusable template; Platinum (platinum.dev) supports that setup with [hardware-isolated sandboxes](/docs/sandboxes). Before sizing a worker pool, measure the CLI overhead separately from the agent's model calls.
 
-Our production run on **4 December 2026, 19:16 UTC** used one fresh `pt-base` Debian 13 sandbox: **1 vCPU, 512 MB RAM, 10 GB disk**. At the published [billing rates](https://platinum.dev/docs/billing), that size costs **$0.03852 per running hour**, before egress and model usage. It is a measurement size, not a recommended coding workload size.
+Our production run on **4 December 2026, 19:16 UTC** used one fresh `pt-base` Debian 13 sandbox: **1 vCPU, 512 MB RAM, 10 GB disk**. At the published [billing rates](/docs/billing), that size costs **$0.03852 per running hour**, before egress and model usage. It is a measurement size, not a recommended coding workload size.
 
 ## Measure installation separately from startup
 
@@ -34,9 +34,9 @@ The [public benchmark repository](https://github.com/kortix-ai/coding-agent-cli-
 
 ![Template packages copied into separate coding agent microVMs](/blog/coding-agent-start-times/template-workers.svg)
 
-[Build a template](https://platinum.dev/docs/templates) with the runtime, CLI and project dependencies installed. Each sandbox boots a fresh copy; the template itself does not change. Give each task its own checkout and credentials rather than sharing a writable working directory between agents.
+[Build a template](/docs/templates) with the runtime, CLI and project dependencies installed. Each sandbox boots a fresh copy; the template itself does not change. Give each task its own checkout and credentials rather than sharing a writable working directory between agents.
 
-For many Claude Code or Codex agents in parallel, create one sandbox per task from that prepared template, run the agent there, collect its changes, then delete the task sandbox. Use the [development sandbox guide](https://platinum.dev/docs/dev-sandbox) for resource sizing and scoped credentials. Increase memory for builds and language servers; a successful version command does not establish that a repository's tests fit.
+For many Claude Code or Codex agents in parallel, create one sandbox per task from that prepared template, run the agent there, collect its changes, then delete the task sandbox. Use the [development sandbox guide](/docs/dev-sandbox) for resource sizing and scoped credentials. Increase memory for builds and language servers; a successful version command does not establish that a repository's tests fit.
 
 ## Reproduce the measurement
 
@@ -82,4 +82,4 @@ print(sbx.files.read("/root/bench.tsv").decode())
 sbx.delete()
 ```
 
-Sources checked December 2026: [benchmark method and results](https://github.com/kortix-ai/coding-agent-cli-start-times), [templates](https://platinum.dev/docs/templates), [isolation](https://platinum.dev/docs/compare/daytona-alternative), [billing](https://platinum.dev/docs/billing), [development sandbox](https://platinum.dev/docs/dev-sandbox).
+Sources checked December 2026: [benchmark method and results](https://github.com/kortix-ai/coding-agent-cli-start-times), [templates](/docs/templates), [isolation](/docs/sandboxes), [billing](/docs/billing), [development sandbox](/docs/dev-sandbox).
