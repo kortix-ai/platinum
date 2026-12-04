@@ -46,7 +46,7 @@ test('without hints the input order is kept', () => {
 });
 
 test('shards partition the list, balance it, and keep the serial files in shard 1', () => {
-  const env = { TEST_SERIAL_FILES: 'a.test.ts' };
+  const env = { TEST_SERIAL_FILES: 'a.test.ts', TEST_SHARD_SLOTS: '1' };
   const s1 = run(files, 1, { ...env, TEST_SHARD: '1/2' });
   const s2 = run(files, 1, { ...env, TEST_SHARD: '2/2' });
   expect(s1.code).toBe(0);
@@ -63,4 +63,17 @@ test('a shard dealt nothing passes; a bad shard spec fails', () => {
   expect(empty.code).toBe(0);
   expect(empty.started).toEqual([]);
   expect(run(['c.test.ts'], 1, { TEST_SHARD: '3/2' }).code).toBe(1);
+  // '2' alone once read as 2/2 and ran half the list without a word.
+  expect(run(['c.test.ts'], 1, { TEST_SHARD: '2' }).code).toBe(1);
+  expect(run(['c.test.ts'], 1, { TEST_SHARD: '1/2', TEST_SHARD_SLOTS: '0' }).code).toBe(1);
+});
+
+test('the deal does not depend on the job count: shards on unequal runners still partition', () => {
+  const many = Array.from({ length: 40 }, (_, i) => `f${String(i).padStart(2, '0')}.test.ts`);
+  const s1 = run(many, 2, { TEST_DURATIONS: '', TEST_SHARD: '1/2' });
+  const s2 = run(many, 4, { TEST_DURATIONS: '', TEST_SHARD: '2/2' });
+  expect([...s1.started, ...s2.started].sort()).toEqual(many);
+  const id = (o: string) => o.match(/deal (\S+)\)/)?.[1];
+  expect(id(s1.out)).toBeTruthy();
+  expect(id(s1.out)).toBe(id(s2.out));
 });

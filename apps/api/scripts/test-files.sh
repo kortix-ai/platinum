@@ -32,8 +32,8 @@
 #
 # TEST_COVERAGE_DIR: every file also writes an lcov report to
 #   <dir>/<file path with / as _>/lcov.info, one directory per file, so
-#   concurrent files never write the same report (quality.yml's api-coverage
-#   merges them).
+#   concurrent files never write the same report (tests.yml merges them for a
+#   pull request's coverage comment, quality.yml's api-coverage nightly).
 #
 # TEST_DURATIONS (default scripts/test-durations.txt, empty to turn it off):
 #   "<seconds> <path>" per file. The parallel batch starts the longest files
@@ -42,9 +42,14 @@
 #   unchanged.
 #
 # TEST_SHARD=<i>/<n>: run only shard i of n. Files are dealt longest first to
-#   the least loaded of n×jobs slots (TEST_DURATIONS), so each shard gets about
-#   1/n of the time; every file lands in exactly one shard, and the serial files
-#   all in shard 1. A shard dealt no file passes; an empty list still fails.
+#   the least loaded of n×TEST_SHARD_SLOTS slots (TEST_DURATIONS), so each shard
+#   gets about 1/n of the time; every file lands in exactly one shard, and the
+#   serial files all in shard 1. A shard dealt no file passes; an empty list
+#   still fails. Each shard computes the deal on its own, so it must not depend
+#   on anything that can differ between shard runners: TEST_SHARD_SLOTS (default
+#   4) is fixed, never the runner's job count. With n×jobs, a 2-vCPU shard beside
+#   a 4-vCPU one dealt a different split and 197 of 764 api-int files ran in no
+#   shard.
 set -uo pipefail
 
 logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
@@ -80,11 +85,15 @@ n=$(wc -l < "$list" | tr -d ' ')
 printf '%s\n' ${TEST_SERIAL_FILES:-} > "$logdir/serial.txt"
 shard_note=""
 if [ -n "${TEST_SHARD:-}" ]; then
-  shard="${TEST_SHARD%/*}" shards="${TEST_SHARD#*/}"
-  { [ "$shards" -ge 1 ] && [ "$shard" -ge 1 ] && [ "$shard" -le "$shards" ]; } 2>/dev/null ||
+  shard="${TEST_SHARD%/*}" shards="${TEST_SHARD#*/}" slots="${TEST_SHARD_SLOTS:-4}"
+  { [[ "$TEST_SHARD" =~ ^[0-9]+/[0-9]+$ ]] && [ "$shards" -ge 1 ] && [ "$shard" -ge 1 ] && [ "$shard" -le "$shards" ]; } 2>/dev/null ||
     { echo "::error::TEST_SHARD must be <i>/<n> with 1 <= i <= n, got '$TEST_SHARD'"; exit 1; }
+  [[ "$slots" =~ ^[1-9][0-9]*$ ]] || { echo "::error::TEST_SHARD_SLOTS must be a positive integer, got '$slots'"; exit 1; }
+  # Every shard of one run must print the same deal id (its inputs: the whole
+  # list, the hints, the serial files and the slot count).
+  deal_id="$(cat "$list" "$logdir/serial.txt" ${durations:+"$durations"} 2>/dev/null | cksum | cut -d' ' -f1)-$shards-$slots"
   grep -vxF -f "$logdir/serial.txt" "$list" | weigh |
-    awk -F '\t' -v k="$shards" -v j="$jobs" -v me="$shard" '{
+    awk -F '\t' -v k="$shards" -v j="$slots" -v me="$shard" '{
       best = 0
       for (s = 1; s < k * j; s++) if (load[s] < load[best]) best = s
       load[best] += $2
@@ -93,7 +102,7 @@ if [ -n "${TEST_SHARD:-}" ]; then
   [ "$shard" -ne 1 ] || grep -xF -f "$logdir/serial.txt" "$list" >> "$logdir/shard.txt"
   grep -xF -f "$logdir/shard.txt" "$list" > "$logdir/files-shard.txt" || true
   mv "$logdir/files-shard.txt" "$list"
-  shard_note=" (shard $shard of $shards, of $n)"
+  shard_note=" (shard $shard of $shards, of $n; deal $deal_id)"
   n=$(wc -l < "$list" | tr -d ' ')
   [ "$n" -gt 0 ] || { echo "shard $shard of $shards: no files dealt to it"; exit 0; }
 fi

@@ -195,6 +195,11 @@ jobs:
               "sys.exit(not result.wasSuccessful())\n"
           )
           mods = sorted(os.path.basename(p) for p in glob.glob("verify/giga/test_*.py"))
+          # Children run top-level modules only; one discovery over the directory
+          # also found test modules in sub-packages. Red, not skipped, if one appears.
+          nested = sorted(p for p in glob.glob("verify/giga/*/**/test_*.py", recursive=True))
+          if nested:
+              raise SystemExit(f"::error::giga test modules below verify/giga/ would not run: {nested}")
           def run(mod):
               t0 = time.monotonic()
               p = subprocess.run([sys.executable, "-c", CHILD, mod], capture_output=True, text=True)
