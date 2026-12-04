@@ -262,8 +262,8 @@ test('BrowsersTab opens NewBrowserPanel, and the panel launches what browser-cre
   assert.ok(!tab.includes('function NewBrowserPanel('), 'the panel lives in its own file');
   assert.match(tab, /import \{ NewBrowserPanel \} from '\.\/NewBrowserPanel';/);
   assert.match(tab, /showNew && h\(NewBrowserPanel, \{ api, ui, me,/);
-  // Launch & open: the new browser opens once it answers, in its panel (setOpenId) or, with #4006, its full-size view (openView).
-  assert.match(tab, /onCreated: \(b, open\) => \{ if \(open\) \{ setShowNew\(false\); if \(b\?\.id\) (setOpenId|openView)\(b\.id\); \} reload\(\); \}/);
+  // Launch & open: the new browser opens once it answers, in its full-size view (openView), where a click takes control.
+  assert.match(tab, /onCreated: \(b, open\) => \{ if \(open\) \{ setShowNew\(false\); if \(b\?\.id\) openView\(b\.id\); \} reload\(\); \}/);
   const src = read('../app/dashboard/NewBrowserPanel.tsx');
   const start = src.indexOf('export function NewBrowserPanel(');
   assert.ok(start > 0, 'NewBrowserPanel exists');

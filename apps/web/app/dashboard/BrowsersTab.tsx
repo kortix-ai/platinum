@@ -380,8 +380,9 @@ export function BrowsersTab({ api, me, ui }) {
         `Show ${nextStep(rows.length, total)} more`)),
 
     showNew && h(NewBrowserPanel, { api, ui, me, onClose: () => setShowNew(false),
-      // A panel still open closes on the new browser's own panel; one closed while it started stays closed.
-      onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) setOpenId(b.id); } reload(); } }),
+      // Launch & open: a panel still open closes on the new browser's full-size view (BrowserView.tsx),
+      // where a click on the page takes control; one closed while it started stays closed.
+      onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) openView(b.id); } reload(); } }),
     openId && !viewId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
       onClose: () => setOpenId(null), onChanged: reload, onFull: () => openView(openId) }),
     viewId && h(BrowserView, { api, ui, id: viewId, act, pending, onClose: closeView }),
