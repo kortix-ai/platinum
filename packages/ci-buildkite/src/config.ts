@@ -38,6 +38,16 @@ const BLOCKED_GUEST_DIRS = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '
  */
 export type CachePromote = 'protected' | 'always' | 'never';
 
+/** What can create a Buildkite build (the REST build's `source`). */
+export const BUILD_SOURCES = ['webhook', 'schedule', 'ui', 'api', 'trigger_job'] as const;
+
+/**
+ * Build sources `protected` trusts by default. `trigger_job` is left out: a
+ * job can upload a trigger step that makes a build of any branch and commit,
+ * so a pull request's job could make one that looks like a default-branch build.
+ */
+export const DEFAULT_PROTECTED_SOURCES = ['webhook', 'schedule', 'ui', 'api'];
+
 export interface CacheSpec {
   /** Cache tag. May contain `{queue}` and, in acquire mode, `{pipeline}`. */
   tag: string;
@@ -67,6 +77,8 @@ export interface Config {
   /** Branch globs (`*` matches anything) that count as protected. Empty: the
    *  pipeline's default branch, as the Buildkite REST API reports it. */
   protectedBranches: string[];
+  /** Build sources (`source` in the REST listing) that `protected` trusts. */
+  protectedSources: string[];
   ttlSeconds: number;
   sshKeys: string[];
 
@@ -109,6 +121,7 @@ const FLAGS: Record<string, { env: string; kind: 'string' | 'list' | 'bool' }> =
   'cache':               { env: 'PT_BK_CACHES', kind: 'list' },
   'cache-promote':       { env: 'PT_BK_CACHE_PROMOTE', kind: 'string' },
   'protected-branch':    { env: 'PT_BK_PROTECTED_BRANCHES', kind: 'list' },
+  'protected-source':    { env: 'PT_BK_PROTECTED_SOURCES', kind: 'list' },
   'ttl':                 { env: 'PT_BK_TTL', kind: 'string' },
   'ssh-key':             { env: 'PT_BK_SSH_KEYS', kind: 'list' },
   'max-runners':         { env: 'PT_BK_MAX_RUNNERS', kind: 'string' },
@@ -141,6 +154,8 @@ Runner shape:
   --cache-promote  PT_BK_CACHE_PROMOTE     protected|always|never: which passed jobs write caches back (default protected)
   --protected-branch PT_BK_PROTECTED_BRANCHES  branch glob counted as protected, repeatable
                                            (default: the pipeline's default branch; never a pull request build)
+  --protected-source PT_BK_PROTECTED_SOURCES   build source counted as protected, repeatable:
+                                           webhook|schedule|ui|api|trigger_job (default: all but trigger_job)
   --ttl            PT_BK_TTL               hard VM lifetime, e.g. 90m (default 1h, max 24h)
   --tag            PT_BK_AGENT_TAGS        extra agent tag key=value, repeatable
   --agent-env      PT_BK_AGENT_ENV         extra agent env KEY=VALUE, repeatable
@@ -316,6 +331,13 @@ export function loadConfig(argv: string[], env: Source = process.env): Config {
   for (const b of protectedBranches) {
     if (/[\s,]/.test(b)) throw new ConfigError(`--protected-branch '${b}' must not contain spaces or commas`);
   }
+  const givenSources = list('protected-source').map((x) => x.toLowerCase());
+  for (const x of givenSources) {
+    if (!(BUILD_SOURCES as readonly string[]).includes(x)) {
+      throw new ConfigError(`--protected-source must be one of ${BUILD_SOURCES.join('|')}, not '${x}'`);
+    }
+  }
+  const protectedSources = givenSources.length ? givenSources : [...DEFAULT_PROTECTED_SOURCES];
 
   const ttlSeconds = parseDuration(one('ttl') ?? '1h', '--ttl');
   if (ttlSeconds < TTL_MIN_SECONDS || ttlSeconds > TTL_MAX_SECONDS) {
@@ -356,6 +378,7 @@ export function loadConfig(argv: string[], env: Source = process.env): Config {
     caches,
     cachePromote,
     protectedBranches,
+    protectedSources,
     ttlSeconds,
     sshKeys: list('ssh-key'),
     maxRunners: positiveInt(one('max-runners') ?? '4', '--max-runners', 1000),

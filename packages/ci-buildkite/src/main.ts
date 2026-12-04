@@ -24,6 +24,7 @@ export async function run(cfg: Config, scaler: Scaler, log: Logger, signal: Abor
     cache_promote: cfg.caches.length ? cfg.cachePromote : undefined,
     protected_branches: cfg.caches.length && cfg.cachePromote === 'protected'
       ? (cfg.protectedBranches.join(',') || 'pipeline default branch') : undefined,
+    protected_sources: cfg.caches.length && cfg.cachePromote === 'protected' ? cfg.protectedSources.join(',') : undefined,
     resumed: resumed || undefined, platinum: cfg.platinumUrl,
   });
   const promotion = scaler.describePromotion();

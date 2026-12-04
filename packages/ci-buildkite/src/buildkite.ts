@@ -32,6 +32,8 @@ export interface ScheduledJob {
   pullRequest: boolean;
   /** The pipeline's default branch. */
   defaultBranch?: string;
+  /** What created the build: webhook, schedule, ui, api or trigger_job. */
+  source?: string;
 }
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -151,6 +153,7 @@ export class BuildkiteClient {
         number?: number;
         created_at?: string;
         branch?: string;
+        source?: string;
         pull_request?: { id?: unknown } | null;
         pipeline?: { slug?: string; default_branch?: string };
         jobs?: Array<{ id?: string; type?: string; state?: string; label?: string; name?: string; web_url?: string; agent_query_rules?: string[] }>;
@@ -170,6 +173,7 @@ export class BuildkiteClient {
               // unexpected shape never makes a build look protected.
               pullRequest: b.pull_request !== null,
               defaultBranch: typeof b.pipeline?.default_branch === 'string' ? b.pipeline.default_branch : undefined,
+              source: typeof b.source === 'string' ? b.source : undefined,
             },
           });
         }

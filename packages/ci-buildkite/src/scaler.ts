@@ -76,11 +76,23 @@ export interface PromoteDecision { promote: boolean; why: string }
  * is started, from what the Buildkite REST API says about the job's build: the
  * job itself can change nothing it reads.
  */
-export function cachePromotion(cfg: Pick<Config, 'cachePromote' | 'protectedBranches'>, job?: ScheduledJob): PromoteDecision {
+export function cachePromotion(
+  cfg: Pick<Config, 'cachePromote' | 'protectedBranches' | 'protectedSources' | 'caches'>, job?: ScheduledJob,
+): PromoteDecision {
   if (cfg.cachePromote === 'never') return { promote: false, why: 'cache-promote is never' };
   if (cfg.cachePromote === 'always') return { promote: true, why: 'cache-promote is always' };
   if (!job) return { promote: false, why: 'metrics mode does not know which build the VM ran' };
   if (job.pullRequest) return { promote: false, why: 'a pull request build' };
+  // A job can make a build of any branch and commit (a trigger step), so the
+  // branch only counts for a build made by a source the operator trusts.
+  if (!job.source) return { promote: false, why: 'the build has no source' };
+  if (!cfg.protectedSources.includes(job.source)) {
+    return { promote: false, why: `a build made by ${job.source}, not a protected source (${cfg.protectedSources.join(',')})` };
+  }
+  // Without the slug, {pipeline} is filled with a stand-in every such job shares.
+  if (!job.pipeline && cfg.caches.some((c) => c.tag.includes('{pipeline}'))) {
+    return { promote: false, why: 'the build has no pipeline slug for a {pipeline} cache' };
+  }
   if (!job.branch) return { promote: false, why: 'the build has no branch' };
   if (cfg.protectedBranches.length) {
     return cfg.protectedBranches.some((g) => globMatch(g, job.branch!))

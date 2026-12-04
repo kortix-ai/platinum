@@ -43,10 +43,11 @@ async function procsStarted(n: number): Promise<void> {
   throw new Error(`only some of ${n} processes started`);
 }
 
-function job(id: string, n: number, slug = 'api', queue = 'platinum', build: { branch?: string; pr?: boolean; defaultBranch?: string } = {}) {
+function job(id: string, n: number, slug = 'api', queue = 'platinum', build: { branch?: string; pr?: boolean; defaultBranch?: string; source?: string } = {}) {
   return {
     number: n, created_at: `2026-12-03T10:0${n}:00Z`,
     branch: build.branch ?? 'main',
+    source: build.source ?? 'webhook',
     pull_request: build.pr ? { id: String(100 + n), base: 'main', repository: 'https://github.com/someone/fork' } : null,
     pipeline: { slug, default_branch: build.defaultBranch ?? 'main' },
     jobs: [{ id, state: 'scheduled', agent_query_rules: [`queue=${queue}`] }],
@@ -285,6 +286,52 @@ describe('cache promotion needs a protected-ref decision', () => {
     expect(pt.calledFinish().sort((a, b) => a.id.localeCompare(b.id))).toEqual([
       { id: 'sbx_a', success: true }, { id: 'sbx_b', success: false },
     ]);
+  });
+});
+
+describe('a protected-looking build that a job could have made does not promote', () => {
+  // A job can run `buildkite-agent pipeline upload` with a trigger step
+  // (`build: { branch: main, commit: <any sha> }`): that build is not a pull
+  // request build and is on the default branch, but a job, maybe a pull
+  // request's, chose its branch and commit.
+  const caches = ['--cache', 'deps-{pipeline}:/cache/deps'];
+  const byJob = () => Object.fromEntries(pt.calledFinish().map((f) => [pt.sandboxes.get(f.id)!.body.metadata.buildkite_job_id, f.success]));
+
+  test('default: only builds from a webhook, a schedule, the UI or the REST API promote', async () => {
+    bk.builds = [
+      job('j-push', 1, 'api', 'platinum', { source: 'webhook' }),
+      job('j-trigger', 2, 'api', 'platinum', { source: 'trigger_job' }),
+      job('j-sched', 3, 'api', 'platinum', { source: 'schedule' }),
+      job('j-nosource', 4, 'api', 'platinum'),
+    ];
+    delete (bk.builds[3] as any).source;
+    pt.exitCodes = [0, 0, 0, 0];
+    const s = scaler(cfg([...caches, '--max-runners', '4'], acquireEnv));
+    expect(await s.tick()).toBe(4);
+    await s.settle();
+    expect(byJob()).toEqual({ 'j-push': true, 'j-trigger': false, 'j-sched': true, 'j-nosource': false });
+    const done = logs.filter((l) => l.msg === 'runner done').map((l) => String(l.fields!.caches));
+    expect(done.some((x) => x.includes('trigger_job'))).toBe(true);
+  });
+
+  test('--protected-source replaces the list, so an operator can trust triggered builds', async () => {
+    bk.builds = [
+      job('j-trigger', 1, 'api', 'platinum', { source: 'trigger_job' }),
+      job('j-ui', 2, 'api', 'platinum', { source: 'ui' }),
+    ];
+    const s = scaler(cfg([...caches, '--protected-source', 'trigger_job'], acquireEnv));
+    await s.tick(); await s.settle();
+    expect(byJob()).toEqual({ 'j-trigger': true, 'j-ui': false });
+  });
+
+  test('a job whose build has no pipeline slug does not promote a {pipeline} cache', async () => {
+    // It would fill {pipeline} with a stand-in every such job shares.
+    bk.builds = [job('j1', 1)];
+    delete (bk.builds[0]!.pipeline as any).slug;
+    bk.builds[0]!.pipeline.default_branch = 'main';
+    const s = scaler(cfg(caches, acquireEnv));
+    await s.tick(); await s.settle();
+    expect(pt.calledFinish().map((f) => f.success)).toEqual([false]);
   });
 });
 
