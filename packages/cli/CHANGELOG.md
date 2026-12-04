@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
+
 ## 0.9.0
 
-The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 39d442c36). 0.8.2 lacked everything below.
+The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.2 lacked everything below.
 
 ### Added
 - `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and

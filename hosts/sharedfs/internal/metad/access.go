@@ -371,6 +371,30 @@ func (s *Server) chunkAccess(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// legacyBlobOK: a chunk GET (already admitted by chunkAccess) may be served
+// a small file's legacy blob row (smallfiles.go blobKey), which carries no
+// org: only a caller proven a member of the org the request names may
+// have it. That is metad's own host (the file API, which checks the
+// volume itself), a peer metad, or a credential of that same org (an org
+// credential on the base store, or one naming no org, proves nothing). A
+// request admitted without a verified credential during the rollout gets
+// its org's own blob rows, never the legacy ones. With no key nothing is
+// checked, as everywhere.
+func (s *Server) legacyBlobOK(r *http.Request) bool {
+	if s.keys == nil {
+		return true
+	}
+	tok := r.Header.Get(wire2.AccessHeader)
+	if tok == "" {
+		return fromThisHost(r)
+	}
+	cl, err := s.keys.Verify(tok, time.Now())
+	if err != nil {
+		return false
+	}
+	return cl.Vol == peerVol || cl.Org == r.URL.Query().Get("o")
+}
+
 // writeCredAcks writes queued FCredOK frames (writer goroutine).
 func writeCredAcks(bw io.Writer, acks []wire2.Access) error {
 	for _, a := range acks {

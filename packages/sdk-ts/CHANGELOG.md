@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+### Added
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
+
 ## 0.11.0
 
-The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 39d442c36). 0.10.1 lacked everything below.
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.10.1 lacked everything below.
 
 ### Added
 - `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
