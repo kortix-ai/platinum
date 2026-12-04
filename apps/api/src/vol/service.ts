@@ -732,6 +732,12 @@ async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | n
       if (!ok) return null;
       const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.headCommitId !== head.id || Number(locked.durableSeq) < Number(locked.commitSeq)) return null;
+      // The head's image was grown above, before any lock: a redaction that
+      // scrubbed the head since would get its bytes back in the new head.
+      // Read again under the volume lock (volume, then version: the
+      // redaction's order), as a restore and a fork do (409 version_changed:
+      // the volume stays at its size, and the next mount grows it).
+      await assertVersionUnchanged(tx, locked, head);
       const [now] = await tx.execute(growBlocked(vol.id)) as Array<{ blocked: boolean }>;
       if (now?.blocked) return null;
       const c = await appendHead(tx, locked, {
@@ -809,8 +815,8 @@ export async function discardPreparedRestore(vol: Pick<VolumeRecord, 'id' | 'org
 }
 
 /**
- * A version a restore or a fork copied before its transaction, read again
- * FOR SHARE inside it: 410 when it was redacted since, 404 when it was
+ * A version a restore, a fork or a grow copied before its transaction, read
+ * again FOR SHARE inside it: 410 when it was redacted since, 404 when it was
  * purged, 409 version_changed (retryable) when a redaction gave it a new
  * image since it was read (the copied files are the old image). A
  * redaction's final transaction locks the same row FOR UPDATE, so the two

@@ -51,13 +51,14 @@
 // a restore's FOR UPDATE), so none lands meanwhile; a mount, tag or replica
 // row's foreign key takes KEY SHARE, which it lets through, so such an insert
 // never waits on it (FOR UPDATE here deadlocked with every mount insert that
-// had read its version FOR SHARE). A restore, a fork, a new mount (each of
-// the 4 mount paths, the held mount retry and a drive conversion's block
-// reattach: mounts.ts mountedImages), an upload intent (commits.ts
-// beginIntent) and a tag read the version again FOR SHARE, after any volume
-// row lock of their own that conflicts with NO KEY UPDATE (a restore's, a
-// single-writer create's, an ownership change's), never before it: the same
-// order as here. Each one either committed before the version was locked
+// had read its version FOR SHARE). A restore, a fork, a grow at a mount
+// (service.ts growHead), a new mount (each of the 4 mount paths, the held
+// mount retry and a drive conversion's block reattach: mounts.ts
+// mountedImages), an upload intent (commits.ts beginIntent) and a tag read
+// the version again FOR SHARE, after any volume row lock of their own that
+// conflicts with NO KEY UPDATE (a restore's, a grow's, a single-writer
+// create's, an ownership change's), never before it: the same order as here.
+// Each one either committed before the version was locked
 // here (and is a blocker below) or waits for this transaction and then sees
 // the tombstone or the new image sha (410, 409 version_changed or
 // base_changed); a files API commit names the base image it was built on

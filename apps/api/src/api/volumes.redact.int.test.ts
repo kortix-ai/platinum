@@ -1273,6 +1273,64 @@ dbTest('R10: a fork of a holder that copied its files before the swap: 409 versi
   expect(n!.n).toBe(0);
 }, 60_000);
 
+dbTest('M-1: a grow at a mount that copied the head\'s image before the swap waits for the final transaction, then leaves the volume at its size and removes its copy; the next grow grows the scrubbed image', async () => {
+  const v = await chain('grow');
+  const { encodeImageJson } = await import('../vol/grow');
+  const { parseImageJson } = await import('../vol/format');
+  const { growOnDemand, resolveVolume } = await import('../vol/service');
+  const { commitDir, volS3 } = await import('../vol/s3');
+  // A 4 GiB head (one full map segment) past half full: a writable mount
+  // grows it to the 10 GiB class, which reads no map segment. The scrubbed
+  // image names another segment, so a grown copy shows which image it took.
+  const image = (seg: string) => encodeImageJson({ v: 1, blockSize: 1048576, sizeBytes: 4 * GIB, segmentBlocks: 4096, segments: [seg], fs: { type: 'ext4', blockSize: 4096, uuid: '' }, nonZeroBlocks: 0 });
+  const shaOf = (b: Uint8Array) => new Bun.CryptoHasher('sha256').update(b).digest('hex');
+  const before = image(sha('a'));
+  const scrubbed = image(sha('b'));
+  const dirOf = (c: string) => commitDir(volS3()!.cfg, org, v.id, c);
+  store.set(`${dirOf(v.c[4]!)}image.json`, before);
+  await pg`UPDATE volume_commits SET image_sha = ${shaOf(before)}, size_bytes = ${4 * GIB} WHERE id = ${v.c[4]!}`;
+  await pg`UPDATE volumes SET size_gb = 4, max_bytes = ${4 * GIB}, logical_bytes = ${3 * GIB}, durable_seq = commit_seq WHERE id = ${v.id}`;
+  // The head holds residue of c1: the host scrubs it to `scrubbed`.
+  const answer: Answer = (p) => {
+    const a = answerWith({ residue: [v.c[4]!] })(p);
+    const res = a.result as any;
+    res.holders = res.holders.map((h: any) => (h.imageSha ? { ...h, imageSha: shaOf(scrubbed), sizeBytes: 4 * GIB, imageJson: Buffer.from(scrubbed).toString('base64') } : h));
+    return a;
+  };
+  // An image.json of this volume under no version of the chain: a grow's copy.
+  const copies = () => [...store.keys()].filter((k) => k.includes(`/${v.id}/`) && k.endsWith('/image.json') && !v.c.some((c) => k.includes(c)));
+  const p = await redactPaused(v, 'beforeCommit', { commits: [v.c[1]] }, answer);
+  const grow = settle(growOnDemand((await resolveVolume(org, v.id))!));
+  let waited: unknown;
+  let copied: unknown[] = [];
+  try {
+    waited = await waiterOn(p.pid, 'the grow').catch((e) => e);
+    copied = copies().map((k) => parseImageJson(store.get(k)!).segments);
+  } finally { p.release(); }
+  const [r] = await p.run;
+  expect(r.status, await r.clone().text()).toBe(200);
+  const got = await grow;
+  expect(typeof waited, String(waited)).toBe('number');
+  // It had copied the head's image as it was before the swap, grown.
+  expect(copied).toEqual([[sha('a'), null, null]]);
+  expect(got).toEqual({ ok: true, v: null });
+  const [vol] = await pg`SELECT head_commit_id, max_bytes FROM volumes WHERE id = ${v.id}`;
+  expect(vol!.head_commit_id).toBe(v.c[4]);
+  expect(Number(vol!.max_bytes)).toBe(4 * GIB);
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id}`;
+  expect(n!.n).toBe(5);
+  expect((await rows(v)).find((x) => x.id === v.c[4])!.image_sha).toBe(shaOf(scrubbed));
+  expect(copies()).toEqual([]);
+  // The next writable mount grows the scrubbed image.
+  const after = await growOnDemand((await resolveVolume(org, v.id))!);
+  expect(Number(after?.maxBytes)).toBe(10 * GIB);
+  const [head] = await pg`SELECT id, parent_id, image_sha FROM volume_commits WHERE id = ${after!.headCommitId}`;
+  expect(head!.parent_id).toBe(v.c[4]);
+  const grown = store.get(`${dirOf(head!.id)}image.json`)!;
+  expect(shaOf(grown)).toBe(head!.image_sha);
+  expect(parseImageJson(grown).segments).toEqual([sha('b'), null, null]);
+}, 60_000);
+
 dbTest('R16: a host image.json that does not hash to its sha: 502 redaction_failed naming the holder, nothing changed', async () => {
   const v = await chain('badimage');
   const before = await rows(v);

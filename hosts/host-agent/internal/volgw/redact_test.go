@@ -413,6 +413,33 @@ func TestRedactFindsALoggedWriteToAFileItRemoved(t *testing.T) {
 	r.fsck(ref)
 }
 
+// A transaction the base's journal already logged is not the version's
+// content. jj logs a write to notes2.txt (journalSecret, overwritten since);
+// k writes other.txt on jj and keeps jj's clean journal as it is. k's journal
+// copy equals jj's at the same offset, where no file of jj lies: redacting k
+// counts other.txt's one unit, and jj, whose journal logged the write, holds
+// nothing of k's.
+func TestRedactLeavesOutATransactionItsBaseLogged(t *testing.T) {
+	r := newRedactRig(t)
+	j := r.write(r.c3, "notes2.txt", benchBytes(11, volimg.FSBlockSize))
+	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, j)
+	r.must(err)
+	img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+	home := uint64(r.firstOff(j, "notes2.txt") / volimg.FSBlockSize)
+	writeJbd2Txns(t, r.helper, img, [][]jbd2Logged{{{home: home, data: journalSecret()}}})
+	jj := r.publish(img, r.commitID(), redactIdx(r, j))
+	k := r.write(jj, "other.txt", benchBytes(12, 3000))
+	if unitsWith(r, k, journalMarker) == 0 {
+		t.Fatal("rig: k's journal lost jj's transaction")
+	}
+	res, err := r.g.Redact(r.ctx, RedactReq{OrgID: r.org, VolumeID: r.vol, Apply: true,
+		Redact: []RedactCommit{{Commit: k, Base: jj}}, Holders: []volimg.CommitRef{r.g0, r.c3, jj}})
+	r.must(err)
+	if !res.Applied || res.Units != 1 || res.JournalUnits != 0 || len(res.Holders) != 0 || len(res.Nothing) != 0 {
+		t.Fatalf("applied=%v units=%d journalUnits=%d holders=%+v nothing=%+v, want other.txt's one unit, held by no version", res.Applied, res.Units, res.JournalUnits, res.Holders, res.Nothing)
+	}
+}
+
 var journalMarker = []byte("JOURNAL-ONLY-WRITE-41b7e2c9|")
 
 func journalSecret() []byte {
