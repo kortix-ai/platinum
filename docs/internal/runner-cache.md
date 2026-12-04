@@ -171,9 +171,17 @@ nothing until its job starts: the job-started hook names the job's repository
 binding's job (GitHub's webhook naming this runner) is of that repository,
 waiting up to `PT_RUNNER_CACHE_BINDING_WAIT_MS` for the webhook. Before its job
 an organization's runner gets no mirror at all (`repoOnly: false` in the binding).
-In job mode the download is on the job's clock, so the hook takes a mirror only
-when its packs are at most `CI_GIT_JOB_MAX_MB` (default 1024) and gives up after
-`CI_GIT_JOB_WAIT_S` (default 30 s). An organization runner gets `CI_GIT_MIRROR=job`
+In job mode the download is on the job's clock, so the hook gives up after
+`CI_GIT_JOB_WAIT_S` (default 30 s) and takes a mirror only when its packs fit
+the bound of the path it comes over. Where run-job.sh reaches the cache over
+the host's vsock relay (that is then the job's cache URL), the hook asks there first, up
+to `CI_GIT_JOB_MAX_MB` (default 1024), past the NIC's speed cap. Over the
+bridge, the bound is `CI_GIT_JOB_BRIDGE_MAX_MB` (default 1024): at the NIC cap
+a bigger mirror takes longer than the checkout it saves. A relay that does not
+answer (no connection, or its 502) sends the hook to the bridge, within the same
+wait. A 4xx from the cache (no job of that repository, no mirror) is an answer,
+and the bridge is not asked again. Without the relay (a host agent or runner
+image without it), the bridge is the only path, as before. An organization runner gets `CI_GIT_MIRROR=job`
 only when the `git` lists name one of its org's repositories or owners (or, with
 no lists, always; in auto mode, when the org has a busy repository).
 Which VMs use which cache is the control plane's `runners.caches` (every cache

@@ -10,6 +10,11 @@
 #   which repository it may read (docs/internal/runner-cache.md); requests
 #   carry no credential. RUN_JOB_ROOT prefixes every absolute path (empty in
 #   a VM; the tests use a temporary root).
+#   CI_CACHE_URL is the bridge (http://<gateway>:7470), or another way to
+#   the same cache: the host's vsock relay, which run-job.sh picks when it
+#   answers and which has no NIC speed cap. Then the bridge is the mirror's
+#   fallback, for a relay that stops answering (CI_CACHE_BRIDGE_URL, by
+#   default the gateway's 7470; empty: none).
 #   =1    a repository-scoped runner: its mirror downloads at boot.
 #   =job  an organization's runner: nothing at boot; the job-started hook
 #         asks for GITHUB_REPOSITORY_ID's, served only once GitHub has said
@@ -23,9 +28,12 @@
 #      the mirror's objects and advertises its refs while it fetches;
 #   2. the mirror from the cache (at boot, or in the hook within
 #      CI_GIT_JOB_WAIT_S and only when its packs are at most
-#      CI_GIT_JOB_MAX_MB, default 1024): a manifest, then each pack. Packs land complete
-#      (rename, .pack before .idx) and the refs last, so git never sees a
-#      ref whose objects are missing;
+#      CI_GIT_JOB_MAX_MB, default 1024, over the relay, and
+#      CI_GIT_JOB_BRIDGE_MAX_MB, default 1024, over the bridge, whose NIC
+#      cap makes a big mirror slower than the checkout it would save): a
+#      manifest, then each pack. Packs land complete (rename, .pack before
+#      .idx) and the refs last, so git never sees a ref whose objects are
+#      missing;
 #   3. ACTIONS_RUNNER_HOOK_JOB_STARTED waits (bounded) for step 2; without a
 #      mirror it strips the template, so the checkout is an ordinary one.
 #
@@ -101,10 +109,27 @@ exit 0
 HOOK
   chmod 0755 "$tpl/hooks/reference-transaction"
 
-  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" jobmax="${CI_GIT_JOB_MAX_MB:-1024}" prev url="${CI_CACHE_URL%/}"
+  local wait="${CI_GIT_WAIT_S:-10}" jobwait="${CI_GIT_JOB_WAIT_S:-30}" jobmax="${CI_GIT_JOB_MAX_MB:-1024}" bridgemax="${CI_GIT_JOB_BRIDGE_MAX_MB:-1024}" prev url="${CI_CACHE_URL%/}" bridge gw
   [[ "$wait" =~ ^[0-9]{1,3}$ ]] || wait=10
   [[ "$jobwait" =~ ^[0-9]{1,3}$ ]] || jobwait=30
   [[ "$jobmax" =~ ^[0-9]{1,6}$ ]] || jobmax=1024
+  [[ "$bridgemax" =~ ^[0-9]{1,6}$ ]] || bridgemax=1024
+  # The bridge: the fallback when CI_CACHE_URL is the relay, and the path
+  # whose bound applies when CI_CACHE_URL is the bridge itself (or an
+  # address of the operator's, CI_RUNNER_CACHE_URL, which may be as slow).
+  if [ -n "${CI_CACHE_BRIDGE_URL+set}" ]; then
+    bridge="${CI_CACHE_BRIDGE_URL%/}"
+  elif [ -z "$root" ] && [ -z "${CI_RUNNER_CACHE_URL:-}" ]; then
+    gw="$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')"
+    [[ "$gw" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && bridge="http://$gw:${CI_RUNNER_CACHE_PORT:-7470}"
+  fi
+  [[ -z "$bridge" || "$bridge" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || bridge=""
+  local via=""
+  if [ "$bridge" = "$url" ]; then bridge=""; via=bridge; fi
+  # Where the hook fetches from, as (URL, name, bound in bytes) triples: the
+  # relay then the bridge, or the one URL with the bridge's bound.
+  local src="'$url' '$via' $((bridgemax * 1048576))"
+  [ -n "$bridge" ] && src="'$url' relay $((jobmax * 1048576)) '$bridge' bridge $((bridgemax * 1048576))"
   declare -f ci_git_fetch > "$base/fetch.sh" || return 1
   # The hook it replaces in the runner's .env, chained after it.
   prev="$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' "$envf" 2>/dev/null | tail -n 1)"
@@ -114,7 +139,7 @@ HOOK
 # Runner git warm cache: the job's repository's mirror, within ${jobwait}s.
 r="\${GITHUB_REPOSITORY_ID:-}"
 if [[ "\$r" =~ ^[1-9][0-9]{0,15}\$ ]] && [ ! -e '$base/done' ]; then
-  timeout $jobwait bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' '$url' \$r $((jobmax * 1048576))" </dev/null >>'$root/var/log/ci-git.log' 2>&1
+  timeout $jobwait bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' \$r $src" </dev/null >>'$root/var/log/ci-git.log' 2>&1
 fi
 HOOK
   else
@@ -151,45 +176,63 @@ HOOK
   # so the job's process-group cleanup never takes it down.
   local sess=()
   command -v setsid >/dev/null 2>&1 && sess=(setsid)
-  ${sess[@]+"${sess[@]}"} bash -c ". '$base/fetch.sh'; ci_git_fetch \"\$@\"" _ "$root" "$url" \
+  # No bound at boot: the download is not on a job's clock.
+  local boot="'$url' '' 0"
+  [ -n "$bridge" ] && boot="'$url' relay 0 '$bridge' bridge 0"
+  ${sess[@]+"${sess[@]}"} bash -c ". '$base/fetch.sh'; ci_git_fetch '$root' '' $boot" \
     </dev/null >>"$root/var/log/ci-git.log" 2>&1 &
   echo $! > "$base/fetch.pid"
   return 0
 }
 
-# The mirror from the cache (of repository $3 in job mode, and none when
-# its packs are more than $4 bytes: in job mode the download is on the job's
-# clock, and one that cannot finish within the hook's bound is time lost).
+# The mirror from the cache, of repository $2 in job mode (empty: the
+# VM's own). Then (URL, name, bound) triples, tried in turn: the next only
+# when this one did not answer (no connection, or a 5xx such as the relay's
+# 502 when it cannot reach the cache). A cache that answered (a 4xx: no
+# such job, no mirror) is not asked again another way. A bound > 0 skips a
+# mirror whose packs are bigger: in job mode the download is on the job's
+# clock, and one that cannot finish within the hook's bound is time lost.
 # Writes "$base/done" (one summary line, empty when there is no mirror)
 # whatever happens, unless it is killed.
 ci_git_fetch() {
-  local root="$1" url="$2/git/v1" repo="${3:-}" max="${4:-0}" need
+  local root="$1" repo="${2:-}" need
+  shift 2
   local base="$root/var/lib/ci/git"
   local mirror="$base/mirror.git" in="$base/incoming"
-  local t0 n=0 bytes=0 refs attempt ok=0 kind name size line own=0
+  local t0 n=0 bytes=0 refs attempt ok=0 kind name size line own=0 url via max code next
   [ -z "$root" ] && [ "$(id -u)" = 0 ] && own=1
   t0="$(date +%s.%N 2>/dev/null || date +%s)"
-  for attempt in 1 2; do
-    if ! curl -fsS --max-time 30 -o "$in/manifest" "$url/manifest?wait=8${repo:+&repo=$repo}"; then
-      echo "git mirror: no manifest (attempt $attempt)"; break
-    fi
-    [ "$(head -n 1 "$in/manifest")" = "runner-git-mirror 1" ] || { echo "git mirror: bad manifest"; break; }
-    if [ "$max" -gt 0 ]; then
-      need="$(awk '$1 == "pack" && $3 ~ /^[0-9]+$/ { s += $3 } END { printf "%.0f", s }' "$in/manifest")"
-      if [ "$need" -gt "$max" ]; then echo "git mirror: $((need / 1048576)) MiB is more than the job-start bound of $((max / 1048576)) MiB"; break; fi
-    fi
-    ok=1
-    while read -r kind name size; do
-      [ "$kind" = pack ] || continue
-      if ! [[ "$name" =~ ^pack-[0-9a-f]{40}([0-9a-f]{24})?\.(pack|idx)$ && "$size" =~ ^[0-9]+$ ]]; then ok=0; break; fi
-      if [ -f "$mirror/objects/pack/$name" ] && [ "$(stat -c %s "$mirror/objects/pack/$name" 2>/dev/null || stat -f %z "$mirror/objects/pack/$name")" = "$size" ]; then continue; fi
-      if ! curl -fsS --max-time 600 -o "$in/$name" "$url/pack/$name${repo:+?repo=$repo}" \
-        || [ "$(stat -c %s "$in/$name" 2>/dev/null || stat -f %z "$in/$name")" != "$size" ]; then
-        echo "git mirror: $name failed (attempt $attempt)"; ok=0; break
+  while [ "$#" -ge 3 ] && [ "$ok" != 1 ]; do
+    url="$1/git/v1" via="${2:+ over the $2}" max="$3"
+    shift 3
+    next=0 n=0 bytes=0
+    rm -f "$in/manifest" "$in"/pack-* 2>/dev/null
+    for attempt in 1 2; do
+      code="$(curl -sS --max-time 30 -o "$in/manifest" -w '%{http_code}' "$url/manifest?wait=8${repo:+&repo=$repo}" 2>/dev/null)" || code="${code:-000}"
+      if [ "$code" != 200 ]; then
+        echo "git mirror: no manifest$via (HTTP ${code:-000}, attempt $attempt)"
+        [[ "$code" =~ ^4 ]] || next=1
+        break
       fi
-      n=$((n + 1)); bytes=$((bytes + size))
-    done < "$in/manifest"
-    [ "$ok" = 1 ] && break
+      [ "$(head -n 1 "$in/manifest")" = "runner-git-mirror 1" ] || { echo "git mirror: bad manifest$via"; break; }
+      if [ "$max" -gt 0 ]; then
+        need="$(awk '$1 == "pack" && $3 ~ /^[0-9]+$/ { s += $3 } END { printf "%.0f", s }' "$in/manifest")"
+        if [ "$need" -gt "$max" ]; then echo "git mirror: $((need / 1048576)) MiB is more than the job-start bound$via of $((max / 1048576)) MiB"; break; fi
+      fi
+      ok=1
+      while read -r kind name size; do
+        [ "$kind" = pack ] || continue
+        if ! [[ "$name" =~ ^pack-[0-9a-f]{40}([0-9a-f]{24})?\.(pack|idx)$ && "$size" =~ ^[0-9]+$ ]]; then ok=0; break; fi
+        if [ -f "$mirror/objects/pack/$name" ] && [ "$(stat -c %s "$mirror/objects/pack/$name" 2>/dev/null || stat -f %z "$mirror/objects/pack/$name")" = "$size" ]; then continue; fi
+        if ! curl -fsS --max-time 600 -o "$in/$name" "$url/pack/$name${repo:+?repo=$repo}" \
+          || [ "$(stat -c %s "$in/$name" 2>/dev/null || stat -f %z "$in/$name")" != "$size" ]; then
+          echo "git mirror: $name failed$via (attempt $attempt)"; ok=0; next=1; break
+        fi
+        n=$((n + 1)); bytes=$((bytes + size))
+      done < "$in/manifest"
+      [ "$ok" = 1 ] && break
+    done
+    [ "$ok" = 1 ] || [ "$next" = 1 ] || break
   done
   if [ "$ok" = 1 ]; then
     [ "$own" = 1 ] && chown runner:runner "$in"/pack-* 2>/dev/null
@@ -209,7 +252,7 @@ ci_git_fetch() {
     mv -f "$in/packed-refs" "$mirror/packed-refs"
     local secs
     secs="$(awk -v a="$t0" -v b="$(date +%s.%N 2>/dev/null || date +%s)" 'BEGIN { printf "%.1f", b - a }')"
-    line="$refs refs, $n packs ($((bytes / 1048576)) MiB) in ${secs}s"
+    line="$refs refs, $n packs ($((bytes / 1048576)) MiB) in ${secs}s$via"
     echo "git mirror: $line"
   else
     line=""

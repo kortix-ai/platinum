@@ -198,6 +198,51 @@ describe('run-job.git.sh', () => {
     expect(await hook(v2.base, v2.root, { GITHUB_REPOSITORY_ID: '4242' })).toMatch(/^Git warm cache: 1 refs/);
   });
 
+  test('organization runner (job): over the relay first, the bridge when the relay does not answer', async () => {
+    const repo = sourceRepo();
+    // The relay up, and the cache behind it: the bridge is never asked.
+    const relay = fakeCache(repo), bridge = fakeCache(repo);
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: relay.url, CI_CACHE_BRIDGE_URL: bridge.url });
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toMatch(/^Git warm cache: 1 refs, 2 packs .* over the relay$/);
+    expect(relay.seen.length).toBe(1 + repo.packs.length);
+    expect(bridge.seen).toEqual([]);
+    // The relay's 502 (it cannot reach the cache), or nothing listening: the bridge.
+    const down = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('runner cache unreachable', { status: 502 }) });
+    cleanups.push(() => down.stop(true));
+    for (const url of [`http://127.0.0.1:${down.port}/`, 'http://127.0.0.1:9/']) {
+      const b = fakeCache(repo);
+      const w = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: url, CI_CACHE_BRIDGE_URL: b.url });
+      expect(await hook(w.base, w.root, { GITHUB_REPOSITORY_ID: '4242' })).toMatch(/^Git warm cache: 1 refs, 2 packs .* over the bridge$/);
+      expect(b.queries[0]).toBe('?wait=8&repo=4242');
+      expect(readFileSync(join(w.root, 'var/log/ci-git.log'), 'utf8')).toContain('no manifest over the relay');
+    }
+  });
+
+  test('organization runner (job): a cache that answered over the relay is not asked again over the bridge', async () => {
+    const repo = sourceRepo();
+    const relay = fakeCache(repo, { manifest: null }), bridge = fakeCache(repo);
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: relay.url, CI_CACHE_BRIDGE_URL: bridge.url });
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
+    expect(relay.seen).toEqual(['/git/v1/manifest']);
+    expect(bridge.seen).toEqual([]);
+  });
+
+  test('organization runner (job): each path has its own bound', async () => {
+    const repo = sourceRepo();
+    // 3 GiB of packs: within the relay's bound, so it is downloaded (here the
+    // sizes do not match, so it fails and the bridge is tried), and over the
+    // bridge's, so the bridge downloads nothing.
+    const big = ['runner-git-mirror 1', ...repo.packs.map((f) => `pack ${f} ${1.5 * 1024 ** 3}`), `ref ${repo.head} refs/heads/main`].join('\n') + '\n';
+    const relay = fakeCache(repo, { manifest: big }), bridge = fakeCache(repo, { manifest: big });
+    const v = await setup({ CI_GIT_MIRROR: 'job', CI_CACHE_URL: relay.url, CI_CACHE_BRIDGE_URL: bridge.url, CI_GIT_JOB_MAX_MB: '4096' });
+    expect(await hook(v.base, v.root, { GITHUB_REPOSITORY_ID: '4242' })).toBe('Git warm cache: not ready; checkout fetches from GitHub alone');
+    expect(relay.seen.filter((p) => p.startsWith('/git/v1/pack/')).length).toBeGreaterThan(0);
+    expect(bridge.seen).toEqual(['/git/v1/manifest']);
+    const log = readFileSync(join(v.root, 'var/log/ci-git.log'), 'utf8');
+    expect(log).toContain('failed over the relay');
+    expect(log).toContain('3072 MiB is more than the job-start bound over the bridge of 1024 MiB');
+  });
+
   test('organization runner (job): a cache that stalls costs at most CI_GIT_JOB_WAIT_S', async () => {
     const stall = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: async () => { await Bun.sleep(10_000); return new Response('late'); } });
     cleanups.push(() => stall.stop(true));
