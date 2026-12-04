@@ -1021,6 +1021,9 @@ export interface Browser {
   proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+  /** How long the create took, in ms: from the request to the browser taking CDP connections.
+   *  null while it starts, and for a browser that never became ready. */
+  started_in_ms?: number | null;
   /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
   metadata: Record<string, string>;
 }
