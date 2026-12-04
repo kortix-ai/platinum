@@ -60,7 +60,7 @@ mock.module('../invmAgent', () => ({
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { browserLiveRoute } = await import('./browserLive');
 const { liveUpgrade, cdpMessage, tagCdpSocket, _test } = await import('../browsers/liveRelay');
-const { mintLiveToken, readLiveToken } = await import('../browsers/live');
+const { HANDOFF_SETTLE_MS, mintLiveToken, readLiveToken } = await import('../browsers/live');
 const { flushAudit } = await import('../audit');
 const { K, loadConfig, setConfig } = await import('../config');
 
@@ -205,6 +205,16 @@ dbTest('handoff: one at a time, shown on GET, the agent is held, and the person\
   expect(h.body.mode).toBe('control');
   expect(h.body.handoff).toMatchObject({ status: 'active', block: 'input', instructions: 'Enter the 2FA code', ended_at: null });
   expect(Math.abs(Date.parse(h.body.expires_at) - Date.parse(h.body.handoff.expires_at))).toBeLessThan(1000);
+  // When its control links take input at the latest: HANDOFF_SETTLE_MS after the row's written_at,
+  // the database's clock in the statement after the insert committed (to the microsecond).
+  const settle = Date.parse(h.body.handoff.input_at) - Date.parse(h.body.handoff.started_at);
+  expect(settle).toBeGreaterThanOrEqual(HANDOFF_SETTLE_MS - 50);
+  expect(settle).toBeLessThan(HANDOFF_SETTLE_MS + 2000);
+  const [row] = await pg`SELECT value->>'input_at' AS input_at, value->>'written_at' AS written_at FROM region_state WHERE key = ${`browser.handoff.${sandboxId}`}`;
+  expect(row.input_at).toBe(h.body.handoff.input_at);
+  expect(row.written_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+  expect(Date.parse(row.input_at) - Date.parse(row.written_at)).toBeGreaterThanOrEqual(HANDOFF_SETTLE_MS - 1);
+  expect(Date.parse(row.input_at) - Date.parse(row.written_at)).toBeLessThanOrEqual(HANDOFF_SETTLE_MS);
   const again = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, {});
   expect(again.status).toBe(409);
   expect(again.body.code).toBe('handoff_active');
@@ -285,9 +295,14 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
 
 dbTest('another process: a handoff started or ended elsewhere reaches this one by the poll, and so does a revoke', async () => {
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
-  // This process forgets everything, as a second control-plane process would never have known.
+  // This process forgets everything, as a second control-plane process would never have known, and
+  // its last read is fresh: the handoff's link still opens (one more read before refusing it).
   _test.reset();
+  _test.markFresh();
   expect(_test.gates.has(sandboxId)).toBe(false);
+  expect(verdict(await upgrade(h.body.cdp_url))).toBe('through');
+  expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
+  _test.reset();
   await _test.pollOnce();
   expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
   // A page open on a view link of this browser, on this process.
@@ -302,11 +317,14 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   // Ended by the other process: only the row says so.
   await pg`UPDATE region_state SET value = value || ${pg.json({ status: 'done', ended_at: new Date().toISOString(), note: null })}
            WHERE key = ${`browser.handoff.${sandboxId}`}`;
+  // Ends and revokes are read just after the poll, off its path.
   await _test.pollOnce();
+  await _test.tidied();
   expect(_test.gates.has(sandboxId)).toBe(false);
   expect(got.map((m) => JSON.parse(m))).toContainEqual({ method: 'Platinum.handoffEnded', params: { id: h.body.handoff.id, status: 'done', note: null } });
   // Revoked by the other process: the catalogue row closes this process's socket on the next poll.
   await pg`INSERT INTO token_revocations (token, reason) VALUES (${`live:${browserId}:${v.body.id}`}, 'test') ON CONFLICT DO NOTHING`;
   await _test.pollOnce();
+  await _test.tidied();
   expect(closed).toEqual([1008, 'live link revoked']);
 });

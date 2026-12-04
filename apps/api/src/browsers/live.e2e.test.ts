@@ -291,6 +291,7 @@ test.skipIf(!chrome)('a handoff holds the agent: input refused while the person 
   const handoff: HandoffRecord = {
     id: 'hnd_E2E', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
     link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
+    input_at: new Date().toISOString(),
   };
   // The agent's acting commands, without and then with a handoff.
   const acting = () => Promise.all([
@@ -340,9 +341,12 @@ test.skipIf(!chrome)('how much of Chromium\'s protocol each connection reaches',
   expect(control.methods).toBeLessThan(restricted.methods);
 });
 
+/** A handoff as this one process knows it: at once, so its control links take input at once
+ *  (input_at). Across processes they wait: live.crossproc.int.test.ts. */
 const handoffOf = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   id: 'hnd_E2E3', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
-  link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null, ...over,
+  link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
+  input_at: new Date().toISOString(), ...over,
 });
 const evalIn = async (c: Awaited<ReturnType<typeof cdp>>, s: string, expression: string) =>
   (await c.call('Runtime.evaluate', { expression, returnByValue: true }, s)).result?.result?.value;

@@ -221,7 +221,9 @@ export function handoffRefuses(block: HandoffBlock, method: string): boolean {
   return method.startsWith('Input.') || RACES_THE_PERSON.has(method);
 }
 
-export type Gate = { id: string; block: HandoffBlock };
+/** What holds an agent's connection: a handoff, or (`held`, the reason the agent reads) a process
+ *  that cannot rule one out (liveRelay.ts fenced). */
+export type Gate = { id: string; block: HandoffBlock; held?: string };
 
 /** block "all": a release it lets through releases the request as the browser made it. An
  *  override would let the agent rewrite what the person's page sends or gets (url, method,
@@ -247,7 +249,7 @@ const gateError = (id: number, sessionId: unknown, code: number, message: string
  * be a command there.
  */
 export function gateCommand(text: string, gate: Gate): { forward: string } | { reply: string } {
-  const held = `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
+  const held = gate.held ?? `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
   let m: any;
   try { m = JSON.parse(text); } catch { return gateError(0, undefined, -32700, `Message is not valid JSON, and ${held}`); }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return gateError(0, undefined, -32600, `Message must be an object, and ${held}`);
