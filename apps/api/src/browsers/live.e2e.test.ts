@@ -170,13 +170,19 @@ async function cdp(as: As, guest: Guest = 'full') {
   const events: Msg[] = [];
   /** Every message received, as text. */
   const received: string[] = [];
-  w.onmessage = (m) => { received.push(String(m.data)); const x = JSON.parse(String(m.data)) as Msg; if (x.id) pend.get(x.id)?.(x); else events.push(x); };
+  /** Told of each event as it arrives (they are kept in `events` too). */
+  let listener: ((m: Msg) => void) | undefined;
+  w.onmessage = (m) => {
+    received.push(String(m.data));
+    const x = JSON.parse(String(m.data)) as Msg;
+    if (x.id) pend.get(x.id)?.(x); else { events.push(x); listener?.(x); }
+  };
   const call = (method: string, params: object = {}, sessionId?: string) => new Promise<Msg>((r) => {
     const i = ++id; pend.set(i, r); w.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   /** A text sent as it is, and its answer (by the id it names). */
   const raw = (text: string, id: number) => new Promise<Msg>((r) => { pend.set(id, r); w.send(text); });
-  return { call, raw, events, received, close: () => w.close() };
+  return { call, raw, events, received, listen: (f: (m: Msg) => void) => { listener = f; }, close: () => w.close() };
 }
 const SITE = () => `http://127.0.0.1:${site.port}/`;
 
@@ -507,41 +513,67 @@ test.skipIf(!chrome)('the review\'s liveprobe: a control link that never turns o
   ctl.close(); agent.close();
 }, 20_000);
 
-test.skipIf(!chrome)('block "all": a screencast the agent started before the handoff gets no frame, and no console message, until it ends', async () => {
+/** How far ahead of the moment a screencast frame leaves Chromium its metadata.timestamp may be:
+ *  a frame is stamped with its compositor frame's time, a few ms ahead for some (the caret's
+ *  blink: 6 ms the most seen in 2016 frames over 41 runs of this test, idle and loaded). */
+const STAMP_LEAD_MS = 50;
+
+test.skipIf(!chrome)('block "all": no screencast frame captured after the handoff starts, and no console message, reaches the agent until it ends', async () => {
   const agent = await cdp('agent');
   const { result: { targetId } } = await agent.call('Target.createTarget', { url: `${SITE()}typed` });
   const a = await attach(agent, targetId);
   await agent.call('Runtime.enable', {}, a);
   await Bun.sleep(400);
-  expect((await agent.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 400, maxHeight: 300 }, a)).error).toBeUndefined();
-  // The agent's client acks every frame it gets, as Playwright's video recorder does.
-  const seen = { frames: 0, logs: [] as string[] };
-  const pump = setInterval(() => {
-    for (const e of agent.events.splice(0)) {
-      if (e.method === 'Page.screencastFrame') { seen.frames++; void agent.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, a); }
-      if (e.method === 'Runtime.consoleAPICalled') seen.logs.push(JSON.stringify(e.params.args));
+  // Each frame the agent gets, as it arrives: when Chromium captured it (metadata.timestamp, epoch
+  // seconds, the clock Date.now() reads on this machine) and when it arrived. The agent's client
+  // acks each at once, as Playwright's video recorder does.
+  const frames: { ts: number; at: number }[] = [];
+  const logs: { text: string; at: number }[] = [];
+  agent.listen((e) => {
+    if (e.method === 'Page.screencastFrame') {
+      frames.push({ ts: e.params.metadata.timestamp * 1000, at: Date.now() });
+      void agent.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, a);
     }
-  }, 20);
-  const window = async (ms: number) => { const f0 = seen.frames, l0 = seen.logs.length; await Bun.sleep(ms); return { frames: seen.frames - f0, logs: seen.logs.slice(l0) }; };
-  const before = await window(1000);
+    if (e.method === 'Runtime.consoleAPICalled') logs.push({ text: JSON.stringify(e.params.args), at: Date.now() });
+  });
+  expect((await agent.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 400, maxHeight: 300 }, a)).error).toBeUndefined();
+  await Bun.sleep(1000);
+  const before = frames.length;
   const h = handoffOf({ id: 'hnd_EYES', block: 'all' });
+  const gateAt = Date.now();
   _test.started(h);
   _test.gates.set(SBX, h);
+  // A frame the relay passed just before the gate may still be on its way. The socket keeps order:
+  // the answer to a command sent now comes after every message the relay passed before it.
+  expect((await agent.call('Browser.getVersion')).error).toBeUndefined();
+  const drained = frames.length;
   const person = await cdp('control');
   const s = await attach(person, targetId);
   await person.call('Page.bringToFront', {}, s);
-  const during = window(1500);
+  // The person types once the clock is past every frame the agent has had.
+  while (Date.now() <= Math.max(gateAt, ...frames.map((f) => f.ts))) await Bun.sleep(2);
+  const typedAt = Date.now();
   await person.call('Input.insertText', { text: 'otp-eyes-660218' }, s);
-  const d = await during;
+  await Bun.sleep(1500);
+  const sinceGate = frames.slice(before), sinceDrain = frames.slice(drained);
+  const logsSinceGate = logs.filter((l) => l.at >= gateAt);
   _test.ended({ ...h, status: 'done' });
   person.close();
-  const after = await window(1500);
-  clearInterval(pump);
-  console.log(`[live e2e] block all, agent's own screencast: frames before ${before.frames}, during ${d.frames}, after ${after.frames}; console messages during ${d.logs.length}`);
-  expect(before.frames).toBeGreaterThan(0);
-  expect(d.frames).toBe(0);
-  expect(d.logs).toEqual([]);
-  expect(after.frames).toBeGreaterThan(0);
+  const ended = frames.length;
+  await Bun.sleep(1500);
+  const after = frames.length - ended;
+  console.log(`[live e2e] block all, agent's own screencast: ${before} frames before; after the gate ${sinceGate.length} arrived `
+    + `(captured ${sinceGate.map((f) => `${(f.ts - gateAt).toFixed(1)} ms`).join(', ') || '-'} from it), ${sinceDrain.length} of them after the drain; `
+    + `${after} once it ended; console messages during ${logsSinceGate.length}`);
+  expect(before).toBeGreaterThan(0);
+  // What reached the agent after the gate is only what the relay passed before it, captured before it...
+  expect(sinceGate.filter((f) => f.ts >= gateAt + STAMP_LEAD_MS)).toEqual([]);
+  // ...and on its way: not one frame after those, while the person typed, nor anything captured once they had.
+  expect(sinceDrain).toEqual([]);
+  expect(sinceGate.filter((f) => f.ts >= typedAt)).toEqual([]);
+  expect(logsSinceGate).toEqual([]);
+  // The agent's screencast goes on once the handoff ends.
+  expect(after).toBeGreaterThan(0);
   agent.close();
 }, 20_000);
 

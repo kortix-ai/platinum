@@ -494,6 +494,14 @@ jobs:
           # The openai-agents, deepagents, pydantic-ai and adk extras too, so the provider tests run here instead of skipping.
           "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
           "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+      - name: sdk-py browser-use adapter tests
+        working-directory: packages/sdk-py
+        run: |
+          set -o pipefail
+          # Its own venv: browser-use pins pydantic-ai-slim==2.66.0, which the pydantic-ai extra above cannot share.
+          python -m venv "$RUNNER_TEMP/sdk-py-browser-use"
+          "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m pip install -e '.[test,browser-use]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          ANONYMIZED_TELEMETRY=false "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m pytest tests/test_browser_use.py 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
