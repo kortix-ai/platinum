@@ -1631,7 +1631,7 @@ export const volumes = pgTable('volumes', {
   // The volume's own history retention (vol/retention.ts parseRetention), set
   // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
-  // (vol/policy.ts historyPolicy), every volume before 0218.
+  // (vol/policy.ts historyPolicy), every volume before 0221.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -1715,7 +1715,7 @@ export const volumeDirectory = pgTable('volume_directory', {
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
 // and org-usage triggers, and this row is written on every read. retention:
 // the setting (volumes.retention) the visit that wrote the row applied; NULL
-// also for a row written before 0218. A never_expire value means none of the
+// also for a row written before 0221. A never_expire value means none of the
 // volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),

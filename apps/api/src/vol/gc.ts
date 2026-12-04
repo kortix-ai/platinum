@@ -60,7 +60,7 @@ const NEVER_THINNED_KINDS = new Set<string>(NEVER_THINNED);
 
 /**
  * `named`: the commit carries on_behalf_of or message (the volume_commits
- * columns of 0217). A named commit is never thinned, as a write that landed
+ * columns of 0220). A named commit is never thinned, as a write that landed
  * straight on the head (kind api) is not: a named write that lost the race to
  * the head lands as a side commit plus a merge commit carrying its pair, and
  * thinning that merge took the pair out of the head's history while its side

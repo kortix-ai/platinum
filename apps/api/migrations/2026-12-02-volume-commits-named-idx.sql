@@ -1,6 +1,6 @@
 -- A partial index for the retention pass's named-commit read (vol/gc.ts
 -- namedCommitIds): the ids of a volume's unpurged commits that carry
--- on_behalf_of or message (0217) and whose kind is thinned. computeRetained
+-- on_behalf_of or message (0220) and whose kind is thinned. computeRetained
 -- never thins those, as it never thins kind api.
 --
 -- The pass's main read is an index-only scan of volume_commits_retention_idx
