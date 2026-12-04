@@ -21,11 +21,13 @@
 # With the stock host-agent (sharing off) CH still caps each NIC at
 # PT_VM_NET_MBPS in both directions, so a guest cannot burst above that here;
 # this shows the sharing and the host headroom, the agent flag shows the burst.
+# PT_FAIR_BRIDGE / PT_FAIR_IFB / PT_FAIR_CONF / PT_FAIR_TAP_PREFIX point it elsewhere.
 set -euo pipefail
 
-BR=pt-br0
-IFB=pt-fair-tx
-CONF=/run/pt-net-fairshare.env
+# Overridable to try the recipe on a test bridge (e.g. inside a netns).
+BR=${PT_FAIR_BRIDGE:-pt-br0}
+IFB=${PT_FAIR_IFB:-pt-fair-tx}
+CONF=${PT_FAIR_CONF:-/run/pt-net-fairshare.env}
 Q=60000
 
 die() { echo "net-fairshare: $*" >&2; exit 1; }
@@ -93,7 +95,7 @@ rates() { # rates RATE CEIL -> htb args; bursts are 5 ms of the rate, at least 6
   echo "rate ${r}mbit ceil ${c}mbit burst $br cburst $bc quantum $Q"
 }
 
-taps() { ls /sys/class/net | grep '^pt-tap' || true; }
+taps() { ls /sys/class/net | grep "^${PT_FAIR_TAP_PREFIX:-pt-tap}" || true; }
 
 case "${1:-}" in
   setup) shift; cmd_setup "$@" ;;
@@ -110,5 +112,5 @@ case "${1:-}" in
     ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" || true
     rm -f "$CONF"; echo "removed"
     ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
