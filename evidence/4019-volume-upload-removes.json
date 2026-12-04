@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-upload-removes",
   "pr": 4019,
-  "commit": "bacb082eab38caa4191e7882465c3eda8bfc251f",
+  "commit": "4417e91ef71027ca6b8ef1d7f316ac2262fef506",
   "claim": "One block-volume upload removes paths and writes files as one commit: removes reach the gateway 0 -> 1 of 1, and two concurrent commit calls of one upload build 2 -> 1 commits.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, stand-in TLS gateway), test 'one upload removes a.txt, writes b.txt and edits c.txt as one commit'. before = files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: the plan answered 200 and the gateway plan body had no removes (a.txt would stay); after = bacb082eab38: the gateway got removes ['/a.txt'] and the one new commit reads no a.txt"
+      "source": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, stand-in TLS gateway), test 'one upload removes a.txt, writes b.txt and edits c.txt as one commit'. before = files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: the plan answered 200 and the gateway plan body had no removes (a.txt would stay); after = 4417e91ef710: the gateway got removes ['/a.txt'] and the one new commit reads no a.txt"
     },
     {
       "name": "commits built by two concurrent commit calls of one upload (gateway)",
@@ -21,25 +21,43 @@
       "after": 1,
       "n": 3,
       "where": "local",
-      "source": "go test -count=1 -run 'TestTwoCommitCallsOfOneUploadBuildOnce$' ./internal/volgw/ in a golang:1.26 container with e2fsprogs and pt-volfs, 3 runs each. before = internal/volgw of 43b44c9db070 with the test copied in: 3 of 3 runs 'both commit calls built the commit' with 2 different image hashes; after = bacb082eab38: 3 of 3 pass, one build, the second call 404 not_found with committed"
+      "source": "go test -count=1 -run 'TestTwoCommitCallsOfOneUploadBuildOnce$' ./internal/volgw/ in a golang:1.26 container with e2fsprogs and pt-volfs, 3 runs each. before = internal/volgw of 43b44c9db070 with the test copied in: 3 of 3 runs 'both commit calls built the commit' with 2 different image hashes; after = 4417e91ef710: 3 of 3 pass, one build, the second call 404 not_found with committed"
+    },
+    {
+      "name": "commits of a plan removing /cfg, /cfg.bak and /cfg/x.yaml (all at the base) that land",
+      "unit": "commits",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "go test -count=1 -run 'TestUploadNestedRemoveWithASiblingSortedBetween$' ./internal/volgw/ (golang:1.26 container, pt-volfs). before = 5d08dbfb7d76 (mutation N1 restores its root selection): 404 path_not_found for /cfg/x.yaml with uploadReleased; after = 4417e91ef710: the commit lands and cfg, cfg/x.yaml and cfg.bak are gone"
+    },
+    {
+      "name": "commits recorded when a second commit call's answer says committed and released",
+      "unit": "commits",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts -t 'committed and released at once' (stand-in gateway answers the second call 404 with committed and uploadReleased). before = 5d08dbfb7d76 order (mutation N2b): both calls 404, the first call's commit refused; after = 4417e91ef710: both 200, 1 new commit, intent done"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/vol/uploadRemoves.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH): 8 pass, 0 fail, 3 runs",
+      "command": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH): 13 pass, 0 fail, 3 runs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: 1 pass, 7 fail. The plan dropped removes, an old gateway got 200 (want 409 removes_unsupported), a missing remove got 200 (want 409 path_not_found), a repeat after a merge answered queued (want merged), 2 concurrent calls did not both answer 200. The head_moved test passes on both"
+      "without_change": "with files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: 1 pass, 7 fail of the first 8. Each test added in the fix round fails with its fix reverted (mutations N2b, N4b, N4c, N5a, N5c, N6, N8): 404 instead of 200, 403 instead of 200, 200 instead of 403, 503 instead of 200, 409 instead of 200, no answer after 10 s on the fake clock"
     },
     {
       "id": "hosts/host-agent/internal/volgw/upload_removes_test.go",
       "kind": "integration",
-      "command": "go test -count=1 -run 'TestUpload|TestTwoCommitCalls' ./internal/volgw/ (golang:1.26 container, pt-volfs, mke2fs): ok, 13 tests pass, 3 runs",
+      "command": "go test -count=1 -run 'TestUpload|TestTwoCommitCalls' ./internal/volgw/ (golang:1.26 container, pt-volfs, mke2fs): ok, 18 tests pass, 3 runs",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on 43b44c9db070 the removes tests do not compile (PlanReq has no field Removes); TestTwoCommitCallsOfOneUploadBuildOnce fails 3 of 3: both commit calls built the commit, with 2 different image hashes"
+      "without_change": "on 43b44c9db070 TestTwoCommitCallsOfOneUploadBuildOnce fails 3 of 3 (2 builds). Fix-round tests with their fix reverted (N1, N2a, N3, N4a, N5b, N7a, N7b): path_not_found for /cfg/x.yaml, uploadReleased on a committed plan, 200 for a missing nested remove, removedBytes 0, 10,001 removes accepted, 4097 marks"
     },
     {
       "id": "apps/api/src/vol/commitAttribution.test.ts",
@@ -105,7 +123,11 @@
     },
     {
       "what": "the whole internal/volgw package in one go test run",
-      "why": "in the local 8 GB Docker VM the package run is killed by memory at TestSubImageReadAhead; that test passes alone (2 runs), and the package passes with it skipped: 94 pass, 2 skip"
+      "why": "in the local 8 GB Docker VM the package run is killed by memory at TestSubImageReadAhead; that test passes alone, and the package passes with it skipped: 99 pass, 2 skip"
+    },
+    {
+      "what": "the race of a second commit call between the first call's build and its mark",
+      "why": "no test reaches that exact interleaving on a real build; the gateway test sets the committed flag by hand (as the review's reproduction did), and the control-plane test drives the answer with both flags"
     }
   ],
   "rollback": "git revert of this PR. No migration. A plan without removes behaves as before; a client that sends removes to the reverted API gets its plan cancelled by the SDK (no removes count in the answer).",
