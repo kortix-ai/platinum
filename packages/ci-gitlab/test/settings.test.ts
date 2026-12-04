@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ConfigError, helperDownloadUrl, loadSettings, parseCaches, parseDuration, parseSize } from '../src/settings.ts';
+import { ConfigError, helperDownloadUrl, jobIdentity, loadSettings, parseCaches, parseDuration, parseSize, resolveCaches, tokenClaims } from '../src/settings.ts';
 import { parseSse, pinnableOrigin } from '../src/api.ts';
 import { parseEnvFile } from '../src/main.ts';
 
@@ -17,32 +17,60 @@ describe('settings', () => {
     expect(s.apiUrl).toBe('https://api.platinum.dev');
     expect(s.size).toBe('2vcpu');
     expect(s.image).toBe('ubuntu-2404');
-    expect(s.caches).toEqual([]);
+    expect(resolveCaches(s, jobIdentity(s, null))).toEqual([]);
     expect(s.ttlSeconds).toBe(3600);
-    expect(s.promote).toBe('always');
+    expect(s.promote).toBe('protected');
+    expect(s.jobCachePolicy).toBe('none');
+    expect(s.unprotectedCaches).toBe('read');
+    expect(s.protectedRunner).toBe(false);
     expect(s.jobKey).toBe('gitlab.example.com-5-99');
     expect(s.helperUrl).toBe('https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-linux-amd64');
   });
 
-  test('the job picks size, image, caches and ttl; the executor sets the ceiling', () => {
+  test('the job picks size, image and ttl (and caches where allowed); the executor sets the ceiling', () => {
     const s = loadSettings({
-      ...base, PLATINUM_MAX_SIZE: '8vcpu',
+      ...base, PLATINUM_MAX_SIZE: '8vcpu', PLATINUM_JOB_CACHES: 'any',
       CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '8', CUSTOM_ENV_PLATINUM_RUNNER_IMAGE: 'ubuntu-2204',
       CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-npm:/ci-cache/npm:20, docker:/opt/docker-cache',
       CUSTOM_ENV_PLATINUM_RUNNER_TTL: '2h',
     });
     expect(s.size).toBe('8vcpu');
     expect(s.image).toBe('ubuntu-2204');
-    expect(s.caches).toEqual([{ tag: 'grp-app-npm', path: '/ci-cache/npm', size_gb: 20 }, { tag: 'docker', path: '/opt/docker-cache' }]);
+    const verified = { auth: 'oidc', projectId: '43', projectSlug: 'grp-app', refProtected: false, protectedBy: null } as const;
+    expect(resolveCaches(s, verified)).toEqual([{ tag: 'grp-app-npm', path: '/ci-cache/npm', size_gb: 20 }, { tag: 'docker', path: '/opt/docker-cache' }]);
     expect(s.ttlSeconds).toBe(7200);
     expect(() => loadSettings({ ...base, PLATINUM_MAX_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '16vcpu' })).toThrow(/ceiling/);
   });
 
-  test("a job's cache list replaces the executor's; 'none' turns caches off", () => {
+  test("a job's cache list never replaces the executor's; 'none' turns caches off", () => {
     const ex = { ...base, PLATINUM_RUNNER_CACHES: 'a:/a' };
-    expect(loadSettings(ex).caches).toEqual([{ tag: 'a', path: '/a' }]);
-    expect(loadSettings({ ...ex, CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' }).caches).toEqual([{ tag: 'b', path: '/b' }]);
-    expect(loadSettings({ ...ex, CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'none' }).caches).toEqual([]);
+    const caches = (e: Record<string, string>, token: string | null = null) => { const s = loadSettings(e); return resolveCaches(s, jobIdentity(s, token)); };
+    expect(caches(ex)).toEqual([{ tag: 'a', path: '/a' }]);
+    expect(() => caches({ ...ex, CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' })).toThrow(/PLATINUM_JOB_CACHES=none/);
+    expect(caches({ ...ex, CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'none' })).toEqual([]);
+    expect(caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' })).toEqual([{ tag: 'a', path: '/a' }, { tag: 'b', path: '/b' }]);
+    expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'a:/b' })).toThrow(/clashes/);
+    expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'any', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/a' })).toThrow(/clashes/);
+    // project: namespaced under the verified project id; a tag that grows past 63 is refused.
+    const tok = `x.${Buffer.from(JSON.stringify({ project_id: '7', project_path: 'Grp/App' })).toString('base64url')}.y`;
+    expect(caches({ ...ex, PLATINUM_JOB_CACHES: 'project', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'b:/b' }, tok)).toEqual([{ tag: 'a', path: '/a' }, { tag: 'p7.b', path: '/b' }]);
+    expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'project', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: `${'b'.repeat(62)}:/b` }, tok)).toThrow(/63/);
+    expect(() => caches({ ...ex, PLATINUM_JOB_CACHES: 'project', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}:/b' }, tok)).toThrow(/verified project/);
+    // more than the API's 8 per runner
+    const nine = Array.from({ length: 9 }, (_, i) => `c${i}:/c${i}`).join(',');
+    expect(() => caches({ ...base, PLATINUM_RUNNER_CACHES: nine })).toThrow(/8/);
+  });
+
+  test('job identity: only from an accepted token\'s claims and PLATINUM_PROTECTED_RUNNER', () => {
+    const tok = (c: object) => `h.${Buffer.from(JSON.stringify(c)).toString('base64url')}.s`;
+    const s = loadSettings({ ...base, CUSTOM_ENV_CI_COMMIT_REF_PROTECTED: 'true' });
+    expect(jobIdentity(s, null)).toEqual({ auth: 'key', projectId: null, projectSlug: null, refProtected: false, protectedBy: null });
+    expect(jobIdentity(s, tok({ project_id: 43, project_path: 'Acme/My.App', ref_protected: 'true' })))
+      .toEqual({ auth: 'oidc', projectId: '43', projectSlug: 'acme-my-app', refProtected: true, protectedBy: 'token' });
+    expect(jobIdentity(s, tok({ project_id: '../x', ref_protected: 'false' })).projectId).toBeNull();
+    expect(jobIdentity({ protectedRunner: true }, null)).toMatchObject({ refProtected: true, protectedBy: 'runner' });
+    expect(tokenClaims('not-a-jwt')).toBeNull();
+    expect(tokenClaims('a.%%%.c')).toBeNull();
   });
 
   test('ttl follows the GitLab job timeout, clamped to 60..86400', () => {
@@ -64,6 +92,9 @@ describe('settings', () => {
     expect(s.idToken).toBe('jwt1');
     expect(s.idTokenSource).toBe('PLATINUM_ID_TOKEN');
     expect(loadSettings({ ...noKey, CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt2' }).idToken).toBe('jwt2');
+    // With a key, only the id token the job asked for counts: older GitLab puts CI_JOB_JWT_V2 in every job.
+    expect(loadSettings({ ...base, CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt2' }).idToken).toBeNull();
+    expect(loadSettings({ ...base, CUSTOM_ENV_PLATINUM_ID_TOKEN: 'jwt1' }).idToken).toBe('jwt1');
     expect(loadSettings({ ...noKey, PLATINUM_ID_TOKEN_VAR: 'MY_TOK', CUSTOM_ENV_MY_TOK: 'j3' }).idToken).toBe('j3');
     expect(loadSettings({ ...base, PLATINUM_OIDC: '0', CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt2' }).idToken).toBeNull();
   });
@@ -86,6 +117,8 @@ describe('settings', () => {
     expect(() => parseCaches('a:/var/lib/docker', 'x', 'p')).toThrow(/under \/var/);
     expect(parseCaches('a:/variable/x', 'x', 'p')).toEqual([{ tag: 'a', path: '/variable/x' }]);
     expect(() => loadSettings({ ...base, PLATINUM_CACHE_PROMOTE: 'sometimes' })).toThrow(ConfigError);
+    expect(() => loadSettings({ ...base, PLATINUM_JOB_CACHES: 'all' })).toThrow(ConfigError);
+    expect(() => loadSettings({ ...base, PLATINUM_CACHE_UNPROTECTED: 'write' })).toThrow(ConfigError);
     expect(() => loadSettings({ ...base, CUSTOM_ENV_CI_JOB_ID: '' })).toThrow(/CI_JOB_ID/);
   });
 

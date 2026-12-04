@@ -9,10 +9,17 @@ import { readFileSync } from 'node:fs';
 //     API origin, defaults and ceilings. A job cannot change any of it.
 //     (config.toml `[[runners]] environment` is NOT this: that reaches the job.)
 //   * the job's variables, which gitlab-runner hands a custom executor as
-//     CUSTOM_ENV_<NAME>: what the job asks for (size, image, caches, ttl) and
-//     its OIDC id token. A job never chooses where the credentials go: if
-//     CUSTOM_ENV_PLATINUM_API_URL were honoured, any project that can push a
-//     .gitlab-ci.yml could send the runner's API key to a host it owns.
+//     CUSTOM_ENV_<NAME>: what the job asks for (size, image, ttl, and caches
+//     where the operator allows it) and its OIDC id token. A job never chooses
+//     where the credentials go: if CUSTOM_ENV_PLATINUM_API_URL were honoured,
+//     any project that can push a .gitlab-ci.yml could send the runner's API
+//     key to a host it owns.
+//
+// Nothing a job's variables say about the job itself is evidence: GitLab lets
+// a job's own variables override the predefined ones (CI_PROJECT_PATH_SLUG,
+// CI_COMMIT_REF_PROTECTED, ...). Which project a job belongs to and whether its
+// ref is protected come only from an OIDC token the API accepted, or from the
+// operator (PLATINUM_PROTECTED_RUNNER). See JobIdentity and resolveCaches.
 
 export const SIZES = ['2vcpu', '4vcpu', '8vcpu', '16vcpu', '32vcpu'] as const;
 export type RunnerSize = (typeof SIZES)[number];
@@ -24,6 +31,30 @@ const PROTECTED_GUEST_DIRS = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64',
 
 export type CacheSpec = { tag: string; path: string; size_gb?: number };
 export type PromotePolicy = 'always' | 'protected' | 'never';
+/** What a job's own PLATINUM_RUNNER_CACHES may do besides `none`. */
+export type JobCachePolicy = 'none' | 'project' | 'any';
+/** What a job whose ref is not verified as protected mounts. */
+export type UnprotectedCachePolicy = 'read' | 'none';
+
+/** The API's per-runner limit (apps/api runners/apiCaches.ts MAX_CACHES_PER_RUNNER). */
+export const MAX_CACHES = 8;
+
+/**
+ * What is known about a job from sources the job cannot write: the claims of
+ * its OIDC token once the API accepted that token, and the operator's settings.
+ */
+export type JobIdentity = {
+  /** How the job authenticated: its OIDC token, or the executor's key. */
+  auth: 'oidc' | 'key';
+  /** The token's project_id claim; null under the executor's key. */
+  projectId: string | null;
+  /** The token's project_path claim as GitLab slugs it (CI_PROJECT_PATH_SLUG); null under the key. */
+  projectSlug: string | null;
+  /** The token's ref_protected claim said true, or the operator declared PLATINUM_PROTECTED_RUNNER. */
+  refProtected: boolean;
+  /** Where refProtected came from, for the job log. */
+  protectedBy: 'token' | 'runner' | null;
+};
 
 export type Env = Record<string, string | undefined>;
 
@@ -35,7 +66,14 @@ export type Settings = {
   idTokenSource: string | null;
   size: RunnerSize;
   image: RunnerImage;
-  caches: CacheSpec[];
+  /** The executor's PLATINUM_RUNNER_CACHES, unparsed: `{project}` resolves only against a verified project. */
+  operatorCaches: string;
+  /** The job's PLATINUM_RUNNER_CACHES, unparsed; null when the job did not set it. */
+  jobCaches: string | null;
+  jobCachePolicy: JobCachePolicy;
+  unprotectedCaches: UnprotectedCachePolicy;
+  /** The operator registered this runner as protected in GitLab: it only ever gets protected-ref jobs. */
+  protectedRunner: boolean;
   ttlSeconds: number;
   region: string | null;
   /**
@@ -55,7 +93,6 @@ export type Settings = {
   jobKey: string;
   jobId: string;
   jobName: string;
-  refProtected: boolean;
   buildsDir: string;
   cacheDir: string;
 };
@@ -71,6 +108,8 @@ const TTL_DEFAULT = 3_600;
 const TTL_MARGIN = 900;
 // The API's own rule (apps/api runners/apiCaches.ts CACHE_TAG_RE): a longer tag is refused at create.
 const CACHE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+const isNone = (v: string) => v.trim().toLowerCase() === 'none';
 
 function pick(env: Env, key: string): string | undefined {
   const v = env[key];
@@ -101,9 +140,10 @@ export function parseDuration(v: string, what: string): number {
 /**
  * "tag:/path[:size_gb],tag2:/other" -> CacheSpec[]. `{project}` in a tag is the
  * project's path slug, so one executor config can give every project its own
- * cache (caches are per organization, keyed by tag).
+ * cache (caches are per organization, keyed by tag). A null slug (the job's
+ * project is not verified) refuses `{project}` rather than guess it.
  */
-export function parseCaches(v: string, what: string, projectSlug: string): CacheSpec[] {
+export function parseCaches(v: string, what: string, projectSlug: string | null): CacheSpec[] {
   const out: CacheSpec[] = [];
   const seenTag = new Set<string>();
   const seenPath = new Set<string>();
@@ -112,7 +152,13 @@ export function parseCaches(v: string, what: string, projectSlug: string): Cache
     if (!item) continue;
     const i = item.indexOf(':');
     if (i <= 0) throw new ConfigError(`${what}: '${item}' is not tag:/path[:size_gb]`);
-    const tag = item.slice(0, i).replaceAll('{project}', projectSlug);
+    const rawTag = item.slice(0, i);
+    if (rawTag.includes('{project}') && projectSlug === null) {
+      throw new ConfigError(`${what}: '{project}' in '${rawTag}' needs the job's verified project, and this job has none: ` +
+        `only a job that authenticated with its OIDC token has one (a job can set its own CI_PROJECT_PATH_SLUG). ` +
+        `Give the job an id token, or name the tag literally`);
+    }
+    const tag = projectSlug === null ? rawTag : rawTag.replaceAll('{project}', projectSlug);
     let path = item.slice(i + 1);
     let size_gb: number | undefined;
     const sm = /^(.*):(\d+)$/.exec(path);
@@ -166,13 +212,16 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
   }
 
   // The job's OIDC token: the id_tokens entry named by PLATINUM_ID_TOKEN_VAR
-  // (default PLATINUM_ID_TOKEN), then the predefined CI_JOB_JWT_V2 / CI_JOB_JWT
-  // that older GitLab versions inject into every job.
+  // (default PLATINUM_ID_TOKEN). The predefined CI_JOB_JWT_V2 / CI_JOB_JWT,
+  // which older GitLab versions put in every job whether it asked or not, only
+  // when the executor has no key: a job that brings a token is authenticated
+  // by it alone (no fallback to the key), and a token the job never asked for
+  // must not make every key-authenticated job fail closed.
   const tokenVar = pick(env, 'PLATINUM_ID_TOKEN_VAR') ?? 'PLATINUM_ID_TOKEN';
   let idToken: string | null = null;
   let idTokenSource: string | null = null;
   if (pick(env, 'PLATINUM_OIDC') !== '0') {
-    for (const name of [tokenVar, 'CI_JOB_JWT_V2', 'CI_JOB_JWT']) {
+    for (const name of apiKey ? [tokenVar] : [tokenVar, 'CI_JOB_JWT_V2', 'CI_JOB_JWT']) {
       const v = jobVar(env, name);
       if (v) { idToken = v; idTokenSource = name; break; }
     }
@@ -182,8 +231,6 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
       `no credentials: set PLATINUM_API_KEY (or PLATINUM_API_KEY_FILE) for the executor, ` +
       `or give the job an OIDC token (id_tokens: { ${tokenVar}: { aud: <your trust's audience> } })`);
   }
-
-  const projectSlug = jobVar(env, 'CI_PROJECT_PATH_SLUG') ?? 'project';
 
   // Size: the job's request, else the executor default; never above the ceiling.
   const maxSize = parseSize(pick(env, 'PLATINUM_MAX_SIZE') ?? '32vcpu', 'PLATINUM_MAX_SIZE');
@@ -199,13 +246,18 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
     ? parseImage(jobImage, 'job variable PLATINUM_RUNNER_IMAGE')
     : parseImage(pick(env, 'PLATINUM_RUNNER_IMAGE') ?? 'ubuntu-2404', 'PLATINUM_RUNNER_IMAGE');
 
-  // Caches: a job's list replaces the executor's default list (a job that sets
-  // the variable to "none" runs with no cache at all).
-  const jobCaches = jobVar(env, 'PLATINUM_RUNNER_CACHES');
-  const cacheSrc = jobCaches ?? pick(env, 'PLATINUM_RUNNER_CACHES') ?? '';
-  const caches = cacheSrc.trim().toLowerCase() === 'none'
-    ? []
-    : parseCaches(cacheSrc, jobCaches ? 'job variable PLATINUM_RUNNER_CACHES' : 'PLATINUM_RUNNER_CACHES', projectSlug);
+  // Caches are resolved in prepare (resolveCaches), once the job's identity is
+  // known; here only the lists and the policy are read.
+  const operatorCaches = pick(env, 'PLATINUM_RUNNER_CACHES') ?? '';
+  const jobCaches = jobVar(env, 'PLATINUM_RUNNER_CACHES') ?? null;
+  const jobCachePolicy = (pick(env, 'PLATINUM_JOB_CACHES') ?? 'none').toLowerCase();
+  if (jobCachePolicy !== 'none' && jobCachePolicy !== 'project' && jobCachePolicy !== 'any') {
+    throw new ConfigError(`PLATINUM_JOB_CACHES: '${jobCachePolicy}' must be none, project or any`);
+  }
+  const unprotectedCaches = (pick(env, 'PLATINUM_CACHE_UNPROTECTED') ?? 'read').toLowerCase();
+  if (unprotectedCaches !== 'read' && unprotectedCaches !== 'none') {
+    throw new ConfigError(`PLATINUM_CACHE_UNPROTECTED: '${unprotectedCaches}' must be read or none`);
+  }
 
   // TTL: explicit, else GitLab's job timeout plus a margin, else the default;
   // clamped to the API's range.
@@ -219,11 +271,14 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
   ttl = Math.max(TTL_MIN, Math.min(TTL_MAX, Math.floor(ttl)));
 
   const template = pick(env, 'PLATINUM_TEMPLATE') ?? null;
-  if (template && caches.length) {
+  const names = (v: string | null) => !!v && !isNone(v);
+  if (template && (names(operatorCaches) || names(jobCaches))) {
     throw new ConfigError('PLATINUM_TEMPLATE runs plain sandboxes, which have no named caches: unset PLATINUM_RUNNER_CACHES (or set it to none)');
   }
 
-  const promoteRaw = (pick(env, 'PLATINUM_CACHE_PROMOTE') ?? 'always').toLowerCase();
+  // Promotion needs a protected ref by default: a merge request's job must
+  // not write what main builds with. `always` is the operator's explicit say.
+  const promoteRaw = (pick(env, 'PLATINUM_CACHE_PROMOTE') ?? 'protected').toLowerCase();
   if (promoteRaw !== 'always' && promoteRaw !== 'protected' && promoteRaw !== 'never') {
     throw new ConfigError(`PLATINUM_CACHE_PROMOTE: '${promoteRaw}' must be always, protected or never`);
   }
@@ -243,7 +298,10 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
 
   return {
     apiUrl, apiKey, idToken, idTokenSource,
-    size, image, caches, ttlSeconds: ttl,
+    size, image, operatorCaches, jobCaches,
+    jobCachePolicy, unprotectedCaches,
+    protectedRunner: pick(env, 'PLATINUM_PROTECTED_RUNNER') === '1',
+    ttlSeconds: ttl,
     region: pick(env, 'PLATINUM_REGION') ?? null,
     template,
     pool: pick(env, 'PLATINUM_POOL') ?? null,
@@ -255,10 +313,82 @@ export function loadSettings(env: Env, readFile: (p: string) => string = default
     jobKey: `${sanitizeKeyPart(server)}-${sanitizeKeyPart(runnerId)}-${sanitizeKeyPart(jobId)}`,
     jobId,
     jobName: jobVar(env, 'CI_JOB_NAME') ?? '',
-    refProtected: jobVar(env, 'CI_COMMIT_REF_PROTECTED') === 'true',
     buildsDir: pick(env, 'PLATINUM_BUILDS_DIR') ?? '/builds',
     cacheDir: pick(env, 'PLATINUM_CACHE_DIR') ?? '/cache',
   };
+}
+
+/** GitLab's CI_PROJECT_PATH_SLUG of a project path: lowercased, [^a-z0-9] -> '-', at most 63 bytes. */
+export function projectSlug(path: string): string {
+  return path.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 63);
+}
+
+/**
+ * A JWT's claims, unverified. Only meaningful for a token the API just
+ * accepted in an exchange: the API checked the signature of these exact bytes.
+ */
+export function tokenClaims(token: string): Record<string, unknown> | null {
+  const part = token.split('.')[1];
+  if (!part) return null;
+  try {
+    const c = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    return c && typeof c === 'object' && !Array.isArray(c) ? c : null;
+  } catch { return null; }
+}
+
+/** The job's identity: from the claims of a token the API accepted, and the operator's PLATINUM_PROTECTED_RUNNER. */
+export function jobIdentity(s: Pick<Settings, 'protectedRunner'>, acceptedToken: string | null): JobIdentity {
+  const c = acceptedToken ? tokenClaims(acceptedToken) : null;
+  const str = (v: unknown) => (typeof v === 'string' || typeof v === 'number') && String(v) !== '' ? String(v) : null;
+  const projectId = str(c?.project_id);
+  const path = str(c?.project_path);
+  const tokenProtected = c?.ref_protected === 'true' || c?.ref_protected === true;
+  return {
+    auth: acceptedToken ? 'oidc' : 'key',
+    projectId: projectId && /^\d+$/.test(projectId) ? projectId : null,
+    projectSlug: path ? projectSlug(path) : null,
+    refProtected: tokenProtected || s.protectedRunner,
+    protectedBy: tokenProtected ? 'token' : s.protectedRunner ? 'runner' : null,
+  };
+}
+
+/**
+ * The caches this job mounts. The operator's list always applies; a job may
+ * turn caches off (`none`), and may name more only as PLATINUM_JOB_CACHES
+ * allows: `project` namespaces its tags under its verified project id
+ * (p<id>.<tag>), so no project can name another's cache; `any` is the
+ * operator trusting every project on this runner with every cache in the org.
+ */
+export function resolveCaches(s: Settings, id: JobIdentity): CacheSpec[] {
+  if (s.jobCaches !== null && isNone(s.jobCaches)) return [];
+  if (!id.refProtected && s.unprotectedCaches === 'none') return [];
+  const what = 'job variable PLATINUM_RUNNER_CACHES';
+  const out = isNone(s.operatorCaches) ? [] : parseCaches(s.operatorCaches, 'PLATINUM_RUNNER_CACHES', id.projectSlug);
+  if (s.jobCaches !== null) {
+    let mine: CacheSpec[];
+    if (s.jobCachePolicy === 'none') {
+      throw new ConfigError(`${what}: this runner does not let a job choose its caches (PLATINUM_JOB_CACHES=none); ` +
+        `it mounts the executor's list. Set the variable to none to run without caches`);
+    } else if (s.jobCachePolicy === 'project') {
+      if (!id.projectId) {
+        throw new ConfigError(`${what}: PLATINUM_JOB_CACHES=project names a job's caches after its verified project, ` +
+          `and this job has none: only a job that authenticated with its OIDC token has one`);
+      }
+      mine = parseCaches(s.jobCaches, what, null).map((c) => ({ ...c, tag: `p${id.projectId}.${c.tag}` }));
+      for (const c of mine) {
+        if (!CACHE_TAG_RE.test(c.tag)) throw new ConfigError(`${what}: cache tag '${c.tag}' (with this project's p<id>. prefix) is longer than 63 characters`);
+      }
+    } else {
+      mine = parseCaches(s.jobCaches, what, id.projectSlug);
+    }
+    for (const c of mine) {
+      const clash = out.find((o) => o.tag === c.tag || o.path === c.path);
+      if (clash) throw new ConfigError(`${what}: cache ${c.tag}:${c.path} clashes with the executor's cache ${clash.tag}:${clash.path}`);
+      out.push(c);
+    }
+  }
+  if (out.length > MAX_CACHES) throw new ConfigError(`${out.length} caches, more than the ${MAX_CACHES} a runner VM can mount`);
+  return out;
 }
 
 /** A runner size's VM shape, as runners/labels.ts sizeFor defines it. */

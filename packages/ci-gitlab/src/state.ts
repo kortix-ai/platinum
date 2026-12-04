@@ -7,12 +7,17 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 export type JobState = {
-  version: 1;
+  version: 2;
   job_key: string;
   sandbox_id: string | null;
   /** The API origin that owns the sandbox (its region), when it differs from the configured one. */
   api_url: string | null;
-  /** A key minted by the OIDC exchange in prepare; null = use the configured PLATINUM_API_KEY. */
+  /**
+   * How prepare authenticated the job. An 'oidc' job uses only its minted key,
+   * never the executor's PLATINUM_API_KEY, in every later stage.
+   */
+  auth: 'oidc' | 'key';
+  /** A key minted by the OIDC exchange in prepare (auth 'oidc'). */
   minted_key: string | null;
   minted_key_expires_at: string | null;
   created_at: string;
@@ -20,6 +25,8 @@ export type JobState = {
   failed: boolean;
   /** The job's own script ran (step_script / build_script): without it there is nothing worth promoting. */
   step_ran: boolean;
+  /** The ref is protected per the accepted token's claim or PLATINUM_PROTECTED_RUNNER (never a job variable). */
+  ref_protected: boolean;
   caches: Array<{ tag: string; path: string }>;
 };
 
@@ -27,11 +34,11 @@ export function statePath(dir: string, jobKey: string): string {
   return `${dir.replace(/\/+$/, '')}/${jobKey}.json`;
 }
 
-export function newState(jobKey: string): JobState {
+export function newState(jobKey: string, auth: JobState['auth'] = 'key'): JobState {
   return {
-    version: 1, job_key: jobKey, sandbox_id: null, api_url: null,
-    minted_key: null, minted_key_expires_at: null,
-    created_at: new Date().toISOString(), failed: false, step_ran: false, caches: [],
+    version: 2, job_key: jobKey, sandbox_id: null, api_url: null,
+    auth, minted_key: null, minted_key_expires_at: null,
+    created_at: new Date().toISOString(), failed: false, step_ran: false, ref_protected: false, caches: [],
   };
 }
 
@@ -40,7 +47,7 @@ export function readState(dir: string, jobKey: string): JobState | null {
   try { text = readFileSync(statePath(dir, jobKey), 'utf8'); }
   catch (e: any) { if (e?.code === 'ENOENT') return null; throw e; }
   const s = JSON.parse(text) as JobState;
-  if (s?.version !== 1 || s.job_key !== jobKey) throw new Error(`state file ${statePath(dir, jobKey)} is not this job's`);
+  if (s?.version !== 2 || s.job_key !== jobKey) throw new Error(`state file ${statePath(dir, jobKey)} is not this job's`);
   return s;
 }
 

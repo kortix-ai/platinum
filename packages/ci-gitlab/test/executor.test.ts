@@ -74,7 +74,8 @@ describe('lifecycle', () => {
 
   test('a passing job: create with the runner shorthand, run each stage, promote caches on finish', async () => {
     setup();
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '4vcpu', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: '{project}-deps:/ci-cache/deps:10', CUSTOM_ENV_CI_JOB_TIMEOUT: '600' });
+    // The operator's list, and a runner GitLab only gives protected refs, so a passing job promotes.
+    const e = env({ PLATINUM_PROTECTED_RUNNER: '1', CUSTOM_ENV_PLATINUM_RUNNER_SIZE: '4vcpu', PLATINUM_RUNNER_CACHES: 'group-app-deps:/ci-cache/deps:10', CUSTOM_ENV_CI_JOB_TIMEOUT: '600' });
     expect(await prepareStage(ctx(e))).toBe(0);
 
     const create = api.callsTo('POST', /^\/v1\/sandboxes$/);
@@ -111,7 +112,7 @@ describe('lifecycle', () => {
 
   test('a failing step: build failure with the exit code, after_script still runs, caches discarded', async () => {
     setup();
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'c:/c' });
+    const e = env({ PLATINUM_PROTECTED_RUNNER: '1', PLATINUM_RUNNER_CACHES: 'c:/c' });
     await prepareStage(ctx(e));
     let caught: unknown;
     try { await runStage(ctx(e), script('s', 'echo before; exit 3'), 'step_script'); } catch (x) { caught = x; }
@@ -125,7 +126,7 @@ describe('lifecycle', () => {
 
   test('a failing after_script does not fail the job; an *_on_failure stage does', async () => {
     setup();
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'c:/c' });
+    const e = env({ PLATINUM_RUNNER_CACHES: 'c:/c' });
     await prepareStage(ctx(e));
     await runStage(ctx(e), script('s', 'true'), 'step_script');
     await expect(runStage(ctx(e), script('a', 'exit 1'), 'after_script')).rejects.toBeInstanceOf(BuildFailure);
@@ -134,10 +135,10 @@ describe('lifecycle', () => {
     expect(readState(join(dir, 'state'), jobKey)!.failed).toBe(true);
   });
 
-  test('PLATINUM_CACHE_PROMOTE=protected discards caches from an unprotected ref', async () => {
+  test('PLATINUM_CACHE_PROMOTE=protected discards caches unless the runner is a protected one', async () => {
     setup();
-    for (const [prot, want] of [['false', false], ['true', true]] as const) {
-      const e = env({ PLATINUM_CACHE_PROMOTE: 'protected', CUSTOM_ENV_CI_COMMIT_REF_PROTECTED: prot, CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'c:/c' });
+    for (const [prot, want] of [['0', false], ['1', true]] as const) {
+      const e = env({ PLATINUM_CACHE_PROMOTE: 'protected', PLATINUM_PROTECTED_RUNNER: prot, PLATINUM_RUNNER_CACHES: 'c:/c' });
       await prepareStage(ctx(e));
       await runStage(ctx(e), script('s', 'true'), 'step_script');
       await cleanupStage(ctx(e));
@@ -147,7 +148,7 @@ describe('lifecycle', () => {
 
   test('a job that never reached its script does not promote', async () => {
     setup();
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'c:/c' });
+    const e = env({ PLATINUM_PROTECTED_RUNNER: '1', PLATINUM_RUNNER_CACHES: 'c:/c' });
     await prepareStage(ctx(e));
     await runStage(ctx(e), script('g', 'true'), 'get_sources');
     await cleanupStage(ctx(e));
@@ -156,7 +157,7 @@ describe('lifecycle', () => {
 
   test('without caches, cleanup still ends the VM with finish', async () => {
     setup();
-    const e = env();
+    const e = env({ PLATINUM_PROTECTED_RUNNER: '1' });
     await prepareStage(ctx(e));
     await runStage(ctx(e), script('s', 'true'), 'step_script');
     await cleanupStage(ctx(e));
@@ -177,7 +178,7 @@ describe('lifecycle', () => {
 
   test('a refused finish falls back to delete; a VM already gone is fine', async () => {
     setup({ finishStatus: 409 });
-    const e = env({ CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'c:/c' });
+    const e = env({ PLATINUM_RUNNER_CACHES: 'c:/c' });
     await prepareStage(ctx(e));
     await cleanupStage(ctx(e));
     expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
@@ -241,14 +242,15 @@ describe('prepare', () => {
     await cleanupStage(ctx(e));
   });
 
-  test('OIDC: a refused exchange falls back to the key, or fails without one', async () => {
+  test('OIDC: a refused exchange fails the job, with or without a key (no fallback)', async () => {
     setup({ oidc: { token: 'other', key: 'pt_minted' } });
-    await prepareStage(ctx(env({ CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' })));
-    expect(err).toContain('falling back to PLATINUM_API_KEY');
-    expect(api.callsTo('POST', /^\/v1\/sandboxes$/)[0]!.headers.authorization).toBe('Bearer pt_test_key');
-    await cleanupStage(ctx(env()));
+    await expect(prepareStage(ctx(env({ CUSTOM_ENV_PLATINUM_ID_TOKEN: 'jwt-abc' })))).rejects.toThrow(/refused this job's OIDC token/);
+    expect(api.callsTo('POST', /^\/v1\/sandboxes$/)).toHaveLength(0);
     const { PLATINUM_API_KEY: _, ...noKey } = env();
-    await expect(prepareStage(ctx({ ...noKey, CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' }))).rejects.toThrow(/OIDC exchange failed/);
+    await expect(prepareStage(ctx({ ...noKey, CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' }))).rejects.toThrow(/refused this job's OIDC token/);
+    // With a key, the CI_JOB_JWT_V2 older GitLab puts in every job is not used: the key is.
+    await prepareStage(ctx(env({ CUSTOM_ENV_CI_JOB_JWT_V2: 'jwt-abc' })));
+    expect(api.callsTo('POST', /^\/v1\/sandboxes$/)[0]!.headers.authorization).toBe('Bearer pt_test_key');
   });
 
   test('template mode: a plain sandbox shaped like the runner size, no caches', async () => {
@@ -262,6 +264,7 @@ describe('prepare', () => {
     expect(api.callsTo('POST', /\/runner\/finish$/)).toHaveLength(0);
     expect(api.callsTo('DELETE', /^\/v1\/sandboxes\/sbx_1$/)).toHaveLength(1);
     await expect(prepareStage(ctx(env({ PLATINUM_TEMPLATE: 't', PLATINUM_RUNNER_CACHES: 'a:/a' })))).rejects.toThrow(/no named caches/);
+    await expect(prepareStage(ctx(env({ PLATINUM_TEMPLATE: 't', CUSTOM_ENV_PLATINUM_RUNNER_CACHES: 'a:/a' })))).rejects.toThrow(/no named caches/);
   });
 
   test('follows the sandbox origin only when it is safe', async () => {
