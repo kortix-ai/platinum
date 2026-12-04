@@ -4,7 +4,7 @@
 // after a close, the reconnect backoff, and the facts row (uptime, proxy, identity).
 
 import { normalizeAddress } from './live-session';
-import { hostOf } from './browser-tabs';
+import { hostOf, isNewTabPage } from './browser-tabs';
 
 // ── what the screen shows ──────────────────────────────────────────────────
 
@@ -180,9 +180,9 @@ export function addressTarget(input: string): { url: string; search: boolean } |
 }
 
 /** The address bar's text while it is not being edited: the URL without https:// and a bare trailing
- *  slash; a blank tab shows nothing (the placeholder asks where to go). */
+ *  slash; a blank tab and the New Tab page show nothing (the placeholder asks where to go). */
 export function displayUrl(url: string): string {
-  if (!url || url === 'about:blank') return '';
+  if (!url || url === 'about:blank' || isNewTabPage(url)) return '';
   if (!/^https?:\/\//i.test(url)) return url;
   return url.replace(/^https:\/\//i, '').replace(/^([^/?#]+)\/$/, '$1');
 }
@@ -235,13 +235,14 @@ export type Hidden = { kind: 'private' | 'internal' | 'devtools'; where: string 
 
 /**
  * Why the live view shows nothing of a tab, or null when it shows it. No link shows Chromium's own
- * pages (chrome://, an error page, file://) or its DevTools port. A drive link, the dashboard's, does
+ * pages (chrome://, an error page, file://) or its DevTools port. The New Tab page is the exception that
+ * is not "hidden": the view shows it as an empty New Tab with the address bar ready (BrowserView.tsx). A drive link, the dashboard's, does
  * not show a loopback or private address either: a public page's redirect can take a tab there (apps/api
  * liveScope.ts driveTarget). A view or control link does, so with one of those (an older API) such a tab
  * is shown. `mode` null (not answered yet) is read as the dashboard's drive.
  */
 export function hiddenTab(url: string, mode: string | null): Hidden {
-  if (!url || /^about:(blank|srcdoc)/i.test(url) || /^data:/i.test(url)) return null;
+  if (!url || /^about:(blank|srcdoc)/i.test(url) || /^data:/i.test(url) || isNewTabPage(url)) return null;
   let u: URL;
   try { u = new URL(url); } catch { return { kind: 'internal', where: url }; }
   if (u.protocol === 'blob:') return null;
@@ -320,6 +321,18 @@ const BROWSER_ID = /^brw_[0-9A-Za-z]{10,40}$/;
 export function viewIdFromSearch(search: string): string | null {
   const id = new URLSearchParams(search || '').get(VIEW_PARAM);
   return id && BROWSER_ID.test(id) ? id : null;
+}
+
+/** The full-size view's own address: what "Open" and "Launch & open" open, in a browser tab of its own. */
+export const viewHref = (id: string): string => `/dashboard${searchWithView('', id)}#browsers`;
+
+/** Opens `href` in a new browser tab, cut off from this page (no window.opener), and returns it; null when
+ *  the browser blocked it (the caller then opens the view in place). `open` is window.open. */
+export function openViewTab(open: (url: string, target: string) => any, href: string): any {
+  const w = open(href, '_blank');
+  if (!w) return null;
+  try { w.opener = null; } catch { /* cross-origin: nothing to cut */ }
+  return w;
 }
 
 /** The location's search with the view's browser set (or removed, for null), other params kept. */

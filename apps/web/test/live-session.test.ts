@@ -7,6 +7,7 @@ import {
   OWNER_CALL_MS, OWNER_METHODS, heldButton, isPasteKey, keyParams, refusal, linkFromFragment, modifiers, mouseParams, normalizeAddress, openLiveSession, ownerChannel, toPage, wheelParams,
   type LiveSnapshot, type OwnerChannel, type SocketLike,
 } from '../app/dashboard/live-session';
+import { addressTarget } from '../app/dashboard/browser-view';
 
 type Sent = { id: number; method: string; params: any; sessionId?: string };
 
@@ -265,11 +266,10 @@ test('with no tab shown, an address opens a new tab on it; a refused tab says wh
   assert.equal(h.state.navError, h.state.note);
 });
 
-test('a browser whose only page is Chromium\'s own is empty, not connecting; the first web page leaves that state', async () => {
-  // A fresh full-access browser before #3993 had one tab, chrome://newtab/: the panel showed "no open page" with a
-  // waiting dot, forever, and nothing to do.
+test('a browser whose only page is Chromium\'s own (not the New Tab) is empty, not connecting; the first web page leaves that state', async () => {
+  // Before #3993 a fresh browser's lone chrome:// page left the panel on "no open page" with a waiting dot, forever.
   const h = harness({
-    reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [page('NTP', 'chrome://newtab/', 'New Tab')] } } : browser(m)),
+    reply: (m) => (m.method === 'Target.getTargets' ? { result: { targetInfos: [page('S', 'chrome://settings/', 'Settings')] } } : browser(m)),
   });
   h.sock().onopen?.();
   for (let i = 0; i < 10; i++) await h.settle();
@@ -288,9 +288,108 @@ test('a browser whose only page is Chromium\'s own is empty, not connecting; the
   assert.equal(h.state.state, 'empty');
 });
 
+/** A headful browser as Prod's owner saw it (#4016): one tab, Chromium's New Tab page, over a drive link. */
+const ntpBrowser = (extra?: (m: Sent) => any) => (m: Sent) => extra?.(m) ?? (m.method === 'Target.getTargets'
+  ? { result: { targetInfos: [page('NTP', 'chrome://newtab/', 'New Tab')] } }
+  : m.method === 'Platinum.getLiveInfo' ? { result: { mode: 'drive' } } : browser(m));
+
+test('a headful browser whose only tab is the New Tab page: listed, shown live at once, never attached or probed', async () => {
+  // Prod showed a black screen with a waiting dot and "Take control" off: the view tried to attach to and
+  // screencast chrome://newtab/, which no live link shows.
+  const h = harness({ reply: ntpBrowser() });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.deepEqual(h.state.tabs!.map((t) => [t.id, t.url]), [['NTP', 'chrome://newtab/']]);
+  assert.equal(h.state.agent, 'NTP');
+  assert.equal(h.state.watched, 'NTP');
+  assert.equal(h.state.state, 'live');
+  assert.equal(h.state.switching, false);
+  assert.deepEqual(h.state.nav, { back: false, forward: false });
+  for (const method of ['Target.attachToTarget', 'Runtime.evaluate', 'Page.startScreencast', 'Page.captureScreenshot']) {
+    assert.ok(!h.sent.some((m) => m.method === method), method);
+  }
+  // Nothing to send input to, nothing to reload: dropped, never sent.
+  const before = h.sent.length;
+  h.session.cmd('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a' });
+  h.session.reload();
+  assert.equal(h.sent.length, before);
+  // Handing control back with the agent on the New Tab: nothing to bring forward, answered at once (no 3 s wait).
+  assert.equal(await h.session.front('NTP'), false);
+  assert.equal(h.sent.length, before);
+  assert.equal(h.timers.length, 0);
+});
+
+test('the omnibox on the New Tab: google.com opens https://google.com/ in a tab of its own, shown and attached; the New Tab stays', async () => {
+  const h = harness({ reply: ntpBrowser((m) => (m.method === 'Target.createTarget' ? { result: { targetId: 'G' } } : undefined)) });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  // What Enter in the omnibox sends (BrowserView.tsx Omnibox: addressTarget, then live.navigate).
+  const to = addressTarget('google.com')!;
+  assert.deepEqual(to, { url: 'https://google.com/', search: false });
+  assert.equal(await h.session.navigate(to.url), true);
+  const created = h.sent.filter((m) => m.method === 'Target.createTarget');
+  assert.deepEqual(created.map((m) => [m.params, m.sessionId]), [[{ url: 'https://google.com/' }, undefined]]);
+  // Never a Page.navigate on the New Tab (a live link refuses any command there).
+  assert.ok(!h.sent.some((m) => m.method === 'Page.navigate'));
+  assert.equal(h.state.watched, 'G');
+  assert.ok(h.sent.some((m) => m.method === 'Target.attachToTarget' && m.params.targetId === 'G'));
+  h.sock().deliver({ method: 'Target.targetCreated', params: { targetInfo: page('G', 'https://google.com/', 'Google') } });
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.deepEqual(h.state.tabs!.map((t) => [t.id, t.by]), [['NTP', undefined], ['G', 'person']]);
+  // Words search, from the New Tab too.
+  const words = addressTarget('platinum sandboxes')!;
+  assert.equal(words.search, true);
+  h.session.watch('NTP');
+  assert.equal(h.state.watched, 'NTP');
+  assert.equal(h.state.state, 'live');
+  await h.session.navigate(words.url);
+  assert.equal(h.sent.filter((m) => m.method === 'Target.createTarget').at(-1)!.params.url, 'https://duckduckgo.com/?q=platinum%20sandboxes');
+});
+
+test('the omnibox on a web page goes there in the same tab; + opens a real new tab (about:blank), shown and attached', async () => {
+  const h = harness({
+    reply: ntpBrowser((m) => {
+      if (m.method === 'Target.getTargets') return { result: { targetInfos: [page('NTP', 'chrome://newtab/', 'New Tab'), page('A', 'https://a.example/', 'A')] } };
+      if (m.method === 'Target.createTarget') return { result: { targetId: 'N2' } };
+      if (m.method === 'Page.navigate') return { result: { frameId: 'f' } };
+      return undefined;
+    }),
+  });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  h.session.watch('A');
+  await h.settle();
+  assert.equal(await h.session.navigate(addressTarget('google.com')!.url), true);
+  const nav = h.sent.filter((m) => m.method === 'Page.navigate');
+  assert.deepEqual(nav.map((m) => [m.params, m.sessionId]), [[{ url: 'https://google.com/' }, 's-A']]);
+  assert.ok(!h.sent.some((m) => m.method === 'Target.createTarget'));
+  // The tab strip's +: a real tab on about:blank (BrowserView.tsx newTab, which then focuses the omnibox).
+  assert.equal(await h.session.openTab(), 'N2');
+  await h.settle();
+  assert.deepEqual(h.sent.filter((m) => m.method === 'Target.createTarget').map((m) => m.params), [{ url: 'about:blank' }]);
+  assert.equal(h.state.watched, 'N2');
+  assert.ok(h.sent.some((m) => m.method === 'Target.attachToTarget' && m.params.targetId === 'N2'));
+});
+
+test('the New Tab going to a web page (the agent typed there) is attached and screencast then', async () => {
+  const h = harness({ reply: ntpBrowser() });
+  h.sock().onopen?.();
+  for (let i = 0; i < 10; i++) await h.settle();
+  assert.equal(h.state.watched, 'NTP');
+  h.sock().deliver({ method: 'Target.targetInfoChanged', params: { targetInfo: page('NTP', 'https://agent.example/', 'Agent') } });
+  for (let i = 0; i < 5; i++) await h.settle();
+  assert.equal(h.state.watched, 'NTP');
+  assert.deepEqual(h.sent.filter((m) => m.method === 'Target.attachToTarget').map((m) => m.params.targetId), ['NTP']);
+  assert.ok(h.sent.some((m) => m.method === 'Page.startScreencast' && m.sessionId === 's-NTP'));
+  h.session.painted('s-NTP');
+  assert.equal(h.state.state, 'live');
+});
+
 test('a control link refuses opening and moving tabs: the first refusal sends that call and every later one to the owner\'s connection', async () => {
-  // The dashboard's view is a control live link, whose scope (apps/api liveScope.ts) refuses Target.createTarget,
-  // Page.navigate and Page.navigateToHistoryEntry: "a control live link sends input and watches, nothing else".
+  // A control live link's scope (apps/api liveScope.ts) refuses Target.createTarget, Page.navigate and
+  // Page.navigateToHistoryEntry: "a control live link sends input and watches, nothing else". A session given an
+  // owner's connection (SessionDeps.owner) sends them there. No viewer passes one now: the dashboard's is a drive
+  // link, which takes them itself (browser-parts.tsx; live-embed.test.ts holds that).
   const owned: Array<[string | null, string, any]> = [];
   const owner: OwnerChannel = async (targetId, run) => run(async (method, params) => {
     owned.push([targetId, method, params]);

@@ -14,7 +14,7 @@ import {
 } from '@phosphor-icons/react';
 import { Button } from '@/components/ui/button';
 import { normalizeAddress } from './live-session';
-import { ago, hostOf } from './browser-tabs';
+import { ago, hostOf, isNewTabPage } from './browser-tabs';
 import { addressTarget, hueOf } from './browser-view';
 import { useLiveView } from './use-live';
 
@@ -68,30 +68,26 @@ export const topToast = (text, sub) => pushTop?.(text, sub);
 
 // ── the live session of one browser ─────────────────────────────────────────
 // The viewer is the shared live session (live-session.ts, through use-live.ts), the same one the
-// embeddable page (app/live) runs. It watches and drives over a control live link, never the browser's
-// CDP URL, so a person driving here is not held back by a handoff. Opening, closing and moving tabs go
-// on that link when it takes them; one that refuses them sends them over the owner's own CDP URL,
-// minted for those calls only (live-session.ts ownerChannel).
+// embeddable page (app/live) runs. It watches and drives over a drive live link, never the browser's
+// CDP URL: a control link that may also open, close and move tabs (apps/api liveScope.ts), so the tab
+// strip, the address bar, back, forward and reload all go on that one link, and keep working while this
+// page holds a handoff (which holds the browser's CDP URL, as it holds the agent's). Nothing stands in for
+// it: a control link refuses every tab-strip call ("a control live link sends input and watches, nothing
+// else"), so an API that refuses the drive mode is the view's error, said in words (DRIVE_REFUSED).
 // `extra`: the live link's Platinum.* events (a handoff started or ended) and its open socket.
+export const DRIVE_REFUSED = 'The live view needs a drive live link (to open tabs and go to addresses), and the API refused one';
+export async function mintDrive(api, browserId) {
+  let r;
+  try { r = await api.post(`/v1/browsers/${browserId}/live-url`, { mode: 'drive', ttl_seconds: 900 }, { quiet: true }); }
+  catch (e) { if (e?.status === 400) throw new Error(`${DRIVE_REFUSED}: ${errText(e)}`); throw e; }
+  return { url: r.cdp_url, exp: r.expires_at };
+}
 export function useBrowserLive(api, browser, extra = {}) {
   return useLiveView({
     ...extra,
     key: browser.id,
     active: browser.status === 'running',
-    ownerMint: async () => {
-      const r = await api.post(`/v1/browsers/${browser.id}/cdp-url`, { ttl_seconds: 300 }, { quiet: true });
-      return { url: r.cdp_url, exp: r.expires_at };
-    },
-    // A drive link: a control link that may also open, close and move tabs, so the tab strip and the
-    // address bar work while this page holds a handoff (the owner's CDP URL is held by it, as the agent's
-    // is). An API without that mode refuses it (400); its control link sends those calls over the owner's
-    // connection instead.
-    mint: async () => {
-      const at = (mode) => api.post(`/v1/browsers/${browser.id}/live-url`, { mode, ttl_seconds: 900 }, { quiet: true });
-      let r;
-      try { r = await at('drive'); } catch (e) { if (e?.status !== 400) throw e; r = await api.post(`/v1/browsers/${browser.id}/live-url`, { mode: 'control', ttl_seconds: 900 }, { quiet: true }); }
-      return { url: r.cdp_url, exp: r.expires_at };
-    },
+    mint: () => mintDrive(api, browser.id),
   });
 }
 
@@ -112,9 +108,13 @@ export const dotClass = (live, status) => 'brw-dot ' + (status !== 'running' ? '
 
 /** Running and connected, but no page to show: no tab is open, or only Chromium's own pages. */
 export const noPage = (live, browser) => browser.status === 'running' && live.state === 'empty';
-/** The shown tab is blank: a white page that says nothing, so the view asks where to go. */
-export const blankTab = (live, browser) => browser.status === 'running' && live.state === 'live' && !live.switching
-  && live.tabs.find((t) => t.id === live.watched)?.url === 'about:blank';
+/** The shown tab is blank (a white page that says nothing) or Chromium's New Tab page (never shown), so the
+ *  view asks where to go. */
+export const blankTab = (live, browser) => {
+  if (browser.status !== 'running' || live.state !== 'live' || live.switching) return false;
+  const url = live.tabs.find((t) => t.id === live.watched)?.url;
+  return url === 'about:blank' || isNewTabPage(url);
+};
 
 // No page to show, or a blank one: an address field that opens the page here. An address goes to the
 // blank tab, or a new tab when none is open; nothing typed opens a blank tab. With `search`, words
@@ -136,7 +136,8 @@ export function OpenPage({ live, blank, autoFocus, onOpened, search }) {
     if (ok) { setText(''); onOpened?.(); } else setErr(FAILED);
   };
   return h('form', { className: 'brw-open', onSubmit: go, onClick: (e) => e.stopPropagation(), onMouseDown: (e) => e.stopPropagation(), onKeyDown: (e) => e.stopPropagation() },
-    h('div', { className: 'brw-open-title' }, blank ? 'Blank page' : 'No page is open'),
+    h('div', { className: 'brw-open-title' }, !blank ? 'No page is open'
+      : isNewTabPage(live.tabs.find((t) => t.id === live.watched)?.url) ? 'New Tab' : 'Blank page'),
     h('div', { className: 'brw-open-sub' }, blank ? 'Go to an address to start.' : 'Open one to watch it and use it here.'),
     h('div', { className: 'brw-open-row' },
       h('input', { className: 'brw-open-input', value: text, autoFocus, disabled: busy, spellCheck: false, autoComplete: 'off',

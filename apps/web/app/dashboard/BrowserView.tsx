@@ -19,10 +19,10 @@ import { createPortal } from 'react-dom';
 import { ToneBadge } from '@/components/tone-badge';
 import { Button } from '@/components/ui/button';
 import {
-  Activity, Fav, LiveCanvas, OpenPage, Svg, badgeClass, blankTab, errText, h, label, topToast, useBrowserLive,
+  Activity, DRIVE_REFUSED, Fav, LiveCanvas, OpenPage, Svg, badgeClass, blankTab, errText, h, label, topToast, useBrowserLive,
 } from './browser-parts';
 import { isPasteKey, keyParams, mouseParams, wheelParams } from './live-session';
-import { tabName } from './browser-tabs';
+import { isNewTabPage, tabName } from './browser-tabs';
 import {
   activeHandoff, addressTarget, controllerOf, displayUrl, endOwnHandoff, fitRect, hiddenTab, hiddenText, isSecure, isTransitional, needsRescreen, nextAfterClose, openedNote, releasePlan,
   phaseOf, pressTakes, proxyLine, reconnectDelay, screencastSize, timeLeft, uaSummary, uptime,
@@ -120,6 +120,16 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   // a placeholder says so, instead of a blank or a stale frame.
   const hidden = cur && (phase === 'live' || phase === 'connecting') ? hiddenTab(cur.url, live.mode) : null;
   const notShown = !!hidden;
+  // The shown tab is Chromium's New Tab page (a headful browser's first tab): an empty New Tab, live, with
+  // the address bar focused; what is typed there opens in a tab of its own (live-session.ts navigate).
+  const ntp = !!cur && phase === 'live' && isNewTabPage(cur.url);
+
+  // In a tab of its own (Open, Launch & open), the tab's title names the browser.
+  useEffect(() => {
+    const prev = document.title;
+    document.title = `${b ? label(b) : id} · Browser`;
+    return () => { document.title = prev; };
+  }, [b?.name, id]);
 
   // One clock for every countdown on the page (uptime, handoff, reconnect, a start's elapsed time).
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
@@ -179,7 +189,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     }
     interactRef.current = true; setInteract(true); setNotice('');
     live.cmd('Page.bringToFront', {});
-    cvRef.current?.focus({ preventScroll: true });
+    // On the New Tab there is no page to type into: the address bar takes the keys.
+    if (ntp) addrRef.current?.focus(); else cvRef.current?.focus({ preventScroll: true });
     if (mineRef.current) return;
     try {
       const r = await api.post(`/v1/browsers/${id}/handoff`, { block: 'input', timeout_seconds: HANDOFF_S, instructions: 'Taken from the dashboard' }, { quiet: true });
@@ -195,7 +206,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         setNotice('Someone else took control first.'); setTick((x) => x + 1);
       } else setNotice(`You are driving, but the agent is not held: ${errText(e)}`);
     }
-  }, [api, id, controller, canDrive, notShown, live]);
+  }, [api, id, controller, canDrive, notShown, ntp, live]);
 
   // Handing control back: the agent's tab (its newest activity, never one the person opened) comes back
   // to the front over this page's own link, before the handoff ends, so the agent goes on where it was;
@@ -258,6 +269,8 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   useEffect(() => { if (!canDrive && interactRef.current) void release(false); }, [canDrive]);
   // Headless Chromium takes input in its front tab only: a switch while driving brings the new tab forward.
   useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);
+  // The New Tab, shown: the address bar is focused, as Chrome's is on a new tab.
+  useEffect(() => { if (ntp) setTimeout(() => addrRef.current?.focus(), 0); }, [ntp, live.watched]);
   // A notice or a refusal from the browser stays a few seconds.
   useEffect(() => { if (!notice) return; const t = setTimeout(() => setNotice(''), 8000); return () => clearTimeout(t); }, [notice]);
 
@@ -416,7 +429,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
             h(NavButton, { n: 'fwd', label: 'Forward', disabled: !canDrive || !cur || !live.nav.forward, onClick: () => live.history(1) }),
             live.loading
               ? h(NavButton, { n: 'x', label: 'Stop', disabled: !canDrive, onClick: () => live.stop() })
-              : h(NavButton, { n: 'reload', label: 'Reload', disabled: !canDrive || !cur, onClick: () => live.reload() }),
+              : h(NavButton, { n: 'reload', label: 'Reload', disabled: !canDrive || !cur || ntp, onClick: () => live.reload() }),
             h(Omnibox, { live, cur, enabled: canDrive, inputRef: addrRef, onDone: () => { if (interactRef.current) cvRef.current?.focus({ preventScroll: true }); } }),
             h('button', { type: 'button', className: 'bv-follow' + (live.follow ? ' on' : ''), 'aria-pressed': live.follow, disabled: !canDrive,
               title: 'Show whichever tab the agent is using', onClick: () => live.setFollow(!live.follow) }, h(Svg, { n: 'follow', s: 13 }), h('span', { className: 'bv-wide' }, 'Follow agent')),
@@ -427,7 +440,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
         h('div', { ref: stageRef, className: 'bv-stage' },
           // The page's frame: only while there is a page to show (live, or its last frame while connecting).
           h('div', { className: 'bv-frame' + (you ? ' you' : '') + (phase === 'live' ? '' : ' dim')
-            + (!hidden && (phase === 'live' || ((phase === 'connecting' || phase === 'lost') && live.last.current)) ? '' : ' hidden'),
+            + (!hidden && !ntp && (phase === 'live' || ((phase === 'connecting' || phase === 'lost') && live.last.current)) ? '' : ' hidden'),
             style: { width: rect.width, height: rect.height, left: rect.left, top: rect.top } },
             h(LiveCanvas, { live, innerRef: cvRef, tabIndex: phase === 'live' ? 0 : -1, className: 'bv-canvas',
               'aria-label': you ? 'The page. You are in control: Esc gives it back.' : 'The page. Click to take control.',
@@ -438,19 +451,21 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
               onKeyDown: key('keyDown'), onKeyUp: key('keyUp'), onPaste: paste,
               onBlur: () => { flushMove(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
-          hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
+          ntp ? h(NewTabSurface, { onFocus: () => addrRef.current?.focus() })
+            : hidden ? h(HiddenCard, { hidden, live, onNew: newTab }) : h(StageCard, { phase, b, live, blank, now, enteredAt, retryAt, onResume: () => doAct('resume'), onDelete: () => doAct('delete'), onBack: onClose, onReconnect: () => { tries.current = 0; live.restart(); }, readErr })),
 
         // ── status bar ──
         h('footer', { className: 'bv-status' },
           h('span', { className: 'bv-dot ' + (phase === 'live' || phase === 'empty' ? 'on' : phase === 'failed' || phase === 'gone' ? 'err' : phase === 'paused' ? 'off' : 'wait') }),
           h('span', { className: 'bv-status-phase' }, hidden ? 'Not shown' : PHASE_TEXT[phase] + (phase === 'lost' && retryAt > now ? ` in ${Math.ceil((retryAt - now) / 1000)} s` : '')),
-          cur && canDrive && h('span', { className: 'brw-trunc bv-status-url' }, cur.url || 'New tab'),
+          cur && canDrive && h('span', { className: 'brw-trunc bv-status-url' }, ntp ? 'New Tab' : cur.url || 'New tab'),
           h('span', { className: 'flex-1' }),
-          phase === 'live' && !hidden && h('span', { className: 'bv-wide tabular-nums' }, `${live.sess.current.w} × ${live.sess.current.h}`),
+          phase === 'live' && !hidden && !ntp && h('span', { className: 'bv-wide tabular-nums' }, `${live.sess.current.w} × ${live.sess.current.h}`),
           h('span', { className: 'bv-status-hint' },
             hidden ? 'This tab is not shown in the live view' : you ? (metaAsCtrl ? 'You are in control · ⌘ is sent as Ctrl · Esc gives control back · Shift+Esc sends Esc'
               : 'You are in control · Esc gives control back · Shift+Esc sends Esc to the page')
-              : controller === 'other' ? 'Someone else is driving' : phase === 'live' ? 'Watching · click the page to take control' : ''))),
+              : controller === 'other' ? 'Someone else is driving' : ntp ? 'New Tab · type an address above to open a page'
+              : phase === 'live' ? 'Watching · click the page to take control' : ''))),
 
       // ── details and activity ──
       panel && h('aside', { className: 'bv-panel', 'aria-label': 'Details and activity' },
@@ -611,6 +626,17 @@ function ControlPill({ controller, handoff, enabled, now, onTake, onRelease, onE
       h(Svg, { n: 'hand', s: 13 }), 'Take control'));
 }
 
+// Chromium's New Tab page (browser-tabs.ts isNewTabPage): never shown (a live link takes no command on
+// Chromium's own pages), so it is an empty New Tab here, as Chrome's is before you type. The address bar
+// is focused; what is typed there opens in a tab of its own, and the New Tab stays for whoever opened it.
+function NewTabSurface({ onFocus }) {
+  return h('div', { className: 'bv-overlay bv-ntp', onMouseDown: (e) => { e.preventDefault(); onFocus(); } },
+    h('div', { className: 'bv-card bv-ntp-card', role: 'status' },
+      h('div', { className: 'bv-card-icon' }, h(Svg, { n: 'globe', s: 18 })),
+      h('div', { className: 'bv-card-title' }, 'New Tab'),
+      h('div', { className: 'bv-card-sub' }, 'Search or type a URL in the address bar above. The page opens in a tab of its own.')));
+}
+
 // The shown tab is where the live view does not show (browser-view.ts hiddenTab): say where, and why.
 function HiddenCard({ hidden, live, onNew }) {
   const { title, body } = hiddenText(hidden);
@@ -653,6 +679,13 @@ function StageCard({ phase, b, live, blank, now, enteredAt, retryAt, onResume, o
       return card('', h('div', { className: 'bv-card-title' }, 'This browser is gone'), h('div', { className: 'bv-card-sub' }, 'It was deleted, or it is not in this organization.'),
         h('div', { className: 'bv-card-actions' }, h(Button, { variant: 'secondary', size: 'sm', onClick: onBack }, 'Back to browsers')));
     case 'lost':
+      // The API refused the view's drive link: no reconnect fixes that, so it is said as what it is.
+      if (String(live.note || '').startsWith(DRIVE_REFUSED)) {
+        return card('err', h('div', { className: 'bv-card-icon err' }, h(Svg, { n: 'warn', s: 18 })),
+          h('div', { className: 'bv-card-title' }, 'The live view cannot connect'),
+          h('div', { className: 'bv-card-sub bv-card-why' }, live.note),
+          h('div', { className: 'bv-card-actions' }, h(Button, { variant: 'secondary', size: 'sm', onClick: onReconnect }, 'Try again')));
+      }
       return h('div', { className: 'bv-banner', role: 'status' },
         h('span', { className: 'bv-dot wait' }),
         h('span', null, 'Connection lost. ', retryAt > now ? `Reconnecting in ${Math.ceil((retryAt - now) / 1000)} s…` : 'Reconnecting…',

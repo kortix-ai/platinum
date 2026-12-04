@@ -15,7 +15,7 @@ import {
   Activity, Fav, LiveCanvas, OpenPage, Svg, TopToasts, badgeClass, blankTab, errText, h, label, noPage, topToast, useBrowserLive,
 } from './browser-parts';
 import { BrowserView } from './BrowserView';
-import { searchWithView, viewIdFromSearch } from './browser-view';
+import { openViewTab, searchWithView, viewHref, viewIdFromSearch } from './browser-view';
 // the TAB_META entry, the `globe` icon and one sidebar entry in page.tsx are
 // the whole frontend footprint. Generic primitives arrive through the `ui` prop.
 //
@@ -41,7 +41,7 @@ const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']
 // card, the activity list) are in browser-parts.tsx; the full-size view is BrowserView.tsx.
 
 // The screen in the panel: a slim bar naming the watched tab above the whole
-// page, scaled to fit; a click opens it full size (BrowserView.tsx).
+// page, scaled to fit; a click opens it full size, in a browser tab of its own (BrowserView.tsx).
 function LiveScreen({ live, browser, onOpen }) {
   const running = browser.status === 'running';
   const cur = live.tabs.find((t) => t.id === live.watched);
@@ -56,10 +56,10 @@ function LiveScreen({ live, browser, onOpen }) {
       h('span', { className: 'brw-trunc flex-1' }, cur ? (urlLabel(cur.url) || tabName(cur)) : ''),
       isLive && h('span', { className: 'brw-live' }, h('span', { className: 'brw-dot on' }), 'live')),
     h('div', { className: 'brw-screen' + (isLive ? ' is-live' : ' is-dim'), role: isLive ? 'button' : undefined, tabIndex: isLive ? 0 : -1,
-      'aria-label': isLive ? 'open the live view full size' : undefined,
+      'aria-label': isLive ? 'open the live view in a new tab' : undefined,
       onClick: () => isLive && onOpen(), onKeyDown: (e) => { if (isLive && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } } },
       h(LiveCanvas, { live, className: 'brw-canvas' }),
-      isLive && !live.switching && !blank && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'open full size'),
+      isLive && !live.switching && !blank && h('div', { className: 'brw-hover' }, h(Svg, { n: 'max', s: 15 }), 'open in a new tab'),
       (empty || blank) && h('div', { className: 'brw-msg' }, h(OpenPage, { live, blank, onOpened: onOpen })),
       msg && h('div', { className: 'brw-msg' },
         running && live.state !== 'closed' && h('span', { className: 'brw-dot wait' }),
@@ -165,7 +165,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending, onFull }
     h('span', null, b ? label(b) : 'Browser'),
     b && h(ToneBadge, { cls: badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
-    b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open full size', 'aria-label': 'open full size', onClick: onFull }, h(Svg, { n: 'max', s: 15 })),
+    b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open in a new tab', 'aria-label': 'open in a new tab', onClick: onFull }, h(Svg, { n: 'max', s: 15 })),
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
     b.status === 'running' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
     b.status === 'paused' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
@@ -282,6 +282,18 @@ export function BrowsersTab({ api, me, ui }) {
     history.pushState({ ptBrowserView: id }, '', window.location.pathname + searchWithView(window.location.search, id) + window.location.hash);
     setViewId(id);
   }, []);
+  // "Open" and "Launch & open": the full-size view in a browser tab of its own (Chrome-like, as a browser
+  // is), at its own address (viewHref). A browser that blocks the tab gets the view here instead.
+  const openFull = useCallback((bid) => { if (!openViewTab((u, t) => window.open(u, t), viewHref(bid))) openView(bid); }, [openView]);
+  // Launch & open's tab is opened inside the click, while the create runs (a tab opened once it answers is
+  // a popup the browser blocks), on a page that says so; it goes to the new browser's view once it answers.
+  const launchTab = useCallback(() => {
+    const w = openViewTab((u, t) => window.open(u, t), 'about:blank');
+    try {
+      if (w) { w.document.title = 'Launching a browser…'; w.document.body.style.cssText = 'margin:0;background:#09090b;color:#a1a1aa;font:14px system-ui;display:grid;place-items:center;height:100vh'; w.document.body.textContent = 'Launching a browser…'; }
+    } catch { /* not ours to write: it still goes to the view */ }
+    return w;
+  }, []);
   const closeView = useCallback(() => {
     // Opened from here: Back returns to the list as it was. Opened from a link: drop the param.
     if (history.state?.ptBrowserView) history.back();
@@ -368,7 +380,7 @@ export function BrowsersTab({ api, me, ui }) {
                       h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                         b.status === 'running' && h(IconBtn, { icon: 'pause', label: 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }),
                         b.status === 'paused' && h(IconBtn, { icon: 'resume', label: 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }),
-                        b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open full size', 'aria-label': 'open ' + label(b) + ' full size', onClick: () => openView(b.id) }, h(Svg, { n: 'max', s: 15 })),
+                        b.status !== 'failed' && h(Button, { variant: 'ghost', size: 'sm', icon: true, title: 'Open in a new tab', 'aria-label': 'open ' + label(b) + ' in a new tab', onClick: () => openFull(b.id) }, h(Svg, { n: 'max', s: 15 })),
                         h(IconBtn, { icon: 'trash', label: 'delete', danger: true, disabled: busy === 'deleting…', onClick: () => act(b, 'delete') }),
                       ));
                   })))),
@@ -379,12 +391,16 @@ export function BrowsersTab({ api, me, ui }) {
       h(Button, { variant: 'ghost', size: 'sm', onClick: () => setWant((w) => w + nextStep(rows.length, total)) },
         `Show ${nextStep(rows.length, total)} more`)),
 
-    showNew && h(NewBrowserPanel, { api, ui, me, onClose: () => setShowNew(false),
-      // Launch & open: a panel still open closes on the new browser's full-size view (BrowserView.tsx),
-      // where a click on the page takes control; one closed while it started stays closed.
-      onCreated: (b, open) => { if (open) { setShowNew(false); if (b?.id) openView(b.id); } reload(); } }),
+    showNew && h(NewBrowserPanel, { api, ui, me, onClose: () => setShowNew(false), onLaunch: launchTab,
+      // Launch & open: the new browser's full-size view (BrowserView.tsx), where a click on the page takes
+      // control, in the tab the click opened; without one (blocked), here, while the panel is still open.
+      onCreated: (b, open, tab) => {
+        if (open) setShowNew(false);
+        if (b?.id && tab && !tab.closed) tab.location.replace(viewHref(b.id)); else if (open && b?.id) openView(b.id);
+        reload();
+      } }),
     openId && !viewId && h(BrowserDrawer, { api, ui, id: openId, act, pending,
-      onClose: () => setOpenId(null), onChanged: reload, onFull: () => openView(openId) }),
+      onClose: () => setOpenId(null), onChanged: reload, onFull: () => openFull(openId) }),
     viewId && h(BrowserView, { api, ui, id: viewId, act, pending, onClose: closeView }),
   );
 }

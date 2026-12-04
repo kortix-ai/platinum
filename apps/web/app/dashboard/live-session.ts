@@ -13,7 +13,7 @@
 // The socket's URL is a credential (a CDP URL, or a live link). It is held only here and in
 // the socket, never rendered or logged.
 
-import { addKnown, agentOf, applyEvent, seedEntries, type Entry, type Tab } from './browser-tabs';
+import { addKnown, agentOf, applyEvent, isNewTabPage, seedEntries, type Entry, type Tab } from './browser-tabs';
 
 export const SHOT = { format: 'jpeg', quality: 72, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1 } as const;
 export const TRAIL_MAX = 60;
@@ -98,7 +98,8 @@ export type LiveSession = {
   /** Open a tab on `url` (default about:blank) and show it. Resolves with the tab's id, or null. */
   openTab(url?: string): Promise<string | null>;
   /** Go to what the user typed (normalizeAddress) in the watched tab, or a new tab when none is
-   *  shown. Resolves false when the address is refused or the browser refused the navigation. */
+   *  shown or the shown one is Chromium's New Tab page (a live link takes no command there).
+   *  Resolves false when the address is refused or the browser refused the navigation. */
   navigate(input: string): Promise<boolean>;
   /** One step back (-1) or forward (+1) in the watched tab's history; nothing at either end. */
   history(delta: -1 | 1): void;
@@ -147,6 +148,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   const opened = new Set<string>();                  // tabs this view opened (the person's), until listed
   let fronting: { id: string; done: (ok: boolean) => void } | null = null;
   let trail: Row[] = [];
+  // The New Tab page shown without a session (watch), until it goes to a web page and is attached.
+  let bare: string | null = null;
 
   const send = (method: string, params?: object, sessionId?: string, cb?: (m: Msg) => void) => {
     if (ws.readyState !== 1) return;
@@ -172,7 +175,18 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
     }
     const had = want;
     if (want) own.delete(want);
-    sess.sid = null; want = targetId; own.add(targetId);
+    sess.sid = null; want = targetId; bare = null;
+    // Chromium's New Tab page (a headful browser's first tab): listed, but never attached, since a live
+    // link takes no command on Chromium's own pages, and nothing to paint. It is shown at once as an
+    // empty New Tab (live), and an address typed there opens in a new tab (navigate). Should the tab go
+    // to a web page, it is attached then (onTarget).
+    if (isNewTabPage(map.get(targetId)?.url)) {
+      bare = targetId;
+      deps.onChange({ watched: targetId, switching: false, state: 'live', note: '', nav: { back: false, forward: false } });
+      clear();
+      return;
+    }
+    own.add(targetId);
     // From no page to one: not empty any more, live once it paints.
     deps.onChange({ watched: targetId, switching: true, ...(had ? {} : { state: 'connecting' as const }) });
     clear();
@@ -267,7 +281,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   // now so a skewed remote clock never outranks a live event.
   const probe = (done: () => void) => {
     const t0 = now();
-    const left = new Set(Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank').map((t) => t.id));
+    const left = new Set(Array.from(map.values()).filter((t) => t.url && t.url !== 'about:blank' && !isNewTabPage(t.url)).map((t) => t.id));
     let fin = false;
     const finish = () => { if (!fin) { fin = true; done(); } };
     if (!left.size) return finish();
@@ -305,7 +319,9 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
         });
       }, ms);
     }
-    if (method === 'Target.targetDestroyed' && id === want) { own.delete(id); want = null; sess.sid = null; }
+    if (method === 'Target.targetDestroyed' && id === want) { own.delete(id); want = null; sess.sid = null; bare = null; }
+    // The New Tab shown without a session went to a web page: attach it now.
+    if (id === bare && map.has(id) && !isNewTabPage(map.get(id)!.url)) { want = null; watch(id); }
     if (id === want && e?.kind === 'nav') for (const ms of [0, ...REREAD_MS]) later(() => { if (!closed && id === want) readHistory(); }, ms);
     if (ready && (deps.following() || !want)) followAgent();
   };
@@ -376,7 +392,7 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       const url = normalizeAddress(input);
       if (!url) return Promise.resolve(false);
       const target = want;
-      if (!sess.sid || !target) return openTab(url).then((id) => !!id);
+      if (!sess.sid || !target || isNewTabPage(map.get(target)?.url)) return openTab(url).then((id) => !!id);
       deps.onChange({ navError: '' });
       return busy(ownerCall(target, (owner) => owner('Page.navigate', { url }))).then((r) => {
         const why = r.error?.message || r.result?.errorText;
@@ -418,7 +434,8 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
       return new Promise((resolve) => send('Page.captureScreenshot', { format: 'png' }, sid, (r) => resolve(typeof r.result?.data === 'string' ? r.result.data : null)));
     },
     front(targetId) {
-      if (!map.has(targetId) || ws.readyState !== 1) return Promise.resolve(false);
+      // The New Tab page takes no command over a live link: nothing to bring forward, and no wait for it.
+      if (!map.has(targetId) || ws.readyState !== 1 || isNewTabPage(map.get(targetId)!.url)) return Promise.resolve(false);
       if (targetId === want && sess.sid) {
         const sid = sess.sid;
         return new Promise((resolve) => send('Page.bringToFront', {}, sid, (r) => resolve(!r.error)));

@@ -180,12 +180,13 @@ test('every CDP method the shared live viewer sends is in its scope: watching in
   // The dashboard's tab strip and address bar (live-session.ts OWNER_METHODS): the dashboard's own
   // viewer holds a drive link (browser-parts.tsx), whose scope takes every one of them, so they work
   // while its person holds a handoff. A view or control link refuses opening, closing or moving a page,
-  // so a holder of a shared link cannot navigate; with one (an API without drive) the dashboard sends
-  // them over the owner's own CDP URL. The live page calls none of its actions.
+  // so a holder of a shared link cannot navigate. Nothing stands in for the drive link (#4016: Prod's
+  // dashboard on a control link could not open a tab or go to an address). The live page calls none.
   const owner = [...(src.match(/export const OWNER_METHODS = \[([^\]]+)\]/)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1]!);
   expect(owner).toEqual(['Target.createTarget', 'Page.navigate', 'Page.getNavigationHistory', 'Page.navigateToHistoryEntry', 'Page.reload', 'Target.closeTarget', 'Page.stopLoading']);
   for (const m of owner) expect(DRIVE_METHODS).toContain(m);
-  expect(src).toContain("at('drive')");
+  expect(src).toContain("/live-url`, { mode: 'drive', ttl_seconds: 900 }");
+  expect(src).not.toContain("mode: 'control'");
   const livePage = readFileSync(join(web, 'live/live-page.tsx'), 'utf8');
   for (const call of ['.openTab(', '.navigate(', '.history(', '.reload(', '.closeTab(', '.stop(']) expect(livePage).not.toContain(call);
   for (const m of ['Target.createTarget', 'Page.navigate', 'Page.navigateToHistoryEntry', 'Target.closeTarget', 'Page.stopLoading']) {

@@ -445,7 +445,7 @@ The control plane checks every command on the link against its mode. The page's 
 
 A `drive` link judges every address by its name, as written. A public page can still redirect a tab to a private address. The link then shows that tab no frames and no stills, and sends it no input. It also holds that tab's frames and stills for 300 ms after the tab was last there. Its stills then wait for the tab's next frame, for up to one more second. A public name that resolves to a private address is not caught: the link shows and drives that tab. This hiding is best effort, because it relies on Chromium reporting each move of a tab. A `data:` page that a `drive` link opens runs its own script.
 
-The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff.
+The dashboard's own viewer uses a `drive` link, so its tab strip and address bar work while you hold a handoff. It uses no other link: if the API refuses the `drive` mode, the viewer says so and does not connect. The viewer opens in a browser tab of its own. A headful browser's first tab is Chromium's New Tab page. No live link shows that page, so the viewer shows an empty New Tab with the address bar ready. An address typed there opens in a new tab.
 
 A `control` or `drive` link acts from the browser's place on the network. A click on a page's link reaches whatever the browser can reach, including private networks beyond its host. A `drive` link browses as the browser's profile: it opens any public page signed in, an OAuth consent screen included. Mint `control` and `drive` links only for people you would let use the browser.
 

@@ -71,7 +71,10 @@ const OTP = `<title>otp</title><form method=post action=/redirect><input id=x na
  *  what it holds, so a live link reads both with Target.getTargetInfo. */
 const FIELD = `<title>c0:</title><style>body{margin:0}input{position:absolute;left:0;top:0;width:400px;height:120px;font-size:40px}</style>`
   + `<input id=pw><script>let c=0;const say=()=>{document.title='c'+c+':'+pw.value};pw.onmousedown=()=>{c++;say()};pw.oninput=say</script>`;
-const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP, '/field': FIELD };
+/** A page that counts its loads in its tab (sessionStorage) and says the count in its title: a reload shows. */
+const LOADS = `<title>loads</title><script>sessionStorage.n=String(Number(sessionStorage.n||0)+1);document.title='loads '+sessionStorage.n;`
+  + `let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP, '/field': FIELD, '/loads': LOADS };
 /** Pages a drive link watches flip between: their colour (a 1x1 still) and scroll offset (a frame's
  *  metadata) say which page a picture is of. A is on R_HOST, a public-looking name that resolves to
  *  127.0.0.1 (the by-name check shows it); B and the DevTools JSON are on 127.0.0.1 (hidden). */
@@ -821,6 +824,59 @@ test.skipIf(!chrome)('a drive link opens, moves and closes tabs on the web only;
   const agent = await cdp('agent');
   await agent.call('Target.closeTarget', { targetId: t });
   agent.close(); ctl.close(); drv.close();
+}, 30_000);
+
+test.skipIf(!chrome)('the dashboard on a headful-like browser (its tab on chrome://newtab/): a drive link lists the New Tab, opens a tab, goes to an address and reloads it', async () => {
+  // Prod (#4016): the dashboard's control link refused "+" and every address ("Target.createTarget is refused:
+  // a control live link sends input and watches, nothing else"), and a browser whose only tab was the New Tab
+  // page showed a black screen. The dashboard now drives over a drive link (apps/web browser-parts.tsx).
+  const agent = await cdp('agent');
+  const ntp = (await agent.call('Target.createTarget', { url: 'chrome://newtab/' })).result.targetId as string;
+  await Bun.sleep(300);
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  // The tab strip lists the New Tab as a page (apps/web browser-tabs.ts isNewTabPage), as Chromium reports it.
+  const listed = (await drv.call('Target.getTargets')).result.targetInfos.find((t: any) => t.targetId === ntp);
+  expect(listed?.type).toBe('page');
+  expect(listed?.url).toMatch(/^chrome:\/\/(newtab|new-tab-page)\/$/);
+  // The view never shows it and never acts there (a live link takes no command on Chromium's own pages):
+  // so the dashboard shows an empty New Tab, and an address typed there opens in a tab of its own.
+  const n = await attach(drv, ntp);
+  for (const [method, params] of [['Page.startScreencast', { format: 'jpeg' }], ['Page.navigate', { url: 'https://example.com/' }], ['Page.reload', {}]] as [string, object][]) {
+    expect((await drv.call(method, params, n)).error?.message).toContain('which is not a web page');
+  }
+  await drv.call('Target.detachFromTarget', { sessionId: n });
+  const loads = `http://${R_HOST}:${site.port}/loads`;
+  const titleOf = async (id: string) => (await drv.call('Target.getTargetInfo', { targetId: id })).result?.targetInfo?.title as string;
+  const until = async (id: string, want: string) => { for (let i = 0; i < 40 && (await titleOf(id)) !== want; i++) await Bun.sleep(100); return titleOf(id); };
+  // +: a real new tab on about:blank, attached and screencast, then the omnibox's address in it, then reload.
+  const plus = await drv.call('Target.createTarget', { url: 'about:blank' });
+  expect(plus.error).toBeUndefined();
+  const t = plus.result.targetId as string;
+  const s = await attach(drv, t);
+  expect((await drv.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 640, maxHeight: 400 }, s)).error).toBeUndefined();
+  expect((await drv.call('Page.navigate', { url: loads }, s)).error).toBeUndefined();
+  expect(await until(t, 'loads 1')).toBe('loads 1');
+  expect((await drv.call('Page.reload', {}, s)).error).toBeUndefined();
+  expect(await until(t, 'loads 2')).toBe('loads 2');
+  let frames = 0;
+  for (let i = 0; i < 30 && frames < 2; i++) {
+    await Bun.sleep(50);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) { frames++; await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s); }
+    }
+  }
+  expect(frames).toBeGreaterThanOrEqual(2);
+  // The omnibox on the New Tab: a tab of its own, straight on the address; the New Tab stays.
+  const typed = await drv.call('Target.createTarget', { url: loads });
+  expect(typed.error).toBeUndefined();
+  expect(await until(typed.result.targetId, 'loads 1')).toBe('loads 1');
+  const after = (await drv.call('Target.getTargets')).result.targetInfos.map((x: any) => x.targetId);
+  expect(after).toContain(ntp);
+  console.log(`[live e2e] drive on a page set with ${listed.url}: New Tab listed, 3/3 commands there refused; + opened a tab, `
+    + `went to ${loads} ("loads 1"), reload ("loads 2"), ${frames} frames; an address from the New Tab opened its own tab ("loads 1")`);
+  for (const id of [t, typed.result.targetId, ntp]) await agent.call('Target.closeTarget', { targetId: id });
+  drv.close(); agent.close();
 }, 30_000);
 
 /** The colour of a 1x1 PNG still (Page.captureScreenshot with a 1x1 clip): its one pixel, as #rrggbb. */

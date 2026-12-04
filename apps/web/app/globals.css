@@ -1618,6 +1618,9 @@ html.pt-boot-light .bv { --bv-stage: #e7e7ea; }
 .bv-card-sub { font-size: 12.5px; line-height: 1.5; color: var(--color-zinc-400); }
 .bv-card-why { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--color-red-300); overflow-wrap: anywhere; }
 .bv-card-actions { display: flex; gap: 8px; margin-top: 8px; }
+/* Chromium's New Tab page, never shown: an empty New Tab with a quiet note (BrowserView.tsx NewTabSurface). */
+.bv-ntp { cursor: text; }
+.bv-ntp-card { align-items: center; text-align: center; background: transparent; border-color: transparent; box-shadow: none; }
 .bv-progress { position: relative; height: 2px; margin-top: 10px; overflow: hidden; background: var(--bv-line); }
 .bv-progress::after { content: ''; position: absolute; top: 0; bottom: 0; width: 34%; background: var(--bv-accent); animation: bv-slide 1.1s cubic-bezier(.45,0,.25,1) infinite; }
 @keyframes bv-slide { from { left: -34%; } to { left: 100%; } }

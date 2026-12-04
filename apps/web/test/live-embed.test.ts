@@ -42,8 +42,16 @@ test('the dashboard and the live page share one viewer: no second socket loop, n
   // One hook opens the dashboard's viewer (the panel and the full-size view both call it); the page has its own call.
   for (const src of [parts, page]) assert.match(src, /useLiveView\(/);
   for (const src of [tab, view]) { assert.doesNotMatch(src, /useLiveView\(/); assert.match(src, /useBrowserLive\(/); }
-  // The dashboard asks for a control live link, never the browser's CDP URL, for its viewer.
-  assert.match(parts, /\/live-url`, \{ mode: 'control'/);
+  // The dashboard asks for a drive live link, never the browser's CDP URL, for its viewer: the tab strip and
+  // the address bar go on it. No control link stands in (it refuses every one of them), and no owner's CDP URL:
+  // an API that refuses the drive mode is the view's error, in words (DRIVE_REFUSED).
+  assert.match(parts, /\/live-url`, \{ mode: 'drive', ttl_seconds: 900 \}/);
+  assert.match(parts, /mint: \(\) => mintDrive\(api, browser\.id\)/);
+  assert.match(parts, /if \(e\?\.status === 400\) throw new Error\(`\$\{DRIVE_REFUSED\}: \$\{errText\(e\)\}`\)/);
+  for (const src of [tab, view, parts]) {
+    assert.doesNotMatch(src, /mode: 'control'/);
+    assert.doesNotMatch(src, /ownerMint|\/cdp-url`, \{ ttl_seconds/);
+  }
   // The page connects only to what linkFromFragment accepted, and never stores or logs the link.
   assert.match(page, /linkFromFragment\(window\.location\.hash/);
   assert.doesNotMatch(page, /localStorage|sessionStorage|console\./);

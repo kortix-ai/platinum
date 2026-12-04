@@ -3,10 +3,12 @@
 // bar's rules, which tab shows after a close, the reconnect backoff, the facts row and the view's URL.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   activeHandoff, addressTarget, controllerOf, displayUrl, fitRect, hiddenTab, hiddenText, hueOf, isInteractive, isSecure, isTransitional, needsRescreen, privateHost,
-  nextAfterClose, openedNote, phaseOf, pressTakes, releasePlan, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
-  uptime, viewIdFromSearch,
+  nextAfterClose, openedNote, openViewTab, phaseOf, pressTakes, releasePlan, proxyLine, reconnectDelay, screencastSize, searchWithView, SEARCH_URL, timeLeft, uaSummary,
+  uptime, viewHref, viewIdFromSearch,
 } from '../app/dashboard/browser-view';
 
 const live = (state: string) => ({ state });
@@ -100,6 +102,7 @@ test('the address bar: a URL opens, words search, other schemes are searched as 
   assert.equal(displayUrl('https://example.com/a/?q=1'), 'example.com/a/?q=1');
   assert.equal(displayUrl('http://example.com/'), 'http://example.com/');
   assert.equal(displayUrl('about:blank'), '');
+  assert.equal(displayUrl('chrome://newtab/'), '');
   assert.equal(displayUrl(''), '');
   assert.equal(displayUrl('data:text/html,hi'), 'data:text/html,hi');
   assert.deepEqual([isSecure('https://a.b/'), isSecure('http://a.b/'), isSecure('')], [true, false, false]);
@@ -162,10 +165,67 @@ test('the view\'s URL: ?browser=<id> opens it, other params stay, anything else 
   assert.equal(searchWithView('?a=1&browser=brw_01M8YZZ0XBR8QFC8YK27BTGXV2', null), '?a=1');
 });
 
+test('the view opens in a browser tab of its own, at its own address, cut off from the dashboard; a blocked tab is null', () => {
+  const id = 'brw_01M8YZZ0XBR8QFC8YK27BTGXV2';
+  assert.equal(viewHref(id), `/dashboard?browser=${id}#browsers`);
+  assert.equal(viewIdFromSearch(viewHref(id).split('#')[0]!.slice('/dashboard'.length)), id);
+  const opened: Array<[string, string]> = [];
+  const win = { opener: {} as unknown };
+  assert.equal(openViewTab((u, t) => { opened.push([u, t]); return win; }, viewHref(id)), win);
+  assert.deepEqual(opened, [[viewHref(id), '_blank']]);
+  assert.equal(win.opener, null);
+  assert.equal(openViewTab(() => null, viewHref(id)), null);
+});
+
+const src = (p: string) => readFileSync(join(import.meta.dirname, '..', 'app/dashboard', p), 'utf8');
+
+test('Open, the panel\'s screen and Launch & open: the full-size view in a tab of its own; in place only when the tab is blocked', () => {
+  const tab = src('BrowsersTab.tsx');
+  assert.match(tab, /const openFull = useCallback\(\(bid\) => \{ if \(!openViewTab\(\(u, t\) => window\.open\(u, t\), viewHref\(bid\)\)\) openView\(bid\); \}, \[openView\]\);/);
+  // The list's Open and the panel's (its button and its screen) all go through openFull.
+  assert.match(tab, /title: 'Open in a new tab', 'aria-label': 'open ' \+ label\(b\) \+ ' in a new tab', onClick: \(\) => openFull\(b\.id\)/);
+  assert.match(tab, /onFull: \(\) => openFull\(openId\)/);
+  assert.doesNotMatch(tab, /onClick: \(\) => openView\(/);
+  // Launch & open: the tab is opened in the click (NewBrowserPanel's onLaunch, before the create's await), then sent to the view.
+  assert.match(tab, /h\(NewBrowserPanel, \{ api, ui, me, onClose: \(\) => setShowNew\(false\), onLaunch: launchTab,/);
+  assert.match(tab, /if \(b\?\.id && tab && !tab\.closed\) tab\.location\.replace\(viewHref\(b\.id\)\); else if \(open && b\?\.id\) openView\(b\.id\);/);
+  const panel = src('NewBrowserPanel.tsx');
+  const launch = panel.slice(panel.indexOf('const launch = async'), panel.indexOf('// ⌘↵'));
+  const opens = launch.indexOf('const tab = onLaunch?.() ?? null;'), posts = launch.indexOf("await api.post('/v1/browsers'");
+  assert.ok(opens > 0 && posts > opens, 'the tab opens before the create awaits');
+  assert.ok(launch.indexOf('if (out.error) return refuse(out);') < opens, 'a refused form opens no tab');
+  assert.match(launch, /onCreated\(r, alive\.current, tab\);/);
+  assert.match(launch, /catch \(e\) \{\n      try \{ tab\?\.close\(\); \} catch/);
+});
+
+test('the New Tab page renders: an empty New Tab, live, the omnibox focused, Take control on; + and the omnibox go on the drive link', () => {
+  const view = src('BrowserView.tsx');
+  assert.match(view, /const ntp = !!cur && phase === 'live' && isNewTabPage\(cur\.url\);/);
+  // No frame (there is none), the New Tab surface instead of a card.
+  assert.match(view, /\+ \(!hidden && !ntp && \(phase === 'live'/);
+  assert.match(view, /ntp \? h\(NewTabSurface, \{ onFocus: \(\) => addrRef\.current\?\.focus\(\) \}\)/);
+  assert.match(view, /useEffect\(\(\) => \{ if \(ntp\) setTimeout\(\(\) => addrRef\.current\?\.focus\(\), 0\); \}, \[ntp, live\.watched\]\);/);
+  // Take control: on while live and shown (the New Tab is live and not hidden); its keys go to the omnibox.
+  assert.match(view, /h\(ControlPill, \{ controller, handoff, enabled: canDrive && phase === 'live' && !hidden,/);
+  assert.equal(hiddenTab('chrome://newtab/', 'drive'), null);
+  assert.equal(phaseOf({ status: 'running' }, live('live')), 'live');
+  assert.match(view, /if \(ntp\) addrRef\.current\?\.focus\(\); else cvRef\.current\?\.focus\(\{ preventScroll: true \}\);/);
+  // The omnibox: Enter sends addressTarget's URL to live.navigate (live-session.ts: the shown tab, or a new one from the New Tab).
+  assert.match(view, /const to = addressTarget\(text\);\n    if \(!to\) return;[\s\S]{0,80}const ok = await live\.navigate\(to\.url\);/);
+  // +: a real new tab, then the omnibox focused for its address.
+  assert.match(view, /const newTab = async \(\) => \{\n    const tid = await live\.openTab\(\);\n    if \(tid\) setTimeout\(\(\) => \{ addrRef\.current\?\.focus\(\); addrRef\.current\?\.select\(\); \}, 0\);/);
+  assert.match(view, /h\(TabStrip, \{ live, enabled: canDrive, onNew: newTab, onClose: closeTab,/);
+  // A drive link the API refused is said as that, never as a lost connection.
+  assert.match(view, /if \(String\(live\.note \|\| ''\)\.startsWith\(DRIVE_REFUSED\)\)/);
+});
+
 test('a tab the live view does not show: Chromium\'s own pages and its DevTools port on any link; loopback and private addresses on a drive link', () => {
   // No link shows these.
   for (const mode of ['drive', 'control', 'view', null]) {
-    assert.deepEqual(hiddenTab('chrome://newtab/', mode), { kind: 'internal', where: 'chrome://newtab' });
+    assert.deepEqual(hiddenTab('chrome://settings/', mode), { kind: 'internal', where: 'chrome://settings' });
+    // The New Tab page is not "hidden": the view shows it as an empty New Tab (BrowserView.tsx NewTabSurface).
+    assert.equal(hiddenTab('chrome://newtab/', mode), null);
+    assert.equal(hiddenTab('chrome://new-tab-page/', mode), null);
     assert.deepEqual(hiddenTab('chrome-error://chromewebdata/', mode), { kind: 'internal', where: 'chrome-error://chromewebdata' });
     assert.deepEqual(hiddenTab('file:///etc/hosts', mode), { kind: 'internal', where: 'file:///etc/hosts' });
     assert.deepEqual(hiddenTab('http://127.0.0.1:9222/json/version', mode), { kind: 'devtools', where: '127.0.0.1:9222' });

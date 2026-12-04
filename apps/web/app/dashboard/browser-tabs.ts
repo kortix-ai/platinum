@@ -12,8 +12,14 @@ export type Tab = { id: string; title: string; url: string; t: number; attached:
 export type Kind = 'open' | 'nav' | 'title' | 'close';
 export type Entry = { kind: Kind; text: string; host: string; at: number | null };
 
+/** Chromium's New Tab page: a headful browser's first tab, and where Chrome's own "new tab" goes. The live
+ *  view lists it as a tab and shows it as an empty New Tab (it never shows Chromium's own pages: the API's
+ *  live scopes refuse a session on one), with the address bar ready (BrowserView.tsx NewTabSurface). */
+export const isNewTabPage = (u: string | null | undefined): boolean => /^chrome:\/\/(newtab|new-tab-page)\/?$/i.test(u || '');
+
+/** A tab of the browser's: a page, but none of Chromium's own pages other than the New Tab page. */
 export const isPage = (t: TargetInfo | null | undefined): t is TargetInfo =>
-  !!t && t.type === 'page' && !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || '');
+  !!t && t.type === 'page' && (isNewTabPage(t.url) || !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || ''));
 
 const isWeb = (u: string) => /^https?:\/\//i.test(u);
 
@@ -36,11 +42,11 @@ export const urlLabel = (u: string): string => {
 
 const blank = (u: string) => !u || u === 'about:blank';
 
-/** What a tab is called: its title, else its host, else "New tab". */
+/** What a tab is called: its title, else its host, else "New tab" (a blank tab, or the New Tab page). */
 export const tabName = (t: { title?: string; url?: string }): string => {
   const url = t.url || '';
   if (t.title && t.title !== url && !(blank(url) && t.title === 'about:blank')) return t.title;
-  return blank(url) ? 'New tab' : hostOf(url);
+  return blank(url) || isNewTabPage(url) ? 'New tab' : hostOf(url);
 };
 
 const toTab = (t: TargetInfo, at: number): Tab =>
@@ -77,7 +83,7 @@ export function applyEvent(
       const t = params?.targetInfo as TargetInfo;
       if (!isPage(t) || tabs.has(t.targetId)) return null;
       tabs.set(t.targetId, toTab(t, now));
-      return { kind: 'open', text: 'opened ' + tabName(t), host: blank(t.url || '') ? '' : hostOf(t.url || ''), at: now };
+      return { kind: 'open', text: 'opened ' + tabName(t), host: blank(t.url || '') || isNewTabPage(t.url) ? '' : hostOf(t.url || ''), at: now };
     }
     case 'Target.targetInfoChanged': {
       const t = params?.targetInfo as TargetInfo;

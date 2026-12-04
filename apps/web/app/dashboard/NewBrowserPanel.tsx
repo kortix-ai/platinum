@@ -6,7 +6,7 @@
 // globe), the profile it starts from, how long it may run, its switches, a custom proxy, and Advanced
 // for the rest. Right, Connect: code for these exact settings in Python, JavaScript or cURL, with the
 // client of your choice, and a prompt an AI agent can follow. The footer says what the run costs at
-// most, from the API's own prices, and "Launch & open" starts it and opens it.
+// most, from the API's own prices, and "Launch & open" starts it and opens it in a browser tab of its own.
 //
 // Every rule lives in pure, tested modules: the form → POST /v1/browsers body and the cost line in
 // browser-create.ts, the code in browser-connect.ts, the globe in browser-globe.ts. This file is only
@@ -218,7 +218,7 @@ const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountr
 
 // ── the panel ───────────────────────────────────────────────────────────────
 
-export function NewBrowserPanel({ api, ui, me, onClose, onCreated }) {
+export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   const { Drawer, toast } = ui;
   const uid = 'nb' + useId().replace(/[^A-Za-z0-9_-]/g, '');
   const profiles = useGet(api, '/v1/browsers/profiles?limit=200', (r) => r?.rows || [], []);
@@ -277,12 +277,15 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated }) {
     if (out.error) return refuse(out);
     const t0 = Date.now();
     setStartedAt(t0); setElapsed(0); setBusy(true); clearErr();
+    // The tab "& open" opens, inside this click: one opened after the create's await is a blocked popup.
+    const tab = onLaunch?.() ?? null;
     try {
       // The API answers once the browser takes CDP connections.
       const r = await api.post('/v1/browsers', out.body, { quiet: true });
       toast.success(`Browser ready in ${startSeconds(Date.now() - t0)}`);
-      onCreated(r, alive.current);
+      onCreated(r, alive.current, tab);
     } catch (e) {
+      try { tab?.close(); } catch { /* already closed */ }
       if (!alive.current) { toast.error(errText(e)); return; }
       const c = e?.body?.code || '';
       if (c === PAYMENT) setNeedsCredits(true);

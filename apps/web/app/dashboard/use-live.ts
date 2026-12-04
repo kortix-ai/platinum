@@ -64,7 +64,8 @@ export function useLiveView(opts: {
   active: boolean;
   mint: Mint;
   /** The browser's own CDP URL, for opening a tab, going to an address and history (live-session.ts
-   *  OWNER_METHODS, ownerChannel), which a live link refuses. The dashboard has one; the live page does not. */
+   *  OWNER_METHODS, ownerChannel), which a view or control live link refuses. Neither viewer passes one: the
+   *  dashboard's drive link takes those calls itself (browser-parts.tsx), and the live page makes none. */
   ownerMint?: Mint;
   onPlatinum?: (method: string, params: any) => void;
   /** The socket opened: `call` reaches it (a live page asks Platinum.getLiveInfo). */
