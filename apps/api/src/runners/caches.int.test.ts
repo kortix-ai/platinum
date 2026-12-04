@@ -214,7 +214,7 @@ describe('POST /internal/hosts/:id/runner-cache/git-source', () => {
     await caches({ git: { on: true } });
     await ranOn(HOST);
     const r = await ask({ orgId: ORG, repoId: 11 });
-    expect(r).toEqual({ status: 200, body: { fullName: 'acme/api', token: `ghs_read_${INST}_11`, mode: 'all' } });
+    expect(r).toEqual({ status: 200, body: { fullName: 'acme/api', token: `ghs_read_${INST}_11`, mode: 'all', defaultBranch: 'main' } });
     expect(tokenAsks).toEqual([{ installation: INST, body: { repository_ids: [11], permissions: { contents: 'read' } } }]);
     // Reused while it lives.
     await ask({ orgId: ORG, repoId: 11 });
@@ -248,7 +248,7 @@ describe('POST /internal/hosts/:id/runner-cache/git-source', () => {
     await pg!`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at, runner_name)
               VALUES (${ORG}, 88001, 1, 'acme/web', 12, 'test', 'platinum-4vcpu-ubuntu-2404', 'in_progress', now(), ${`pt-runner-${id}`})`;
     try {
-      expect((await ask({ orgId: ORG, repoId: 12 })).body).toEqual({ fullName: 'acme/web', token: `ghs_read_${INST}_12`, mode: 'all' });
+      expect((await ask({ orgId: ORG, repoId: 12 })).body).toEqual({ fullName: 'acme/web', token: `ghs_read_${INST}_12`, mode: 'all', defaultBranch: 'main' });
       // Bound by id too (the controller's bindJobs), and still never on another host.
       await pg!`UPDATE runner_vms SET job_id = 88001 WHERE sandbox_id = ${id}`;
       expect((await ask({ orgId: ORG, repoId: 12 })).status).toBe(200);
@@ -258,11 +258,23 @@ describe('POST /internal/hosts/:id/runner-cache/git-source', () => {
     }
   });
 
+  dbTest('names the default branch, the only one the host mirrors; not known: null, and the host mirrors nothing', async () => {
+    await caches({ git: { on: true } });
+    await ranOn(HOST);
+    expect((await ask({ orgId: ORG, repoId: 11 })).body.defaultBranch).toBe('main');
+    await pg!`UPDATE runner_repos SET default_branch = NULL WHERE org_id = ${ORG} AND repo_id = 11`;
+    try {
+      expect((await ask({ orgId: ORG, repoId: 11 })).body.defaultBranch).toBeNull();
+    } finally {
+      await pg!`UPDATE runner_repos SET default_branch = 'main' WHERE org_id = ${ORG} AND repo_id = 11`;
+    }
+  });
+
   dbTest('a token GitHub will not mint: the source is anonymous, not refused', async () => {
     await caches({ git: { on: true } });
     await ranOn(HOST);
     tokensFail = true;
-    expect(await ask({ orgId: ORG, repoId: 11 })).toEqual({ status: 200, body: { fullName: 'acme/api', token: null, mode: 'all' } });
+    expect(await ask({ orgId: ORG, repoId: 11 })).toEqual({ status: 200, body: { fullName: 'acme/api', token: null, mode: 'all', defaultBranch: 'main' } });
   });
 
   dbTest('host credentials only, pinned to the caller, and a well-formed body', async () => {

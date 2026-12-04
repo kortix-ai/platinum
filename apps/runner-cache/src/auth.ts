@@ -109,9 +109,9 @@ export type VmBinding = {
   defaultBranch?: string | null;
   /**
    * The runner takes one repository's jobs alone (repository scope). False:
-   * an organization's runner, whose job may be of any of its repositories,
-   * so the git warm cache serves it only once its job is known. Absent (an
-   * older control plane): treated as before, by the binding alone.
+   * an organization's runner, whose job may be of any of its repositories.
+   * Informational: the git warm cache serves either only once its job is
+   * known, during that job's checkout (server.ts).
    */
   repoOnly?: boolean;
   /** The ESLint result cache mode the control plane opted the repository into (eslint.ts); absent or null: refused. */

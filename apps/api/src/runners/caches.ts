@@ -19,13 +19,15 @@
 //            many runner VMs that took a job in 24 h); with neither a list
 //            nor auto mode, every repository. A VM whose runner takes one
 //            repository's jobs alone (repository scope: a personal account's
-//            repository, or one with a sticky disk) gets CI_GIT_MIRROR=1 and
-//            its mirror at boot. An organization's runner takes any of the
-//            org's queued jobs, so it gets CI_GIT_MIRROR=job: nothing at boot,
-//            and at job start the mirror of the job's repository, which the
-//            host's cache serves only once GitHub's webhook has told the
-//            control plane this runner took a job of that repository
-//            (cacheBinding.ts, apps/runner-cache server.ts).
+//            repository, or one with a sticky disk) gets CI_GIT_MIRROR=1, an
+//            organization's runner CI_GIT_MIRROR=job; the VM handles both the
+//            same way. Nothing reaches it at boot or job start: the mirror of
+//            the job's repository (its default branch alone) is asked for
+//            from inside the checkout's fetch, and the host's cache serves it
+//            only once GitHub's webhook has told the control plane this
+//            runner took a job of that repository (cacheBinding.ts) and
+//            GitHub says the checkout's token can read it (apps/runner-cache
+//            checkout.ts, server.ts).
 //   actions  every repository (the store holds public action tarballs only).
 //   releases every repository; `redirect` adds JavaScript actions' release
 //            downloads (release-redirect.cjs).
@@ -174,7 +176,8 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise
 /** A mirror is served to a host whose runner VMs ran the repository this recently. */
 const SOURCE_WINDOW_MS = 24 * 3600_000;
 
-export type GitMirrorSource = { fullName: string; token: string | null; mode: GitMirrorMode };
+/** `defaultBranch`: the one branch the host mirrors (null: unknown, and the host mirrors nothing). */
+export type GitMirrorSource = { fullName: string; token: string | null; mode: GitMirrorMode; defaultBranch: string | null };
 
 /**
  * The host runner cache's git-source question: the repository's name and a
@@ -191,7 +194,7 @@ export async function gitMirrorSource(hostId: string, orgId: string, repoId: num
   if (!c.git.on) return null;
   const [repo] = await db.select({
     fullName: runnerRepos.fullName, ownerId: runnerRepos.ownerId, installationId: runnerRepos.installationId,
-    enabled: runnerRepos.enabled, suspendedAt: runnerInstallations.suspendedAt,
+    enabled: runnerRepos.enabled, suspendedAt: runnerInstallations.suspendedAt, defaultBranch: runnerRepos.defaultBranch,
   }).from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
     .where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.repoId, repoId))).limit(1);
   if (!repo || !repo.enabled || repo.installationId === null || repo.suspendedAt) return null;
@@ -208,9 +211,9 @@ export async function gitMirrorSource(hostId: string, orgId: string, repoId: num
     .limit(1);
   if (!ran) return null;
   try {
-    return { fullName: repo.fullName, token: await repoReadToken(repo.installationId, repoId), mode };
+    return { fullName: repo.fullName, token: await repoReadToken(repo.installationId, repoId), mode, defaultBranch: repo.defaultBranch ?? null };
   } catch (e) {
     console.warn(`[runners] git warm cache: no read token for ${repo.fullName}, mirroring anonymously: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-    return { fullName: repo.fullName, token: null, mode };
+    return { fullName: repo.fullName, token: null, mode, defaultBranch: repo.defaultBranch ?? null };
   }
 }
