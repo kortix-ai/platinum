@@ -284,6 +284,42 @@ dbTest('the runner caps count the org\'s runners in its other regions, and refus
   }
 });
 
+dbTest('a create the cap recheck refuses says whether its sandbox was really deleted', async () => {
+  await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [org]: { ...prev[org], apiRunnerMax: 1 } }, 'apiRunner.int.test');
+  await loadConfig();
+  // Admission sees no other runner; the recheck sees one elsewhere that started meanwhile.
+  let asks = 0;
+  planDeps.peers = async () => ({ counts: { api: asks++ === 0 ? 0 : 1, all: 0 }, unavailable: [] });
+  const deletes: string[] = [];
+  let deleteStatus = 409;
+  __finishTest.dispatch = async (_auth, method, path) => {
+    deletes.push(`${method} ${path}`);
+    return { status: deleteStatus, body: deleteStatus < 300 ? { id: path.slice(1) } : { code: 'conflict', error: 'busy' } };
+  };
+  try {
+    const refused = await call('POST', '', { runner: { size: '2vcpu' } });
+    const r = await refused.json() as any;
+    expect([refused.status, r.code, r.deleted]).toEqual([429, 'runner_limit_reached', false]);
+    expect(r.error).toContain(`DELETE /v1/sandboxes/${r.sandbox_id}`);
+    expect(deletes).toEqual([`DELETE /${r.sandbox_id}`]);
+    // The refused delete left that sandbox live: gone now, so admission has the slot again.
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE id=${r.sandbox_id}`;
+    asks = 0; deleteStatus = 200;
+    const gone = await call('POST', '', { runner: { size: '2vcpu' } });
+    const g = await gone.json() as any;
+    expect([gone.status, g.code, g.deleted]).toEqual([429, 'runner_limit_reached', true]);
+    expect(g.error).not.toContain('could not be deleted');
+  } finally {
+    planDeps.peers = realDeps.peers;
+    __finishTest.dispatch = realDispatch;
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiRunner.int.test');
+    await loadConfig();
+    await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
+  }
+});
+
 dbTest('GET /v1/runners/live: this region\'s counts and the org\'s limits, graded as sandboxes:read', async () => {
   await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE org_id=${org} AND metadata->>'runner'='api'`;
   const id = await makeSandbox(pg, { orgId: org, templateId: userTpl, hostId: host });

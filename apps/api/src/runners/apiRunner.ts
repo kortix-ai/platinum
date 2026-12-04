@@ -330,14 +330,21 @@ export async function replayIsLive(auth: AuthCtx, key: string): Promise<boolean>
   return !!hit && !hit.deletedAt && !['failed-start', 'deleted', 'lost'].includes(hit.state);
 }
 
-/** Delete a sandbox this wrapper cannot vouch for (its lifetime could not be stamped, or it put its org over a runner cap). Best effort. */
-async function failClosed(auth: AuthCtx, id: string, why = 'its lifetime failed to stamp'): Promise<void> {
+/**
+ * Delete a sandbox this wrapper cannot vouch for (its lifetime could not be
+ * stamped, or it put its org over a runner cap). True only when the delete
+ * route said it is gone (2xx or 404): the caller is told which, never "deleted"
+ * on a refusal.
+ */
+async function failClosed(auth: AuthCtx, id: string, why = 'its lifetime failed to stamp'): Promise<boolean> {
   try {
-    const { internalRequest } = await import('../compat/core/dispatch');
-    await internalRequest(auth, 'DELETE', `/${id}`);
+    const r = await __finishTest.dispatch(auth, 'DELETE', `/${id}`);
+    if (r.status < 300 || r.status === 404) return true;
+    console.error(`[runners] ${id}: delete after ${why} refused: ${r.status} ${r.body?.code ?? ''}`);
   } catch (e: any) {
     console.error(`[runners] ${id}: could not delete after ${why}: ${e?.message ?? e}`);
   }
+  return false;
 }
 
 /**
@@ -431,16 +438,24 @@ export async function withRunnerCreate(c: any, inner: () => Promise<Response>): 
   if (stamped && !expiresAt && typeof out.expires_at === 'string') expiresAt = new Date(out.expires_at);
   if (!stamped && !out.replayed) {
     // A sandbox that asked for a lifetime never outlives it: one whose stamp did not land is removed.
-    await failClosed(auth, id);
-    return c.json({ error: 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry', code: 'ttl_unavailable', sandbox_id: id }, 503);
+    const deleted = await failClosed(auth, id);
+    return c.json({
+      error: deleted
+        ? 'the sandbox was created but its lifetime could not be recorded, so it was deleted; retry'
+        : 'the sandbox was created but its lifetime could not be recorded, and deleting it failed: delete it (DELETE /v1/sandboxes/{id}), then retry',
+      code: 'ttl_unavailable', sandbox_id: id, deleted,
+    }, 503);
   }
   if (plan && !out.replayed) {
     let over: Refusal | null = null;
     try { over = await overCapAfterCreate(auth, peers); }
     catch (e: any) { console.warn(`[runners] ${id}: the cap recheck failed, the create stands: ${e?.message ?? e}`); }
     if (over) {
-      await failClosed(auth, id, 'it put its org over a runner cap');
-      return c.json({ ...over.body, sandbox_id: id }, over.status as any);
+      const deleted = await failClosed(auth, id, 'it put its org over a runner cap');
+      return c.json({
+        ...over.body, sandbox_id: id, deleted,
+        ...(deleted ? {} : { error: `${over.body.error}; the sandbox this create made could not be deleted: delete it (DELETE /v1/sandboxes/${id})` }),
+      }, over.status as any);
     }
   }
   const exp = expiresAtJson(expiresAt);
@@ -465,7 +480,7 @@ const dispatch: Dispatch = async (auth, method, path, body) => {
   const { internalRequest } = await import('../compat/core/dispatch');
   return internalRequest<any>(auth, method, path, body);
 };
-/** Test seam: the in-process sandbox calls finish makes (exec, delete). */
+/** Test seam: the in-process sandbox calls finish (exec, delete) and the create's fail-closed delete make. */
 export const __finishTest: { dispatch: Dispatch } = { dispatch };
 
 /**
