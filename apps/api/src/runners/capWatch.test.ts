@@ -21,6 +21,23 @@ test('each org carries its own sighting: an org no pass revisits keeps its old s
   expect(s.cap_spans).toContainEqual({ org: 'org_a', since: at(0), until: at(0), open: true });
 });
 
+test('a sighting after a gap with no pass of the org starts a new stretch; the old one ended at its last sighting', () => {
+  noteCap('org_a', 3, 3, 2, T);
+  noteCap('org_a', 3, 3, 2, T + 10_000);
+  // The org's passes fail for an hour (no noteCap), then one sees it at cap again.
+  const back = T + 3600_000;
+  noteCap('org_a', 3, 3, 2, back);
+  const s = capState(back);
+  expect(s.capped.org_a).toEqual({ live: 3, cap: 3, waiting: 2, since: new Date(back).toISOString(), seen_at: new Date(back).toISOString() });
+  expect(s.cap_spans).toEqual([
+    { org: 'org_a', since: new Date(back).toISOString(), until: new Date(back).toISOString(), open: true },
+    { org: 'org_a', since: at(0), until: at(10_000) },
+  ]);
+  // Passes every 10 s keep one stretch going.
+  noteCap('org_a', 3, 3, 2, back + 10_000);
+  expect(capState(back + 10_000).capped.org_a!.since).toBe(new Date(back).toISOString());
+});
+
 test('below the cap, or nothing waiting, ends the stretch at that pass', () => {
   noteCap('org_a', 3, 3, 2, T);
   noteCap('org_a', 3, 3, 0, T + 30_000);           // everything served

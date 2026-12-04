@@ -51,8 +51,17 @@ const iso = (ms: number) => new Date(ms).toISOString();
  * with jobs waiting starts or continues a stretch; anything else ends one.
  */
 export function noteCap(orgId: string, live: number, cap: number, waiting: number, now = Date.now()): void {
-  const prev = capped.get(orgId);
+  let prev = capped.get(orgId);
   if (waiting > 0 && live >= cap) {
+    // A stretch no pass has seen for a while (the org's passes failed, or it
+    // was not visited) ended at its last sighting: what happened since is not
+    // known to be the cap, so a new sighting starts a new stretch rather than
+    // stretching the old one over the gap.
+    if (prev && now - Date.parse(prev.seen_at) > CAP_REJOIN_MS) {
+      capped.delete(orgId);
+      ended.push({ org: orgId, since: prev.since, until: prev.seen_at });
+      prev = undefined;
+    }
     let since = prev?.since;
     if (!since) {
       // Rejoin the stretch that just ended, if it did just now.
