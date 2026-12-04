@@ -1,100 +1,58 @@
 ---
 icon: Toolbox
 title: Building templates
-description: Register the default template for every organization, and build your own from container images.
+description: Register one default template for every organization on your install.
 ---
 
-A template is the frozen image a sandbox boots from. On your own install, register the default template once, then build any others from container images.
+A template is the image a sandbox boots from. On your own install, register one default template for every organization, so that no organization has to build its own.
 
 ## Know the default
 
-A create with no template, or with `pt-base`, uses the template named `pt-base` (`PT_DEFAULT_TEMPLATE`). Until one exists, each organization builds `PT_DEFAULT_IMAGE` on its first such create. Compose sets that image to `python:3.12-slim`. The auto-built template shows in `pt template list` as `inline-<hash>`, and `-t pt-base` always resolves to it. Set `PT_DEFAULT_IMAGE` in `.env` for a different one.
+A create with no template, or with `pt-base`, uses the template named `pt-base`. Set `PT_DEFAULT_TEMPLATE` in `.env` to use another name.
+
+Until that template exists, each organization builds `PT_DEFAULT_IMAGE` on its first such create. Compose sets that image to `python:3.12-slim`, with 1 vCPU, 512 MB of RAM and a 2 GB disk. The build takes a few minutes, and later creates in that organization start from it.
 
 ## Register pt-base for everyone
 
-A template with `"global": true` is visible to every organization. Only platform admins and the `ADMIN_TOKEN` can create one.
+Create a template with `"global": true` to make it visible to every organization. Only the `ADMIN_TOKEN` and platform admins can create one.
 
 ```bash
+# on the control plane, in /opt/platinum/infra/compose
+ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 curl -s -X POST https://api.example.com/v1/templates/from-image \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"name":"pt-base","image":"python:3.12-slim","global":true}'
 ```
 
-A host pulls the image and builds the root filesystem. Poll `GET /v1/templates/<id>` until `state` is `ready`. A failed build ends in `failed`.
+A host pulls the image and builds the template.
 
-Anyone else asking for `global` gets `403 global_template_forbidden`.
-
-## Build your own
-
-An API key builds a template for its own organization.
-
-```bash
-curl -s -X POST https://api.example.com/v1/templates/from-image \
-  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"py313","image":"python:3.13-slim","default_cpu":2,"default_ram_mb":1024}'
-```
-
-To build from the SDKs, the CLI or a spec, see [Templates](../templates.md) and [Declarative builder](../declarative-builder.md).
-
-## Follow the image rules
-
-- Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`, and so does an image with no tag, which means `latest`. A version or an `@sha256:` digest works.
-- A name with no registry resolves to Docker Hub.
-- Without [object storage](object-storage.md), a template exists only on the host that built it, and all its sandboxes land there.
-
-## Build from a Dockerfile
-
-A Dockerfile build uploads the build context straight to the object store through a presigned URL, then registers the template. Make the context a `.tar.gz` with the Dockerfile at its root.
-
-```bash
-tar -czf context.tar.gz -C ./myapp .
-
-# 1. Ask for an upload URL.
-PRESIGN=$(curl -fsS -X POST https://api.example.com/v1/templates/from-build/presign \
-  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' -d '{}')
-KEY=$(printf '%s' "$PRESIGN" | jq -r .context_s3_key)
-URL=$(printf '%s' "$PRESIGN" | jq -r .upload_url)
-
-# 2. Upload the context.
-curl -fsS -T context.tar.gz "$URL"
-
-# 3. Register the template and start the build.
-curl -fsS -X POST https://api.example.com/v1/templates/from-build \
-  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' \
-  -d "$(jq -n --arg key "$KEY" '{name: "myapp", context_s3_key: $key}')"
-```
-
-`POST /v1/templates/from-build/presign` takes `{}` or `{"region": "eu-west"}` and answers `{"context_s3_key": "build-contexts/<id>-<tag>.tar.gz", "upload_url": "<presigned PUT>"}`. The URL is valid for one hour. The key works only for the organization that asked for it: `from-build`, `from-patch` and an app's `source` answer `400` with `"build context key does not belong to this organization"` for another organization's key. With no object store it answers `503` with `code: "unavailable"`.
-
-`POST /v1/templates/from-build` answers `202` with `{"id": "tpl_…", "name": "myapp", "state": "building", "message": "…"}`. Poll `GET /v1/templates/<id>` until `state` is `ready` or `failed`, and read `buildLogs` from the same response.
-
-| Field | Required | Default |
+| Field | Default | Range |
 |---|---|---|
-| `name` | yes | Lowercase, digits, `.`, `_`, `-` |
-| `context_s3_key` | yes | The key from `presign` |
-| `dockerfile` | no | `Dockerfile`, relative to the context root |
-| `size_mb` | no | `8192` |
-| `default_cpu`, `default_ram_mb`, `default_disk_gb` | no | As in [Size it](#size-it) |
-| `entrypoint`, `region` | no | None |
+| `default_cpu` | 1 | 1 to 16 |
+| `default_ram_mb` | 512 | 128 to 32768 |
+| `default_disk_gb` | 2 | 1 to 100 |
+| `size_mb` | 1024 | 128 to 512000 |
 
-The upload goes from your machine straight to the object store, so that machine must reach the endpoint in `upload_url`. The bundled store is plain HTTP on the private address (`:9000`). When `:9000` is firewalled or you upload from another network, set `PT_S3_PUBLIC_ENDPOINT` to a public HTTPS name and recreate the two services that read it:
+Pin the image tag. A floating tag such as `latest`, or no tag, answers `400 floating_tag_rejected`. Anyone else who asks for `global` gets `403 global_template_forbidden`.
+
+## Check the build
+
+Poll the template with the `id` from the response until `state` is `ready`:
 
 ```bash
-# in platinum/infra/compose, after editing .env
-docker compose up -d --force-recreate server caddy
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" https://api.example.com/v1/templates/<id>
 ```
 
-See [Let clients upload build contexts](object-storage.md#let-clients-upload-build-contexts).
+A failed build ends in `failed`. Its `buildLogs` field says why.
 
-## Size it
+Without [object storage](object-storage.md), the template exists only on the host that built it. All sandboxes from it then land on that host.
 
-The template sets defaults. A create can override CPU, RAM and disk.
+## Remove it
 
-| Field | Range | Default |
-|---|---|---|
-| `default_cpu` | 1–16 | 1 |
-| `default_ram_mb` | 128–32768 | 512 |
-| `default_disk_gb` | 1–100 | 2 |
-| `size_mb` | 128–512000 | 1024 |
+Delete the template to go back to the per-organization default:
 
-`size_mb` is the starting root filesystem size. RAM usually decides how many sandboxes fit on a host: see [Hardware](hardware.md#plan-capacity).
+```bash
+curl -s -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" https://api.example.com/v1/templates/<id>
+```
+
+To build templates for one organization, from images, Dockerfiles or specs, see [Templates](../templates.md). A Dockerfile build needs clients to reach the object store: see [Let clients upload build contexts](object-storage.md#let-clients-upload-build-contexts).

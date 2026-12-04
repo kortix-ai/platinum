@@ -1,5 +1,5 @@
-"""Removes in an upload on a block volume (docs/volumes.md, "Save several changes as one version"): one
-upload names paths to remove beside the files it writes, and its commit applies both as one commit,
+"""Removes in an upload on a block volume (docs/volumes-files.md, "Save several changes as one version"):
+one upload names paths to remove beside the files it writes, and its commit applies both as one commit,
 removes first. The plan's answer counts the removes, a remove of a missing path refuses the whole
 commit with 409 path_not_found, and a repeated commit call answers the same commit."""
 from __future__ import annotations

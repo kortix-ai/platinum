@@ -32,9 +32,7 @@ await client.delete(sandbox);
 
 ## Compatibility matrix
 
-The matrix covers the layer's control-plane and toolbox handlers. An unsupported operation on the mounted surface returns a typed error (`statusCode` · `message` · `code`, HTTP `501`). It never returns a false success. Services this layer does not host at all — the snapshot registry, a volume API, object storage — are not routed and answer `404`.
-
-The machine-readable version lives in `packages/compat-matrix.json`.
+The matrix covers the layer's control-plane and toolbox handlers. An unsupported operation returns HTTP `501` with `statusCode`, `message` and `code`. It never returns a false success. Services the layer does not host, such as the snapshot registry, a volume API and object storage, answer `404`.
 
 ### Sandbox lifecycle
 
@@ -42,7 +40,7 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 |---|---|---|
 | Create, get, list, delete | Supported | List returns `{ items, nextCursor, total }` |
 | Start / stop / pause / archive | Supported | |
-| Fork | Supported | Disk only — the fork cold-boots, so files survive and processes do not ([details](../snapshots.md#compare-what-survives-what)) |
+| Fork | Supported | Disk only: the fork cold-boots, so files survive and processes do not ([details](../snapshots.md#pick-an-operation)) |
 | Resize (CPU / memory / disk) | Supported | |
 | Auto-stop timer | Supported | Minute granularity |
 | Auto-archive / auto-delete timers | Supported | Rounded up to Platinum's day granularity |
@@ -52,19 +50,19 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Preview URL | Supported | Returns `url` + `token` |
 | Network settings (read and update) | Supported | Maps to Platinum's [egress policy](../networking.md), including `networkBlockAll` at create |
 | Sandbox metrics | Supported | CPU, memory and disk telemetry for one sandbox |
-| Set labels after create (`PUT /labels`) | Unsupported | No native backing — `PATCH /:id` renames only |
-| Inline image build (`buildInfo`) | Unsupported | Rejected at create; name a template through `snapshot` |
-| Volumes | Unsupported | Use Platinum [volumes](../volumes.md) through the native API |
-| Snapshot registry | Unsupported | Platinum has no named-image registry — `snapshot` on create names a template |
+| Set labels after create (`PUT /labels`) | Unsupported | Returns `501` |
+| Inline image build (`buildInfo`) | Unsupported | Rejected at create with `501`. Name a template through `snapshot` |
+| Volumes | Unsupported | `volumes` at create returns `501`. Use Platinum [volumes](../volumes.md) through the native API |
+| Snapshot registry | Unsupported | `snapshot` on create names a template instead |
 
 ### Run code and commands
 
 | Capability | Status | Notes |
 |---|---|---|
-| Foreground command execution | Supported | `result` is the combined stdout+stderr, returned on completion, not streamed |
+| Foreground command execution | Supported | `result` is stdout and stderr joined, returned on completion, not streamed |
 | Code execution | Supported | `argv` and `envs` are honoured |
-| Chart artifacts | Always empty | The call succeeds; `artifacts.charts` is `[]` — nothing is ever extracted |
-| Sessions | Partial | One shell per session, so `cd` and `export` persist between commands. `getSessionCommandLogs` reads back empty strings (read `output` from the exec result instead), and `sendSessionCommandInput` returns `501` |
+| Chart artifacts | Always empty | The call succeeds, and `artifacts.charts` is `[]` |
+| Sessions | Partial | One shell per session, so `cd` and `export` persist between commands. `getSessionCommandLogs` returns the command's output. `sendSessionCommandInput` returns `501` |
 | PTY | Unsupported | See below |
 
 > **PTY is not available through this compatibility layer.** Use
@@ -97,12 +95,4 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 
 ### Secrets
 
-Platinum org secrets are transform-only. The value is injected by the host egress proxy into an allowlisted request header, and never reaches the guest: no environment variable, no placeholder, no file. The vendor's secret model injects environment variables into the sandbox, so it cannot be honoured here. Use Platinum's native secrets API and the [`secrets` scopes](../api-keys.md) instead.
-
-## Verify a deployment
-
-`verify/compat/run.sh` installs the real published SDK and drives it against a live control plane. It needs a Linux/KVM host attached, so it does not run on a control-plane-only machine.
-
-```sh
-PT_TOKEN=pt_live_... PT_API_URL=http://127.0.0.1:3000 ./verify/compat/run.sh
-```
+The layer does not map Daytona secrets. Platinum org secrets never reach the guest as their value: the host egress proxy writes them into allowed request headers. Attach them through the native API. See [Secrets](../secrets.md).
