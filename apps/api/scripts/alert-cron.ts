@@ -2089,7 +2089,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
         JOIN runner_repos r ON r.org_id = j.org_id AND r.full_name = j.repo AND r.enabled
         WHERE j.status = 'queued' AND j.created_at > now() - interval '24 hours'
           AND COALESCE(j.seen_at, j.created_at) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})
-          AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)`],
+          AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
+          AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))`],
     ['runnerQueueDetail', sql`SELECT COALESCE((SELECT string_agg(x, '; ') FROM (
           SELECT j.org_id || ' ' || j.repo || ' ' || j.label || ' (' || count(*) || ' queued, oldest '
                  || floor(extract(epoch FROM now() - min(COALESCE(j.seen_at, j.created_at))) / 60)::int || 'm)' AS x
@@ -2098,6 +2099,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
            WHERE j.status = 'queued' AND j.created_at > now() - interval '24 hours'
              AND COALESCE(j.seen_at, j.created_at) < now() - make_interval(mins => ${cfg.runnerQueueStuckMin})
              AND NOT EXISTS (SELECT 1 FROM runner_spawn_failures f WHERE f.org_id = j.org_id AND f.job_id = j.id)
+          AND j.org_id NOT IN (SELECT jsonb_object_keys(COALESCE((SELECT value->'capped' FROM region_state WHERE key = 'runners.controller' AND (value->>'passed_at')::timestamptz > now() - interval '5 minutes'), '{}'::jsonb)))
            GROUP BY j.org_id, j.repo, j.label
            ORDER BY min(COALESCE(j.seen_at, j.created_at)) LIMIT 3) s), '')::text AS n`],
     // A spawn that never produced a runner (job_id null; a label refusal
@@ -3071,7 +3073,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'runner_queue_stuck', severity: 'critical', count: m.runnerQueueStuck,
       message: `${m.runnerQueueStuck} GitHub Actions job(s) queued over ${cfg.runnerQueueStuckMin}m on a runner label their org can run: `
         + `nothing is starting runners for them.${runnerQueueDetail ? ` ${runnerQueueDetail}.` : ''} The leader CP's '[runners]' lines say why `
-        + `(controller not running, spawns failing, the org at its runner cap). SELECT org_id, repo, label, count(*), min(seen_at) FROM runner_jobs `
+        + `(controller not running, spawns failing). Orgs at their runner cap are left out: runner_org_at_cap reports them. SELECT org_id, repo, label, count(*), min(seen_at) FROM runner_jobs `
         + `WHERE status = 'queued' GROUP BY 1, 2, 3` });
   if (m.runnerSpawnFailed >= cfg.runnerSpawnFailCount)
     alerts.push({ key: 'runner_spawn_failed', severity: 'warning', count: m.runnerSpawnFailed,
