@@ -185,9 +185,10 @@ export function runnerCacheSwitch(md: unknown, now = Date.now()): '0' | '1' | nu
 /** runnerCacheSwitch for the host sandbox `sandboxId` runs on; null when that is not known. Never throws. */
 export async function hostRunnerCache(sandboxId: string, now = Date.now()): Promise<'0' | '1' | null> {
   try {
-    const [h] = await db.select({ md: hosts.metadata }).from(sandboxes)
-      .innerJoin(hosts, eq(hosts.id, sandboxes.hostId)).where(eq(sandboxes.id, sandboxId)).limit(1);
-    return h ? runnerCacheSwitch(h.md, now) : null;
+    // Only the guest input report, never the whole (large) metadata.
+    const [h] = await db.select({ guestInput: sql<unknown>`${hosts.metadata}->'guestInput'`, guestInputAt: sql<unknown>`${hosts.metadata}->>'guestInputAt'` })
+      .from(sandboxes).innerJoin(hosts, eq(hosts.id, sandboxes.hostId)).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return h ? runnerCacheSwitch(h, now) : null;
   } catch (e) {
     console.warn(`[runners] ${sandboxId}: its host's runner cache not looked up (${String((e as Error)?.message ?? e).slice(0, 200)}); the VM probes for it`);
     return null;
