@@ -38,7 +38,8 @@ A CI job can log in with its own OIDC token instead of a stored key. `pt auth oi
 |---|---|
 | `pt auth oidc exchange --token <jwt\|@file\|$ENV\|->` | Trade a GitHub Actions, GitLab or Buildkite job token for a short-lived key. `--print-key` prints the key instead of storing it. |
 | `pt auth oidc exchange --github [--audience aud]` | The same in GitHub Actions, fetching the job's token (the job needs `permissions: id-token: write`). |
-| `pt auth oidc trusts create --issuer url --audience aud --subject glob --scope s [--claim k=glob] [--ttl 15m]` / `ls` / `rm <id>` | Org admins: which tokens the organization accepts, and the scopes and lifetime of the keys they get. |
+| `pt auth oidc exchange … --org-id org` | Pick the organization when the token matches trusts of more than one (the API answers 409 `ambiguous_org` without it). |
+| `pt auth oidc trusts create --issuer url --audience aud --subject glob --scope s [--claim k=glob] [--ttl 15m] [--name label]` / `ls` / `rm <id>` | Org admins: which tokens the organization accepts, and the scopes and lifetime of the keys they get. `rm` revokes every key the trust minted and prints how many. |
 
 ## Global flags and environment variables
 
@@ -92,6 +93,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
+| `pt sandbox ttl <id> <lifetime>` | Set a hard lifetime counted from now (`90s`, `30m`, `2h`, `1d`; 60 s to 24 h): the sandbox or runner is deleted after it. Extends or shortens the current one. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
 | `pt sandbox metrics <id>` | Live CPU / memory / disk. |
 | `pt sandbox events <id> [--limit N] [--before id]` | What happened to the sandbox (failed starts, retries, disk pressure), newest first. |
@@ -213,10 +215,10 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 
 | Command | What it does |
 |---|---|
-| `pt runner create --size 2vcpu\|4vcpu\|8vcpu\|16vcpu\|32vcpu [--image ubuntu-2404\|ubuntu-2204] [--cache tag:/path[:size_gb]] [--ttl 1h] [--ssh-key key\|@file] [--env K=V] [--json]` | Create a runner, wait until it runs, and print its id. `--cache` repeats. `--ttl` takes seconds or `30m`, `1h`, `1d` (default 1h, max 24h). |
+| `pt runner create --size 2vcpu\|4vcpu\|8vcpu\|16vcpu\|32vcpu [--image ubuntu-2404\|ubuntu-2204] [--cache tag:/path[:size_gb]] [--ttl 1h] [--ssh-key key\|@file] [--env K=V] [--idempotency-key k] [--json]` | Create a runner, wait until it runs, and print its id. `--cache` repeats, up to 8; a tag is 1-63 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit, and `size_gb` is 1 to 1000. `--ttl` takes seconds or `30m`, `1h`, `1d` (default 1h, max 24h); `pt sandbox ttl` moves it later. `--idempotency-key` (8-255 characters): a retried create with the same key and flags gets the first runner back instead of a second VM. |
 | `pt runner run <id> -- <cmd…> [--cwd dir] [--env K=V] [--timeout 30m]` | Run a command as a managed process, stream its output, and exit with its status. The first Ctrl-C goes to the command. |
 | `pt runner ssh <id>` | Open a shell in a runner. A GitHub Actions job id or job URL opens the VM running that job. |
-| `pt runner finish <id> --success\|--failure` | Keep or drop the runner's cache writes, then delete it. |
+| `pt runner finish <id> --success\|--failure` | Keep or drop the runner's cache writes, then delete it. Prints each cache's outcome: a cache that did not stop cleanly is discarded even with `--success`, and the reason is shown. Exits non-zero if the runner could not be deleted (the verdict on its caches stands, and its TTL deletes it). |
 | `pt runner rm <id>` | Delete a runner without a finish. Its cache writes are dropped. |
 | `pt runner caches ls` / `rm <tag>` | List your organization's caches / delete one and every version of it. |
 

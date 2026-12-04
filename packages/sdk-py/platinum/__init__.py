@@ -56,7 +56,8 @@ __all__ = [
     # exec
     "MAX_EXEC_TIMEOUT_MS",
     # runners
-    "Runner", "RUNNER_SIZES", "RUNNER_IMAGES",
+    "Runner", "RUNNER_SIZES", "RUNNER_IMAGES", "TTL_MIN_SECONDS", "TTL_MAX_SECONDS",
+    "CACHE_TAG_PATTERN", "MAX_CACHES_PER_RUNNER", "CACHE_SIZE_GB_MAX", "RUNNER_FINISH_OUTCOMES",
 ]
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
@@ -518,13 +519,15 @@ class Platinum:
     def from_oidc(cls, token: str, api_url: Optional[str] = None,
                   timeout: float = _DEFAULT_TIMEOUT,
                   transport: Optional[httpx.BaseTransport] = None,
-                  retries: int = 3) -> "Platinum":
+                  retries: int = 3,
+                  org_id: Optional[str] = None) -> "Platinum":
         """Exchange a CI job's OIDC token for a short-lived key
         (``auth.oidc_exchange``) and return a client that uses it — for CI
-        jobs that hold no Platinum key at all."""
+        jobs that hold no Platinum key at all. ``org_id`` as for
+        ``oidc_exchange``."""
         with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
                  transport=transport, retries=retries) as anon:
-            minted = anon.auth.oidc_exchange(token)
+            minted = anon.auth.oidc_exchange(token, org_id=org_id)
         return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
                    transport=transport, retries=retries)
 
@@ -786,7 +789,8 @@ class _Sandboxes:
         return self._post_create(body, wait_for_running, wait_timeout_ms)[0]
 
     def _post_create(self, body: Dict[str, Any], wait_for_running: bool,
-                     wait_timeout_ms: Optional[int]) -> "tuple[Sandbox, dict[str, Any]]":
+                     wait_timeout_ms: Optional[int],
+                     headers: Optional[Dict[str, str]] = None) -> "tuple[Sandbox, dict[str, Any]]":
         """POST /v1/sandboxes with a body already on the wire shape, plus the
         running-wait. Returns the handle and the raw create answer, which
         carries fields the handle does not keep (a runner's ``runner`` block)."""
@@ -802,7 +806,7 @@ class _Sandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         started = time.time()
-        r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
+        r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout, headers=headers)
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
@@ -915,8 +919,22 @@ def _update_body(name: Optional[str], auto_resume: Optional[bool],
 RUNNER_SIZES = ("2vcpu", "4vcpu", "8vcpu", "16vcpu", "32vcpu")
 #: The runner images the API accepts; ``ubuntu-2404`` when omitted.
 RUNNER_IMAGES = ("ubuntu-2404", "ubuntu-2204")
-_TTL_MIN_SECONDS = 60
-_TTL_MAX_SECONDS = 86_400
+#: Hard lifetime bounds for any sandbox, in seconds (``ttl_seconds``).
+TTL_MIN_SECONDS = 60
+TTL_MAX_SECONDS = 86_400
+_TTL_MIN_SECONDS = TTL_MIN_SECONDS
+_TTL_MAX_SECONDS = TTL_MAX_SECONDS
+#: A cache tag the API accepts: 1-63 of ``[A-Za-z0-9._-]``, starting with a
+#: letter or digit (the API's CACHE_TAG_RE, runners/apiCaches.ts).
+CACHE_TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+#: Named caches one runner may mount.
+MAX_CACHES_PER_RUNNER = 8
+#: Largest ``size_gb`` a cache mount may ask for.
+CACHE_SIZE_GB_MAX = 1000
+#: What a finish does with each cache copy (its ``outcome``): ``promoting``
+#: becomes the cache's next version once the VM's mount has saved, unless a
+#: later finish already won; ``discarding`` is dropped, and ``reason`` says why.
+RUNNER_FINISH_OUTCOMES = ("promoting", "discarding")
 #: The finish call stops writers and promotes volumes; give it room.
 _RUNNER_FINISH_TIMEOUT = 300.0
 
@@ -926,6 +944,31 @@ def _check_ttl(ttl: Any, field: str = "ttl_seconds") -> int:
     if isinstance(ttl, bool) or not isinstance(ttl, int) or not (_TTL_MIN_SECONDS <= ttl <= _TTL_MAX_SECONDS):
         raise ValueError(f"{field} must be a whole number of seconds from {_TTL_MIN_SECONDS} to {_TTL_MAX_SECONDS}")
     return ttl
+
+
+def _check_cache_tag(tag: Any, field: str = "cache tag") -> str:
+    """A cache tag the API can hold (:data:`CACHE_TAG_PATTERN`)."""
+    if not isinstance(tag, str) or not CACHE_TAG_PATTERN.fullmatch(tag):
+        raise ValueError(f"{field}: a cache tag is 1-63 of A-Z a-z 0-9 . _ -, starting with a letter or digit")
+    return tag
+
+
+def _idempotency_headers(key: Optional[str]) -> Optional[Dict[str, str]]:
+    """The ``Idempotency-Key`` header (8-255 characters), or None without a key."""
+    if key is None:
+        return None
+    if not isinstance(key, str) or not (8 <= len(key) <= 255):
+        raise ValueError("idempotency_key must be 8-255 characters")
+    return {"idempotency-key": key}
+
+
+def _finish_verdict(e: "PlatinumError") -> Optional[Dict[str, Any]]:
+    """A finish whose delete failed (502 ``delete_failed``) still recorded its
+    verdict on the caches: that answer, or None for any other error."""
+    b = e.body
+    if e.status == 502 and isinstance(b, dict) and b.get("code") == "delete_failed" and isinstance(b.get("caches"), list):
+        return b
+    return None
 
 
 def _runner_create_body(size: str, image: Optional[str], caches: Optional[List[Dict[str, Any]]],
@@ -940,20 +983,27 @@ def _runner_create_body(size: str, image: Optional[str], caches: Optional[List[D
     if image is not None:
         runner["image"] = image
     if caches is not None:
+        if len(caches) > MAX_CACHES_PER_RUNNER:
+            raise ValueError(f"a runner mounts at most {MAX_CACHES_PER_RUNNER} caches")
         out = []
         seen: Set[str] = set()
+        seen_tags: Set[str] = set()
         for i, c in enumerate(caches):
             if (not isinstance(c, dict) or not isinstance(c.get("tag"), str) or not c["tag"]
                     or not isinstance(c.get("path"), str) or not c["path"].startswith("/")):
                 raise ValueError(f"caches[{i}] needs a tag and an absolute path")
+            _check_cache_tag(c["tag"], f"caches[{i}].tag")
+            if c["tag"] in seen_tags:
+                raise ValueError(f"caches[{i}]: tag {c['tag']} is named twice")
+            seen_tags.add(c["tag"])
             if c["path"] in seen:
                 raise ValueError(f"caches[{i}]: {c['path']} is mounted twice")
             seen.add(c["path"])
             entry: Dict[str, Any] = {"tag": c["tag"], "path": c["path"]}
             if c.get("size_gb") is not None:
                 sg = c["size_gb"]
-                if isinstance(sg, bool) or not isinstance(sg, int) or sg < 1:
-                    raise ValueError(f"caches[{i}].size_gb must be a positive whole number")
+                if isinstance(sg, bool) or not isinstance(sg, int) or not (1 <= sg <= CACHE_SIZE_GB_MAX):
+                    raise ValueError(f"caches[{i}].size_gb must be a whole number from 1 to {CACHE_SIZE_GB_MAX}")
                 entry["size_gb"] = sg
             out.append(entry)
         runner["caches"] = out
@@ -996,13 +1046,10 @@ def _to_runner_caches(raw: Any) -> List[Dict[str, Any]]:
 
 
 def _cache_tag_segment(tag: Any) -> str:
-    """A cache tag as one URL segment. The API owns the tag rules; this refuses
-    only what could not be one segment (empty, a slash, ``.``/``..``, control
-    characters)."""
-    if (not isinstance(tag, str) or not tag or len(tag) > 128 or tag in (".", "..")
-            or any(ch in "/\\" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tag)):
-        raise ValueError("cache tag must be 1-128 characters with no slash or control characters")
-    return _url_quote(tag, safe="")
+    """A cache tag as one URL segment. A tag outside the API's rule is refused
+    here: the API would answer it 404 "cache not found", which reads as if the
+    cache were gone."""
+    return _url_quote(_check_cache_tag(tag), safe="")
 
 
 def _finish_body(success: Any) -> Dict[str, Any]:
@@ -1011,24 +1058,33 @@ def _finish_body(success: Any) -> Dict[str, Any]:
     return {"success": success}
 
 
-def _oidc_body(token: Any) -> Dict[str, Any]:
+def _oidc_body(token: Any, org_id: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(token, str) or not token.strip():
         raise ValueError("oidc_exchange needs the OIDC token (a JWT)")
-    return {"token": token.strip()}
+    body: Dict[str, Any] = {"token": token.strip()}
+    if org_id is not None:
+        if not isinstance(org_id, str) or not org_id.strip():
+            raise ValueError("org_id must be a non-empty string")
+        body["org_id"] = org_id.strip()
+    return body
 
 
 class Runner:
     """``runners.create()``'s answer: the runner's ``id`` and ``expires_at``,
     the ``runner`` block of the create response (size, image, expires_at, and
-    caches with their volume and fork ids), and a ``sandbox`` handle to run
-    commands with (``runner.sandbox.process.start(...)``, ``.exec``, ``.sh``)."""
+    caches with their volume and fork ids; a cache's ``volume_id`` is None on
+    first use), ``replayed`` (True when the API answered an earlier create
+    with the same ``idempotency_key``: no second VM was made), and a
+    ``sandbox`` handle to run commands with (``runner.sandbox.process.start(...)``,
+    ``.exec``, ``.sh``)."""
 
     def __init__(self, id: str, state: Optional[str], expires_at: Optional[str],
-                 runner: Dict[str, Any], sandbox: Any):
+                 runner: Dict[str, Any], sandbox: Any, replayed: bool = False):
         self.id = id
         self.state = state
         self.expires_at = expires_at
         self.runner = runner
+        self.replayed = replayed
         self.sandbox = sandbox
 
     def __repr__(self) -> str:
@@ -1064,29 +1120,49 @@ class _Runners:
                ssh_keys: Optional[List[str]] = None,
                metadata: Optional[Dict[str, Any]] = None,
                wait_for_running: bool = False,
-               wait_timeout_ms: Optional[int] = None) -> Runner:
+               wait_timeout_ms: Optional[int] = None,
+               idempotency_key: Optional[str] = None) -> Runner:
         """POST /v1/sandboxes ``{runner: {size, image?, caches?, ttl_seconds?}}``.
 
         ``size``: one of :data:`RUNNER_SIZES`. ``image``: one of
         :data:`RUNNER_IMAGES` (default ``ubuntu-2404``). ``caches``:
         ``[{"tag": "npm", "path": "/root/.npm", "size_gb": 20}]`` — each mounts
-        this VM's own fork of the org's cache ``tag``. ``ttl_seconds``: hard
-        lifetime (default 3600, max 86400). ``wait_for_running`` /
-        ``wait_timeout_ms`` as for ``sandboxes.create``."""
+        this VM's own fork of the org's cache ``tag`` (at most
+        :data:`MAX_CACHES_PER_RUNNER`; a tag matches :data:`CACHE_TAG_PATTERN`).
+        ``ttl_seconds``: hard lifetime (default 3600, max 86400).
+        ``wait_for_running`` / ``wait_timeout_ms`` as for ``sandboxes.create``.
+        ``idempotency_key`` (8-255 characters) is sent as ``Idempotency-Key``:
+        a create resent with the same key and arguments (a CI step retried
+        after a lost answer) gets the first create's runner back, with
+        ``replayed`` True, instead of a second VM."""
         body = _runner_create_body(size, image, caches, ttl_seconds,
                                    {"name": name, "region": region, "env": env,
                                     "ssh_keys": ssh_keys, "metadata": metadata})
-        sbx, r = self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms)
+        headers = _idempotency_headers(idempotency_key)
+        sbx, r = self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms, headers)
         expires_at, info = _runner_info(r, size, image)
-        return Runner(r["id"], r.get("state"), expires_at, info, sbx)
+        return Runner(r["id"], r.get("state"), expires_at, info, sbx, replayed=r.get("replayed") is True)
 
     def finish(self, runner_id: str, *, success: bool) -> Dict[str, Any]:
         """POST /v1/sandboxes/:id/runner/finish — stops the VM's writers,
         promotes its cache forks to the next version when ``success`` (last
-        writer wins) or discards them, then deletes the VM."""
-        return cast("Dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
-            json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+        writer wins) or discards them, then deletes the VM.
+
+        Read each cache's ``outcome`` (:data:`RUNNER_FINISH_OUTCOMES`): a
+        ``success=True`` finish still discards a fork that did not stop
+        cleanly, with a ``reason``. When only the delete failed (502
+        ``delete_failed``) this returns the answer, ``deleted`` False, instead
+        of raising: the verdict is recorded and a second finish would not
+        report it again; the VM's ttl still deletes it."""
+        try:
+            return cast("Dict[str, Any]", self._c.request(
+                "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
+                json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+        except PlatinumError as e:
+            verdict = _finish_verdict(e)
+            if verdict is None:
+                raise
+            return verdict
 
     def delete(self, runner_id: str) -> None:
         """DELETE /v1/sandboxes/:id — without a finish, which discards its cache forks."""
@@ -1097,14 +1173,16 @@ class _Auth:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def oidc_exchange(self, token: str) -> Dict[str, Any]:
+    def oidc_exchange(self, token: str, *, org_id: Optional[str] = None) -> Dict[str, Any]:
         """POST /v1/auth/oidc/exchange — trade a CI job's OIDC token (GitHub
         Actions, GitLab, Buildkite) for a short-lived API key scoped by the
-        organization's matching trust: ``{api_key, expires_at, org_id,
-        scopes}``. Sent without this client's key; use
-        :meth:`Platinum.from_oidc` when there is no key to build a client with."""
+        organization's matching trust: ``{api_key, key_id, expires_at, org_id,
+        scopes, trust_id}``. ``org_id`` picks the organization when the token
+        matches trusts of more than one (409 ``ambiguous_org`` otherwise).
+        Sent without this client's key; use :meth:`Platinum.from_oidc` when
+        there is no key to build a client with."""
         return cast("Dict[str, Any]", self._c._call(
-            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token), anonymous=True))
+            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token, org_id), anonymous=True))
 
 
 class _Templates:

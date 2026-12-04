@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Runner tools: `runner_create` (manage), `runner_run` (exec: a managed process waited to its exit, the output's tail
-  returned, killed when the call is cancelled), `runner_finish` (manage) and `runner_caches_list` (read). None register
-  under `--confine-sandbox`.
+  returned, killed when the call is cancelled), `runner_finish` (manage; reports each cache's outcome) and
+  `runner_caches_list` (read). None register under `--confine-sandbox`.
 - `sandbox_create` takes `pool`, `ssh_keys` and `ttl_seconds`.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.

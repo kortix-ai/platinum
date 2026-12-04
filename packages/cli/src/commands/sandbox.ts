@@ -458,6 +458,21 @@ const rename = defineCommand({
   }),
 });
 
+const ttl = defineCommand({
+  meta: { name: 'ttl', description: 'Set a hard lifetime counted from now: the sandbox (or runner) is deleted after it. Extends or shortens.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    lifetime: { type: 'positional', required: true, description: 'Seconds or 30m, 1h, 1d (max 24h)' },
+  },
+  run: handler(async (ctx, args) => {
+    const ttlSeconds = parseTtl(args.lifetime, 'lifetime');
+    const r = await viaSdk(() => sdk(ctx).sandboxes.update(String(args.id), { ttl_seconds: ttlSeconds }));
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` ${termSafe(String(args.id))} is deleted at ${termSafe(String(r.expires_at ?? `${ttlSeconds}s from now`))}`);
+  }),
+});
+
 const waitCmd = defineCommand({
   meta: { name: 'wait', description: 'Block until a sandbox reaches a state.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, state: { type: 'string', description: 'Target state (default running)' }, timeout: { type: 'string', description: 'Seconds (default 120)' } },
@@ -1267,7 +1282,7 @@ export const shellCommand = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, children, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    list, ls: list, get, children, create, rename, ttl, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,

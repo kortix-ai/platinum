@@ -55,7 +55,7 @@ exec: `browser_navigate`, `browser_read_page` (text / links / html, paged), `bro
 
 **runners** — read: `runner_caches_list`; exec: `runner_run` (a managed process, waited to its exit, the output's tail
 returned; cancelling kills it); manage: `runner_create` (`size`, `image`, `caches`, `ttl_seconds`), `runner_finish`
-(`success` keeps or drops the cache writes, then deletes the VM). `sandbox_create` also takes `pool`, `ssh_keys` and
+(`success` keeps or drops the cache writes, then deletes the VM; each cache's own `outcome` is reported). `sandbox_create` also takes `pool`, `ssh_keys` and
 `ttl_seconds`.
 
 ### Browsers: CAPTCHAs

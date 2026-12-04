@@ -12,6 +12,12 @@ const RID = 'sbx_run1';
 const b64 = (s: string) => Buffer.from(s).toString('base64');
 const frame = (event: string, data: unknown) => `event: ${event}\nid: 1\ndata: ${JSON.stringify(data)}\n\n`;
 
+// The finish answer as the API sends it (apps/api runners/apiRunner.ts runnerFinish).
+const finished = (success: boolean, outcome: 'promoting' | 'discarding', reason?: string) => ({
+  id: RID, success, deleted: true, finished_at: '2026-12-04T10:00:00Z',
+  caches: [{ tag: 'npm', path: '/root/.npm', fork_volume_id: 'vol_f', outcome, ...(reason ? { reason } : {}) }],
+});
+
 const created = {
   id: RID, state: 'running', host_id: 'h1', expires_at: '2026-12-03T23:00:00Z',
   runner: { size: '8vcpu', image: 'ubuntu-2404', expires_at: '2026-12-03T23:00:00Z', caches: [{ tag: 'npm', path: '/root/.npm', volume_id: 'vol_c', fork_volume_id: 'vol_f' }] },
@@ -89,15 +95,62 @@ describe('runner tools', () => {
 
   it('runner_finish posts success; runner_caches_list lists', async () => {
     const m = routeMock([
-      { method: 'POST', path: `/v1/sandboxes/${RID}/runner/finish`, respond: () => ({ json: { success: false, deleted: true } }) },
-      { method: 'GET', path: '/v1/runners/caches', respond: () => ({ json: { caches: [{ tag: 'npm', size: 10, last_used: 'x', versions: 2 }] } }) },
+      { method: 'POST', path: `/v1/sandboxes/${RID}/runner/finish`, respond: () => ({ json: finished(false, 'discarding', 'the runner finished with success: false') }) },
+      { method: 'GET', path: '/v1/runners/caches', respond: () => ({ json: { caches: [{ tag: 'npm', used_bytes: 10, last_used_at: 'x', versions: 2 }] } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read', 'manage'] });
     const f = await callTool(client, 'runner_finish', { runner_id: RID, success: false });
-    expect(f.structuredContent).toEqual({ runner_id: RID, success: false, deleted: true });
+    expect(f.structuredContent).toEqual({
+      runner_id: RID, success: false, deleted: true,
+      caches: [{ tag: 'npm', outcome: 'discarding', reason: 'the runner finished with success: false' }],
+    });
     expect(m.calls[0].body).toEqual({ success: false });
     const l = await callTool(client, 'runner_caches_list', {});
     expect(l.structuredContent).toEqual({ caches: [{ tag: 'npm', size: 10, last_used: 'x', versions: 2 }] });
+    await close();
+  });
+
+  it('runner_create reports a first-use cache (volume_id null) instead of failing its own output check', async () => {
+    const first = { ...created, runner: { ...created.runner, caches: [{ tag: 'npm', path: '/root/.npm', volume_id: null, fork_volume_id: 'vol_f' }] } };
+    const m = routeMock([{ method: 'POST', path: '/v1/sandboxes', respond: () => ({ json: first }) }]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
+    const r = await callTool(client, 'runner_create', { size: '2vcpu', caches: [{ tag: 'npm', path: '/root/.npm' }] });
+    expect(r.isError).toBeFalsy();
+    expect((r.structuredContent?.caches as any[])[0]).toEqual({ tag: 'npm', path: '/root/.npm', volume_id: null, fork_volume_id: 'vol_f' });
+    await close();
+  });
+
+  it('runner_create refuses a cache tag the API cannot hold before any request', async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
+    const r = await callTool(client, 'runner_create', { size: '2vcpu', caches: [{ tag: 'node:20', path: '/c' }] });
+    expect(r.isError).toBe(true);
+    expect(m.calls).toHaveLength(0);
+    await close();
+  });
+
+  it('runner_finish success=true reports a cache the API discarded as discarded, with its reason', async () => {
+    const why = "the caches' clean stop failed (200, exit 1)";
+    const m = routeMock([{ method: 'POST', path: `/v1/sandboxes/${RID}/runner/finish`, respond: () => ({ json: finished(true, 'discarding', why) }) }]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
+    const f = await callTool(client, 'runner_finish', { runner_id: RID, success: true });
+    expect(f.isError).toBeFalsy();
+    expect(f.text).not.toContain('cache writes kept');
+    expect(f.text).toContain('npm');
+    expect(f.text).toContain(why);
+    expect(f.structuredContent?.caches).toEqual([{ tag: 'npm', outcome: 'discarding', reason: why }]);
+    await close();
+  });
+
+  it('runner_finish whose delete failed (502 delete_failed) says the VM is still there', async () => {
+    const m = routeMock([{
+      method: 'POST', path: `/v1/sandboxes/${RID}/runner/finish`,
+      respond: () => ({ status: 502, json: { ...finished(true, 'promoting'), deleted: false, code: 'delete_failed', error: 'the VM could not be deleted (503): x; its ttl still deletes it' } }),
+    }]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
+    const f = await callTool(client, 'runner_finish', { runner_id: RID, success: true });
+    expect(f.structuredContent).toMatchObject({ runner_id: RID, success: true, deleted: false, caches: [{ tag: 'npm', outcome: 'promoting' }] });
+    expect(f.text).toContain('NOT deleted');
     await close();
   });
 
@@ -114,13 +167,17 @@ describe('sandbox_create pool, ssh_keys, ttl_seconds', () => {
   it('passes them through and reports the deadline', async () => {
     const m = routeMock([
       { method: 'POST', path: '/v1/sandboxes', respond: () => ({ json: { id: 'sbx_t', state: 'running', host_id: 'h' } }) },
-      { method: 'GET', path: '/v1/sandboxes/sbx_t', respond: () => ({ json: { id: 'sbx_t', state: 'running', name: null, region: null, expiresAt: '2026-12-04T00:00:00Z', placedPool: 'general' } }) },
+      // GET /v1/sandboxes/:id as the API sends it: camel-case row fields, but expires_at in snake case (api/sandboxes.ts withPublicRegion).
+      { method: 'GET', path: '/v1/sandboxes/sbx_t', respond: () => ({ json: { id: 'sbx_t', state: 'running', name: null, region: null, expires_at: '2026-12-04T00:00:00Z', placedPool: 'general' } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
     const r = await callTool(client, 'sandbox_create', { pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
     expect(r.isError).toBeFalsy();
     expect(m.calls[0].body).toMatchObject({ pool: 'fast', ssh_keys: ['ssh-ed25519 AAA'], ttl_seconds: 3600 });
     expect(r.structuredContent?.expires_at).toBe('2026-12-04T00:00:00Z');
+    expect(r.text).toContain('deleted at 2026-12-04T00:00:00Z');
+    // A persistent sandbox with a ttl is deleted at it: the lifecycle line must not say it never is.
+    expect(r.text).not.toContain('never auto-deletes');
     expect(r.text).toContain('pool fast was full: placed on general');
     await close();
   });

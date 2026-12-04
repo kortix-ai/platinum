@@ -93,31 +93,21 @@ def test_finish_delete_and_caches():
     pt.runners.finish("sbx_r1", success=False)
     pt.runners.delete("sbx_r1")
     assert pt.runners.caches.list() == [row]
-    pt.runners.caches.delete("node:20")
+    pt.runners.caches.delete("node-20.x_y")
     assert [(m, p, b) for m, p, b, _, _ in calls] == [
         ("POST", "/v1/sandboxes/sbx_r1/runner/finish", {"success": True}),
         ("POST", "/v1/sandboxes/sbx_r1/runner/finish", {"success": False}),
         ("DELETE", "/v1/sandboxes/sbx_r1", None),
         ("GET", "/v1/runners/caches", None),
-        ("DELETE", "/v1/runners/caches/node:20", None),
+        ("DELETE", "/v1/runners/caches/node-20.x_y", None),
     ]
     with pytest.raises(ValueError, match="success"):
         pt.runners.finish("sbx_r1", success="yes")  # type: ignore[arg-type]
-    for bad in ("a/b", "..", ""):
-        with pytest.raises(ValueError):
+    # The server's tag rule: a tag it can never hold is refused here, not answered 404 "cache not found".
+    for bad in ("a/b", "..", "", "node:20", "-x", "x" * 64, "node 20"):
+        with pytest.raises(ValueError, match="cache tag"):
             pt.runners.caches.delete(bad)
-
-
-def test_cache_tag_is_percent_encoded_on_the_wire():
-    seen = []
-
-    def handler(req):
-        seen.append(req.url.raw_path)
-        return httpx.Response(200, json={})
-
-    pt = Platinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler))
-    pt.runners.caches.delete("node:20 lts")
-    assert seen == [b"/v1/runners/caches/node%3A20%20lts"]
+    assert len(calls) == 5
 
 
 def test_caches_list_accepts_a_bare_array():

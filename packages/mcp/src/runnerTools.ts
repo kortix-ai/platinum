@@ -16,7 +16,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  type Platinum, type RunnerCreateOptions, RUNNER_SIZES, RUNNER_IMAGES, Sandbox,
+  type Platinum, type RunnerCreateOptions, type RunnerFinishResult, RUNNER_SIZES, RUNNER_IMAGES, RUNNER_FINISH_OUTCOMES,
+  CACHE_TAG_PATTERN, CACHE_SIZE_GB_MAX, MAX_CACHES_PER_RUNNER, TTL_MIN_SECONDS, TTL_MAX_SECONDS, Sandbox,
 } from '@platinum-dev/sdk';
 import { toolErrorMessage } from './errors.js';
 import { MAX_TEXT_BYTES } from './output.js';
@@ -63,6 +64,23 @@ export class TailBuffer {
   }
 }
 
+/** A finish's answer as tool text and structured caches: each cache's own
+ *  outcome as the API decided it, never inferred from the success asked for. */
+export function finishReport(id: string, r: RunnerFinishResult): {
+  lines: string[]; caches: Array<{ tag: string; outcome: RunnerFinishResult['caches'][number]['outcome']; reason?: string }>;
+} {
+  const caches = (Array.isArray(r.caches) ? r.caches : []).map((c) => ({
+    tag: c.tag, outcome: c.outcome, ...(c.outcome === 'discarding' && c.reason ? { reason: c.reason } : {}),
+  }));
+  const lines = [`finished runner ${id} (${r.success ? 'success' : 'failure'}): `
+    + (r.deleted ? 'VM deleted' : `VM NOT deleted: ${r.error ?? 'the delete failed'}`)];
+  if (!caches.length) lines.push('[no caches]');
+  for (const c of caches) {
+    lines.push(`[cache ${c.tag}: ${c.outcome === 'promoting' ? 'kept, becomes its next version' : `discarded${c.reason ? `: ${c.reason}` : ''}`}]`);
+  }
+  return { lines, caches };
+}
+
 const runnerIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid runner id')
   .describe('Runner id (its sandbox id), as returned by runner_create.');
 
@@ -81,11 +99,13 @@ export function registerRunnerTools(server: McpServer, client: Platinum, opts: {
       size: z.enum(RUNNER_SIZES).describe('vCPUs (memory and disk follow the size).'),
       image: z.enum(RUNNER_IMAGES).optional().describe('Default ubuntu-2404.'),
       caches: z.array(z.object({
-        tag: z.string().min(1).max(128).describe('Cache name, shared by every runner in the org that names it.'),
+        tag: z.string().regex(CACHE_TAG_PATTERN, '1-63 of A-Z a-z 0-9 . _ -, starting with a letter or digit')
+          .describe('Cache name, shared by every runner in the org that names it.'),
         path: z.string().min(2).max(255).regex(/^\//, 'absolute path').describe('Where this VM mounts its fork.'),
-        size_gb: z.number().int().min(1).max(1000).optional().describe('Size when the cache is created (first use).'),
-      })).max(8).optional(),
-      ttl_seconds: z.number().int().min(60).max(86_400).optional().describe('Hard lifetime in seconds (default 3600).'),
+        size_gb: z.number().int().min(1).max(CACHE_SIZE_GB_MAX).optional().describe('Size in GB when this create makes the cache (first use).'),
+      })).max(MAX_CACHES_PER_RUNNER).optional(),
+      ttl_seconds: z.number().int().min(TTL_MIN_SECONDS).max(TTL_MAX_SECONDS).optional()
+        .describe('Hard lifetime in seconds (default 3600).'),
       name: z.string().max(128).optional(),
       region: z.string().min(1).max(64).optional(),
       env: z.record(z.string().max(128), z.string().max(4096))
@@ -94,7 +114,11 @@ export function registerRunnerTools(server: McpServer, client: Platinum, opts: {
     },
     outputSchema: {
       runner_id: z.string(), state: z.string(), size: z.string(), image: z.string(), expires_at: z.string().nullable(),
-      caches: z.array(z.object({ tag: z.string(), path: z.string(), volume_id: z.string(), fork_volume_id: z.string() })),
+      caches: z.array(z.object({
+        tag: z.string(), path: z.string(),
+        volume_id: z.string().nullable().describe('The cache version the fork started from; null on first use (empty).'),
+        fork_volume_id: z.string(),
+      })),
     },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async (a, extra) => {
@@ -193,20 +217,27 @@ export function registerRunnerTools(server: McpServer, client: Platinum, opts: {
     title: 'Finish runner VM',
     description:
       'Finish a runner VM: success=true keeps its cache writes as the next version of each cache (last '
-      + 'writer wins), success=false discards them. Either way the VM is DELETED.',
+      + 'writer wins), success=false discards them. Either way the VM is DELETED. Each cache reports its own '
+      + 'outcome: a cache that could not be stopped cleanly is discarded even with success=true.',
     inputSchema: {
       runner_id: runnerIdSchema,
       success: z.boolean().describe('Whether the job passed (keep cache writes) or failed (drop them).'),
     },
-    outputSchema: { runner_id: z.string(), success: z.boolean(), deleted: z.boolean() },
+    outputSchema: {
+      runner_id: z.string(), success: z.boolean(),
+      deleted: z.boolean().describe('false: the verdict stands but the VM is still there until its ttl.'),
+      caches: z.array(z.object({
+        tag: z.string(), outcome: z.enum(RUNNER_FINISH_OUTCOMES), reason: z.string().optional(),
+      })).describe('promoting: becomes the cache\'s next version; discarding: dropped, reason says why.'),
+    },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ runner_id, success }) => {
     try {
       const r = await client.runners.finish(runner_id, { success });
-      const deleted = r.deleted !== false;
+      const { lines, caches } = finishReport(runner_id, r);
       return {
-        content: [text(`finished runner ${runner_id}: cache writes ${success ? 'kept' : 'discarded'}${deleted ? ', VM deleted' : ''}`)],
-        structuredContent: { runner_id, success, deleted },
+        content: [text(lines.join('\n'))],
+        structuredContent: { runner_id, success: r.success ?? success, deleted: r.deleted === true, caches },
       };
     } catch (e) { return errResult(e, runner_id); }
   });

@@ -53,6 +53,8 @@ from . import (
     _cache_tag_segment,
     _check_ttl,
     _finish_body,
+    _finish_verdict,
+    _idempotency_headers,
     _oidc_body,
     _runner_create_body,
     _runner_info,
@@ -184,11 +186,12 @@ class AsyncPlatinum:
     async def from_oidc(cls, token: str, api_url: Optional[str] = None,
                         timeout: float = _DEFAULT_TIMEOUT,
                         transport: Optional[httpx.AsyncBaseTransport] = None,
-                        retries: int = 3) -> "AsyncPlatinum":
+                        retries: int = 3,
+                        org_id: Optional[str] = None) -> "AsyncPlatinum":
         """Async twin of :meth:`Platinum.from_oidc`."""
         async with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
                        transport=transport, retries=retries) as anon:
-            minted = await anon.auth.oidc_exchange(token)
+            minted = await anon.auth.oidc_exchange(token, org_id=org_id)
         return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
                    transport=transport, retries=retries)
 
@@ -372,7 +375,8 @@ class _AsyncSandboxes:
         return (await self._post_create(body, wait_for_running, wait_timeout_ms))[0]
 
     async def _post_create(self, body: Dict[str, Any], wait_for_running: bool,
-                           wait_timeout_ms: Optional[int]) -> "tuple[AsyncSandbox, dict[str, Any]]":
+                           wait_timeout_ms: Optional[int],
+                           headers: Optional[Dict[str, str]] = None) -> "tuple[AsyncSandbox, dict[str, Any]]":
         """Async twin of ``_Sandboxes._post_create``."""
         query = None
         rpc_timeout = None
@@ -383,7 +387,7 @@ class _AsyncSandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         started = time.time()
-        r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
+        r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout, headers=headers)
         sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                            host_id=r.get("host_id"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
@@ -487,20 +491,28 @@ class _AsyncRunners:
                      ssh_keys: Optional[List[str]] = None,
                      metadata: Optional[Dict[str, Any]] = None,
                      wait_for_running: bool = False,
-                     wait_timeout_ms: Optional[int] = None) -> Runner:
+                     wait_timeout_ms: Optional[int] = None,
+                     idempotency_key: Optional[str] = None) -> Runner:
         """Async twin of ``runners.create``; ``runner.sandbox`` is an AsyncSandbox."""
         body = _runner_create_body(size, image, caches, ttl_seconds,
                                    {"name": name, "region": region, "env": env,
                                     "ssh_keys": ssh_keys, "metadata": metadata})
-        sbx, r = await self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms)
+        headers = _idempotency_headers(idempotency_key)
+        sbx, r = await self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms, headers)
         expires_at, info = _runner_info(r, size, image)
-        return Runner(r["id"], r.get("state"), expires_at, info, sbx)
+        return Runner(r["id"], r.get("state"), expires_at, info, sbx, replayed=r.get("replayed") is True)
 
     async def finish(self, runner_id: str, *, success: bool) -> Dict[str, Any]:
         """Async twin of ``runners.finish``."""
-        return cast("Dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
-            json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+        try:
+            return cast("Dict[str, Any]", await self._c.request(
+                "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
+                json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+        except PlatinumError as e:
+            verdict = _finish_verdict(e)
+            if verdict is None:
+                raise
+            return verdict
 
     async def delete(self, runner_id: str) -> None:
         """Async twin of ``runners.delete``."""
@@ -511,10 +523,10 @@ class _AsyncAuth:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
 
-    async def oidc_exchange(self, token: str) -> Dict[str, Any]:
+    async def oidc_exchange(self, token: str, *, org_id: Optional[str] = None) -> Dict[str, Any]:
         """Async twin of ``auth.oidc_exchange``."""
         return cast("Dict[str, Any]", await self._c._call(
-            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token), anonymous=True))
+            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token, org_id), anonymous=True))
 
 
 class _AsyncTemplates:

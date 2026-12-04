@@ -56,10 +56,14 @@ async function exchange(ctx: Ctx, args: Record<string, any>) {
   else throw new CliError('pass --token <jwt|@file|$ENV|->, or --github in a GitHub Actions job');
 
   // The exchange is unauthenticated, so this works with no key on the profile.
-  const r = await viaSdk(() => sdk({ ...ctx, token: ctx.token || 'oidc-exchange' }).auth.oidcExchange(jwt));
+  const orgId = args['org-id'] === undefined ? undefined : String(args['org-id']);
+  const r = await viaSdk(() => sdk({ ...ctx, token: ctx.token || 'oidc-exchange' }).auth.oidcExchange(jwt, { org_id: orgId }))
+    .catch((e) => { if (e instanceof TypeError) throw new CliError(e.message); throw e; });
   if (args['print-key']) return void process.stdout.write(r.api_key + '\n');
   const where = setToken(ctx.profile, r.api_key);
-  const info = { org_id: r.org_id, scopes: r.scopes, expires_at: r.expires_at, profile: ctx.profile, stored_in: where };
+  const info = {
+    org_id: r.org_id, key_id: r.key_id, trust_id: r.trust_id, scopes: r.scopes, expires_at: r.expires_at, profile: ctx.profile, stored_in: where,
+  };
   if (ctx.output !== 'table') return render(info, ctx.output);
   note(ctx, paint.green('✓') + ` key for ${termSafe(r.org_id)} stored for profile "${ctx.profile}" until ${termSafe(r.expires_at)}`);
   note(ctx, paint.dim(`  scopes: ${r.scopes.map(termSafe).join(', ') || '(none)'}`));
@@ -75,6 +79,7 @@ const exchangeCmd = defineCommand({
     token: { type: 'string', description: 'The OIDC token: the JWT, @file, $ENV_VAR (or env:NAME), or - for stdin' },
     github: { type: 'boolean', description: "In GitHub Actions: fetch the job's token from the runner (needs id-token: write)" },
     audience: { type: 'string', description: 'With --github: the audience to request (must match the trust)' },
+    'org-id': { type: 'string', description: 'The organization, when the token matches trusts of more than one' },
     'print-key': { type: 'boolean', description: 'Print the key to stdout instead of storing it' },
   },
   run: handler(async (ctx, args) => exchange(ctx, args), { auth: false }),
@@ -105,6 +110,7 @@ export function trustBody(args: Record<string, unknown>): Record<string, unknown
   const body: Record<string, unknown> = {
     issuer: need('issuer'), audience: need('audience'), subject_pattern: need('subject'), scopes,
   };
+  if (args.name !== undefined) body.name = String(args.name);
   const claims = claimFlags(args.claim);
   if (claims) body.claims = claims;
   if (args.ttl !== undefined) body.ttl_seconds = parseTtl(args.ttl, '--ttl');
@@ -121,6 +127,7 @@ const trustsCreate = defineCommand({
   meta: { name: 'create', description: 'Accept OIDC tokens from a CI issuer whose claims match, minting keys with these scopes.' },
   args: {
     ...GLOBAL_ARGS,
+    name: { type: 'string', description: 'A label for the trust' },
     issuer: { type: 'string', description: 'Token issuer, e.g. https://token.actions.githubusercontent.com, https://gitlab.com, https://agent.buildkite.com' },
     audience: { type: 'string', description: 'The aud the token must carry' },
     subject: { type: 'string', description: 'Glob on the token sub, e.g. repo:acme/app:ref:refs/heads/main' },
@@ -149,8 +156,10 @@ const trustsRm = defineCommand({
   meta: { name: 'rm', description: 'Delete an OIDC trust; tokens it matched are refused from then on.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Trust id' } },
   run: handler(async (ctx, args) => {
-    await ctx.client.del(`/v1/auth/oidc/trusts/${resourceIdSegment(args.id, 'trust id')}`);
-    note(ctx, paint.green('✓') + ` trust ${args.id} deleted`);
+    const r = await ctx.client.del(`/v1/auth/oidc/trusts/${resourceIdSegment(args.id, 'trust id')}`) as { keys_revoked?: number } | undefined;
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    const n = typeof r?.keys_revoked === 'number' ? r.keys_revoked : null;
+    note(ctx, paint.green('✓') + ` trust ${termSafe(String(args.id))} deleted${n === null ? '' : `, ${n} keys it minted revoked`}`);
   }),
 });
 

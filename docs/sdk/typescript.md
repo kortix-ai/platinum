@@ -287,8 +287,8 @@ await client.runners.finish(runner.id, { success: exit_code === 0 });
 
 | `client.runners` | |
 |---|---|
-| `create({ size, image?, caches?, ttl_seconds?, name?, region?, env?, ssh_keys?, metadata? }, { waitForRunning?, waitTimeoutMs? }?)` | `size`: `2vcpu`, `4vcpu`, `8vcpu`, `16vcpu` or `32vcpu`. `image`: `ubuntu-2404` (default) or `ubuntu-2204`. `caches`: `[{ tag, path, size_gb? }]`. Returns `{ id, state, expires_at, runner, sandbox }`: `runner` holds `size`, `image`, `expires_at` and each cache's `volume_id` and `fork_volume_id`; `sandbox` is the handle to run commands with |
-| `finish(id, { success })` | Keep (`true`) or drop (`false`) the runner's cache writes, then delete it |
+| `create({ size, image?, caches?, ttl_seconds?, name?, region?, env?, ssh_keys?, metadata? }, { waitForRunning?, waitTimeoutMs?, idempotencyKey? }?)` | `size`: `2vcpu`, `4vcpu`, `8vcpu`, `16vcpu` or `32vcpu`. `image`: `ubuntu-2404` (default) or `ubuntu-2204`. `caches`: up to 8 of `{ tag, path, size_gb? }`; a tag is 1-63 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit, and `size_gb` is 1 to 1000. `idempotencyKey` (8-255 characters) makes a retried create return the first one's runner, with `replayed: true`, instead of a second VM. Returns `{ id, state, expires_at, runner, replayed, sandbox }`: `runner` holds `size`, `image`, `expires_at` and each cache's `volume_id` (`null` on first use) and `fork_volume_id`; `sandbox` is the handle to run commands with |
+| `finish(id, { success })` | Keep (`true`) or drop (`false`) the runner's cache writes, then delete it. Returns `{ id, success, deleted, caches }`; each cache's `outcome` is `promoting` or `discarding` with a `reason`. A cache that did not stop cleanly is discarded even with `success: true`. If only the delete failed, it returns `deleted: false` and `code: "delete_failed"` instead of throwing; the runner's TTL still deletes it |
 | `delete(id)` | Delete the runner without a finish; its cache writes are dropped |
 | `caches.list()` / `caches.delete(tag)` | Your organization's caches (`tag`, `size`, `last_used`, `versions`) / delete one and every version of it |
 
@@ -298,8 +298,10 @@ A CI job can trade its own OIDC token (GitHub Actions, GitLab, Buildkite) for a 
 
 ```ts
 const client = await Platinum.fromOidc(process.env.CI_JOB_JWT_V2!);
-// or, with a client in hand: await client.auth.oidcExchange(jwt) → { api_key, expires_at, org_id, scopes }
+// or, with a client in hand: await client.auth.oidcExchange(jwt) → { api_key, key_id, expires_at, org_id, scopes, trust_id }
 ```
+
+A token that matches trusts of more than one organization needs `org_id`: `Platinum.fromOidc(jwt, { org_id })` or `client.auth.oidcExchange(jwt, { org_id })`. Without it the API answers 409 `ambiguous_org`.
 
 ## Templates
 

@@ -1103,7 +1103,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: ${idle}, archives ${EPHEMERAL_ARCHIVE_DAYS}d after it stops, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it stops`
         : `persistent: ${idle}, archives to S3 once stopped past your org's retention window `
-          + '(resumes transparently on next use), never auto-deletes — delete it when done';
+          + '(resumes transparently on next use), '
+          + (a.ttl_seconds !== undefined ? 'deleted at its hard lifetime below' : 'never auto-deletes — delete it when done');
       const region = st.region ?? a.region ?? null;
       // Attached credentials are reported back by ALIAS and STATE, never by
       // value (there is none to report). Best effort: the box exists either
@@ -1124,7 +1125,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
-      const expiresAt = a.ttl_seconds !== undefined ? (st.expiresAt ?? null) : undefined;
+      const expiresAt = a.ttl_seconds !== undefined ? (st.expires_at ?? null) : undefined;
       if (a.ttl_seconds !== undefined) lines.push(`[hard lifetime: deleted at ${expiresAt ?? `${a.ttl_seconds}s after creation`}]`);
       if (a.pool && st.placedPool && st.placedPool !== a.pool) lines.push(`[pool ${a.pool} was full: placed on ${st.placedPool}]`);
       if (mounts?.length) {

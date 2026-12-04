@@ -85,7 +85,7 @@ Grant `manage` and `exec` so an agent can build and test on a CI runner VM:
 
 1. `runner_create` takes a `size` (`2vcpu` to `32vcpu`), an optional `image` (`ubuntu-2404` or `ubuntu-2204`), optional named `caches` (`{tag, path}`), and a `ttl_seconds` (default 3600, max 86400). The VM is deleted at its `expires_at`.
 2. `runner_run` runs a shell command as a managed process and waits for it to exit, up to `timeout_ms` (max 1 hour). It returns the exit code and the tail of stdout and stderr. Cancelling the call kills the command.
-3. `runner_finish` with `success: true` keeps the VM's cache writes as the next version of each cache. With `success: false` it drops them. Either way it deletes the VM.
+3. `runner_finish` with `success: true` keeps the VM's cache writes as the next version of each cache. With `success: false` it drops them. Either way it deletes the VM. It reports each cache's `outcome` (`promoting` or `discarding`, with a `reason`): a cache that did not stop cleanly is discarded even with `success: true`. `deleted: false` means only the delete failed; the VM's TTL still deletes it.
 4. `runner_caches_list` lists the organization's caches.
 
 `sandbox_create` also takes `pool`, `ssh_keys`, and `ttl_seconds` (a hard lifetime: the sandbox is deleted, not stopped).

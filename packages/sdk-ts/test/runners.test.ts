@@ -87,11 +87,15 @@ describe('runners.finish / delete / caches', () => {
     expect(await client(() => [row]).pt.runners.caches.list()).toEqual([row]);
     const { pt, calls } = client(() => ({ caches: [row] }));
     expect(await pt.runners.caches.list()).toEqual([row]);
-    await pt.runners.caches.delete('node:20');
+    await pt.runners.caches.delete('node-20.x_y');
     expect(calls[1].method).toBe('DELETE');
-    expect(calls[1].url.pathname).toBe('/v1/runners/caches/node%3A20');
-    await expect(pt.runners.caches.delete('a/b')).rejects.toThrow(/slash/);
-    await expect(pt.runners.caches.delete('..')).rejects.toThrow();
+    expect(calls[1].url.pathname).toBe('/v1/runners/caches/node-20.x_y');
+    // The server's tag rule (1-63 of [A-Za-z0-9._-], starting with a letter or digit):
+    // a tag it can never hold is refused here, not answered 404 "cache not found".
+    for (const bad of ['a/b', '..', 'node:20', '-x', 'x'.repeat(64), '']) {
+      await expect(pt.runners.caches.delete(bad)).rejects.toThrow(/cache tag/);
+    }
+    expect(calls).toHaveLength(2);
   });
 
   test('caches.list maps the API\'s used_bytes and last_used_at to size and last_used', async () => {
@@ -129,5 +133,74 @@ describe('sandbox ttl_seconds', () => {
     await expect(pt.sandboxes.create({ ttl_seconds: 10 })).rejects.toThrow(/ttl_seconds/);
     await pt.sandboxes.update('sbx_t', { ttl_seconds: 7200 });
     expect([calls[1].method, calls[1].body]).toEqual(['PATCH', { ttl_seconds: 7200 }]);
+  });
+});
+
+describe('client rules follow the server (review fixes)', () => {
+  test('create refuses a tag the server cannot hold, a repeated tag, more than 8 caches and size_gb past 1000', async () => {
+    const { pt, calls } = client(() => created);
+    await expect(pt.runners.create({ size: '2vcpu', caches: [{ tag: 'node:20', path: '/c' }] })).rejects.toThrow(/cache tag/);
+    await expect(pt.runners.create({ size: '2vcpu', caches: [{ tag: 'npm', path: '/a' }, { tag: 'npm', path: '/b' }] })).rejects.toThrow(/npm.*twice/);
+    const nine = Array.from({ length: 9 }, (_, i) => ({ tag: `t${i}`, path: `/c${i}` }));
+    await expect(pt.runners.create({ size: '2vcpu', caches: nine })).rejects.toThrow(/at most 8/);
+    await expect(pt.runners.create({ size: '2vcpu', caches: [{ tag: 'npm', path: '/c', size_gb: 1001 }] })).rejects.toThrow(/size_gb/);
+    expect(calls).toHaveLength(0);
+    await pt.runners.create({ size: '2vcpu', caches: [{ tag: 'npm', path: '/c', size_gb: 1000 }] });
+    expect(calls[0].body.runner.caches).toEqual([{ tag: 'npm', path: '/c', size_gb: 1000 }]);
+  });
+
+  test('a first-use cache answers volume_id null', async () => {
+    const first = { ...created, runner: { ...created.runner, caches: [{ tag: 'npm', path: '/root/.npm', volume_id: null, fork_volume_id: 'vol_f' }] } };
+    const r = await client(() => first).pt.runners.create({ size: '2vcpu', caches: [{ tag: 'npm', path: '/root/.npm' }] });
+    expect(r.runner.caches[0].volume_id).toBeNull();
+  });
+
+  test('an idempotency key rides the create as Idempotency-Key, and a replay says so', async () => {
+    const { pt, calls } = client(() => ({ ...created, replayed: true }));
+    const r = await pt.runners.create({ size: '2vcpu' }, { idempotencyKey: 'job-1234-attempt-1' });
+    expect(calls[0].headers.get('idempotency-key')).toBe('job-1234-attempt-1');
+    expect(calls[0].body).toEqual({ runner: { size: '2vcpu' } });
+    expect(r.replayed).toBe(true);
+    const plain = await client(() => created).pt.runners.create({ size: '2vcpu' });
+    expect(plain.replayed).toBe(false);
+    await expect(pt.runners.create({ size: '2vcpu' }, { idempotencyKey: 'short' })).rejects.toThrow(/8-255/);
+  });
+
+  test('finish answers each cache\'s outcome as the server sends it', async () => {
+    const answer = {
+      id: 'sbx_r1', success: true, deleted: true, finished_at: '2026-12-04T10:00:00Z',
+      caches: [{ tag: 'npm', path: '/root/.npm', fork_volume_id: 'vol_f', outcome: 'discarding', reason: "the caches' clean stop failed (200, exit 1)" }],
+    };
+    const r = await client(() => answer).pt.runners.finish('sbx_r1', { success: true });
+    expect(r).toEqual(answer);
+  });
+
+  test('finish whose delete failed (502 delete_failed) returns the verdict instead of throwing it away', async () => {
+    const answer = {
+      id: 'sbx_r1', success: true, deleted: false, finished_at: '2026-12-04T10:00:00Z',
+      caches: [{ tag: 'npm', path: '/root/.npm', fork_volume_id: 'vol_f', outcome: 'promoting' }],
+      error: 'the VM could not be deleted (503 unavailable): x; its ttl still deletes it', code: 'delete_failed',
+    };
+    const r = await client(() => answer, 502).pt.runners.finish('sbx_r1', { success: true });
+    expect(r).toEqual(answer);
+    // Any other 502 (a gateway's, with no verdict) still throws.
+    await expect(client(() => ({ error: 'bad gateway' }), 502).pt.runners.finish('sbx_r1', { success: true })).rejects.toThrow();
+  });
+
+  test('oidcExchange and fromOidc pass org_id, for a token that matches trusts of several organizations', async () => {
+    const minted = { api_key: 'pt_live_o2', key_id: 'key_1', expires_at: 'x', org_id: 'org_2', scopes: [], trust_id: 'oit_2' };
+    const { pt, calls, fetch } = client(() => minted);
+    await pt.auth.oidcExchange('eyJ.a.b', { org_id: 'org_2' });
+    expect(calls[0].body).toEqual({ token: 'eyJ.a.b', org_id: 'org_2' });
+    const o = await Platinum.fromOidc('eyJ.a.b', { apiUrl: 'http://t', fetch, org_id: 'org_2' });
+    expect(calls[1].body).toEqual({ token: 'eyJ.a.b', org_id: 'org_2' });
+    expect(o.token).toBe('pt_live_o2');
+  });
+
+  test('sandboxes.update refuses a ttl_seconds outside 60..86400 before sending, as create does', async () => {
+    const { pt, calls } = client(() => ({}));
+    await expect(pt.sandboxes.update('sbx_t', { ttl_seconds: 30 })).rejects.toThrow(/ttl_seconds/);
+    await expect(pt.sandboxes.update('sbx_t', { ttl_seconds: 1.5 })).rejects.toThrow(/ttl_seconds/);
+    expect(calls).toHaveLength(0);
   });
 });

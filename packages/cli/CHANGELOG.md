@@ -3,12 +3,14 @@
 ## Unreleased
 
 ### Added
-- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--json]`, `pt runner run <id> -- <cmd>`
-  (streams, exits with the command's status), `pt runner finish <id> --success|--failure`, `pt runner rm <id>` and
+- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
+  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
+  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
-- `pt auth oidc exchange --token <jwt|@file|$ENV|->` (or `--github`) stores a short-lived key minted from a CI job's
-  OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
-- `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted.
+- `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
+  from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
+  one, counted from now.
 - `pt browser signing-key create|list|get|rotate|rm` manage your organization's own Web Bot Auth keys: generated, or
   uploaded with `--private-key-file` (a PEM or JWK file, or `-` for stdin), never printed. `pt browser create --web-bot-auth`
   signs every request under the platform key, `--web-bot-auth-key <id>` under one of your keys.

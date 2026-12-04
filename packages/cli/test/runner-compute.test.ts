@@ -21,7 +21,14 @@ const frame = (event: string, data: unknown) => `event: ${event}\nid: 1\ndata: $
 let server: ReturnType<typeof Bun.serve>;
 const seen: Array<[string, string, unknown]> = [];
 const auths: string[] = [];
+const idemKeys: Array<string | null> = [];
 let exitCode = 3;
+// The finish answer, as the API sends it (runners/apiRunner.ts runnerFinish).
+const finished = (success: boolean, outcome: 'promoting' | 'discarding', reason?: string) => ({
+  id: SBX, success, deleted: true, finished_at: '2026-12-04T10:00:00Z',
+  caches: [{ tag: 'npm', path: '/root/.npm', fork_volume_id: 'vol_f', outcome, ...(reason ? { reason } : {}) }],
+});
+let finishAnswer: { status: number; body: unknown } = { status: 200, body: finished(true, 'promoting') };
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
@@ -31,8 +38,10 @@ beforeAll(() => {
       const raw = req.method === 'GET' || req.method === 'DELETE' ? '' : await req.text();
       seen.push([req.method, path, raw ? JSON.parse(raw) : undefined]);
       auths.push(req.headers.get('authorization') ?? '');
+      idemKeys.push(req.headers.get('idempotency-key'));
       if (path === '/v1/sandboxes' && req.method === 'POST') return Response.json(created);
       if (path === `/v1/sandboxes/${SBX}` && req.method === 'GET') return Response.json({ id: SBX, state: 'running' });
+      if (path === `/v1/sandboxes/${SBX}` && req.method === 'PATCH') return Response.json({ id: SBX, state: 'running', expires_at: '2026-12-04T12:00:00.000Z' });
       if (path === `/v1/sandboxes/${SBX}/processes` && req.method === 'POST') return Response.json({ handle: 'p1', pid: 7 });
       if (path === `/v1/sandboxes/${SBX}/processes/p1/stream`) {
         return new Response(frame('stdout', { type: 'stdout', data: b64('built\n'), encoding: 'base64', offset: 6 })
@@ -43,11 +52,12 @@ beforeAll(() => {
       if (path === `/v1/sandboxes/${SBX}/processes/p1`) {
         return Response.json({ handle: 'p1', pid: 7, cmd: [], started_at: 1, running: false, exit_code: exitCode, exited_at: 2, pty: false, timed_out: false, stdout_len: 6, stderr_len: 5 });
       }
-      if (path.endsWith('/runner/finish')) return Response.json({ success: true, deleted: true });
+      if (path.endsWith('/runner/finish')) return Response.json(finishAnswer.body, { status: finishAnswer.status });
       if (path === '/v1/runners/caches') return Response.json({ caches: [{ tag: 'npm', size: 3 * 1024 * 1024, last_used: '2026-12-01', versions: 2 }] });
       if (path === '/v1/auth/oidc/exchange') return Response.json({ api_key: 'pt_live_minted', expires_at: '2026-12-03T22:00:00Z', org_id: 'org_1', scopes: ['sandboxes:write'] });
       if (path === '/v1/auth/oidc/trusts' && req.method === 'POST') return Response.json({ id: 'oit_1', ...JSON.parse(raw) });
       if (path === '/v1/auth/oidc/trusts') return Response.json({ trusts: [{ id: 'oit_1', issuer: 'https://gitlab.com', audience: 'pt', subject_pattern: 'project_path:acme/*', scopes: ['sandboxes:write'], ttl_seconds: 900 }] });
+      if (path === '/v1/auth/oidc/trusts/oit_1' && req.method === 'DELETE') return Response.json({ ok: true, keys_revoked: 4 });
       return Response.json({});
     },
   });
@@ -77,13 +87,16 @@ describe('flag parsing', () => {
     expect(() => parseTtl('soon')).toThrow(/duration/);
   });
 
-  test('parseCacheFlag: tag:/path[:size_gb], the tag may hold a colon', () => {
+  test('parseCacheFlag: tag:/path[:size_gb], with the API\'s tag rule and size_gb range', () => {
     expect(parseCacheFlag('npm:/root/.npm')).toEqual({ tag: 'npm', path: '/root/.npm' });
     expect(parseCacheFlag('npm:/root/.npm:20')).toEqual({ tag: 'npm', path: '/root/.npm', size_gb: 20 });
-    expect(parseCacheFlag('node:20:/cache')).toEqual({ tag: 'node:20', path: '/cache' });
+    expect(parseCacheFlag('node-20.x:/cache')).toEqual({ tag: 'node-20.x', path: '/cache' });
+    // A colon is not a tag character (API CACHE_TAG_RE), so this can never be a cache: refused here.
+    expect(() => parseCacheFlag('node:20:/cache')).toThrow(/cache tag/);
     expect(() => parseCacheFlag('npm')).toThrow(/tag:\/path/);
     expect(() => parseCacheFlag(':/x')).toThrow(/tag:\/path/);
-    expect(() => parseCacheFlag('npm:/x:0')).toThrow(/at least 1/);
+    expect(() => parseCacheFlag('npm:/x:0')).toThrow(/1 to 1000/);
+    expect(() => parseCacheFlag('npm:/x:1001')).toThrow(/1 to 1000/);
   });
 
   test('runnerCreateOptions validates size and image and gathers the rest', () => {
@@ -137,7 +150,7 @@ describe('pt runner', () => {
       runner: { size: '4vcpu', caches: [{ tag: 'npm', path: '/root/.npm', size_gb: 20 }], ttl_seconds: 1800 }, name: 'ci-1',
     }]);
     const j = await pt(['runner', 'create', '--size', '2vcpu', '--json', '--no-wait']);
-    expect(JSON.parse(j.out)).toEqual({ id: SBX, state: 'running', expires_at: created.expires_at, runner: created.runner });
+    expect(JSON.parse(j.out)).toEqual({ id: SBX, state: 'running', expires_at: created.expires_at, runner: created.runner, replayed: false });
     const bad = await pt(['runner', 'create', '--size', '64vcpu']);
     expect(bad.code).not.toBe(0);
     expect(bad.err).toContain('--size must be one of');
@@ -182,12 +195,70 @@ describe('pt runner', () => {
     const ls = await pt(['runner', 'caches', 'ls']);
     expect(ls.out).toContain('npm');
     expect(ls.out).toContain('3.0 MiB');
-    expect((await pt(['runner', 'caches', 'rm', 'node:20'])).code).toBe(0);
-    expect(seen[1]).toEqual(['DELETE', '/v1/runners/caches/node%3A20', undefined]);
-    const bad = await pt(['runner', 'caches', 'rm', 'a/b']);
-    expect(bad.code).not.toBe(0);
+    expect((await pt(['runner', 'caches', 'rm', 'node-20.x'])).code).toBe(0);
+    expect(seen[1]).toEqual(['DELETE', '/v1/runners/caches/node-20.x', undefined]);
+    for (const tag of ['a/b', 'node:20']) {
+      const bad = await pt(['runner', 'caches', 'rm', tag]);
+      expect(bad.code).not.toBe(0);
+      expect(bad.err).toContain('cache tag');
+    }
     expect(seen).toHaveLength(2);
   });
+
+  test('finish --success reports a cache the API discarded as discarded, with its reason', async () => {
+    finishAnswer = { status: 200, body: finished(true, 'discarding', "the caches' clean stop failed (200, exit 1)") };
+    try {
+      const r = await pt(['runner', 'finish', SBX, '--success']);
+      expect(r.code).toBe(0);
+      expect(r.err).not.toContain('cache writes kept');
+      expect(r.err).toContain('npm');
+      expect(r.err).toContain('discarded');
+      expect(r.err).toContain("clean stop failed");
+      finishAnswer = { status: 200, body: finished(true, 'promoting') };
+      const ok = await pt(['runner', 'finish', SBX, '--success']);
+      expect(ok.err).toContain('npm');
+      expect(ok.err).toContain('kept');
+    } finally { finishAnswer = { status: 200, body: finished(true, 'promoting') }; }
+  });
+
+  test('finish whose delete failed shows the verdict and exits non-zero', async () => {
+    finishAnswer = {
+      status: 502,
+      body: { ...finished(true, 'promoting'), deleted: false, code: 'delete_failed', error: 'the VM could not be deleted (503 unavailable): x; its ttl still deletes it' },
+    };
+    try {
+      const r = await pt(['runner', 'finish', SBX, '--success']);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain('npm');
+      expect(r.err).toContain('kept');
+      expect(r.err).toContain('not deleted');
+      const j = await pt(['runner', 'finish', SBX, '--success', '-o', 'json']);
+      expect(JSON.parse(j.out).code).toBe('delete_failed');
+      expect(j.code).not.toBe(0);
+    } finally { finishAnswer = { status: 200, body: finished(true, 'promoting') }; }
+  });
+
+  test('create --idempotency-key sends the header', async () => {
+    seen.length = 0; idemKeys.length = 0;
+    const r = await pt(['runner', 'create', '--size', '2vcpu', '--idempotency-key', 'job-77-attempt-1', '--no-wait']);
+    expect(r.code).toBe(0);
+    expect(idemKeys[0]).toBe('job-77-attempt-1');
+    const bad = await pt(['runner', 'create', '--size', '2vcpu', '--cache', 'node:20:/c', '--no-wait']);
+    expect(bad.code).not.toBe(0);
+    expect(bad.err).toContain('cache tag');
+    expect(seen).toHaveLength(1);
+  });
+});
+
+test('pt sandbox ttl sets a new lifetime from now (PATCH ttl_seconds) and prints the deadline', async () => {
+  seen.length = 0;
+  const r = await pt(['sandbox', 'ttl', SBX, '2h']);
+  expect(r.code).toBe(0);
+  expect(seen[0]).toEqual(['PATCH', `/v1/sandboxes/${SBX}`, { ttl_seconds: 7200 }]);
+  expect(r.err + r.out).toContain('2026-12-04T12:00:00.000Z');
+  const bad = await pt(['sandbox', 'ttl', SBX, '30s']);
+  expect(bad.code).not.toBe(0);
+  expect(seen).toHaveLength(1);
 });
 
 describe('pt auth oidc', () => {
@@ -214,8 +285,22 @@ describe('pt auth oidc', () => {
     expect(c.code).toBe(0);
     expect(seen[0]).toEqual(['POST', '/v1/auth/oidc/trusts', { issuer: 'https://gitlab.com', audience: 'pt', subject_pattern: 'project_path:acme/*', scopes: ['sandboxes:write'], ttl_seconds: 900 }]);
     expect((await pt(['auth', 'oidc', 'trusts', 'ls'])).out).toContain('oit_1');
-    expect((await pt(['auth', 'oidc', 'trusts', 'rm', 'oit_1'])).code).toBe(0);
+    const rm = await pt(['auth', 'oidc', 'trusts', 'rm', 'oit_1']);
+    expect(rm.code).toBe(0);
+    expect(rm.err).toContain('4 keys it minted revoked');
     expect(seen[2]).toEqual(['DELETE', '/v1/auth/oidc/trusts/oit_1', undefined]);
+  });
+
+  test('exchange --org-id picks the organization; trusts create --name names the trust', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-cfg-'));
+    try {
+      seen.length = 0;
+      const r = await pt(['auth', 'oidc', 'exchange', '--token', 'eyJ.x', '--org-id', 'org_2', '--print-key'], { XDG_CONFIG_HOME: dir });
+      expect(r.code).toBe(0);
+      expect(seen[0]).toEqual(['POST', '/v1/auth/oidc/exchange', { token: 'eyJ.x', org_id: 'org_2' }]);
+    } finally { rmSync(dir, { recursive: true }); }
+    expect(trustBody({ name: 'gitlab main', issuer: 'https://gitlab.com', audience: 'pt', subject: 's', scope: 'sandboxes:read' }))
+      .toMatchObject({ name: 'gitlab main' });
   });
 });
 

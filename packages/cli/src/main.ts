@@ -136,6 +136,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner create --size 4vcpu --cache npm:/root/.npm --ttl 1h', 'a CI runner VM; prints its id'],
     ['pt runner run <id> -- npm test', "stream a command; exits with the command's status"],
     ['pt runner finish <id> --success', 'keep its cache writes, delete the VM'],
+    ['pt sandbox ttl <id> 2h', 'more time for a long job: deleted 2h from now'],
     ['pt runner caches ls', "the org's named caches"],
     ['pt runner ssh <id>', 'a shell in a runner VM'],
     ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that GitHub job'],

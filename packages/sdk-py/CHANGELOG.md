@@ -4,10 +4,15 @@
 
 ### Added
 - `runners.create(size=, image=, caches=, ttl_seconds=)` creates a CI runner VM and returns a `Runner` (id, deadline,
-  cache forks and a sandbox handle); `runners.finish(id, success=)` keeps or drops its cache writes and deletes it;
-  `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`. The async client has the same methods.
-- `auth.oidc_exchange(jwt)` trades a CI job's OIDC token for a short-lived key (sent without the client's key), and
-  `Platinum.from_oidc(jwt)` / `AsyncPlatinum.from_oidc(jwt)` return a client holding it.
+  cache forks and a sandbox handle); `idempotency_key=` makes a retried create return the first runner (`replayed`
+  True). `runners.finish(id, success=)` keeps or drops its cache writes, deletes it and returns each cache's `outcome`;
+  a finish whose only failure was the delete returns `deleted` False instead of raising. `runners.delete(id)`;
+  `runners.caches.list()` / `runners.caches.delete(tag)`. Cache tags, cache counts, `size_gb` and `ttl_seconds` are
+  checked against the API's own limits (`CACHE_TAG_PATTERN`, `MAX_CACHES_PER_RUNNER`, `CACHE_SIZE_GB_MAX`,
+  `TTL_MIN_SECONDS`/`TTL_MAX_SECONDS`) before a request is sent. The async client has the same methods.
+- `auth.oidc_exchange(jwt, org_id=None)` trades a CI job's OIDC token for a short-lived key (sent without the client's
+  key), and `Platinum.from_oidc(jwt, org_id=None)` / `AsyncPlatinum.from_oidc(...)` return a client holding it.
+  `org_id` picks the organization when the token matches trusts of more than one.
 - `sandboxes.create(ttl_seconds=)` and `sandboxes.update(id, ttl_seconds=)`: a hard lifetime, after which the sandbox is
   deleted.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it

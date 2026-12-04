@@ -16,7 +16,8 @@
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
 import {
-  RUNNER_IMAGES, RUNNER_SIZES, type RunnerCacheMount, type RunnerCreateOptions, type RunnerImage, type RunnerSize,
+  CACHE_SIZE_GB_MAX, CACHE_TAG_PATTERN, RUNNER_IMAGES, RUNNER_SIZES,
+  type RunnerCacheMount, type RunnerCreateOptions, type RunnerFinishResult, type RunnerImage, type RunnerSize,
 } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
@@ -49,17 +50,22 @@ type ShellTarget = {
   state: string; hold_until: string | null;
 };
 
-/** A `--cache` value: `tag:/path` or `tag:/path:size_gb`. The tag is everything
- *  before the first `:/`, so a tag may itself hold a colon (`node:20:/root/.npm`). */
+/** A `--cache` value: `tag:/path` or `tag:/path:size_gb`. A tag holds no colon
+ *  (the API's rule, CACHE_TAG_PATTERN), so it is everything before the first `:/`. */
 export function parseCacheFlag(v: string): RunnerCacheMount {
   const i = v.indexOf(':/');
   if (i < 1) throw new CliError(`--cache ${termSafe(v)}: expected tag:/path or tag:/path:size_gb`);
   const tag = v.slice(0, i);
+  if (!CACHE_TAG_PATTERN.test(tag)) {
+    throw new CliError(`--cache ${termSafe(v)}: a cache tag is 1-63 of A-Z a-z 0-9 . _ -, starting with a letter or digit`);
+  }
   let path = v.slice(i + 1);
   let size_gb: number | undefined;
   const m = /^(.*):(\d+)$/.exec(path);
   if (m) { path = m[1]; size_gb = Number(m[2]); }
-  if (size_gb !== undefined && size_gb < 1) throw new CliError(`--cache ${termSafe(v)}: size_gb must be at least 1`);
+  if (size_gb !== undefined && (size_gb < 1 || size_gb > CACHE_SIZE_GB_MAX)) {
+    throw new CliError(`--cache ${termSafe(v)}: size_gb must be 1 to ${CACHE_SIZE_GB_MAX}`);
+  }
   return size_gb === undefined ? { tag, path } : { tag, path, size_gb };
 }
 
@@ -108,8 +114,8 @@ export function runnerCreateOptions(args: Record<string, unknown>, region?: stri
 }
 
 /** A runner create answer as printed (the sandbox handle left out). */
-function publicRunner(r: { id: string; state: string; expires_at: string | null; runner: any }) {
-  return { id: r.id, state: r.state, expires_at: r.expires_at, runner: r.runner };
+function publicRunner(r: { id: string; state: string; expires_at: string | null; runner: any; replayed: boolean }) {
+  return { id: r.id, state: r.state, expires_at: r.expires_at, runner: r.runner, replayed: r.replayed };
 }
 
 /** The exit status `pt runner run` leaves with: the command's own status,
@@ -133,6 +139,7 @@ const create = defineCommand({
     region: { type: 'string', description: 'Region' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2". Repeatable' },
     'ssh-key': { type: 'string', description: 'OpenSSH public key, or @file. Repeatable' },
+    'idempotency-key': { type: 'string', description: 'Idempotency-Key (8-255 chars): a retried create with the same key and flags gets the first runner back, not a second VM' },
     json: { type: 'boolean', description: 'Print the create answer as JSON (same as -o json)' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 180)' },
@@ -140,15 +147,20 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const opts = runnerCreateOptions(args, ctx.region);
     const wait = !(args['no-wait'] === true || args.wait === false);
+    const key = args['idempotency-key'] === undefined ? undefined : String(args['idempotency-key']);
+    if (key !== undefined && (key.length < 8 || key.length > 255)) throw new CliError('--idempotency-key must be 8-255 characters');
     const sp = spinner(`creating ${opts.size} runner`);
     let r;
     try {
-      r = await viaSdk(() => sdk(ctx).runners.create(opts, wait ? { waitForRunning: true, waitTimeoutMs: Number(args.timeout || 180) * 1000 } : undefined));
+      r = await viaSdk(() => sdk(ctx).runners.create(opts, {
+        ...(wait ? { waitForRunning: true, waitTimeoutMs: Number(args.timeout || 180) * 1000 } : {}),
+        ...(key !== undefined ? { idempotencyKey: key } : {}),
+      }));
     } finally { sp.stop(); }
     const out = publicRunner(r);
     const format = args.json ? 'json' : ctx.output;
     if (format !== 'table') return render(out, format);
-    note(ctx, paint.green('✓') + ` ${r.id} ${r.state} · ${r.runner.size} ${r.runner.image}${r.expires_at ? ` · deleted at ${r.expires_at}` : ''}`);
+    note(ctx, paint.green('✓') + ` ${r.id} ${r.state} · ${r.runner.size} ${r.runner.image}${r.expires_at ? ` · deleted at ${r.expires_at}` : ''}${r.replayed ? ' · (replayed: the earlier create with this key)' : ''}`);
     for (const c of r.runner.caches) note(ctx, paint.dim(`  cache ${termSafe(c.tag)} at ${termSafe(c.path)} (fork ${termSafe(c.fork_volume_id)})`));
     process.stdout.write(r.id + '\n');
   }),
@@ -245,10 +257,29 @@ const finish = defineCommand({
     if (!!args.success === !!args.failure) throw new CliError('pass exactly one of --success or --failure');
     const success = args.success === true;
     const r = await viaSdk(() => sdk(ctx).runners.finish(String(args.id), { success }));
-    if (ctx.output !== 'table') return render(r, ctx.output);
-    note(ctx, paint.green('✓') + ` ${args.id} finished: cache writes ${success ? 'kept' : 'discarded'}, VM deleted`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+    else for (const line of finishLines(String(args.id), r)) note(ctx, line);
+    // The verdict is recorded either way; a VM still there keeps billing until its ttl, so the step fails.
+    if (!r.deleted) {
+      throw new CliError(`runner ${termSafe(String(args.id))} was finished but not deleted: ${termSafe(r.error ?? 'no detail')}`,
+        `delete it with \`pt runner rm ${termSafe(String(args.id))}\`; its ttl deletes it otherwise`);
+    }
   }),
 });
+
+/** What a finish did, as the API says it: each cache's own outcome (a
+ *  `--success` finish still discards a cache that did not stop cleanly). */
+export function finishLines(id: string, r: RunnerFinishResult): string[] {
+  const caches = Array.isArray(r.caches) ? r.caches : [];
+  const lines = [(r.deleted ? paint.green('✓') : paint.yellow('!'))
+    + ` ${termSafe(id)} finished (${r.success ? 'success' : 'failure'})${r.deleted ? ', VM deleted' : ', VM not deleted'}`];
+  if (!caches.length) lines.push(paint.dim('  no cache writes to keep or discard'));
+  for (const c of caches) {
+    const kept = c.outcome === 'promoting';
+    lines.push(`  cache ${termSafe(c.tag)}: ${kept ? 'kept (becomes the next version)' : 'discarded'}${!kept && c.reason ? ` — ${termSafe(c.reason)}` : ''}`);
+  }
+  return lines;
+}
 
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a runner without a finish (its cache writes are discarded).' },
