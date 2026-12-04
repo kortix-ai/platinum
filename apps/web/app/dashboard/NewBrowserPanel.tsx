@@ -385,7 +385,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       id: fid('profileId'), labelId: `${uid}-prof`, value: form.profileId, options: profileOptions,
       onChange: (v) => set({ profileId: v, ...(v ? {} : { persist: false }) }), placeholder: 'Search profiles', invalid: bad === 'profileId',
       emptyText: 'No profile by that name.',
-      footer: h('a', { href: '/docs/browsers#saved-profiles', target: '_blank', rel: 'noreferrer', className: 'nb-link nb-manage' },
+      footer: h('a', { href: '/docs/browsers-profiles', target: '_blank', rel: 'noreferrer', className: 'nb-link nb-manage' },
         profiles.length ? 'Manage profiles' : 'How to save a profile', h(ArrowSquareOut, { size: 13, 'aria-hidden': true })),
     }),
     h(FieldError, { msg: fieldErr('profileId') }),
