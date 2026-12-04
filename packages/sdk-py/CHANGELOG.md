@@ -2,18 +2,16 @@
 
 ## Unreleased
 
+## 0.9.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.
+The async client (`platinum.aio`) has each of these too.
+
 ### Added
 - Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
-
-## 0.9.0
-
-The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.0 lacked everything below.
-The async client (`platinum.aio`) has each of these too.
-
-### Added
 - `browsers.create(fingerprint=..., proxy=...)`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or
   `False` for none); `proxy` is your own (`{"server": ..., "username": ..., "password": ...}`) or the managed residential
   one (`{"type": "managed", "country": "US"}`). A browser carries `proxy` (exit IP, country, timezone, locale; never the
