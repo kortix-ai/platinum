@@ -622,7 +622,7 @@ export function registerBrowserTools(
       ]).optional().describe(
         "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
         + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
-        + 'user gave you for this. The timezone and languages follow the exit country; WebRTC cannot leak around it. '
+        + 'user gave you for this. The timezone and languages follow the proxy country, else the exit country; WebRTC cannot leak around it. '
         + 'Reads never show the credentials.'),
       headful: z.boolean().optional()
         .describe('Run a real Chromium window on a virtual 1920x1080 display instead of headless Chromium: a page sees a '

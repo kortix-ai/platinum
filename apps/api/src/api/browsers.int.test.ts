@@ -330,6 +330,22 @@ dbTest('a create while the template builds says to wait, without naming it or th
   }
 });
 
+dbTest('a browser read shows how long its create took: ready_at less created_at, on a get and a list', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true;
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'timed' });
+  expect(r.status).toBe(201);
+  const [row] = await pg`SELECT created_at, ready_at FROM browsers WHERE id = ${r.body.id}`;
+  const want = new Date(row.ready_at).getTime() - new Date(row.created_at).getTime();
+  expect(want).toBeGreaterThanOrEqual(0);
+  expect(r.body.started_in_ms).toBe(want);
+  const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+  expect(got.body.started_in_ms).toBe(want);
+  const list = await call(orgA, 'GET', '/v1/browsers?limit=50');
+  expect(list.body.rows.find((b: any) => b.id === r.body.id)?.started_in_ms).toBe(want);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
 dbTest('a failed start deletes its sandbox and the browser ends failed', async () => {
   await setFlag(true);
   bootState = 'failed-start';
@@ -347,6 +363,8 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
   expect(got.body.status).toBe('failed');
   expect(got.body.last_error).toContain('failed to start');
+  // It never became ready: no start time.
+  expect(got.body.started_in_ms).toBeNull();
 }, 20_000);
 
 dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {

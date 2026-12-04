@@ -226,6 +226,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 
 `get` checks that the browser answers right now. `list` does not, so a browser that `get` reports as `unresponsive` can show as `running` in `list`.
 
+Each browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections. It is `null` while the browser starts and for one that never became ready. The dashboard shows it for each browser and the median above the list.
+
 An organization enabled for several [regions](regions.md) sees the browsers of all of them in one `list`, newest first, and can `get`, `pause`, `resume`, `delete` or mint a CDP URL for any of them through the same API entry point. If a region does not answer, `list` still returns, without that region's browsers, and names it in `regions.unavailable`. Calls by id still reach browsers in the regions that answer.
 
 ### Browser statuses

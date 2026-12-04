@@ -216,9 +216,14 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
+      started_in_ms: {
+        type: ['integer', 'null'], minimum: 0,
+        description: 'How long the create took, in milliseconds: from the request to the browser taking CDP connections. '
+          + 'null while it starts, and for a browser that never became ready.',
+      },
       metadata: OwnerMetadata(' `{}` when the create gave none.'),
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'metadata'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata'],
   },
   BrowserProxyView: {
     type: 'object',
@@ -257,7 +262,7 @@ export const COMPONENTS: Record<string, JSON> = {
     ],
     description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
       + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
-      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. '
       + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. '
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; '
       + 'a failed lookup alone only leaves exit_ip null.',

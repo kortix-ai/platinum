@@ -7,6 +7,8 @@
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
   refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled. The async client takes it too.
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
+  starts, or when it never became ready).
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.
