@@ -302,14 +302,17 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx):
-    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
-    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+def _runner_template(ctx, exact=False):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none.
+    exact: only the recipe's own image (runner_image_2404.json's name), for a check of what this
+    tree's recipe adds that an older image lacks."""
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))
+                    and (not exact or t.get("name") == spec["name"])),
                    key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
     if built:
         return built[-1]["name"]
-    with open(RUNNER_SPEC) as f:
-        spec = json.load(f)
     spec.pop("global", None)   # an org template: a tenant key cannot make a global one
     name = spec["name"]
     if not RUNNER_TEMPLATE.match(name):
@@ -424,7 +427,7 @@ def runners_cache_probe_skip(ctx):
     host drops guest connections to :7470, runners/caches.ts runnerCacheSwitch) skips run-job.sh's
     runner cache probe: one log line and no wait, where a probe on such a host waits about 6.9 s.
     run-job.sh must also take the key on stdin. Never registers with GitHub."""
-    name = _runner_template(ctx)
+    name = _runner_template(ctx, exact=True)
     sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
     _, rc, _ = ctx.exec(sid, "grep -q 'CI_RUNNER_CACHE=\\*|' /opt/ci/run-job.sh", check_rc=False)
     if rc != 0:

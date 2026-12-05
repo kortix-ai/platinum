@@ -72,7 +72,15 @@
       "command": "python3 verify/giga/giga.py run --check runners.cache_probe_skip on this PR head's bench lane (Benchmaxxer / dynamic)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Run locally against run-job.sh from origin/main: the stdin grep exits 1 and CI_RUNNER_CACHE=0 prints no skip line, so the check fails; against this branch's run-job.sh the skip line prints and the probe takes 3 ms."
+      "without_change": "Against run-job.sh from origin/main the stdin grep exits 1 and no skip line prints, so the check fails; here the probe skips in 3 ms. It boots this tree's recipe image (runner_image_2404.json), never a newer older-recipe one: lane git:ebcf1c201fa8 booted ...-dbefee58 and failed."
+    },
+    {
+      "id": "verify/giga/test_runners_cache_probe_skip.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_runners_cache_probe_skip (2 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With checks_runners.py from 5f9c3a336 (_runner_template takes the newest ready runner template) both tests fail: the check boots the newer older-recipe image instead of runner_image_2404.json's name, and never builds the recipe's image."
     }
   ],
   "not_measured": [
