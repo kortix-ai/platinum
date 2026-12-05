@@ -1,9 +1,10 @@
-"""The New browser panel, as a browser downloads it (apps/web/app/dashboard/BrowsersTab.tsx NewBrowserPanel).
+"""The New browser launch screen, as a browser downloads it (apps/web/app/dashboard/NewBrowserPanel.tsx).
 
-The Browsers tab's "New browser" opens a side panel with every option POST /v1/browsers takes: name, saved
-profile, display, network (direct, the managed residential proxy, your own proxy), identity (fingerprint),
-region, idle timeout and request signing. It used to open a modal with a name and a profile only. The panel's
-section names, and the request fields its body builder (app/dashboard/browser-create.ts) sets, survive
+The Browsers tab's "New browser" opens a launch screen with every option POST /v1/browsers takes: name, saved
+profile, display, network (direct, the managed residential proxy, your own proxy), fingerprint, region, idle
+timeout and Web Bot Auth, beside a Connect pane with code for those settings. It used to open a modal with a name
+and a profile only. The screen's section and control names, and the request fields its body builder
+(app/dashboard/browser-create.ts) sets, survive
 minification as literals in the /dashboard JavaScript. This check reads the served /dashboard the way a browser
 does: it answers 200, its scripts carry every marker, and none carries the old modal's hint. A rollback fails it.
 
@@ -19,13 +20,13 @@ import checks_web_balance_art as art
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-# What only the panel ships: three section and control names, the copy action, and the POST /v1/browsers fields
-# the old modal never set (it sent name and profile_id only).
+# What only the launch screen ships: its settings heading, three control names, the copy action, and the
+# POST /v1/browsers fields the old modal never set (it sent name and profile_id only).
 MARKERS = (
-    "Identity (fingerprint)",
-    "Request signing",
-    "Your own proxy",
-    "Copy as cURL",
+    "Browser settings",
+    "Web Bot Auth",
+    "Use my own proxy",
+    "Copy for agents",
     "idle_timeout_minutes",
     "web_bot_auth",
     "headful",
