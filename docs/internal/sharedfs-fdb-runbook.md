@@ -20,7 +20,7 @@ run is the lab rehearsal below.
 | Disks | root: the stock RAID1 over both NVMe, ~100 GiB, the OS only. Log disk `/var/platinum/fdblog` (label `pt-fdblog`, the first NVMe): the transaction log. Data disk `/var/platinum/data` (label `pt-fdbdata`, the second NVMe): the storage servers in `foundationdb/`, metad's chunk cache in `sharedfs/`. ext4, no RAID |
 | Memory | 9 fdbserver × 8 GiB (the default) = 72 GB of 119; swap off (`install-fdb-box.sh` runs `swapoff -a` and comments the swap lines out of `/etc/fstab`): a paged-out fdbserver stalls every commit it serves, while one the OOM killer takes is restarted by fdbmonitor |
 | Chunks | in S3 (`-durability s3`, as today); the local chunk dir is a bounded cache (`-cache-max`, 200G by default) |
-| Firewall | nft table `inet platinum_fdb`: 4500-4509 and 7600-7602 from the private CIDRs only; SSH from `--ssh-from` if given |
+| Firewall | nft table `inet platinum_base` (input policy drop; SSH from `--ssh-from`, required) and `inet platinum_fdb` (4500-4509 and 7600-7602 from the private CIDRs only), each loaded by its own unit; foundationdb and metad `Require=` both, so neither listens when a ruleset fails to load. Apply a change with `systemctl reload`, never restart (that restarts fdbserver and metad) |
 | Backups | continuous `fdbbackup` to a bucket of its own on Scaleway Object Storage nl-ams |
 
 This is the layout the lab bench ran on three EM-I220E-NVMe boxes (2026-11-29, FDB 7.3.79, same roles
@@ -223,7 +223,13 @@ Into a scratch cluster, never the live one:
    restores to one resolved version V; runs `advanceversion V+1e8`; then checks the read version is in
    (V, V+6e8], that the backup canary (`\x01platinum/backup-canary`, written each minute by the live
    cluster's watch) is at most 15 minutes older than the restore point, and that
-   `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume of the restored store.
+   `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume of the restored store. Last,
+   `metad-reach -all -verify` checks that every chunk the restored history names is still in the
+   bucket (recipe and packs, trash included) and reads `--verify-read` of them whole; it takes the
+   bucket settings and keys from `--metad-env` (default `/etc/platinum/sharedfs-metad-fdb.env`, copy
+   the live metad's onto the scratch box). The backup keeps restore points (7 to 14 days) longer than
+   the object sweep keeps an unreferenced chunk, so an older restore point can fail here: only a pass
+   of this step means the restore is readable. `--metadata-only` skips it and says so.
 3. Optional, deeper: start a metad on the scratch cluster with `-files` on loopback and no clients,
    read a few files through the file API, compare with the live volume.
 4. Record the restore time and the canary age. Delete the scratch box.

@@ -19,6 +19,7 @@ import type { AuthCtx } from '../auth';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeHost, makeCreditAccount, cleanupOrg } from '../test/factories';
 import { templatesRoute } from './templates';
+import { BROWSER_KINDS } from '../browsers/image';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
@@ -37,10 +38,17 @@ beforeAll(async () => {
   currentAuth = { role: 'org', orgId: ORG, apiKeyId: `key_${ORG}`, userId: 'usr_capture_int' } as AuthCtx;
 });
 
+// The browser templates built below are global (org_id NULL), so they are removed by id.
+const globalIds: string[] = [];
+
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE payload->>'templateId' IN (SELECT id FROM templates WHERE org_id = ${ORG})`;
   await pg`DELETE FROM templates WHERE org_id = ${ORG}`;
+  if (globalIds.length) {
+    await pg`DELETE FROM host_commands WHERE payload->>'templateId' = ANY(${globalIds})`;
+    await pg`DELETE FROM templates WHERE id = ANY(${globalIds})`;
+  }
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`DELETE FROM credit_ledger WHERE org_id = ${ORG}`;
   await cleanupOrg(pg, ORG);
@@ -111,4 +119,50 @@ dbTest('from-image still reads the captureCondition spelling', async () => {
   expect(r.status).toBe(202);
   const t = await row(r.body.id ?? r.body.template_id);
   expect(t.capture_condition).toEqual(CONDITION);
+});
+
+// The browser templates go through these routes too (browsers/service.ts buildTemplate posts each
+// kind's build to its route). The headless one is a spec build: its condition must arrive under
+// the one name from-spec reads, and its font step reach the host. Built as the operator path
+// builds them, global and by a platform admin, from the very bodies it sends: their entrypoints
+// are over a tenant template's cap (TEMPLATE_CMD_MAX) and within a global one's.
+const templateOf = async (id: string) => {
+  const [t] = await pg!`SELECT capture, capture_condition, capture_env, entrypoint, image, org_id FROM templates WHERE id = ${id}`;
+  const [hc] = await pg!`SELECT op, payload FROM host_commands WHERE payload->>'templateId' = ${id}`;
+  return { t, hc };
+};
+const asOperator = async (route: string, body: Record<string, unknown>) => {
+  const was = currentAuth;
+  currentAuth = { ...was, role: 'admin' } as AuthCtx;
+  try {
+    const r = await post(route, { ...body, global: true, name: `${body.name}-${ORG.toLowerCase().replace(/_/g, '-')}`.slice(0, 64) });
+    if (r.body?.id) globalIds.push(r.body.id);
+    return r;
+  } finally { currentAuth = was; }
+};
+
+dbTest('the headless browser template reaches its row and its host command whole through from-spec', async () => {
+  const { route, build: { global: _, ...build } } = BROWSER_KINDS.headless;
+  const r = await asOperator(route, { ...build, name: 'capture-browser-headless' });
+  expect(r.status).toBe(202);
+  const { t, hc } = await templateOf(r.body.id);
+  expect(t.org_id).toBeNull();
+  expect([t.capture, t.capture_condition, t.capture_env]).toEqual(['stateful', build.capture_condition, build.capture_env]);
+  expect([t.image, t.entrypoint]).toEqual([build.base_image, build.entrypoint]);
+  expect(hc.op).toBe('template.build_from_spec');
+  expect([hc.payload.baseImage, hc.payload.steps, hc.payload.entrypoint]).toEqual([build.base_image, build.steps, build.entrypoint]);
+});
+
+dbTest('the headful browser template still builds from its image', async () => {
+  const { route, build: { global: _, ...build } } = BROWSER_KINDS.headful;
+  const r = await asOperator(route, { ...build, name: 'capture-browser-headful' });
+  expect(r.status).toBe(202);
+  const { t, hc } = await templateOf(r.body.id);
+  expect(t.org_id).toBeNull();
+  // Its capture is whatever its recipe says, under either name from-image reads.
+  const b: Record<string, unknown> = build;
+  expect([t.capture, t.capture_condition, t.capture_env]).toEqual([b.capture ?? 'none', b.capture_condition ?? b.captureCondition ?? null, b.capture_env ?? null]);
+  expect([t.image, t.entrypoint]).toEqual([build.image, build.entrypoint]);
+  expect(hc.op).toBe('template.build_from_image');
+  expect([hc.payload.image, hc.payload.entrypoint]).toEqual([build.image, build.entrypoint]);
 });

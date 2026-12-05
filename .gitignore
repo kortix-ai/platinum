@@ -117,3 +117,8 @@ infra/ch/cloud-hypervisor
 
 # Local evidence (raw HARs, live feeds, recordings). Never commit: it can hold cookies and account data.
 /output/
+
+# Canonical agent skills are shared; keep Claude runtime state ignored.
+!.claude/
+.claude/*
+!.claude/skills/

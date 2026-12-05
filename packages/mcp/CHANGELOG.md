@@ -6,6 +6,8 @@
   returned, killed when the call is cancelled), `runner_finish` (manage; reports each cache's outcome) and
   `runner_caches_list` (read). None register under `--confine-sandbox`.
 - `sandbox_create` takes `pool`, `ssh_keys` and `ttl_seconds`.
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
+  `console_events: true` to turn them on.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

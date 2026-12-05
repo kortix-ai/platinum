@@ -29,6 +29,8 @@ const HandoffBody = z.object({
 const CompleteBody = z.object({
   result: z.enum(['done', 'failed']).default('done'),
   note: z.string().max(HANDOFF_NOTE_MAX).optional(),
+  // End only this handoff (hnd_…): 409 no_active_handoff when another one, or none, is active.
+  handoff_id: z.string().regex(/^hnd_[0-9A-HJKMNP-TV-Z]{26}$/).optional(),
 }).strict();
 
 const bad = (c: any, e: z.ZodError) =>
@@ -80,7 +82,7 @@ export const browserLiveRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!parsed.success) return bad(c, parsed.error);
     // A completion is recorded by live.ts endHandoff (as browser.handoff_complete), whoever ends it;
     // a refused one is recorded here.
-    const { res, body } = await run(c, () => completeHandoff(c.get('auth'), id, parsed.data.result, parsed.data.note));
+    const { res, body } = await run(c, () => completeHandoff(c.get('auth'), id, parsed.data.result, parsed.data.note, parsed.data.handoff_id));
     if (!body) await audit(c, 'browser.handoff_complete', on(id, false));
     else (c as any).set('audited', true);
     return res;

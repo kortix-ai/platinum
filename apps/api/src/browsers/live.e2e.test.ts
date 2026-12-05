@@ -8,6 +8,7 @@
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, restrictedPolicy } from './image';
@@ -66,10 +67,29 @@ const CODE = `<title>code</title><input id=pw autofocus><script>onload=()=>pw.fo
   + `pw.oninput=()=>{if(pw.value.length>=6){history.pushState(null,'','?code='+pw.value);document.title='code '+pw.value}}</script>`;
 /** A form posted from a page whose own URL carries a code, to a redirect that carries another. */
 const OTP = `<title>otp</title><form method=post action=/redirect><input id=x name=x autofocus></form><script>onload=()=>x.focus()</script>`;
-const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP };
+/** A field with no autofocus: a click puts the caret in it. The title says how often it was pressed and
+ *  what it holds, so a live link reads both with Target.getTargetInfo. */
+const FIELD = `<title>c0:</title><style>body{margin:0}input{position:absolute;left:0;top:0;width:400px;height:120px;font-size:40px}</style>`
+  + `<input id=pw><script>let c=0;const say=()=>{document.title='c'+c+':'+pw.value};pw.onmousedown=()=>{c++;say()};pw.oninput=say</script>`;
+/** A page that counts its loads in its tab (sessionStorage) and says the count in its title: a reload shows. */
+const LOADS = `<title>loads</title><script>sessionStorage.n=String(Number(sessionStorage.n||0)+1);document.title='loads '+sessionStorage.n;`
+  + `let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`;
+const PAGES: Record<string, string> = { '/form': FORM, '/back': BACK, '/typed': TYPED, '/code': CODE, '/otp': OTP, '/field': FIELD, '/loads': LOADS };
+/** Pages a drive link watches flip between: their colour (a 1x1 still) and scroll offset (a frame's
+ *  metadata) say which page a picture is of. A is on R_HOST, a public-looking name that resolves to
+ *  127.0.0.1 (the by-name check shows it); B and the DevTools JSON are on 127.0.0.1 (hidden). */
+const pickPage = (u: URL) => {
+  const n = Number(u.searchParams.get('n') ?? 0), p = u.port;
+  const body = (bg: string, y: number, then: string) => `<style>html{background:${bg}}body{height:9000px;margin:0}</style><body><script>scrollTo(0,${y});${then}</script></body>`;
+  if (u.pathname === '/flipA') return `<title>A</title>${body('#00aa00', 777, n < 12 ? `setTimeout(()=>location.href='http://127.0.0.1:${p}/flipB?n=${n}',60)` : '')}`;
+  if (u.pathname === '/flipB') return `<title>B</title>${body('#ff0000', 1234, `setTimeout(()=>location.href='http://${R_HOST}:${p}/flipA?n=${n + 1}',60)`)}`;
+  if (u.pathname === '/toDevtools') return `<title>D</title>${body('#00aa00', 777, `setTimeout(()=>location.href='http://127.0.0.1:${u.searchParams.get('port')}/json/version',500)`)}`;
+  return null;
+};
 const site = Bun.serve({
   port: 0, hostname: '127.0.0.1',
-  fetch: (req) => new URL(req.url).pathname === '/redirect' ? new Response(null, { status: 302, headers: { location: '/landing?code=OAUTH-CODE-77' } })
+  fetch: (req) => pickPage(new URL(req.url)) ? new Response(pickPage(new URL(req.url)), { headers: { 'content-type': 'text/html' } })
+    : new URL(req.url).pathname === '/redirect' ? new Response(null, { status: 302, headers: { location: '/landing?code=OAUTH-CODE-77' } })
     : PAGES[new URL(req.url).pathname] ? new Response(PAGES[new URL(req.url).pathname], { headers: { 'content-type': 'text/html' } }) : new Response(`<title>ready</title><style>body{margin:0}button{position:absolute;left:0;top:0;width:300px;height:200px}</style>
 <button onclick="document.title='clicked'">go</button><script>let n=0;setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100)</script>`, {
     headers: { 'content-type': 'text/html', 'set-cookie': `sid=${SESSION}; HttpOnly; Path=/` },
@@ -79,7 +99,7 @@ const site = Bun.serve({
 // The control plane, as far as these sockets go: the upgrade is tagged, then the edge leg to the
 // guest's proxy is prepared before the 101 (prepareGuestWebSocket, as sandboxProxy.ts does), so a
 // guest that refuses the upgrade is answered as itself; then messages go through cdpMessage first.
-type As = 'view' | 'control' | 'agent';
+type As = 'view' | 'control' | 'drive' | 'agent';
 const cp = Bun.serve<any>({
   port: 0, hostname: '127.0.0.1',
   async fetch(req, srv) {
@@ -134,10 +154,10 @@ beforeAll(async () => {
   // The handoffs here are set by the tests, not read from a database.
   _test.setPolling(false);
   if (!chrome) return;
-  guests.full.port = await startGuest({}, [], '');
+  const mapped = [`--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`];
+  guests.full.port = await startGuest({}, mapped, '');
   chromiumPort = guests.full.port + 1;
   const restricted = { PT_BROWSER_CDP_ACCESS: 'restricted' };
-  const mapped = [`--host-resolver-rules=MAP ${R_HOST} 127.0.0.1`];
   // Started before any policy is written, and never named in one: its proof fails for good.
   guests.unproven.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank');
   if (POLICY_DIR) {
@@ -274,6 +294,7 @@ test.skipIf(!chrome)('a handoff holds the agent: input refused while the person 
   const handoff: HandoffRecord = {
     id: 'hnd_E2E', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
     link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
+    input_at: new Date().toISOString(),
   };
   // The agent's acting commands, without and then with a handoff.
   const acting = () => Promise.all([
@@ -323,9 +344,12 @@ test.skipIf(!chrome)('how much of Chromium\'s protocol each connection reaches',
   expect(control.methods).toBeLessThan(restricted.methods);
 });
 
+/** A handoff as this one process knows it: at once, so its control links take input at once
+ *  (input_at). Across processes they wait: live.crossproc.int.test.ts. */
 const handoffOf = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   id: 'hnd_E2E3', browser_id: 'brw_E2E', org_id: 'org_e2e', sandbox_id: SBX, status: 'active', block: 'input', instructions: null,
-  link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null, ...over,
+  link_id: 'lvl_control', started_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(), ended_at: null, note: null,
+  input_at: new Date().toISOString(), ...over,
 });
 const evalIn = async (c: Awaited<ReturnType<typeof cdp>>, s: string, expression: string) =>
   (await c.call('Runtime.evaluate', { expression, returnByValue: true }, s)).result?.result?.value;
@@ -732,4 +756,296 @@ test.skipIf(!chrome)('block "all": a paused request\'s Referer and a redirect\'s
   // The page still got where it was going: the agent's releases went on.
   expect((await agent.call('Target.getTargetInfo', { targetId })).result.targetInfo.url).toBe(`${SITE()}landing?code=OAUTH-CODE-77`);
   agent.close();
+}, 20_000);
+
+test.skipIf(!chrome)('a drive link opens, moves and closes tabs on the web only; a tab a page redirects to loopback shows no frames and takes no input', async () => {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const page = (title: string, extra = '') => 'data:text/html,' + encodeURIComponent(`<title>${title}</title><script>let n=0;`
+    + `setInterval(()=>{document.body.style.background=(n++%2)?'#123':'#321'},100);${extra}</script>`);
+  // A new tab on an inline page, and only in this browser's own context, shown.
+  const created = await drv.call('Target.createTarget', { url: page('drive-a') });
+  expect(created.error).toBeUndefined();
+  const t = created.result.targetId as string;
+  expect((await drv.call('Target.createTarget', { url: 'about:blank', hidden: true })).error?.code).toBe(-32602);
+  const s = await attach(drv, t);
+  expect((await drv.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 640, maxHeight: 400 }, s)).error).toBeUndefined();
+  const pump = async (ms: number) => {
+    let n = 0;
+    for (let i = 0; i < ms / 50; i++) {
+      await Bun.sleep(50);
+      for (const e of drv.events.splice(0)) {
+        if (e.method === 'Page.screencastFrame' && e.sessionId === s) { n++; await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s); }
+      }
+    }
+    return n;
+  };
+  expect(await pump(1200)).toBeGreaterThanOrEqual(2);
+  // Go to an address: an inline page goes; the loopback site, a file, Chromium's own page and its DevTools port do not.
+  expect((await drv.call('Page.navigate', { url: page('drive-b') }, s)).error).toBeUndefined();
+  for (const url of [SITE(), 'file:///etc/passwd', 'chrome://settings/', `http://127.0.0.1:${chromiumPort}/json/version`]) {
+    expect((await drv.call('Page.navigate', { url }, s)).error?.code).toBe(-32602);
+  }
+  const titleOf = async () => (await drv.call('Target.getTargetInfo', { targetId: t })).result?.targetInfo;
+  await Bun.sleep(300);
+  expect((await titleOf()).title).toBe('drive-b');
+  expect(await pump(800)).toBeGreaterThanOrEqual(1);
+  // The page sends itself to the loopback site (a public page's redirect would do the same): the
+  // name check never saw it, so the relay judges the tab where it is now.
+  expect((await drv.call('Page.navigate', { url: page('drive-c', `setTimeout(()=>{location.href=${JSON.stringify(SITE())}},400)`) }, s)).error).toBeUndefined();
+  // In stream order: every frame after discovery reports the tab on the loopback site counts.
+  let moved = false, after = 0;
+  for (let i = 0; i < 80; i++) {
+    await Bun.sleep(50);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Target.targetInfoChanged' && e.params.targetInfo.targetId === t && e.params.targetInfo.url.startsWith(SITE())) moved = true;
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) {
+        if (moved) after++;
+        await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+      }
+    }
+  }
+  expect(moved).toBe(true);
+  expect((await titleOf()).url.startsWith(SITE())).toBe(true);
+  const input = await drv.call('Input.insertText', { text: 'x' }, s);
+  const shot = await drv.call('Page.captureScreenshot', { format: 'jpeg' }, s);
+  console.log(`[live e2e] drive: tab on ${SITE()} after a redirect: ${after} frames reached the link; input ${input.error ? 'refused' : 'sent'}; still ${shot.error ? 'refused' : 'taken'}`);
+  expect(after).toBe(0);
+  expect(input.error?.message).toContain('which is not a web page');
+  expect(shot.error).toBeDefined();
+  // Close: a tab on the web or blank closes; the one on the loopback site does not.
+  expect((await drv.call('Target.closeTarget', { targetId: t })).error?.code).toBe(-32602);
+  const b = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  await Bun.sleep(200);
+  expect((await drv.call('Target.closeTarget', { targetId: b })).error).toBeUndefined();
+  // A control link still takes none of the window's buttons.
+  const ctl = await cdp('control');
+  expect((await ctl.call('Target.createTarget', { url: 'about:blank' })).error?.message).toContain('a control live link sends input and watches, nothing else');
+  const agent = await cdp('agent');
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); ctl.close(); drv.close();
+}, 30_000);
+
+test.skipIf(!chrome)('the dashboard on a headful-like browser (its tab on chrome://newtab/): a drive link lists the New Tab, opens a tab, goes to an address and reloads it', async () => {
+  // Prod (#4016): the dashboard's control link refused "+" and every address ("Target.createTarget is refused:
+  // a control live link sends input and watches, nothing else"), and a browser whose only tab was the New Tab
+  // page showed a black screen. The dashboard now drives over a drive link (apps/web browser-parts.tsx).
+  const agent = await cdp('agent');
+  const ntp = (await agent.call('Target.createTarget', { url: 'chrome://newtab/' })).result.targetId as string;
+  await Bun.sleep(300);
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  // The tab strip lists the New Tab as a page (apps/web browser-tabs.ts isNewTabPage), as Chromium reports it.
+  const listed = (await drv.call('Target.getTargets')).result.targetInfos.find((t: any) => t.targetId === ntp);
+  expect(listed?.type).toBe('page');
+  expect(listed?.url).toMatch(/^chrome:\/\/(newtab|new-tab-page)\/$/);
+  // The view never shows it and never acts there (a live link takes no command on Chromium's own pages):
+  // so the dashboard shows an empty New Tab, and an address typed there opens in a tab of its own.
+  const n = await attach(drv, ntp);
+  for (const [method, params] of [['Page.startScreencast', { format: 'jpeg' }], ['Page.navigate', { url: 'https://example.com/' }], ['Page.reload', {}]] as [string, object][]) {
+    expect((await drv.call(method, params, n)).error?.message).toContain('which is not a web page');
+  }
+  await drv.call('Target.detachFromTarget', { sessionId: n });
+  const loads = `http://${R_HOST}:${site.port}/loads`;
+  const titleOf = async (id: string) => (await drv.call('Target.getTargetInfo', { targetId: id })).result?.targetInfo?.title as string;
+  const until = async (id: string, want: string) => { for (let i = 0; i < 40 && (await titleOf(id)) !== want; i++) await Bun.sleep(100); return titleOf(id); };
+  // +: a real new tab on about:blank, attached and screencast, then the omnibox's address in it, then reload.
+  const plus = await drv.call('Target.createTarget', { url: 'about:blank' });
+  expect(plus.error).toBeUndefined();
+  const t = plus.result.targetId as string;
+  const s = await attach(drv, t);
+  expect((await drv.call('Page.startScreencast', { format: 'jpeg', quality: 40, maxWidth: 640, maxHeight: 400 }, s)).error).toBeUndefined();
+  expect((await drv.call('Page.navigate', { url: loads }, s)).error).toBeUndefined();
+  expect(await until(t, 'loads 1')).toBe('loads 1');
+  expect((await drv.call('Page.reload', {}, s)).error).toBeUndefined();
+  expect(await until(t, 'loads 2')).toBe('loads 2');
+  let frames = 0;
+  for (let i = 0; i < 30 && frames < 2; i++) {
+    await Bun.sleep(50);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) { frames++; await drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s); }
+    }
+  }
+  expect(frames).toBeGreaterThanOrEqual(2);
+  // The omnibox on the New Tab: a tab of its own, straight on the address; the New Tab stays.
+  const typed = await drv.call('Target.createTarget', { url: loads });
+  expect(typed.error).toBeUndefined();
+  expect(await until(typed.result.targetId, 'loads 1')).toBe('loads 1');
+  const after = (await drv.call('Target.getTargets')).result.targetInfos.map((x: any) => x.targetId);
+  expect(after).toContain(ntp);
+  console.log(`[live e2e] drive on a page set with ${listed.url}: New Tab listed, 3/3 commands there refused; + opened a tab, `
+    + `went to ${loads} ("loads 1"), reload ("loads 2"), ${frames} frames; an address from the New Tab opened its own tab ("loads 1")`);
+  for (const id of [t, typed.result.targetId, ntp]) await agent.call('Target.closeTarget', { targetId: id });
+  drv.close(); agent.close();
+}, 30_000);
+
+/** The colour of a 1x1 PNG still (Page.captureScreenshot with a 1x1 clip): its one pixel, as #rrggbb. */
+function pixelOf(b64: string): string {
+  const png = Buffer.from(b64, 'base64');
+  const idat: Buffer[] = [];
+  for (let at = 8; at < png.length;) {
+    const len = png.readUInt32BE(at), type = png.toString('ascii', at + 4, at + 8);
+    if (type === 'IDAT') idat.push(png.subarray(at + 8, at + 8 + len));
+    at += 12 + len;
+  }
+  // One row of one pixel: the filter byte, then the pixel, unfiltered (no neighbour to predict from).
+  const row = inflateSync(Buffer.concat(idat));
+  return '#' + [row[1], row[2], row[3]].map((x) => x!.toString(16).padStart(2, '0')).join('');
+}
+
+/** A drive link watching `url` for `ms`: every frame's scroll offset, and the colour of a still asked every 25 ms. */
+async function watchDrive(url: string, ms: number) {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const t = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  const s = await attach(drv, t);
+  await drv.call('Page.startScreencast', { format: 'jpeg', quality: 30, maxWidth: 320, maxHeight: 200 }, s);
+  // The page goes there by itself (the agent's page, a redirect): the drive link's own navigation is checked by name too.
+  const agent = await cdp('agent');
+  const { result: { sessionId: a } } = await agent.call('Target.attachToTarget', { targetId: t, flatten: true });
+  await agent.call('Page.navigate', { url }, a);
+  const offsets: number[] = [], stills: string[] = [];
+  let refusedStills = 0;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // Several in flight at once, as a viewer polling stills would have when the tab moves.
+    const shots = [0, 1, 2].map(() => drv.call('Page.captureScreenshot', { format: 'png', clip: { x: 5, y: 5, width: 1, height: 1, scale: 1 } }, s));
+    await Bun.sleep(25);
+    for (const e of drv.events.splice(0)) {
+      if (e.method === 'Page.screencastFrame' && e.sessionId === s) {
+        offsets.push(Math.round(e.params.metadata?.scrollOffsetY ?? -1));
+        void drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+      }
+    }
+    for (const r of await Promise.all(shots)) if (r.result?.data) stills.push(pixelOf(r.result.data)); else refusedStills++;
+  }
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); drv.close();
+  return { offsets, stills, refusedStills };
+}
+
+test.skipIf(!chrome)('a drive link gets no frame and no still of the DevTools JSON a page redirects to, whatever it asked before the move', async () => {
+  const w = await watchDrive(`http://${R_HOST}:${site.port}/toDevtools?port=${chromiumPort}`, 2500);
+  const json = w.stills.filter((c) => c === '#ffffff').length;
+  const afterA = w.offsets.slice(Math.max(0, w.offsets.indexOf(777)));
+  console.log(`[live e2e] drive, redirect to the DevTools JSON: stills ${w.stills.length} shown (${json} of the JSON), ${w.refusedStills} refused; `
+    + `frames ${w.offsets.length} (${afterA.filter((y) => y !== 777).length} not of the first page; offsets ${JSON.stringify([...new Set(w.offsets)])})`);
+  expect(w.stills.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);   // it did watch the first page
+  expect(json).toBe(0);
+  expect(w.refusedStills).toBeGreaterThan(0);
+  expect(afterA.filter((y) => y !== 777).length).toBe(0);
+}, 30_000);
+
+test.skipIf(!chrome)('a tab flipping between a page a drive link shows and a loopback one every 60 ms: no loopback frame, no loopback still', async () => {
+  const w = await watchDrive(`http://${R_HOST}:${site.port}/flipA?n=0`, 3500);
+  const redStills = w.stills.filter((c) => c === '#ff0000').length;
+  const loopFrames = w.offsets.filter((y) => y === 1234).length;
+  console.log(`[live e2e] drive, flip every 60 ms: frames ${w.offsets.length} (${loopFrames} of loopback; offsets ${JSON.stringify([...new Set(w.offsets)])}), stills ${w.stills.length} (${redStills} of loopback), ${w.refusedStills} refused`);
+  expect(w.offsets.filter((y) => y === 777).length).toBeGreaterThan(0);   // frames of the shown page did come
+  expect(loopFrames).toBe(0);
+  expect(redStills).toBe(0);
+  // After the flipping stops on the shown page, it is shown again (the hold ends).
+  expect(w.stills.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);
+}, 30_000);
+
+test.skipIf(!chrome)('the review\'s id reuse: a still and another command under one id show no still of the DevTools JSON a page redirects to', async () => {
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const t = (await drv.call('Target.createTarget', { url: 'about:blank' })).result.targetId as string;
+  const s = await attach(drv, t);
+  await drv.call('Page.startScreencast', { format: 'jpeg', quality: 30, maxWidth: 320, maxHeight: 200 }, s);
+  const agent = await cdp('agent');
+  const { result: { sessionId: a } } = await agent.call('Target.attachToTarget', { targetId: t, flatten: true });
+  await agent.call('Page.navigate', { url: `http://${R_HOST}:${site.port}/toDevtools?port=${chromiumPort}` }, a);
+  const clip = { x: 5, y: 5, width: 1, height: 1, scale: 1 };
+  let id = 700_000;
+  const end = Date.now() + 2500;
+  while (Date.now() < end) {
+    const n = ++id;
+    void drv.raw(JSON.stringify({ id: n, method: 'Page.captureScreenshot', params: { format: 'png', clip }, sessionId: s }), n);
+    void drv.raw(JSON.stringify({ id: n, method: 'Browser.getVersion', params: {} }), n);
+    void drv.raw(JSON.stringify({ id: n, method: 'Page.getLayoutMetrics', params: {}, sessionId: s }), n);
+    await Bun.sleep(25);
+    for (const e of drv.events.splice(0)) if (e.method === 'Page.screencastFrame' && e.sessionId === s) void drv.call('Page.screencastFrameAck', { sessionId: e.params.sessionId }, s);
+  }
+  await Bun.sleep(300);
+  const answers = drv.received.map((x) => JSON.parse(x)).filter((m) => m.id > 700_000);
+  const colours = answers.filter((m) => typeof m.result?.data === 'string').map((m) => pixelOf(m.result.data));
+  const reuseRefused = answers.filter((m) => /still waiting for its answer/.test(m.error?.message ?? '')).length;
+  const json = colours.filter((c) => c === '#ffffff').length;
+  console.log(`[live e2e] drive, id reuse during a redirect to the DevTools JSON: ${colours.length} stills shown (${json} of the JSON), ${reuseRefused} reused ids refused`);
+  expect(colours.filter((c) => c === '#00aa00').length).toBeGreaterThan(0);
+  expect(json).toBe(0);
+  await agent.call('Target.closeTarget', { targetId: t });
+  agent.close(); drv.close();
+}, 30_000);
+
+test.skipIf(!chrome)('a drive link clicks and types into a page while a handoff holds the agent, under block "input" and block "all"', async () => {
+  const url = `http://${R_HOST}:${site.port}/field`;
+  // The dashboard's viewer: a drive link with no handoff of its own (apps/web browser-parts.tsx useBrowserLive).
+  const drv = await cdp('drive');
+  await drv.call('Target.setDiscoverTargets', { discover: true });
+  const agent = await cdp('agent');
+  const titleOf = async (t: string) => (await drv.call('Target.getTargetInfo', { targetId: t })).result?.targetInfo?.title as string | undefined;
+  const waitTitle = async (t: string, want: string) => {
+    let seen = await titleOf(t);
+    for (let i = 0; i < 40 && seen !== want; i++) { await Bun.sleep(50); seen = await titleOf(t); }
+    return seen;
+  };
+  // A key as the dashboard sends it (apps/web live-session.ts keyParams): a printable key's keyDown carries its text.
+  const key = (ch: string) => {
+    const [code, vk] = ch === '-' ? ['Minus', 189] : [`Key${ch.toUpperCase()}`, ch.toUpperCase().charCodeAt(0)];
+    const base = { key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: 0 };
+    return [{ type: 'keyDown', text: ch, ...base }, { type: 'keyUp', ...base }];
+  };
+  const report: string[] = [];
+  for (const block of ['input', 'all'] as const) {
+    const text = `drive-${block}`;
+    const { result: { targetId: t } } = await agent.call('Target.createTarget', { url });
+    const a = await attach(agent, t);
+    expect(await waitTitle(t, 'c0:')).toBe('c0:');
+    const s = await attach(drv, t);
+    expect(s).toBeString();
+    const h = handoffOf({ id: `hnd_DRIVE_${block.toUpperCase()}`, block, link_id: 'lvl_drive' });
+    let held = 0, seen: string | undefined;
+    _test.started(h);
+    try {
+      // The agent is held meanwhile: its click, its text and its navigation are refused.
+      const tries = await Promise.all([
+        agent.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 60, y: 40, button: 'left', clickCount: 1 }, a),
+        agent.call('Input.insertText', { text: 'agent' }, a),
+        agent.call('Page.navigate', { url: SITE() }, a),
+      ]);
+      for (const r of tries) expect(r.error?.message).toContain(`a person has control of this browser (handoff ${h.id})`);
+      held = tries.filter((r) => r.error).length;
+      // The person, on the drive link: a click puts the caret in the field (the page counts the press), then the keys.
+      expect((await drv.call('Page.bringToFront', {}, s)).error).toBeUndefined();
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        const r = await drv.call('Input.dispatchMouseEvent', { type, x: 60, y: 40, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1, modifiers: 0 }, s);
+        expect(r.error).toBeUndefined();
+      }
+      for (const ch of text) for (const k of key(ch)) expect((await drv.call('Input.dispatchKeyEvent', k, s)).error).toBeUndefined();
+      // One press (the person's; the agent's was refused) and the text, read back from the page's title on the link.
+      seen = await waitTitle(t, `c1:${text}`);
+      expect(seen).toBe(`c1:${text}`);
+      if (block === 'input') {
+        // Under block "input" the agent keeps its reads: it sees the value in the field.
+        expect(await evalIn(agent, a, 'pw.value')).toBe(text);
+      } else {
+        // Under block "all" it does not.
+        expect((await agent.call('Runtime.evaluate', { expression: 'pw.value', returnByValue: true }, a)).error?.message).toContain(`handoff ${h.id}`);
+        expect((await agent.call('Input.dispatchKeyEvent', key('x')[0]!, a)).error?.message).toContain(`handoff ${h.id}`);
+      }
+    } finally {
+      _test.ended({ ...h, status: 'done' });
+    }
+    // Once the handoff ends, the agent reads from the page itself what the person typed, and acts again.
+    expect(await evalIn(agent, a, 'pw.value')).toBe(text);
+    expect(await evalIn(agent, a, 'document.activeElement.id')).toBe('pw');
+    expect((await agent.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }, a)).error).toBeUndefined();
+    report.push(`block ${block}: agent refused ${held}/3, page title "${seen}"`);
+    await agent.call('Target.closeTarget', { targetId: t });
+  }
+  console.log(`[live e2e] a drive link during a handoff: ${report.join('; ')}`);
+  drv.close(); agent.close();
 }, 20_000);

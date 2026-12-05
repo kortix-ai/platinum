@@ -9097,7 +9097,7 @@ const TAB_META = {
 // the button.
 const TAB_DOCS = {
   sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
-  apps: '/docs/cli#deploy-apps',
+  apps: '/docs',
   inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
   audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
 };

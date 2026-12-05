@@ -324,6 +324,13 @@ func (c *Client) uncachedTargets(p2 uint64, n2 string) []uint64 {
 }
 
 func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32) syscall.Errno {
+	return c.renameEntryIf(p1, n1, p2, n2, flags, "")
+}
+
+// renameEntryIf: renameEntry with the target's precondition (wire2.Req
+// IfDest; "" = none). A conditional one is never applied under a lease:
+// metad checks it in the rename's transaction.
+func (c *Client) renameEntryIf(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32, ifDest string) syscall.Errno {
 	replaced := uint64(0)
 	if flags&2 == 0 {
 		replaced = c.childAny(p2, n2)
@@ -331,7 +338,7 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	// renaming a lock file into place is a lock protocol's commit (a ref
 	// update's last step): committed before it is acknowledged, never from
 	// the lease, so an acknowledged update is never reported lost later
-	if !c.lockOp(p1, n1) {
+	if ifDest == "" && !c.lockOp(p1, n1) {
 		if handled, errno := c.leasedRename(p1, n1, p2, n2, flags); handled {
 			return errno
 		}
@@ -349,7 +356,7 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	if errno != 0 {
 		return errno
 	}
-	r, errno := c.call(wire2.Req{Op: wire2.ORename, Parent: p1, Name: n1, Parent2: p2, Name2: n2, Flags: flags, IfIno: c.takeLostName(p1, n1)})
+	r, errno := c.call(wire2.Req{Op: wire2.ORename, Parent: p1, Name: n1, Parent2: p2, Name2: n2, Flags: flags, IfIno: c.takeLostName(p1, n1), IfDest: ifDest})
 	if errno != 0 {
 		c.learnFailed(wire2.ORename, p1, n1, p2, n2, c.childAny(p1, n1), r, errno)
 		done()

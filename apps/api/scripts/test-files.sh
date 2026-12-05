@@ -32,8 +32,25 @@
 #
 # TEST_COVERAGE_DIR: every file also writes an lcov report to
 #   <dir>/<file path with / as _>/lcov.info, one directory per file, so
-#   concurrent files never write the same report (quality.yml's api-coverage
-#   merges them).
+#   concurrent files never write the same report (tests.yml merges them for a
+#   pull request's coverage comment, quality.yml's api-coverage nightly).
+#
+# TEST_DURATIONS (default scripts/test-durations.txt, empty to turn it off):
+#   "<seconds> <path>" per file. The parallel batch starts the longest files
+#   first, so the run does not end on one long file while the other slots sit
+#   idle; files it does not list start before all of them. Output order is
+#   unchanged.
+#
+# TEST_SHARD=<i>/<n>: run only shard i of n. Files are dealt longest first to
+#   the least loaded of n×TEST_SHARD_SLOTS slots (TEST_DURATIONS), so each shard
+#   gets about 1/n of the time; every file lands in exactly one shard, and the
+#   serial files all in shard 1. A shard dealt no file passes, but only when the
+#   whole deal checks out (every file dealt once, every step exited 0); a
+#   failed deal and an empty list fail. Each shard computes the deal on its own, so it must not depend
+#   on anything that can differ between shard runners: TEST_SHARD_SLOTS (default
+#   4) is fixed, never the runner's job count. With n×jobs, a 2-vCPU shard beside
+#   a 4-vCPU one dealt a different split and 197 of 764 api-int files ran in no
+#   shard.
 set -uo pipefail
 
 logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
@@ -44,8 +61,39 @@ if [ "${TEST_DATABASE_TEMPLATE_URL+x}" = x ] || [ "${TEST_SLOT_DATABASE_URL+x}" 
   test_database_isolation=1
   [ "$jobs" -le 4 ] || jobs=4
 fi
-test_database_reset_script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/test-database-reset.ts"
+scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+test_database_reset_script="$scriptdir/test-database-reset.ts"
 export test_database_reset_script test_database_isolation
+durations="${TEST_DURATIONS-$scriptdir/test-durations.txt}"
+
+# stdin: file paths. stdout: "<sort key>\t<seconds>\t<path>", longest first;
+# a file the hints do not name sorts first and weighs 5 s. Ties keep input order.
+weigh() {
+  awk -v hints="$durations" 'BEGIN {
+      OFS = "\t"
+      if (hints != "") while ((getline l < hints) > 0) if (l !~ /^#/ && split(l, a, " ") == 2) d[a[2]] = a[1] + 0
+    }
+    { if ($0 in d) print d[$0], d[$0], $0; else print 999999999, 5, $0 }' |
+    sort -s -t "$(printf '\t')" -k1,1nr
+}
+
+# The planner fails closed: a step that errors (a sort I/O error, a full disk)
+# or loses lines must fail the run. Unchecked, it read as a shard dealt nothing
+# (or a batch of no files) and passed without running a test.
+die() { echo "::error::test-files.sh: $*"; exit 1; }
+lines() { wc -l < "$1" | tr -d ' '; }
+# grep that may select nothing (status 1) but must not fail (status 2).
+pick() { grep "$@"; [ $? -le 1 ]; }
+same_count() { # <file> <reference> <what>
+  local got want; got=$(lines "$1") want=$(lines "$2")
+  [ "$got" -eq "$want" ] || die "$3 has $got of $want file(s)"
+}
+# $list's non-serial files, weighed and longest first, into ordered.tsv.
+order() {
+  pick -vxF -f "$logdir/serial.txt" "$list" > "$logdir/nonserial.txt" || die "listing the non-serial files failed"
+  weigh < "$logdir/nonserial.txt" > "$logdir/ordered.tsv" || die "ordering the files longest first failed"
+  same_count "$logdir/ordered.tsv" "$logdir/nonserial.txt" "the longest-first order"
+}
 
 mkdir -p "$logdir/slots"
 list="$logdir/files.txt"
@@ -53,9 +101,48 @@ grep -v '^[[:space:]]*$' > "$list" || true
 n=$(wc -l < "$list" | tr -d ' ')
 [ "$n" -gt 0 ] || { echo "::error::test-files.sh received no test files — a glob or rename slipped"; exit 1; }
 : > "$logdir/failed.txt"
+rm -f "$logdir"/*.done
 printf '%s\n' ${TEST_SERIAL_FILES:-} > "$logdir/serial.txt"
-grep -vxF -f "$logdir/serial.txt" "$list" > "$logdir/parallel.txt" || true
-grep -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || true
+shard_note=""
+if [ -n "${TEST_SHARD:-}" ]; then
+  shard="${TEST_SHARD%/*}" shards="${TEST_SHARD#*/}" slots="${TEST_SHARD_SLOTS:-4}"
+  { [[ "$TEST_SHARD" =~ ^[0-9]+/[0-9]+$ ]] && [ "$shards" -ge 1 ] && [ "$shard" -ge 1 ] && [ "$shard" -le "$shards" ]; } 2>/dev/null ||
+    { echo "::error::TEST_SHARD must be <i>/<n> with 1 <= i <= n, got '$TEST_SHARD'"; exit 1; }
+  [[ "$slots" =~ ^[1-9][0-9]*$ ]] || { echo "::error::TEST_SHARD_SLOTS must be a positive integer, got '$slots'"; exit 1; }
+  # Every shard of one run must print the same deal id (its inputs: the whole
+  # list, the hints, the serial files and the slot count).
+  deal_id="$(cat "$list" "$logdir/serial.txt" ${durations:+"$durations"} 2>/dev/null | cksum | cut -d' ' -f1)-$shards-$slots"
+  order
+  # The whole deal, "<shard>\t<path>" for every non-serial file, so this shard
+  # can tell "dealt nothing" from "the deal broke".
+  awk -F '\t' -v k="$shards" -v j="$slots" '{
+      best = 0
+      for (s = 1; s < k * j; s++) if (load[s] < load[best]) best = s
+      load[best] += $2
+      print int(best / j) + 1 "\t" $3
+    }' "$logdir/ordered.tsv" > "$logdir/deal.tsv" || die "dealing the files to shards failed"
+  same_count "$logdir/deal.tsv" "$logdir/nonserial.txt" "the deal"
+  awk -F '\t' -v me="$shard" '$1 == me { print $2 }' "$logdir/deal.tsv" > "$logdir/shard.txt" ||
+    die "reading shard $shard out of the deal failed"
+  if [ "$shard" -eq 1 ]; then
+    pick -xF -f "$logdir/serial.txt" "$list" >> "$logdir/shard.txt" || die "adding the serial files to shard 1 failed"
+  fi
+  pick -xF -f "$logdir/shard.txt" "$list" > "$logdir/files-shard.txt" || die "selecting shard $shard's files failed"
+  mv "$logdir/files-shard.txt" "$list" || die "replacing the list with shard $shard's files failed"
+  shard_note=" (shard $shard of $shards, of $n; deal $deal_id)"
+  others=$(lines "$logdir/deal.tsv")
+  n=$(lines "$list")
+  # Empty only because the checked deal gave every file to the other shards.
+  if [ "$n" -eq 0 ]; then
+    [ ! -s "$logdir/shard.txt" ] || die "shard $shard was dealt $(lines "$logdir/shard.txt") file(s) but selected none of them"
+    echo "shard $shard of $shards: no files dealt to it; $others file(s) dealt to the other shard(s)"; exit 0
+  fi
+fi
+order
+cut -f3 "$logdir/ordered.tsv" > "$logdir/parallel.txt" || die "listing the parallel batch failed"
+pick -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || die "listing the serial files failed"
+[ $(( $(lines "$logdir/parallel.txt") + $(lines "$logdir/serial-present.txt") )) -eq "$n" ] ||
+  die "the parallel batch and the serial files do not add up to the $n file(s) to run"
 
 # One file: claim a database slot if asked to, run it, keep its output in its
 # own log, record a failure. Exported so xargs' bash workers can call it.
@@ -77,6 +164,7 @@ run_one() {
   [ -z "$slot" ] || export DATABASE_URL="${TEST_SLOT_DATABASE_URL//\{slot\}/$slot}"
   [ -z "${TEST_COVERAGE_DIR:-}" ] || cov=(--coverage --coverage-reporter=lcov "--coverage-dir=$TEST_COVERAGE_DIR/$name")
   t0=$(date +%s)
+  rm -f "$dir/$name.done"
   : > "$log"
   if [ "$test_database_isolation" -eq 1 ]; then
     if [ -z "$slot" ]; then
@@ -92,23 +180,37 @@ run_one() {
     echo "FAIL $f ($(( $(date +%s) - t0 ))s)"
     echo "$f" >> "$dir/failed.txt"
   fi
+  # Written only once the result is recorded: a worker killed mid-file (OOM,
+  # a signal) leaves a log but no marker, and must not read as a pass.
+  : > "$dir/$name.done"
   [ -z "$slot" ] || rmdir "$dir/slots/$slot"
 }
 export -f run_one
 
-echo "running $n test file(s), $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
+echo "running $n test file(s)$shard_note, $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
 start=$(date +%s)
 tr '\n' '\0' < "$logdir/parallel.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_one "$1" "$2" "$3"' _ "$logdir" "$jobs"
+batch_status=$?
 while IFS= read -r f; do run_one "$logdir" 1 "$f"; done < "$logdir/serial-present.txt"
 
 echo "── full output, in file order ──"
 while IFS= read -r f; do
-  cat "$logdir/$(printf %s "$f" | tr '/' '_').log"
+  log="$logdir/$(printf %s "$f" | tr '/' '_').log"
+  # A file with no log never started (xargs died, say), and one with a log but
+  # no result marker died mid-run: both are failures, not passes.
+  if [ ! -f "$log" ]; then
+    echo "FAIL $f: never ran"; echo "$f" >> "$logdir/failed.txt"
+  else
+    cat "$log"
+    [ -f "$logdir/$(printf %s "$f" | tr '/' '_').done" ] ||
+      { echo "FAIL $f: did not finish (its worker died)"; echo "$f" >> "$logdir/failed.txt"; }
+  fi
 done < "$list"
+[ "$batch_status" -eq 0 ] || echo "::error::test-files.sh: the parallel batch exited $batch_status"
 
 failed=$(wc -l < "$logdir/failed.txt" | tr -d ' ')
 echo "── $n file(s) in $(( $(date +%s) - start ))s, $jobs at a time: $failed failed ──"
-if [ "$failed" -gt 0 ]; then
+if [ "$failed" -gt 0 ] || [ "$batch_status" -ne 0 ]; then
   sort "$logdir/failed.txt" | sed 's/^/  FAIL /'
   exit 1
 fi

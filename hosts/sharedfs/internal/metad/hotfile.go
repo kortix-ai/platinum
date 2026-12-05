@@ -807,7 +807,7 @@ func (c *txc) appendLoad(ino uint64) (*appendTail, error) {
 		raw, err := hex.DecodeString(in.C1)
 		if err == nil && len(raw) == 32 {
 			// blob rows are immutable (content-addressed): no conflict needed
-			if b := must(c.tx.SnapGet(c.v.srv.blobKey(raw))); b != nil {
+			if b := c.blobSnap(raw); b != nil {
 				if data, err := dedupe.Verify(in.C1, b); err == nil && int64(len(data)) == in.Size {
 					return &appendTail{in: in, content: data}, nil
 				}
