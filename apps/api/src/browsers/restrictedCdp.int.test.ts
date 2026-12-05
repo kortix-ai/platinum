@@ -167,8 +167,7 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   expect((await call('PUT', `/v1/browsers/profiles/${pid}/state`, {
     cookies: [{ name: 'sid', value: 'v', domain: 'app.example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [],
   })).status).toBe(200);
-  // A restore takes the restored path (its proxy listening, no separate wait for Chromium): the filter
-  // goes in while Chromium starts, the proof waits for Chromium itself, and only then is the port exposed.
+  // A restore would be handed out as soon as its proxy listens; a restricted create waits for its filter.
   via = 'restore';
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted', profile_id: pid });
   expect(r.status).toBe(201);
@@ -178,7 +177,7 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   // The CDP port is not exposed by the sandbox create; only once the filter is in and proven.
   expect(creates[0].expose).toBeUndefined();
   // The policy, then the guest's network rules (image.ts restrictedNetScript), before Chromium is first asked.
-  expect(steps.map((s) => s.op)).toEqual(['proxy-listening', 'launch-dir', 'write', 'move', 'policy', 'net', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'net', 'cdp-probe', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
   expect(steps.find((s) => s.op === 'net')!.body).toBe(restrictedNetScript());
   // Recorded as this control plane's generation once proven, in the guest and on the browser.
   expect(steps.find((s) => s.op === 'mark')!.body).toBe(String(RESTRICTED_GENERATION));
@@ -274,22 +273,7 @@ dbTest('restricted: a guest restored without the create\'s env ends with the pol
   proofExits = [4, 0];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
   expect(r.status).toBe(201);
-  expect(steps.map((s) => s.op)).toEqual(['proxy-listening', 'launch-dir', 'write', 'move', 'policy', 'net', 'proof', 'restart', 'proof', 'mark', 'expose']);
-});
-
-dbTest('restricted, restored: a write or a proof that fails still fails the create before its port is ever exposed (fail-closed on the fast path)', async () => {
-  for (const fail of ['write', 'proof'] as const) {
-    reset();
-    via = 'restore';
-    if (fail === 'write') writeFails = true; else proofExits = [3];
-    const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-    expect([fail, r.status]).toEqual([fail, 500]);
-    expect(r.body.code).toBe('browser_cdp_restrict_failed');
-    expect(steps[0]!.op).toBe('proxy-listening');
-    expect(steps.some((s) => s.op === 'expose')).toBe(false);
-    const [b] = await pg`SELECT failed_at FROM browsers WHERE id = (SELECT id FROM browsers WHERE org_id = ${org} ORDER BY created_at DESC LIMIT 1)`;
-    expect(b.failed_at).not.toBeNull();
-  }
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'net', 'cdp-probe', 'proof', 'restart', 'proof', 'mark', 'expose']);
 });
 
 dbTest('restricted: a policy still not in force after the restart fails the create, never hands it out filter-only', async () => {
