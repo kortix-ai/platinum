@@ -663,11 +663,15 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * the ones left installed. Held, the next pusher cannot even read until this
  * one's command has reached a terminal state.
  *
+ * `opts.slot`: a caller with slots of its own (a managed browser's exit move,
+ * policyApplyGate.ts withExitMoveSlot), which then never takes one of the
+ * policy-apply slots tenants' pushes share.
+ *
  * `opts.stampPending`: on a confirmed apply, clear a PENDING policy's mark
  * (applied_at: null, written by POST /:id/network on a stopped sandbox) in the
  * same locked transaction, so the stamp names exactly the bytes confirmed.
  */
-export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }, opts: { stampPending?: boolean } = {}): Promise<boolean> {
+export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }, opts: { stampPending?: boolean; slot?: typeof withPolicyApplySlot } = {}): Promise<boolean> {
   // Capped concurrency around the WHOLE entry — this transaction stays open
   // across a host round trip and asks the pool for a second connection from
   // inside itself (the enqueue below). armWhenRunning fires this per sandbox
@@ -685,7 +689,7 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out
     .where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!owner) return false;   // the transaction below would find no target either
   try {
-    return await withPolicyApplySlot(owner.orgId, async () => {
+    return await (opts.slot ?? withPolicyApplySlot)(owner.orgId, async () => {
   return db.transaction(async (tx): Promise<boolean> => {
     await lockSandboxPolicy(tx, sandboxId);
     const t = await policyTarget(tx, sandboxId);

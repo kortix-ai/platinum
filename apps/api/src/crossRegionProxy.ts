@@ -379,6 +379,10 @@ export async function forwardCreateToRegion(c: Context, origin: string): Promise
     // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
     // the body but retains the header, so the caller tries to decode it twice.
     decompress: false,
+    // A caller that disconnects closes the hop too, so the owner region sees its
+    // own request end: a browser create there stops and cleans up (browsers/service.ts
+    // abandon) instead of making a browser no one can reach.
+    signal: c.req.raw.signal,
   });
   const out = new Headers();
   upstream.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) out.set(k, v); });

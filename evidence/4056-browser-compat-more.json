@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-compat-more",
+  "pr": 4056,
+  "commit": "4f07a1cfa73afc54075b9a2ab4b9b6cc52298269",
+  "claim": "The official Kernel, Browser Use, Hyperbrowser and Anchor SDKs run on Platinum browsers by base URL alone: 26 of 26 TS and 26 of 26 Python SDK steps pass; 404 on main.",
+  "metrics": [
+    {
+      "name": "Kernel, Browser Use, Hyperbrowser and Anchor SDK + Playwright steps passing (browsers_more_ts.mjs)",
+      "unit": "rows",
+      "before": 0,
+      "n_before": 1,
+      "where_before": "dev",
+      "after": 26,
+      "n_after": 1,
+      "where_after": "local",
+      "source": "before: PT_TOKEN=(~/.config/pt-climb/dev.key) PT_API_URL=https://api-dev.platinum.dev node browsers_more_ts.mjs at Dev commit 0f287ea1cfff, 2026-12-04T19:20:26Z: all four suites FAIL with 404 no such route, done: 4 failed. after: the same flow at 357f23a72 against apps/api/src/compat/browsers/stubServer.fixture.ts with PT_STUB_CDP = a local Chromium 1255 and PT_SITE a local page: 26 PASS, done: 0 failed"
+    },
+    {
+      "name": "the four vendors' Python SDK steps passing (verify/compat/browsers_more_py.py)",
+      "unit": "rows",
+      "after": 26,
+      "n": 1,
+      "where": "local",
+      "source": "kernel 0.159.0, browser-use-sdk 3.12.1, hyperbrowser 1.16.0, anchorbrowser 1.0.1: PT_TOKEN=(stub key) PT_API_URL=(stubServer.fixture.ts) python3 -I verify/compat/browsers_more_py.py at 357f23a72: 26 PASS, done: 0 failed. The first run, before two fixes, failed the Hyperbrowser suite with pydantic ValidationError: SessionDetail liveUrl Field required"
+    },
+    {
+      "name": "database statements one CDP or live-view socket costs, after the beat landed",
+      "unit": "statements",
+      "before": 0,
+      "after": 0,
+      "n": 600000,
+      "where": "local",
+      "source": "bun scratchpad/4056/zero.bench.ts: heldActivity() with counting deps, 200000 refuses() calls on a plain sandbox and 200000 on a Kernel session after the first beat landed, three runs; every run counted 0 lookups after the first beat and 1 beat"
+    },
+    {
+      "name": "time a socket pays the fence check, steady state",
+      "unit": "ns",
+      "before": 0,
+      "after": 218,
+      "n": 600000,
+      "where": "local",
+      "source": "Same script, median of 207, 227, 218 ns over 200000 calls each (a Kernel session: 165, 167, 173 ns); the first call of a sandbox is one lookup of 0.23-0.25 ms with fake deps, and none once the beat landed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_compat_browsers.py::compat.kernel_browseruse_hyperbrowser_anchor_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local --check compat.kernel_browseruse_hyperbrowser_anchor_contract; API: bun src/server.ts (NODE_ENV=development) at this head, throwaway Postgres 18, both lanes: PASS, run 20261205T143531-02b467",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the carrier's API (#3923 1e7c18217, without this PR) on the same database, run 20261205T143616-6ca1aa: FAIL, PUT /internal/admin/config/flags.compat_kernel_enabled True -> 400 unknown config key."
+    },
+    {
+      "id": "apps/api/src/compat/browsers (contractMore.test.ts with the four real SDKs and Playwright, routesMore.test.ts, kernel/browseruse/hyperbrowser/anchor map.test.ts, and #4053's files)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/: 281 pass, 0 fail across 16 files, after merging the #3923 carrier (eebc2fdbe) (the 12 idleEnd.int tests skip there without a database; Playwright steps against Chromium 1255)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With createSession's soft-field fallback disabled (a vendor default the deployment does not serve is refused instead of dropped), contractMore.test.ts and routesMore.test.ts fail 13 of 35: every Browser Use create, every Anchor create, and the release and scope checks built on them."
+    },
+    {
+      "id": "apps/api/src/compat/browsers/idleEnd.test.ts, idleEnd.int.test.ts, heldActivity.test.ts (idle Kernel and Anchor sessions END; a socket held on any live process, a stale beat, a handoff, a claim re-check keep them; a process that cannot beat for 2 min closes what it holds)",
+      "kind": "integration",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/compat/browsers/idleEnd.test.ts src/compat/browsers/heldActivity.test.ts: 49 pass, 0 fail (the source-text guard now reads the fence before both of the carrier's tags); DATABASE_URL=(own migrated Postgres 18 database) bun test src/compat/browsers/idleEnd.int.test.ts: 12 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Mutations each fail a test: no registry in the candidate SQL (int), no beat freshness gate, no health reset as new leader, beat behind the refresh pass, no self-fence, fence or 503 for an unlooked-up plain sandbox, a late-committing beat not counted, no first-beat gate, drop not waiting for a sent beat, tombstone or seq overwritten (int), no SKIP LOCKED (int), no handoff skip (int)."
+    },
+    {
+      "id": "apps/api/src/compat/browsers/routesMore.test.ts::Anchor profiles made from one session are capped where its end saves them",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/compat/browsers/routesMore.test.ts: 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the cap check disabled, the 21st POST /v1/profiles from one session is accepted and never saved at the session's end: 1 of 17 failed (before the 3 scope and charge tests were added)."
+    },
+    {
+      "id": "verify/giga/test_compat_browsers.py (12 oracle tests: flow parsing incl. Anchor profiles by name, the four flags switched on and put back, the SDK directories, both checks registered)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_compat_browsers: Ran 16 tests, OK (both compat checks kept after the carrier merge: browserbase_steel_contract and kernel_browseruse_hyperbrowser_anchor_sdk)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/compat/browsers_more_py.py (the four Python SDKs against stubServer.fixture.ts)",
+      "kind": "e2e",
+      "command": "python3 -I verify/compat/browsers_more_py.py against bun apps/api/src/compat/browsers/stubServer.fixture.ts (kernel 0.159.0, browser-use-sdk 3.12.1, hyperbrowser 1.16.0, anchorbrowser 1.0.1 in a venv): 26 PASS, 0 FAIL",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before Hyperbrowser details always carried liveUrl, its suite failed with pydantic ValidationError (SessionDetail liveUrl Field required) on a stopped session's read."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "4f07a1cfa73afc54075b9a2ab4b9b6cc52298269",
+      "result": "pass",
+      "detail": "At this head, on the carrier merge (#3923 1e7c18217): tsc -p apps/api clean but the known fingerprint.test.ts line; emit-openapi --check clean; the compat tests (the four real TS SDKs through Playwright on Chromium 1255; the four Python SDKs on the stub: 26 of 26); the light giga check PASS.",
+      "source": "pinned bun 1.4.2; bun test src/compat/browsers/; python3 -I verify/compat/browsers_more_py.py; python3 -I giga.py run --target local"
+    },
+    {
+      "kind": "giga",
+      "commit": "4f07a1cfa73afc54075b9a2ab4b9b6cc52298269",
+      "result": "pass",
+      "detail": "End to end through the real API process: the four vendors' list routes with their own key headers, one refusal by name each and one wrong key each, on a local control plane and Postgres 18; no browser was made (0 sandboxes).",
+      "source": "python3 -I giga.py run --target local --check compat.kernel_browseruse_hyperbrowser_anchor_contract: run 20261205T143531-02b467, 1 pass, 0 fail"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the release train takes it, after #4053."
+    },
+    {
+      "what": "live-dev create and connect latency through the four SDKs on the managed residential proxy",
+      "why": "Development serves main until #4053 and this PR merge; the flow measures it then with PT_PROXY_COUNTRY=US (TIME rows per vendor)."
+    },
+    {
+      "what": "the heavy check compat.kernel_browseruse_hyperbrowser_anchor_sdk (the four real SDKs with Playwright against a browser host) on this head",
+      "why": "It needs browser hosts and the template, and Development serves main; the lane runs it once ready-for-test is on. No pass is claimed here."
+    }
+  ],
+  "rollback": "Turn off flags.compat_kernel_enabled, flags.compat_browser_use_enabled, flags.compat_hyperbrowser_enabled and flags.compat_anchor_enabled (each prefix answers 404 at once), or revert the PR. No migration.",
+  "links": [
+    "docs/sdk/browser-vendors.md",
+    "packages/compat-matrix.json",
+    "verify/compat/browsers_more_ts.mjs",
+    "verify/compat/browsers_more_py.py",
+    "https://github.com/kortix-ai/platinum/pull/4056"
+  ]
+}

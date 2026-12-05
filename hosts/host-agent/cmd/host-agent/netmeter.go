@@ -715,8 +715,8 @@ type meterRecord struct {
 	SandboxID   string `json:"sandboxId"`
 	Epoch       string `json:"epoch"`
 	EgressBytes uint64 `json:"egressBytes"`
-	// ResidentialBytes is set only on residential records (Epoch == resiEpoch,
-	// see upstream.go), whose EgressBytes is always 0.
+	// ResidentialBytes is set only on residential records (an "rp" epoch, see
+	// upstream.go), whose EgressBytes is always 0.
 	ResidentialBytes uint64 `json:"residentialBytes,omitempty"`
 	Final            bool   `json:"final,omitempty"`
 	At               int64  `json:"at,omitempty"`
@@ -776,7 +776,9 @@ func meterSpoolLoadLocked(now time.Time) (recs []meterRecord, dropped int, err e
 			continue
 		}
 		k := meterKey{r.SandboxID, r.Epoch}
-		if prev, ok := best[k]; !ok || r.EgressBytes > prev.EgressBytes {
+		// A residential record carries its count in ResidentialBytes, so compare
+		// the sum: EgressBytes alone kept the first residential line, not the largest.
+		if prev, ok := best[k]; !ok || r.EgressBytes+r.ResidentialBytes > prev.EgressBytes+prev.ResidentialBytes {
 			best[k] = r
 		}
 	}
@@ -845,9 +847,11 @@ func meterSpoolPending(now time.Time) []meterRecord {
 	return recs
 }
 
-// meterSpoolAck removes acked finals. Re-reads under the lock, so a record
-// appended since the send survives.
-func meterSpoolAck(acked map[meterKey]bool, now time.Time) error {
+// meterSpoolAck removes acked finals, given the value each ack was for.
+// Re-reads under the lock, so a record appended since the send survives,
+// including a larger final for an acked key (a residential counter's last
+// connection closing after the stop's final, upstream.go).
+func meterSpoolAck(acked map[meterKey]uint64, now time.Time) error {
 	if len(acked) == 0 {
 		return nil
 	}
@@ -859,7 +863,7 @@ func meterSpoolAck(acked map[meterKey]bool, now time.Time) error {
 	}
 	keep := recs[:0]
 	for _, r := range recs {
-		if !acked[meterKey{r.SandboxID, r.Epoch}] {
+		if sent, ok := acked[meterKey{r.SandboxID, r.Epoch}]; !ok || r.EgressBytes+r.ResidentialBytes > sent {
 			keep = append(keep, r)
 		}
 	}
@@ -929,7 +933,7 @@ func meterReportOnce(now time.Time) {
 		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
-			if k.epoch == resiEpoch {
+			if isResiEpoch(k.epoch) {
 				continue
 			}
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
@@ -938,7 +942,7 @@ func meterReportOnce(now time.Time) {
 		}
 	}
 	for k := range meterLastAcked {
-		if k.epoch == resiEpoch && !residentialCounterLive(k.sandboxID) {
+		if isResiEpoch(k.epoch) && !residentialEpochLive(k.sandboxID, k.epoch) {
 			delete(meterLastAcked, k)
 		}
 	}
@@ -977,14 +981,14 @@ func meterReportOnce(now time.Time) {
 		for _, a := range resp.Acked {
 			acked[meterKey{a.SandboxID, a.Epoch}] = true
 		}
-		var finalAcks = map[meterKey]bool{}
+		var finalAcks = map[meterKey]uint64{}
 		for _, r := range batch {
 			k := meterKey{r.SandboxID, r.Epoch}
 			if !acked[k] {
 				continue
 			}
 			if r.Final {
-				finalAcks[k] = true
+				finalAcks[k] = r.EgressBytes + r.ResidentialBytes
 			} else {
 				meterLastAcked[k] = meterAck{bytes: r.EgressBytes + r.ResidentialBytes, at: now}
 			}

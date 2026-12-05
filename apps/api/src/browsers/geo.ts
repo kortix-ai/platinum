@@ -84,15 +84,25 @@ export function launchGeo(country?: string | null, lookup?: { country?: string |
   return { country: cc, timezone: lookedUpZone ?? zone, locale, languages: languagesFor(locale) };
 }
 
-/** What an exit-IP lookup answered, in the fields the common JSON lookups use. */
+/** What an exit-IP lookup answered, in the fields the common JSON lookups use. The country is
+ *  the first of them that is a two-letter code: some lookups put the country's name in
+ *  `country` and its code in `country_code` (get.geojs.io). */
 export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const str = (...ks: string[]) => { for (const k of ks) if (typeof b[k] === 'string' && b[k]) return b[k] as string; return null; };
-  const country = str('country', 'country_code', 'countryCode');
+  const country = ['country', 'country_code', 'countryCode'].map((k) => b[k]).find((v): v is string => typeof v === 'string' && /^[A-Za-z]{2}$/.test(v));
   const ip = str('ip', 'query');
   return {
     ip: ip && /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : null,
-    country: country && /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : null,
+    country: country ? country.toUpperCase() : null,
     timezone: str('timezone', 'time_zone'),
   };
+}
+
+/** Cloudflare's trace (`key=value` lines) as an exit answer's IP and country; null without an IP. */
+export function parseTrace(text: string): { ip: string; country: string | null } | null {
+  const ip = /^ip=([0-9a-fA-F:.]{2,45})\s*$/m.exec(text)?.[1];
+  if (!ip) return null;
+  const loc = /^loc=([A-Za-z]{2})\s*$/m.exec(text)?.[1];
+  return { ip, country: loc && loc.toUpperCase() !== 'XX' ? loc.toUpperCase() : null };
 }

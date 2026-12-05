@@ -11,5 +11,5 @@
     "types": ["bun"],
     "typeRoots": ["../../apps/api/node_modules/@types"]
   },
-  "include": ["scorecard.ts", "checks.ts", "api.ts", "drivers.ts", "scorecard.test.ts"]
+  "include": ["scorecard.ts", "checks.ts", "api.ts", "drivers.ts", "scorecard.test.ts", "matrix.ts", "extra.ts", "sites.ts", "extra.test.ts"]
 }

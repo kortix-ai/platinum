@@ -42,6 +42,22 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_create offers solve_captchas only with the solve group, and sends it then', async () => {
+    const created = () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } });
+    const withSolve = await server([{ method: 'POST', path: '/v1/browsers', respond: created }]);
+    const r = await withSolve.call('browser_create', { solve_captchas: true });
+    expect(r.isError).toBeFalsy();
+    expect(withSolve.m.calls[0].body).toEqual({ idle_timeout_minutes: 15, solve_captchas: true });
+    await withSolve.c.close();
+    const plain = await server([{ method: 'POST', path: '/v1/browsers', respond: created }], { permissions: ['read', 'exec', 'write', 'manage'] });
+    const tools = await plain.c.client.listTools();
+    const create = tools.tools.find((t: any) => t.name === 'browser_create')!;
+    expect(Object.keys((create.inputSchema as any).properties)).not.toContain('solve_captchas');
+    await plain.call('browser_create', { solve_captchas: true });
+    expect(plain.m.calls.at(-1)!.body.solve_captchas).toBeUndefined();
+    await plain.c.close();
+  });
+
   it('browser_create passes a proxy through and shows its exit, never its password', async () => {
     const view = { type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.7', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' };
     const { m, c, call } = await server([
@@ -67,6 +83,20 @@ describe('browser lifecycle tools', () => {
     expect(r.structuredContent.headful).toBe(true);
     expect(r.text).toContain('created headful browser brw_1');
     expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, headful: true });
+    await c.close();
+  });
+
+  it('browser_create start_url: the browser comes back on the page, and a non-http URL is refused before any call', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { name: 'b', start_url: 'https://example.com/login' });
+    expect(r.isError).toBeFalsy();
+    expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, start_url: 'https://example.com/login' });
+    expect(r.text).toContain('on https://example.com/login');
+    const bad = await call('browser_create', { start_url: 'file:///etc/passwd' });
+    expect(bad.isError).toBe(true);
+    expect(m.calls).toHaveLength(1);
     await c.close();
   });
 
@@ -118,6 +148,22 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_get says when a deleted browser\'s usage is final (browser profile accounts) and passes final through', async () => {
+    const base = { estimate: true, since: '2026-12-03T08:00:00Z', running_seconds: 600, egress_bytes: 2 ** 20, residential_bytes: 2 ** 20,
+      estimated_cost_usd: 0.02, breakdown_usd: { compute: 0.01, storage: 0, requests: 0, egress: 0, residential: 0.01 } };
+    const { c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_d', respond: () => ({ json: row({ id: 'brw_d', status: 'deleted', usage: { ...base, final: true } }) }) },
+      { method: 'GET', path: '/v1/browsers/brw_n', respond: () => ({ json: row({ id: 'brw_n', status: 'deleted', usage: { ...base, final: false } }) }) },
+    ]);
+    const d = await call('browser_get', { browser_id: 'brw_d' });
+    expect(d.structuredContent.usage).toMatchObject({ residential_bytes: 2 ** 20, final: true });
+    expect(d.text).toContain('about $0.0200 in all (final: it no longer changes)');
+    const n = await call('browser_get', { browser_id: 'brw_n' });
+    expect(n.structuredContent.usage.final).toBe(false);
+    expect(n.text).toContain('about $0.0200 so far (an estimate)');
+    await c.close();
+  });
+
   it('a page tool on a failed browser explains instead of connecting; on an unresponsive one it tries and says what it saw', async () => {
     const { m, c, call } = await server([
       { method: 'GET', path: '/v1/browsers/brw_f', respond: () => ({ json: row({ id: 'brw_f', status: 'failed', last_error: 'chromium crashed' }) }) },
@@ -159,6 +205,29 @@ describe('browser lifecycle tools', () => {
     // The second mint got a URL; nothing listens on it here, so the connect fails with the status it saw.
     expect(r.text).toMatch(/Could not open a CDP connection to browser brw_u \(status unresponsive\)/);
     await c.close();
+  });
+
+  it('a starting browser (created, Chromium not answering yet) connects without saying it restarted', async () => {
+    // The API mints for a browser a create handed out before its Chromium answered; the guest
+    // holds the connection until Chromium does.
+    const cdp = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }); },
+      websocket: { message(ws, m) { const { id } = JSON.parse(String(m)); ws.send(JSON.stringify({ id, result: {} })); } },
+    });
+    const m = routeMock([
+      { method: 'GET', path: '/v1/browsers/brw_s', respond: () => ({ json: row({ id: 'brw_s', status: 'starting' }) }) },
+      { method: 'POST', path: '/v1/browsers/brw_s/cdp-url', respond: () => ({ json: { cdp_url: `ws://127.0.0.1:${cdp.port}/?t=SECRET-cdp-token-123`, expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000 });
+    try {
+      const notes: string[] = [];
+      const link = await pool.link(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), 'brw_s', notes);
+      expect(link.conn.closed).toBe(false);
+      expect(m.countPath('POST', '/cdp-url')).toBe(1);
+      expect(notes).toEqual(['browser brw_s was still starting; connected once Chromium answered']);
+      expect(notes.join(' ')).not.toMatch(/restart|tabs/);
+    } finally { pool.closeAll(); cdp.stop(true); }
   });
 
   it('pause and resume answer "already" instead of a bare 409; delete of a missing browser is success', async () => {
@@ -576,5 +645,25 @@ describe('page-controlled sizes', () => {
       expect(th.isError).toBe(true);
       expect((globalThis as Record<string, unknown>).__runs).toBe(1);
     } finally { await t.close(); delete (globalThis as Record<string, unknown>).__runs; }
+  });
+});
+
+describe('saved logins', () => {
+  it('browser_credential_list shows names and sites, never a value; browser_login reports what was typed and says not to retry a refusal', async () => {
+    const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/credentials', respond: () => ({ status: 200, json: { rows: [{ id: 'bcr_1', name: 'shop', origins: ['https://shop.example.com'], login_url: null, has_totp: true, last_used_at: null, last_outcome: null, created_at: 'x', updated_at: 'x' }], total: 1, has_more: false } }) },
+      { method: 'POST', path: '/v1/browsers/brw_1/login', respond: () => ({ status: 200, json: { status: 'login_failed', credential_id: 'bcr_1', credential: 'shop', origin: 'https://shop.example.com', typed: { username: true, password: true, totp: false }, steps: 1, cookies: 0, duration_ms: 900 } }) },
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const list = await call('browser_credential_list', {});
+    expect(list.structuredContent.credentials).toEqual([{ id: 'bcr_1', name: 'shop', origins: ['https://shop.example.com'], login_url: null, has_totp: true }]);
+    expect(list.text).toContain('shop  https://shop.example.com  (TOTP)');
+    const login = await call('browser_login', { browser_id: 'brw_1', credential: 'shop' });
+    expect(login.structuredContent).toMatchObject({ status: 'login_failed', typed: { username: true, password: true, totp: false } });
+    expect(login.text).toMatch(/do not retry/);
+    expect(m.calls.find((x: any) => x.path === '/v1/browsers/brw_1/login').body).toEqual({ credential: 'shop' });
+    await call('browser_create', { credentials: ['shop'] });
+    expect(m.calls.find((x: any) => x.method === 'POST' && x.path === '/v1/browsers').body).toMatchObject({ credentials: ['shop'] });
+    await c.close();
   });
 });

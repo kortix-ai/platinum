@@ -521,9 +521,10 @@ export function incomingRootfsCeiling(diskGb: number, templateSizeBytes?: number
 // block cache may grow to its limit (vol_l1_max_bytes) at any time, and the
 // overlays of read/write mounts (vol_overlay_bytes) grow for as long as S3 is
 // unreachable. Both are NULL on a host without volumes, and count as 0.
-export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
-    COALESCE(
-      (
+// The guard's two sides: the rootfs a host has committed, and the most it may commit. One
+// definition for the gate and for diskOverProvisionRoomBytes below, so the room a count reads is
+// the room the gate decides on.
+const committedRootfsBytes = () => sql`
         COALESCE(vol_l1_max_bytes, 0) + COALESCE(vol_overlay_bytes, 0) +
         (SELECT COALESCE(SUM(GREATEST(
                   COALESCE(t.total_size_bytes, ${WORST_CASE_ROOTFS_BYTES}),
@@ -534,10 +535,23 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
           WHERE s.host_id = ${hosts}.id
             AND s.deleted_at IS NULL
             AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-        ) + ${incomingBytes}
+        )`;
+const safeRootfsBytes = () => sql`${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)`;
+
+export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
+    COALESCE(
+      (${committedRootfsBytes()} + ${incomingBytes}
       )::float
-        <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
+        <= ${safeRootfsBytes()},
       true)`;
+
+/**
+ * The rootfs bytes diskOverProvisionGate still lets a host commit (negative once past its line),
+ * per host row. NULL for a host that ships no fsTotalBytes, where the gate fails open. The k-th
+ * placement of a sandbox charged `incoming` that commits `c` once placed passes while
+ * room - (k - 1) × c >= incoming (browsers/capacity.ts counts browsers this way).
+ */
+export const diskOverProvisionRoomBytes = () => sql`(${safeRootfsBytes()} - (${committedRootfsBytes()})::float)`;
 
 // How deep the disk-work queue is on a candidate host RIGHT NOW: every command
 // the CP has handed it that has not terminalized. This is the queue the clone we

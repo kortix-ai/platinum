@@ -639,6 +639,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Tear down the live VM (best-effort — reconciler reaps a leak).
     if (app.currentSandboxId) {
       const { sandboxesRoute } = await import('./sandboxes');
+      // DESTROY(app-delete-vm): the owner deleted the app; its live VM goes with it.
       await loopback(sandboxesRoute, auth, 'DELETE', `/${app.currentSandboxId}`).catch(() => {});
     }
     // Reap the app's per-deployment templates (each a multi-GB rootfs kept as a

@@ -63,6 +63,24 @@ test('a caller cannot pick the residential provider: residentialProvider is rese
   expect(stripReservedMetadata({ residentialProviderMovedAt: '2999-01-01T00:00:00.000Z', team: 'growth' })).toEqual({ team: 'growth' });
 });
 
+// residentialSession is which exit of its residential session a sandbox has
+// (residentialGrants.ts); a caller who set it would pick the exit.
+test('a caller cannot pick the residential exit: residentialSession is reserved', () => {
+  expect(stripReservedMetadata({ residentialSession: 7, team: 'growth' })).toEqual({ team: 'growth' });
+});
+
+test('the service channel carries the exit a profile kept only beside its browser_id, and only as a whole number in range', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA';
+  expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: profile, residentialSession: 2 } } }))
+    .toEqual({ browser_id: id, browser_profile_id: profile, residentialSession: 2 });
+  expect(of({ env: { __serviceMetadata: { residentialSession: 2 } } })).toBeNull();
+  for (const bad of [0, -1, 1.5, '2', null, 1_000_001, Number.POSITIVE_INFINITY]) {
+    expect(of({ env: { __serviceMetadata: { browser_id: id, browser_profile_id: profile, residentialSession: bad } } }))
+      .toEqual({ browser_id: id, browser_profile_id: profile });
+  }
+});
+
 test('the service channel carries the browser\'s profile only beside its browser_id, and only in its shape', () => {
   const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown) => unknown;
   const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA';
@@ -80,4 +98,35 @@ test('wiring: the create applies the marker right after the caller\'s metadata i
   const dispatch = readFileSync(new URL('../compat/core/dispatch.ts', import.meta.url), 'utf8');
   // Other in-process bindings may follow (the expiry sweep's __deleteIfExpiresAt).
   expect(dispatch).toMatch(/dispatcher\.request\(path \+ qs, init, \{\s*__auth: auth,\s*\.\.\.\(service \? \{ __serviceMetadata: service \} : \{\}\),?\s/);
+});
+
+// residentialExitKey is the residential session an exit race gave a browser's sandbox, and every
+// grant of the sandbox carries it (residentialGrants.ts residentialGrantKey); residentialExitRaceUntil
+// makes its grants wait for that race. A caller's would put a sandbox on a session of its choosing,
+// or hold its grants. Neither is carried to a fork or a clone.
+test('a caller cannot choose the residential session or hold its grants: the exit race keys are reserved', () => {
+  expect(stripReservedMetadata({ residentialExitKey: 'a'.repeat(16), residentialExitRaceUntil: 9e12, team: 'growth' })).toEqual({ team: 'growth' });
+  expect(sandboxes.carriedMetadata({ residentialExitKey: 'a'.repeat(16), residentialExitRaceUntil: 0, team: 'growth' })).toEqual({ team: 'growth' });
+});
+
+test('the service channel carries an exit race\'s deadline for a browser without a profile, only a near one', () => {
+  const of = (sandboxes as Record<string, any>).serviceMetadataOf as (c: unknown, now?: number) => unknown;
+  const id = 'brw_01KZ00000000000000000000AA', profile = 'bpf_01KZ00000000000000000000AA', now = 1_000_000;
+  const meta = (m: Record<string, unknown>) => ({ env: { __serviceMetadata: { browser_id: id, ...m } } });
+  expect(of(meta({ residentialExitRaceUntil: now + 3_000 }), now)).toEqual({ browser_id: id, residentialExitRaceUntil: now + 3_000 });
+  for (const bad of [now, now - 1, now + 10_001, 1e15, '1003000', 1_003_000.5, null]) {
+    expect(of(meta({ residentialExitRaceUntil: bad }), now)).toEqual({ browser_id: id });
+  }
+  // A profile's browser keeps the profile's session: no race rides with it.
+  expect(of(meta({ browser_profile_id: profile, residentialExitRaceUntil: now + 3_000 }), now)).toEqual({ browser_id: id, browser_profile_id: profile });
+});
+
+// A managed-proxy browser's residential proxy carries web traffic only, with no bypass
+// (network.ts browserResidential). It is keyed on the service channel, so no caller's create
+// can ask for it and a plain sandbox's residential proxy keeps its documented shape. The
+// create route needs hosts to run, so the step is pinned in its source, beside the normalize.
+test('wiring: only a create on the service channel narrows its residential proxy to the browser\'s', () => {
+  const src = readFileSync(new URL('./sandboxes.ts', import.meta.url), 'utf8');
+  expect(src).toMatch(/netPolicy = normalizeNetwork\(raw\) \?\? c\.get\('inheritedNetwork'\) \?\? null;\s*(\/\/[^\n]*\n\s*)*if \(serviceMeta && netPolicy\?\.residential\) netPolicy = browserResidential\(netPolicy\);/);
+  expect(src.match(/browserResidential\(/g)).toHaveLength(1);
 });

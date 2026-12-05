@@ -128,7 +128,7 @@ function browserErrorText(e: unknown, browserId?: string): string {
       return `The browser image is still being built on this server (503). Wait a minute and create again. ${e.message}`;
     }
     if (e.code === 'browser_init_failed') {
-      return `Chromium did not become ready, and Platinum cleaned the browser up (502). Create it again; `
+      return `Chromium did not become ready, and Platinum cleaned the browser up (500). Create it again; `
         + `if it keeps failing, the browser service is degraded. ${e.message}`;
     }
     if (e instanceof PlatinumTimeoutError) {
@@ -528,6 +528,8 @@ export function registerBrowserTools(
     on_expire: z.string().nullable().optional(),
     usage: z.object({
       running_seconds: z.number(), egress_bytes: z.number(), residential_bytes: z.number(), estimated_cost_usd: z.number(),
+      // With the org's browserAccounts grant: true once a deleted browser's usage no longer changes.
+      final: z.boolean().optional(),
     }).nullable().optional(),
   };
   const usageOf = (b: Browser) => {
@@ -538,12 +540,13 @@ export function registerBrowserTools(
       max_duration_minutes: typeof b.max_duration_minutes === 'number' ? b.max_duration_minutes : null,
       on_expire: b.on_expire ?? null,
       usage: u ? { running_seconds: num(u.running_seconds), egress_bytes: num(u.egress_bytes), residential_bytes: num(u.residential_bytes),
-        estimated_cost_usd: num(u.estimated_cost_usd) } : null,
+        estimated_cost_usd: num(u.estimated_cost_usd), ...(typeof u.final === 'boolean' ? { final: u.final } : {}) } : null,
     };
   };
   const usageLine = (r: ReturnType<typeof usageOf>) => [
     ...(r.usage ? [`ran ${Math.round(r.usage.running_seconds / 60)} min, sent ${(r.usage.egress_bytes / 2 ** 20).toFixed(1)} MiB `
-      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)} so far (an estimate)`] : []),
+      + `(${(r.usage.residential_bytes / 2 ** 20).toFixed(1)} MiB residential), about $${r.usage.estimated_cost_usd.toFixed(4)}`
+      + `${r.usage.final ? ' in all (final: it no longer changes)' : ' so far (an estimate)'}`] : []),
     ...(r.expires_at ? [`${r.on_expire === 'delete' ? 'deleted' : 'paused'} at ${r.expires_at}: it runs at most ${r.max_duration_minutes} min in one go`] : []),
   ];
 
@@ -606,7 +609,7 @@ export function registerBrowserTools(
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
       country: z.string().length(2).optional()
-        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's, else US."),
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else the exit's (with the exit's timezone); with no proxy, US English in the timezone of the browser's region."),
       proxy: z.union([
         z.object({
           type: z.literal('managed'),
@@ -633,15 +636,35 @@ export function registerBrowserTools(
         + 'included, can drive its pages but cannot read its cookies, request bodies or files. Fixed at create; default full.'),
       console_events: z.boolean().optional().describe('true: CDP clients get the page\'s console calls and uncaught errors, and pages can '
         + 'tell a client is attached (sites flag "developer tools open"). Off by default, so sites cannot tell. Fixed at create.'),
+      // Offered only with the opt-in solve group, as browser_captcha_solve is.
+      ...(can('solve') ? {
+        solve_captchas: z.boolean().optional().describe('The browser clicks Cloudflare Turnstile and challenge checkboxes itself while '
+          + 'you work. Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. '
+          + 'Not with web_bot_auth. Fixed at create; default off.'),
+        captcha: z.object({
+          solve: z.enum(['auto', 'manual', 'off']).describe('auto (recommended): the browser solves the CAPTCHAs it meets by itself, billed per success, and you make no CAPTCHA call. manual: only browser_captcha_solve_billed asks.'),
+          max_solves: z.number().int().min(1).max(100000).optional().describe('At most this many solves in the browser\'s life.'),
+          max_spend_usd: z.number().min(0.001).max(10000).optional().describe('At most this much spent on solves in the browser\'s life.'),
+        }).optional().describe('Solve CAPTCHAs with a paid solver (each success is billed; failures are free). Granted per organization. '
+          + 'Use it only when the user asked you to get past CAPTCHAs: sites\' terms may forbid automated solving. Fixed at create.'),
+      } : {}),
+      credentials: z.array(z.string().min(1).max(128)).min(1).max(20).optional().describe('Names of the org\'s saved logins '
+        + '(browser_credential_list) this browser may sign in with through browser_login. The browser is then created with restricted CDP.'),
+      start_url: z.string().min(1).max(4096).regex(/^https?:\/\//i, 'an http or https URL').optional()
+        .describe('An http(s) URL the browser opens before it is returned, so no browser_navigate is needed first. The create returns '
+          + 'once the page committed (its response arrived); it may still be loading. A page that fails to open fails the create (start_url_failed).'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful, web_bot_auth, cdp_access, console_events, solve_captchas, captcha, credentials, start_url }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, web_bot_auth, cdp_access, console_events, credentials, ...(country ? { fingerprint: { country } } : {}),
+        ...(can('solve') && solve_captchas !== undefined ? { solve_captchas } : {}),
+        ...(start_url ? { start_url } : {}),
+        ...(can('solve') && captcha !== undefined ? { captcha } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -650,7 +673,8 @@ export function registerBrowserTools(
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
         + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
-      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
+      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`
+        + (start_url ? `, on ${start_url}` : ''),
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);
@@ -755,6 +779,66 @@ export function registerBrowserTools(
     }
   });
 
+  // ═══ Logins (saved credentials, typed by the browser itself) ═════════════
+
+  if (can('read')) server.registerTool('browser_credential_list', {
+    title: 'List saved logins',
+    description: "List the org's saved logins for browsers: each one's name, the exact https sites it signs in to, and whether it "
+      + 'answers a TOTP code step by itself. The username, password and TOTP secret are never shown, to you or anyone: '
+      + 'browser_login has the browser type them. Needs a key with secrets:read; a browsers-only key gets a 403.',
+    inputSchema: {
+      limit: z.number().int().min(1).max(200).default(50),
+      offset: z.number().int().min(0).max(1_000_000).default(0),
+    },
+    outputSchema: {
+      credentials: z.array(z.object({ id: z.string(), name: z.string(), origins: z.array(z.string()), login_url: z.string().nullable(), has_totp: z.boolean() })),
+      total: z.number().int(), has_more: z.boolean(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ limit, offset }) => {
+    try {
+      const page = await client.browsers.credentials.list({ limit, offset });
+      const rows = page.rows.map((c) => ({ id: c.id, name: c.name, origins: c.origins, login_url: c.login_url, has_totp: c.has_totp }));
+      return out(page.has_more ? [`showing ${rows.length} of ${page.total}; re-call with offset=${offset + rows.length} for more`] : [],
+        rows.length ? rows.map((c) => `${c.name}  ${c.origins.join(' ')}${c.has_totp ? '  (TOTP)' : ''}`) : ['(no saved logins)'],
+        { credentials: rows, total: page.total, has_more: page.has_more });
+    } catch (e) {
+      return fail(e);
+    }
+  });
+
+  if (can('exec')) server.registerTool('browser_login', {
+    title: 'Sign in with a saved login',
+    description: 'Sign the browser in to a site with one of its saved logins (browser_create credentials, or attached later). '
+      + 'The browser itself opens the login page in a tab no CDP client can see, types the username, the password and a TOTP '
+      + 'code where asked, only on the login\'s exact https origins, and its cookies become the browser\'s: every tab is signed in. '
+      + 'You never see or type the password. status: logged_in; no_login_form (already signed in, or the page needs a click to show '
+      + 'its form); login_failed (the site refused it; do NOT retry: after 3 refusals in a row the login stops until a person updates '
+      + 'it); needs_code (a code the login cannot answer: hand off to the user); other_origin (the page went to a site the login does not name); '
+      + 'insecure, unexpected_form or cross_origin_form (the login stopped for safety: tell the user).',
+    inputSchema: {
+      browser_id: browserId,
+      credential: z.string().min(1).max(128).describe('The saved login\'s name (browser_credential_list).'),
+    },
+    outputSchema: {
+      status: z.string(), credential: z.string(), origin: z.string().nullable(),
+      typed: z.object({ username: z.boolean(), password: z.boolean(), totp: z.boolean() }), steps: z.number().int(), duration_ms: z.number().int(),
+    },
+    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ browser_id, credential }) => {
+    try {
+      const r = await client.browsers.login(browser_id, { credential });
+      const typed = Object.entries(r.typed).filter(([, v]) => v).map(([k]) => k);
+      const next = r.status === 'logged_in' ? ['[the browser is signed in: browser_navigate to the site]']
+        : r.status === 'login_failed' ? ['[the site refused the login; do not retry it, tell the user]']
+          : r.status === 'needs_code' ? ['[the site asks for a code this login cannot answer: hand off to the user]'] : [];
+      return out([], [`${r.status} with ${r.credential}${r.origin ? ` on ${r.origin}` : ''}; typed ${typed.length ? typed.join(', ') : 'nothing'} in ${r.duration_ms} ms`, ...next],
+        { status: r.status, credential: r.credential, origin: r.origin, typed: r.typed, steps: r.steps, duration_ms: r.duration_ms });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
   if (can('manage')) server.registerTool('browser_delete', {
     title: 'Delete browser',
     description: 'Delete a browser with its sandbox and its profile, permanently (no export). It stops billing. '
@@ -775,6 +859,120 @@ export function registerBrowserTools(
         return out(['not found: already deleted'], [`deleted browser ${browser_id}`], { browser_id, deleted: true });
       }
       return fail(e, browser_id);
+    }
+  });
+
+  // ═══ Files ═══════════════════════════════════════════════════════════════
+  // What the browser's pages downloaded (exec, like every tool that shows page content: a site picks
+  // the names and the bytes), and files put in for a page to upload (write; onto a file input, which
+  // drives the page, exec as well).
+  // The browser keeps every download by itself; these read the API (browsers/files.ts), and only
+  // browser_upload's selector touches the page (DOM.setFileInputFiles over the pool's connection).
+
+  const fileName = z.string().min(1).max(255).regex(/^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/, 'one file name: no slash, no leading dot');
+  const fileShape = { name: z.string(), size: z.number().int(), mime: z.string(), created_at: z.string(), sha256: z.string() };
+  /** Largest download browser_download_read fetches; a bigger one is for the SDK. */
+  const DOWNLOAD_READ_MAX = 8 * 1024 * 1024;
+  /** Largest file browser_upload takes from a tool call. */
+  const UPLOAD_MAX = 8 * 1024 * 1024;
+
+  if (can('exec')) server.registerTool('browser_downloads', {
+    title: 'List downloads',
+    description: 'List the files the browser\'s pages downloaded (name, size, type, time, sha256), newest first. The browser keeps every '
+      + 'download by itself, whatever drives it, through pause and resume, until deleted. Read one with browser_download_read. Needs a running browser.',
+    inputSchema: { browser_id: browserId },
+    outputSchema: {
+      browser_id: z.string(), downloads: z.array(z.object(fileShape)), total_bytes: z.number().int(),
+      running: z.array(z.object({ name: z.string(), received_bytes: z.number().int(), total_bytes: z.number().int() })),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ browser_id }) => {
+    try {
+      const l = await client.browsers.downloads.list(browser_id);
+      const rows = l.downloads.slice(0, 200);
+      const running = (l.running ?? []).slice(0, 50).map((r) => ({ name: r.name, received_bytes: r.received_bytes, total_bytes: r.total_bytes }));
+      const notes = l.downloads.length > rows.length || l.truncated ? [`showing the newest ${rows.length} of ${l.downloads.length}${l.truncated ? '+' : ''}`] : [];
+      return out(notes, [
+        ...(rows.length ? rows.map((f) => `${f.name}  ${f.size} bytes  ${f.mime}  ${f.created_at}`) : ['(no downloads)']),
+        ...running.map((r) => `(still downloading) ${r.name}  ${r.received_bytes}${r.total_bytes ? ` of ${r.total_bytes}` : ''} bytes`),
+      ], { browser_id, downloads: rows, total_bytes: l.total_bytes, running });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('exec')) server.registerTool('browser_download_read', {
+    title: 'Read download',
+    description: 'Read a file the browser downloaded (browser_downloads lists them): as text when it is UTF-8, else base64. '
+      + `Paged: at most limit bytes (default and max ${MAX_TEXT_BYTES}) from offset. Files over ${DOWNLOAD_READ_MAX} bytes are for the SDK `
+      + '(browsers.downloads.read). Needs a running browser.',
+    inputSchema: {
+      browser_id: browserId, name: fileName,
+      offset: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(MAX_TEXT_BYTES).default(MAX_TEXT_BYTES),
+    },
+    outputSchema: {
+      browser_id: z.string(), name: z.string(), size: z.number().int(), mime: z.string(), encoding: z.enum(['utf8', 'base64']),
+      offset: z.number().int(), returned: z.number().int(), next_offset: z.number().int().nullable(), content: z.string(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ browser_id, name, offset, limit }) => {
+    try {
+      const f = (await client.browsers.downloads.list(browser_id)).downloads.find((d) => d.name === name);
+      if (!f) return fail(new PageError(`No download named ${JSON.stringify(name)} in browser ${browser_id}. browser_downloads lists them.`));
+      if (f.size > DOWNLOAD_READ_MAX) {
+        return fail(new PageError(`${name} is ${f.size} bytes, over the ${DOWNLOAD_READ_MAX} this tool reads; fetch it with the SDK (browsers.downloads.read).`));
+      }
+      const bytes = (await client.browsers.downloads.read(browser_id, name)).subarray(offset, offset + limit);
+      let text: string | null = null;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { /* binary */ }
+      const next = offset + bytes.length < f.size ? offset + bytes.length : null;
+      const content = text ?? Buffer.from(bytes).toString('base64');
+      const notes = [`${name}: ${f.size} bytes, ${f.mime}; bytes ${offset}-${offset + bytes.length}${next !== null ? `, more from offset=${next}` : ''}${text === null ? '; base64' : ''}`];
+      return out(notes, [content], {
+        browser_id, name, size: f.size, mime: f.mime, encoding: text === null ? 'base64' : 'utf8', offset, returned: bytes.length, next_offset: next, content,
+      });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  if (can('write')) server.registerTool('browser_upload', {
+    title: 'Upload file to browser',
+    description: 'Put a file into the browser for a page to upload, from text (content) or base64 (content_base64), at most '
+      + `${UPLOAD_MAX} bytes; a file of the same name is replaced. With selector, also put it on that file input in the current tab, `
+      + 'as if a person had chosen it (then submit the form with browser_click). Returns its path in the browser. Needs a running browser.',
+    inputSchema: {
+      browser_id: browserId, name: fileName,
+      content: z.string().max(UPLOAD_MAX).optional().describe('The file as text (UTF-8).'),
+      content_base64: z.string().max(Math.ceil(UPLOAD_MAX / 3) * 4).optional().describe('The file as base64, for binary files.'),
+      selector: z.string().min(1).max(1_024).optional().describe('A file input, e.g. "input[type=file]" or "#resume". Needs the exec group.'),
+    },
+    outputSchema: { browser_id: z.string(), ...fileShape, path: z.string(), set_on: z.string().nullable() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ browser_id, name, content, content_base64, selector }) => {
+    if ((content === undefined) === (content_base64 === undefined)) return fail(new PageError('Pass content or content_base64, one of them.'));
+    if (selector && !can('exec')) {
+      return fail(new PageError('selector drives the page, which needs the exec group, not granted on this server: upload without selector, '
+        + 'and set the returned path on the input with a page tool another grant allows.'));
+    }
+    const bytes = content !== undefined ? new TextEncoder().encode(content) : new Uint8Array(Buffer.from(content_base64!, 'base64'));
+    if (bytes.length > UPLOAD_MAX) return fail(new PageError(`The file is ${bytes.length} bytes, over the ${UPLOAD_MAX} this tool takes; upload it with the SDK (browsers.uploads.create).`));
+    const notes: string[] = [];
+    try {
+      const u = await client.browsers.uploads.create(browser_id, name, bytes);
+      if (selector) {
+        await drive(browser_id, notes, true, async (link, page) => {
+          const at = { sessionId: page.sessionId };
+          const { root } = await link.conn.send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: 0 }, at);
+          const { nodeId } = await link.conn.send<{ nodeId: number }>('DOM.querySelector', { nodeId: root.nodeId, selector }, at);
+          if (!nodeId) throw new PageError(`No element matches ${JSON.stringify(selector)} in the current tab; the file is uploaded (${u.path}), set it with another selector.`);
+          await link.conn.send('DOM.setFileInputFiles', { nodeId, files: [u.path] }, at);
+        });
+      }
+      return out(notes, [`uploaded ${u.name} (${u.size} bytes) to ${u.path}`, ...(selector ? [`set on ${selector} in the current tab`] : [])],
+        { browser_id, name: u.name, size: u.size, mime: u.mime, created_at: u.created_at, sha256: u.sha256, path: u.path, set_on: selector ?? null });
+    } catch (e) {
+      return failWithOffCheck(e, browser_id);
     }
   });
 
@@ -887,7 +1085,7 @@ export function registerBrowserTools(
       + 'without a click, then clicks the checkbox with human-like mouse movement, up to 3 times. Use it only when the user asked you to get '
       + 'past CAPTCHAs on this site: sites\' terms may forbid automated solving (Amazon\'s do), and the user is responsible for using it where allowed. '
       + 'Refused on a browser created with web_bot_auth. reCAPTCHA, hCaptcha and GeeTest are not solved: hand them to a person in the live view. '
-      + 'A headful browser passes the Cloudflare challenge where a headless one is refused. Returns ok, kind, ms and clicks; never the token. ' + capWake,
+      + 'Headless and headful browsers both pass; from a datacenter IP the widget and the challenge page usually need the click. Returns ok, kind, ms and clicks; never the token. ' + capWake,
     inputSchema: {
       browser_id: browserId, tab_id: tabId.optional(),
       // At most 55 s: the hosted /mcp endpoint answers when the call ends, and its server closes a
@@ -935,13 +1133,38 @@ export function registerBrowserTools(
         `url: ${r.w.url}`, `title: ${r.w.title || '(none)'}`,
       ];
       if (!res.ok && widgetText) lines.push(`widget says: ${JSON.stringify(clip(widgetText, 160))}`);
-      if (!res.ok && kind !== 'none') lines.push(`[next: ${LIVE_VIEW}. A headless browser rarely passes the Cloudflare challenge; a headful one (browser_create headful: true) does]`);
+      if (!res.ok && kind !== 'none') lines.push(`[next: ${LIVE_VIEW}]`);
       return out(notes, lines, {
         browser_id, tab_id: r.page.targetId, url: r.w.url, title: r.w.title,
         ok: res.ok, kind, ms: res.ms, clicks: res.clicks, widget_text: widgetText,
       });
     } catch (e) {
       return failWithOffCheck(e, browser_id);
+    }
+  });
+
+  // The paid solver (docs/browsers-captcha.md): the control plane solves, the page gets the token.
+  if (can('solve')) server.registerTool('browser_captcha_solve_billed', {
+    title: 'Solve CAPTCHAs with the paid solver',
+    description: 'For a browser created with captcha {solve: "manual"} (or "auto", where it is rarely needed): solve the CAPTCHAs open in its pages now '
+      + '(reCAPTCHA v2/v3, Turnstile, Cloudflare challenge, AWS WAF, GeeTest) and put the token in the page. Each success is billed; a failure is free. '
+      + 'Use it only when the user asked you to get past CAPTCHAs on this site. reCAPTCHA v3 needs the site\'s action name. ' + capWake,
+    inputSchema: {
+      browser_id: browserId,
+      type: z.enum(['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest']).optional().describe('Only this kind.'),
+      action: z.string().min(1).max(200).optional().describe('reCAPTCHA v3: the action the site asks its token for.'),
+    },
+    outputSchema: { browser_id: z.string(), captchas: z.array(z.object({ type: z.string(), outcome: z.string(), code: z.string().optional(), ms: z.number().optional() }).passthrough()) },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ browser_id, type, action }) => {
+    try {
+      const r = await client.browsers.captcha.solve(browser_id, { type, action });
+      const lines = r.captchas.length
+        ? r.captchas.map((c) => `${c.type}: ${c.outcome}${c.code ? ` (${c.code})` : ''}`)
+        : ['no CAPTCHA was open on the browser\'s pages'];
+      return out([], lines, { browser_id, captchas: r.captchas });
+    } catch (e) {
+      return fail(e, browser_id);
     }
   });
 
