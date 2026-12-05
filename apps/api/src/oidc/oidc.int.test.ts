@@ -359,3 +359,51 @@ dbTest('deleting a busy trust revokes its live keys in bounded statements, past 
     await pg`DELETE FROM api_keys WHERE id LIKE ${`key_${tag}_%`}`;
   }
 }, 120_000);
+
+dbTest('deleting a trust revokes the whole delegated chain of its live keys, and nothing outside it', async () => {
+  const mk = async (org: string, aud: string) => {
+    const r = await call(admin(org), 'POST', '/v1/auth/oidc/trusts', {
+      issuer: GITHUB_ISSUER, audience: aud, subject_pattern: 'repo:acme/*', scopes: ['sandboxes:*'],
+    });
+    expect(r.status).toBe(201);
+    return r.body.id as string;
+  };
+  const t1 = await mk(orgA, 'https://github.com/acme-chain-1');
+  const t2 = await mk(orgA, 'https://github.com/acme-chain-2');
+  const tag = `chain${process.pid}x${Date.now().toString(36)}`;
+  const k = (n: string) => `key_${tag}_${n}`;
+  const key = (id: string, org: string, o: { trust?: string; parent?: string; expires?: string; revoked?: boolean }) => pg`
+    INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, expires_at, oidc_trust_id, parent_key_id, sandbox_id, revoked_at)
+    VALUES (${id}, ${org}, ${`pt_live_${id.slice(4)}`}, 'x', '["sandboxes:*"]'::jsonb, 'chain',
+            now() + ${o.expires ?? '1 hour'}::interval, ${o.trust ?? null}, ${o.parent ?? null},
+            ${o.parent ? 'sbx_chain' : null}, ${o.revoked ? new Date('2026-01-01T00:00:00Z') : null})`;
+  // t1: a live key with a child and a grandchild (the chain), and one revoked earlier.
+  await key(k('a'), orgA, { trust: t1 });
+  await key(k('a1'), orgA, { parent: k('a'), expires: '30 minutes' });
+  await key(k('a2'), orgA, { parent: k('a1'), expires: '20 minutes' });
+  await key(k('r'), orgA, { trust: t1, revoked: true });
+  // Outside it: another trust's key and its child, an ordinary key with a child, and orgB's keys.
+  await key(k('b'), orgA, { trust: t2 });
+  await key(k('b1'), orgA, { parent: k('b'), expires: '30 minutes' });
+  await key(k('o'), orgA, {});
+  await key(k('o1'), orgA, { parent: k('o'), expires: '30 minutes' });
+  await key(k('x'), orgB, {});
+  await key(k('x1'), orgB, { parent: k('x'), expires: '30 minutes' });
+  try {
+    const del = await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${t1}`);
+    expect(del.status).toBe(200);
+    expect(del.body.keys_revoked).toBe(3);
+    const rows = await pg`SELECT id, revoked_at FROM api_keys WHERE id LIKE ${`key_${tag}_%`} ORDER BY id`;
+    const revoked = Object.fromEntries(rows.map((r: any) => [r.id.slice(`key_${tag}_`.length), r.revoked_at]));
+    for (const n of ['a', 'a1', 'a2']) expect(revoked[n]).not.toBeNull();
+    for (const n of ['b', 'b1', 'o', 'o1', 'x', 'x1']) expect(revoked[n]).toBeNull();
+    // A key revoked earlier keeps its own revocation time and is not counted again.
+    expect(new Date(revoked.r).toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    const inv = await pg`SELECT DISTINCT cache_key FROM auth_invalidations WHERE cache_key LIKE ${`apikey:pt_live_${tag}_%`} ORDER BY cache_key`;
+    expect(inv.map((r: any) => r.cache_key)).toEqual(['a', 'a1', 'a2'].map((n) => `apikey:pt_live_${tag}_${n}`));
+  } finally {
+    await call(admin(orgA), 'DELETE', `/v1/auth/oidc/trusts/${t2}`);
+    await pg`DELETE FROM auth_invalidations WHERE cache_key LIKE ${`apikey:pt_live_${tag}_%`}`;
+    await pg`DELETE FROM api_keys WHERE id LIKE ${`key_${tag}_%`}`;
+  }
+});
