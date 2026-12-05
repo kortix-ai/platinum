@@ -115,17 +115,19 @@ async function attachOnce(): Promise<{ status: number; body: any; row: any }> {
 }
 
 
-dbTest('a hot attach waits nine round trips to the database (ten if its command finishes mid-read), three of them its transaction', async () => {
+dbTest('a hot attach waits six round trips to the database (eight if its command finishes mid-read), two of them its transaction', async () => {
   const sbx = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
   sbxIds.push(sbx);
   const { result: res, rt, stmts } = await roundTrips(async () => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { volume: VNAME }));
   expect(res.status).toBe(201);
-  // The transaction's ten statements in three batches; origin/main waited 16.
-  // Nine, and one more when the stand-in host's completion lands while the
-  // command wait's first read is in flight (it reads again at once).
+  // The transaction's statements in two batches, its COMMIT in the second;
+  // origin/main waited 16. Six, when the completion hands the attach its
+  // mount row; two more when the stand-in host's completion lands while the
+  // command wait's first read is in flight (it reads the command again, and
+  // then the mount). The exact six is pinned below, with the host paused.
   console.log(`[round-trips] attach ${rt}`);
-  if (rt > 10) console.log(stmts.map((s) => `${s.depth} ${s.sql}`).join('\n'));
-  expect(rt).toBeLessThanOrEqual(10);
+  if (rt > 8) console.log(stmts.map((s) => `${s.depth} ${s.sql}`).join('\n'));
+  expect(rt).toBeLessThanOrEqual(8);
 }, 30_000);
 
 dbTest('a shared volume create waits six round trips to the database', async () => {
@@ -139,13 +141,13 @@ dbTest('a shared volume create waits six round trips to the database', async () 
   expect(rt).toBeLessThanOrEqual(6);
 }, 30_000);
 
-dbTest('the completion of a done attach waits two round trips to the database, and its mount is mounted when it answers', async () => {
+dbTest('the completion of a done attach waits two round trips to the database, its mount is mounted when it answers, and the attach waits six', async () => {
   manual = true;
   await Bun.sleep(300);
   try {
     const sbx = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
     sbxIds.push(sbx);
-    const attachP = post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { volume: VNAME });
+    const attachP = roundTrips(async () => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { volume: VNAME }));
     let c: any;
     for (let i = 0; i < 100 && !c; i++) {
       await Bun.sleep(20);
@@ -165,7 +167,18 @@ dbTest('the completion of a done attach waits two round trips to the database, a
     expect(rt).toBeLessThanOrEqual(2);
     const [row] = await pg`SELECT state, device_id FROM volume_mounts WHERE id = ${m.mountId}`;
     expect([row.state, row.device_id]).toEqual(['mounted', 'vol1']);
-    expect((await attachP).status).toBe(201);
+    // The attach read its command once, before the completion, and answers
+    // with the mount row the completion read in its own commit: no read back.
+    const a = await attachP;
+    console.log(`[round-trips] attach (host paused) ${a.rt}`);
+    if (a.rt > 6) console.log(a.stmts.map((s) => `${s.depth} ${s.sql}`).join('\n'));
+    expect(a.result.status).toBe(201);
+    expect(a.rt).toBeLessThanOrEqual(6);
+    const body = await a.result.json() as any;
+    expect([body.id, body.state, body.volume_id]).toEqual([m.mountId, 'mounted', VOL]);
+    // The same row a read gives afterwards.
+    const read = await (await app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`)).json();
+    expect(body).toEqual(read);
   } finally {
     manual = false;
   }
