@@ -155,7 +155,7 @@
       "why": "the tests call runRetention(now) directly; startVolumeLoops calls the same function every hour. No API process ran the loop for this evidence"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0221 only adds two nullable columns (volumes.retention, volume_retention_marks.retention) and the index is partial; the reverted code reads none of them. A never_expire volume then gets the default policy: its next run expires history outside 7 days and 50 commits.",
+  "rollback": "git revert of this PR. Migration 0222 only adds two nullable columns (volumes.retention, volume_retention_marks.retention) and the index is partial; the reverted code reads none of them. A never_expire volume then gets the default policy: its next run expires history outside 7 days and 50 commits.",
   "links": [
     "apps/api/drizzle/migrations/0222_volume_retention.sql",
     "apps/api/migrations/2026-12-02-volume-commits-named-idx.sql",
