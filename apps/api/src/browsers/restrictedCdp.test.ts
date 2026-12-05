@@ -4,10 +4,10 @@
 
 import { expect, test } from 'bun:test';
 import {
-  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, HEADFUL_SUPERVISOR,
+  BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, HEADFUL_SUPERVISOR,
   HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, RESTRICTED_POLICY_FILE, guestFiles, restrictedCdpProbeCmd, restrictedPolicy,
 } from './image';
-import { TEMPLATE_CMD_MAX } from '../api/templateSpecSteps';
+import { TEMPLATE_ENTRYPOINT_MAX_GLOBAL } from '../api/templateSpecSteps';
 
 test('the proxy in the template reads the filter where the create writes it, and the env the create sets', () => {
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
@@ -19,21 +19,23 @@ test('the proxy in the template reads the filter where the create writes it, and
     expect(Object.keys(guestFiles(sup))).not.toContain('cdp-filter.cjs');
   }
   expect(CDP_FILTER_FILE.startsWith(`${LAUNCH_DIR}/`)).toBe(true);
-  // Exported to the proxy and Chromium of a browser restored from the template's image (CAPTURE_HOLD).
+  // Exported to the proxy and Chromium of a browser restored from the template's image (image.ts captureHold).
   expect(CDP_ACCESS_ENV.startsWith('PT_BROWSER_')).toBe(true);
 });
 
-test('a restricted browser\'s Chromium starts on about:blank, never its New Tab page', () => {
+test('a restricted browser\'s Chromium starts on about:blank, never its New Tab page (as every browser\'s does)', () => {
   for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
     const start = sup.split('\n').filter((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile'));
     expect(start).toHaveLength(1);
-    expect(start[0]).toContain(`\${${CDP_ACCESS_ENV}:+about:blank}`);
+    expect(start[0]).toContain(`$(cat $R/chromium.flags) ${CHROMIUM_START_URL} `);
+    expect(CHROMIUM_START_URL).toBe('about:blank');
   }
 });
 
 test('the filter is too large for the template entrypoint, which still fits without it', () => {
-  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(b.entrypoint.length).toBeLessThanOrEqual(TEMPLATE_CMD_MAX);
-  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length + Buffer.from(CDP_FILTER_JS).toString('base64').length).toBeGreaterThan(TEMPLATE_CMD_MAX);
+  // A global template's cap: the browser templates are global (BROWSER_TEMPLATE_BUILD.global).
+  for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) expect(Buffer.byteLength(b.entrypoint, 'utf8')).toBeLessThanOrEqual(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
+  expect(BROWSER_TEMPLATE_BUILD.entrypoint.length + Buffer.from(CDP_FILTER_JS).toString('base64').length).toBeGreaterThan(TEMPLATE_ENTRYPOINT_MAX_GLOBAL);
 });
 
 test('the proof runs node on the script as one argument, never through a shell\'s parsing of it', () => {
@@ -50,11 +52,10 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
   expect(restrictedPolicy(port).URLAllowlist).toEqual(['chrome://top-chrome']);
   // Chrome for Testing reads this directory (the image links it to /etc/chromium/policies).
   expect(RESTRICTED_POLICY_FILE.startsWith('/etc/opt/chrome_for_testing/policies/managed/')).toBe(true);
-  // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
-  // HEADFUL_FILES): read the script it runs, those files put back where they are sourced.
-  const files = guestFiles(HEADFUL_SUPERVISOR);
-  const headful = HEADFUL_SUPERVISOR.replace('. $R/display.sh\n', files['display.sh']).replace('. $R/hold.sh\n', files['hold.sh']);
-  for (const sup of [BROWSER_SUPERVISOR, headful]) {
+  // Each supervisor sources its capture hold (and the headful one its display) from the guest
+  // bundle (image.ts guestScripts): read the script it runs, those files put back where they are sourced.
+  const run = (sup: string) => { const f = guestFiles(sup); return sup.replace('. $R/display.sh\n', f['display.sh'] ?? '').replace('. $R/hold.sh\n', f['hold.sh']); };
+  for (const sup of [run(BROWSER_SUPERVISOR), run(HEADFUL_SUPERVISOR)]) {
     const lines = sup.split('\n');
     const write = lines.findIndex((l) => l.includes(RESTRICTED_POLICY_FILE));
     expect(write).toBeGreaterThan(-1);

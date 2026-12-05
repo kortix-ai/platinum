@@ -625,6 +625,47 @@ dbTest('the spawn rate limit of a restricted org caps the VMs a pass starts; the
   }
 }, 30_000);
 
+dbTest('the heartbeat stamps each org at its runner cap when its pass saw it, and a suspension ends the stretch', async () => {
+  const beat = async () => (await pg`SELECT value FROM region_state WHERE key = ${HEARTBEAT_KEY}`)[0]?.value ?? null;
+  await pg`DELETE FROM region_state WHERE key = ${HEARTBEAT_KEY}`;
+  const { _resetOrgSuspensionCache } = await import('../orgSuspension');
+  await withRunnerConfig('', { maxRunners: 3 }, async () => {
+    await queue(5);
+    const t0 = Date.now();
+    await pass();
+    // 3 live VMs (the cap), 2 jobs still waiting.
+    let v = await beat();
+    const seen = v.capped?.[org];
+    expect(seen).toMatchObject({ live: 3, cap: 3, waiting: 2 });
+    expect(Date.parse(seen.since)).toBeGreaterThanOrEqual(t0 - 1000);
+    expect(Date.parse(seen.seen_at)).toBeGreaterThanOrEqual(Date.parse(seen.since));
+    expect(v.cap_spans).toContainEqual({ org, since: seen.since, until: seen.seen_at, open: true });
+
+    // Still at cap: the stretch keeps its start, and the sighting moves.
+    await pass();
+    v = await beat();
+    expect(v.capped[org].since).toBe(seen.since);
+    expect(Date.parse(v.capped[org].seen_at)).toBeGreaterThanOrEqual(Date.parse(seen.seen_at));
+
+    // Suspended: its jobs no longer wait on the cap. The org leaves `capped`
+    // and its stretch is recorded as ended, not republished as current.
+    await pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${org}, 'abuse: test', now() + interval '1 day')`;
+    _resetOrgSuspensionCache();
+    try {
+      await pass();
+      v = await beat();
+      expect(v.capped[org]).toBeUndefined();
+      const ended = v.cap_spans.filter((s: any) => s.org === org);
+      expect(ended).toHaveLength(1);
+      expect(ended[0].since).toBe(seen.since);
+      expect(ended[0].open).toBeUndefined();
+    } finally {
+      await pg`DELETE FROM org_suspensions WHERE org_id = ${org}`;
+      _resetOrgSuspensionCache();
+    }
+  });
+}, 60_000);
+
 dbTest('a suspended org starts no runner VM', async () => {
   const { _resetOrgSuspensionCache } = await import('../orgSuspension');
   await pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${org}, 'abuse: test', now() + interval '1 day')`;

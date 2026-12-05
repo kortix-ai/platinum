@@ -1049,6 +1049,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
+  'flags.fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A browser (its sandbox is a warm fork, restored from the browser template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only, so its resume restores memory (Chromium and its open tabs alive) rather than cold-booting. Browsers only: other warm forks (Kortix pool forks of up to 8 GiB) keep disk-only stops. The host still falls back to disk-only when it cannot confirm the restore finished loading memory, or the fork carries no restore marker. A stop that asks memory "discard" never keeps it. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
@@ -1560,6 +1561,7 @@ export const K = {
   RUNNERS_SPAWNS_PER_MIN_GLOBAL:     'runners.spawns_per_min_global',
   RUNNERS_CACHES:                    'runners.caches',
   APPS_ENABLED:     'flags.apps_enabled',
+  FORK_STOP_KEEPS_MEMORY: 'flags.fork_stop_keeps_memory',
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
@@ -2350,6 +2352,11 @@ export function sandboxSpecMin(): { cpu: number; ramMb: number; diskGb: number }
 export function signupsPaused(): boolean {
   try { return cfgBool(K.SIGNUPS_PAUSED); } catch { return false; }
 }
+/** Whether a browser's stop keeps its memory (flags.fork_stop_keeps_memory); off on any read error. */
+export function forkStopKeepsMemory(): boolean {
+  try { return cfgBool(K.FORK_STOP_KEEPS_MEMORY); } catch { return false; }
+}
+
 export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.APPS_ENABLED)) return false;
   if (isAdmin) return true;

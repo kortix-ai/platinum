@@ -124,6 +124,45 @@ test('a failed upload cancels its plan', async () => {
   expect(calls.filter((c) => c.includes('/blocks/')).length).toBe(1);
 });
 
+// A rename plus an edit is one upload: its removes ride in the plan and land
+// in the same commit. An API that predates removes would plan the files
+// alone; it does not count them, and the SDK cancels that plan unsent.
+test('remove() sends removes in the plan of one commit; an API that does not count them is refused and its plan cancelled', async () => {
+  const run = async (counts: boolean) => {
+    const calls: string[] = [];
+    let plan: any;
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const p = new URL(String(url)).pathname;
+      calls.push(`${init?.method ?? 'GET'} ${p}`);
+      if (p.endsWith('/files/upload') && init?.method === 'POST') {
+        plan = JSON.parse(init.body);
+        return json(200, { upload_id: 'vu_1', missing: [], ...(counts && plan.removes ? { removes: plan.removes.length } : {}) });
+      }
+      if (p.endsWith('/commit')) return json(200, { commit_id: 'vc_2', outcome: 'fast', head_commit_id: 'vc_2', overwritten: [], skipped: [], files: 2 });
+      if (init?.method === 'DELETE') return json(200, { upload_id: 'vu_1', cancelled: true, staged_bytes: 0 });
+      return json(200, VOL);
+    }) as typeof fetch });
+    const vol = await dn.volumes.get('data');
+    const r = await vol.files.upload((up) => { up.remove('/a.txt').file(fill(5, 'b'), '/b.txt').file(fill(3, 'c'), '/c.txt'); }, { overwrite: true }).catch((e) => e);
+    return { r, calls, plan };
+  };
+  const ok = await run(true);
+  expect(ok.plan.removes).toEqual(['/a.txt']);
+  expect(ok.plan.files.map((f: any) => f.path)).toEqual(['/b.txt', '/c.txt']);
+  expect(ok.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(1);
+  expect(ok.r.commit_id).toBe('vc_2');
+  const old = await run(false);
+  expect(old.r).toBeInstanceOf(ConflictError);
+  expect(old.r.code).toBe('removes_unsupported');
+  expect(old.calls).toContain(`DELETE /v1/volumes/${VOL.id}/files/upload/vu_1`);
+  expect(old.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(0);
+  // An upload without removes sends no removes field.
+  const gw = gateway();
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
+  await (await dn.volumes.get('data')).files.upload((up) => { up.file(fill(2, 'x'), '/x'); });
+  expect('removes' in gw.plan).toBe(false);
+});
+
 test('a directory upload never follows a symlink out of the tree', async () => {
   const gw = gateway();
   const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });

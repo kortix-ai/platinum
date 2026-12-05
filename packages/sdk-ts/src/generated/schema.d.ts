@@ -1811,10 +1811,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -1935,6 +1935,8 @@ export interface components {
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
+            console_events?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -2837,6 +2839,16 @@ export interface components {
             overwritten_count?: number;
             duration_ms?: number;
         };
+        /** @description A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it. */
+        SharedfsFileWrite: {
+            /** @enum {string} */
+            outcome: "created" | "moved" | "removed";
+            /** @description The same value as stamp. */
+            commit_id: string;
+            stamp: string;
+            /** @description The folder created, the path moved to, or the path removed. */
+            path: string;
+        };
         VolumeMount: {
             /** @description vm_<ulid> */
             id: string;
@@ -3249,12 +3261,14 @@ export interface components {
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
         };
-        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
         BrowserPrices: {
             /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
             residential_gib_usd: number;
             /** @description Per GiB the browser sends to the internet. */
             egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk. */
+            running_hour_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
@@ -4440,7 +4454,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -4967,6 +4981,11 @@ export interface operations {
                      * @enum {string}
                      */
                     cdp_access?: "full" | "restricted";
+                    /**
+                     * @description false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on("pageerror") never fires; page.on("console") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
@@ -6837,6 +6856,8 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
+                    removes?: string[];
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -6859,7 +6880,18 @@ export interface operations {
                         reserved_bytes?: number;
                         /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
                         codecs?: string[];
+                        /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
+                        removes?: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6868,6 +6900,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -7439,6 +7507,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };
@@ -7476,11 +7546,11 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600
@@ -8727,10 +8797,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"] & {
+                    "application/json": (components["schemas"]["CommitResult"] & {
                         files?: number;
                         path?: string;
-                    };
+                    }) | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8771,7 +8841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8825,6 +8895,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

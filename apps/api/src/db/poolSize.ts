@@ -86,6 +86,18 @@ export const PREWARM_READ_DB_MAX = 1;
 export const RETENTION_DB_MAX = 1;
 
 /**
+ * Connections of the live relay's own two clients (browsers/liveRelay.ts), one each,
+ * never on the request pool, so a request flood or a slow request cannot hold up the
+ * reads that keep the handoff lock current (a process with no read landed for 8 s holds
+ * every agent connection, liveRelay.ts fenced). One: each second a process that holds a
+ * CDP connection reads the active handoffs there and acks the read, nothing else. The
+ * other: while a person's input waits for a handoff, its process reads the acks there,
+ * and what a poll does after its ack (expiry, ends, revokes, the GC) runs there, so
+ * neither queues behind the other. Counted in the server budget like the others.
+ */
+export const LIVE_POLL_DB_MAX = 2;
+
+/**
  * Connections of the chunk catalog's client (vol/catalogDb.ts): claims and reports
  * run there, never on the request pool. Six: at the 2026-11-06 peak the catalog
  * held the equivalent of 12, in cold reads, half the request pool. Counted in the

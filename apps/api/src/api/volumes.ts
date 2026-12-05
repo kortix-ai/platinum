@@ -1419,7 +1419,9 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const mtimeMs = mtimeQ === undefined ? undefined : parseMtimeValue(/^\d+$/.test(mtimeQ) ? Number(mtimeQ) : mtimeQ, 'mtime_ms');
   const overwrite = boolQ(c.req.query('overwrite'), true);
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
-  const cond = ifMatch && ifMatch !== '*' ? ifMatch : overwrite ? undefined : 'absent';
+  // '*' is any existing file: the file API checks it (and a version) in the
+  // rename that installs the write, so a missing file is never created.
+  const cond = ifMatch ? ifMatch : overwrite ? undefined : 'absent';
   // Without a declared length the body is buffered, bounded by the block cap.
   const body: ReadableStream<Uint8Array> | Uint8Array = len === undefined
     ? await readBytesCapped(c.req.raw, SINGLE_PUT_MAX_BYTES).catch((e) => {

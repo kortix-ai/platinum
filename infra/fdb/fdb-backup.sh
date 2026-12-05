@@ -71,6 +71,8 @@ load_env() {
   set +a
   : "${FDB_BACKUP_ACCESS_KEY:?FDB_BACKUP_ACCESS_KEY missing in $ENV_FILE}"
   : "${FDB_BACKUP_SECRET_KEY:?FDB_BACKUP_SECRET_KEY missing in $ENV_FILE}"
+  # The secret stays in this shell: no child (fdbbackup, jq) inherits it.
+  export -n FDB_BACKUP_SECRET_KEY
   : "${FDB_BACKUP_BUCKET:?FDB_BACKUP_BUCKET missing in $ENV_FILE}"
   FDB_BACKUP_HOST=${FDB_BACKUP_HOST:-s3.nl-ams.scw.cloud}
   FDB_BACKUP_REGION=${FDB_BACKUP_REGION:-nl-ams}
@@ -102,10 +104,14 @@ widen_daily() {
 # The secret is looked up in the credentials file; HTTPS is the default (sc=1).
 backup_url() { printf 'blobstore://%s@%s/%s?bucket=%s&region=%s' "$FDB_BACKUP_ACCESS_KEY" "$FDB_BACKUP_HOST" "$FDB_BACKUP_NAME" "$FDB_BACKUP_BUCKET" "$FDB_BACKUP_REGION"; }
 
+# The secret reaches jq on stdin (printf is a builtin), never in a process's
+# arguments or environment; the file is 0600 from creation (mktemp) until the
+# rename puts it in place.
 write_creds() {
   local tmp
   tmp=$(mktemp "$CREDS.XXXXXX")
-  jq -n --arg k "$FDB_BACKUP_ACCESS_KEY@$FDB_BACKUP_HOST" --arg s "$FDB_BACKUP_SECRET_KEY" '{accounts: {($k): {secret: $s}}}' > "$tmp"
+  printf '%s' "$FDB_BACKUP_SECRET_KEY" | jq -Rn --arg k "$FDB_BACKUP_ACCESS_KEY@$FDB_BACKUP_HOST" '{accounts: {($k): {secret: input}}}' > "$tmp" \
+    || { rm -f "$tmp"; fdb_die "could not write $CREDS"; }
   if [ -z "${PT_FDB_BACKUP_SKIP_CHOWN:-}" ]; then chown foundationdb:foundationdb "$tmp"; fi
   chmod 0400 "$tmp"
   mv -f "$tmp" "$CREDS"

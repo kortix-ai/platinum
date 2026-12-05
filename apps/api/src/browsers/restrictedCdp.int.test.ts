@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -24,6 +24,7 @@ let templateId = '';
 // back, 4 Chromium does not enforce the policy.
 let proofExits: number[] = [0];
 let writeFails = false;
+let markFails = false;
 // Every guest step, in order.
 const steps: { op: string; path?: string; mode?: number; body?: string }[] = [];
 
@@ -63,6 +64,7 @@ mock.module('../invmAgent', () => ({
     if (cmd[3] === 'restricted-policy') { steps.push({ op: 'policy', path: cmd[6], body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('kill -9') && cmd[2]?.includes('chromium*')) { steps.push({ op: 'restart' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) { steps.push({ op: 'proxy-listening' }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[0] === 'sh' && cmd[2]?.includes(`: >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`)) { steps.push({ op: 'console-events' }); return { ok: true, exit_code: markFails ? 1 : 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('until [ -d /var/lib/pt-browser-launch ]')) { steps.push({ op: 'launch-dir' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes(`mv -f ${CDP_FILTER_FILE}.new ${CDP_FILTER_FILE}`)) { steps.push({ op: 'move', body: cmd[2] }); return { ok: true, exit_code: 0, stdout: '' }; }
     steps.push({ op: 'cdp-probe' });
@@ -79,13 +81,14 @@ const builds: string[] = [];
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
   return {
-    templatesRoute: new H().post('/from-image', async (c: any) => {
+    // The headless template builds from a spec (image.ts BROWSER_KINDS), the headful one from its image.
+    templatesRoute: ['/from-spec', '/from-image'].reduce((app, route) => app.post(route, async (c: any) => {
       const body = await c.req.json();
       const id = await makeTemplate(pg);
       await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
       builds.push(id);
       return c.json({ id, state: 'building' }, 202);
-    }),
+    }), new H()),
   };
 });
 
@@ -123,7 +126,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-const reset = () => { creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; via = 'cold-boot'; };
+const reset = () => { creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot'; };
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
   reset();
@@ -164,6 +167,45 @@ dbTest('full access, the default: nothing is written, no env, and the answer say
     expect(steps.some((s) => ['write', 'move', 'proof', 'expose'].includes(s.op))).toBe(false);
   }
   expect((await call('POST', '/v1/browsers', { cdp_access: 'open' })).status).toBe(400);
+});
+
+// console_events (guest/cdp-proxy.cjs part 4): in the sandbox env, which every start and resume
+// of the box keeps, as a file written before the create answers (so a guest restored before the
+// host wrote its env still has it), and in the create's answer. Off by default; with restricted
+// CDP, both. A marker that cannot be written fails the create and deletes its sandbox.
+dbTest('console_events: off by default; true is in the env, written into the guest before the answer, and in the answer', async () => {
+  for (const [body, env, said] of [[{}, undefined, false], [{ console_events: false }, undefined, false], [{ console_events: true }, '1', true]] as const) {
+    for (const how of ['cold-boot', 'restore']) {
+      reset();
+      via = how;
+      const r = await call('POST', '/v1/browsers', body);
+      expect(r.status).toBe(201);
+      expect(r.body.console_events).toBe(said);
+      expect(creates[0].envVars[CONSOLE_EVENTS_ENV]).toBe(env);
+      expect(steps.filter((s) => s.op === 'console-events')).toHaveLength(said ? 1 : 0);
+    }
+  }
+  reset();
+  via = 'restore';
+  const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted', console_events: true });
+  expect(r.status).toBe(201);
+  expect([r.body.cdp_access, r.body.console_events]).toEqual(['restricted', true]);
+  expect(creates[0].envVars).toMatchObject({ [CDP_ACCESS_ENV]: 'restricted', [CONSOLE_EVENTS_ENV]: '1' });
+  const ops = steps.map((s) => s.op);
+  expect(ops).toContain('write');
+  expect(ops.indexOf('console-events')).toBeGreaterThan(ops.indexOf('proof'));
+  expect((await call('POST', '/v1/browsers', { console_events: 'yes' })).status).toBe(400);
+});
+
+dbTest('console_events: a marker that cannot be written fails the create and deletes its sandbox', async () => {
+  reset();
+  markFails = true;
+  const r = await call('POST', '/v1/browsers', { console_events: true });
+  // 500, not 502: Cloudflare in front of the API replaces a 502's body with its own page.
+  expect(r.status).toBe(500);
+  expect(r.body.code).toBe('browser_console_events_failed');
+  const [sbx] = await pg`SELECT state FROM sandboxes WHERE org_id = ${org} ORDER BY created_at DESC LIMIT 1`;
+  expect(sbx.state).toBe('deleted');
 });
 
 dbTest('restricted: a proof that gets the cookies, or a write that fails, fails the create and deletes its sandbox', async () => {
