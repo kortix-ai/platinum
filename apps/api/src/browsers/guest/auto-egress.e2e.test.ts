@@ -80,8 +80,9 @@ const onDirect = (host: string) => cp.state.egress === 'direct' || directOf(cp.s
 // Bot managers' markers in their places (scripts are type text/plain: nothing is fetched).
 const sc = (src: string) => `<script type="text/plain" src="${src}"></script>`;
 const FIXTURES: Record<string, () => Response> = {
-  perimeterx: () => page('Robot or human?', '<p>Activate and hold the button.</p><div id="px-captcha"></div>'),
-  akamai: () => page('Access Denied', '<h1>Access Denied</h1>You don\'t have permission to access this server.<p>Reference #18.5f3e1602.1765000000.1a2b3c</p>', 403),
+  // walmart.com's (Dev, 2026-12-05): its element, its first-party script, 403 here (/blocked answers 200).
+  perimeterx: () => page('Robot or human?', `<p>Activate and hold the button.</p><div id="px-captcha"></div>${sc('/px/PXu6b0qd2S/captcha/captcha.js')}`, 403),
+  akamai: () => page('Access Denied', '<h1>Access Denied</h1>You don\'t have permission to access this server.<p>Reference #18.5f3e1602.1765000000.1a2b3c</p><p>https://errors.edgesuite.net/18.5f3e1602.1765000000.1a2b3c</p>', 403),
   amazon_captcha: () => page('Amazon.com', '<form action="/errors/validateCaptcha"><p>Type the characters</p><input name="field-keywords"></form>'),
   aws_waf_challenge: () => page('Booking.com: Search results', `<p>0 properties are available</p>${sc('https://d8c1.edge.sdk.awswaf.com/d8c1/a18a/challenge.js')}`, 202),
   geo_wall: () => page('Best Buy International: Select your Country - Best Buy', '<p>Choose a country.</p>'),
@@ -98,6 +99,12 @@ const FIXTURES: Record<string, () => Response> = {
   forum_quote: () => page('Thread: my scraper keeps failing', '<h1>Thread</h1><p>user42 wrote: every time I get "Sorry, you have been blocked" here. Also "unusual traffic from your computer network", "press & hold".</p><a href="/r">reply</a>'),
   shadow_app: () => page('App', `<my-app></my-app><script>customElements.define('my-app', class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:'open'}).innerHTML = '<h1>Dashboard</h1>'; } });</script>`),
   login_wall: () => page('Sign in required', '<h1>Please sign in</h1><a href="/login">Sign in</a>', 403),
+  // N2: an element id alone, or a vendor's shape without its response, is never a block.
+  px_anchor: () => page('Bot management: PX Captcha explained', '<h1>Docs</h1><h2 id="px-captcha">PX Captcha</h2><p>How it works.</p>'),
+  px_lone_403: () => page('Forbidden', '<div id="px-captcha"></div><p>Forbidden</p>', 403),
+  cf_anchor: () => page('Cloudflare error pages explained', '<h1>Docs</h1><h2 id="cf-error-details">CF Error Details</h2>'),
+  generic_denied: () => page('Access Denied', '<h1>Access Denied</h1><p>You are not allowed here.</p>', 403),
+  imperva_script: () => page('A store', `<h1>usb c cable</h1>${sc('/_Incapsula_Resource?SWJIYLWA=719d34d31c8e3a6e6fffd425f7e032f3')}`),
   bare_429: () => page('Too Many Requests', '<p>Slow down</p>', 429),
 };
 const site = Bun.serve({
@@ -125,8 +132,16 @@ const site = Bun.serve({
     if (u.pathname === '/chain') {
       const n = Number(u.searchParams.get('n') ?? '0');
       const next = `http://h${n + 1}.localhost:${u.port}/chain?n=${n + 1}`;
-      return page('Forbidden', `<div id="px-captcha"></div><p>Forbidden ${n}</p>`, 403, n < 9 ? `<meta http-equiv="refresh" content="3;url=${next}">` : '');
+      return page('Forbidden', `<div id="px-captcha"></div>${sc('/px/PXh1/init.js')}<p>Forbidden ${n}</p>`, 403, n < 9 ? `<meta http-equiv="refresh" content="3;url=${next}">` : '');
     }
+    // H5 (N3): one tab, a site per step, each host blocked twice on the exit (a self-reload), then the next site.
+    if (u.pathname === '/dbl') {
+      const n = Number(u.searchParams.get('n') ?? '0'), k = Number(u.searchParams.get('k') ?? '0');
+      const next = k === 0 ? `http://x.s${n}.localhost:${u.port}/dbl?n=${n}&k=1` : `http://x.s${n + 1}.localhost:${u.port}/dbl?n=${n + 1}&k=0`;
+      return page('Robot or human?', `<div id="px-captcha"></div>${sc('/px/PXh5/init.js')}<p>${n}.${k}</p>`, 403, n < 8 ? `<meta http-equiv="refresh" content="4;url=${next}">` : '');
+    }
+    // H4 (N2): a page that plants a lone marker, then pulls bytes.
+    if (u.pathname === '/fat') return page('Video', '<div id="px-captcha"></div><h1>video</h1>');
     return new Response('no', { status: 404 });
   },
 });
@@ -147,7 +162,7 @@ async function cdp(url: string) {
 async function launch(egress: 'direct' | 'residential' | null) {
   const port = 30800 + Math.floor(Math.random() * 1500);
   const profile = mkdtempSync(join(tmpdir(), 'pt-auto-test-')); dirs.push(profile);
-  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP www.google.com 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
+  const flags = [...CHROMIUM_FLAGS, `--host-resolver-rules=MAP www.google.com 127.0.0.1, MAP www.amazon.test 127.0.0.1`].map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${port}`
     : f.startsWith('--user-data-dir=') ? `--user-data-dir=${profile}` : f).map((f) => `'${f}'`).join(' ');
   procs.push(Bun.spawn(['sh', '-c', `exec '${chrome}' ${flags}`], { stdout: 'ignore', stderr: 'ignore' }));
   if (egress) {
@@ -189,9 +204,11 @@ suite('mode auto in a real Chromium: the verdict, and the egress moving by itsel
     reset();
     const c = await launch(null);
     const want: Record<string, string | null> = {
-      perimeterx: 'perimeterx', akamai: 'akamai', amazon_captcha: 'amazon_captcha', aws_waf_challenge: 'aws_waf_challenge', geo_wall: 'geo_wall',
+      perimeterx: 'perimeterx', akamai: 'akamai', aws_waf_challenge: 'aws_waf_challenge', geo_wall: 'geo_wall',
       cloudflare_block: 'cloudflare_block', imperva: 'imperva', empty: 'empty',
       ok: null, not_found: null, widget_form: null, spa: null, cf_challenge: null, forum_quote: null, shadow_app: null, login_wall: null, bare_429: null,
+      // N2: no lone element, no vendor shape without its response; Amazon's form only on Amazon.
+      px_anchor: null, px_lone_403: null, cf_anchor: null, generic_denied: null, imperva_script: null, amazon_captcha: null,
     };
     const got: Record<string, string | null> = {};
     for (const name of Object.keys(want)) {
@@ -202,6 +219,8 @@ suite('mode auto in a real Chromium: the verdict, and the egress moving by itsel
     expect(got).toEqual(want);
     const g = await visit(c, `http://www.google.com:${site.port}/sorry/index?continue=x`, settledPage, 5000);
     expect((await c.send('Runtime.evaluate', { expression: VERDICT, returnByValue: true }, g.sessionId)).result.value.signal).toBe('google_sorry');
+    const a = await visit(c, `http://www.amazon.test:${site.port}/v/amazon_captcha`, settledPage, 5000);
+    expect((await c.send('Runtime.evaluate', { expression: VERDICT, returnByValue: true }, a.sessionId)).result.value.signal).toBe('amazon_captcha');
     const cf = await visit(c, `http://127.0.0.1:${site.port}/v/cf_challenge`, settledPage, 5000);
     expect((await c.send('Runtime.evaluate', { expression: VERDICT, returnByValue: true }, cf.sessionId)).result.value.challenge).toBe(true);
     c.close();
@@ -289,4 +308,27 @@ suite('mode auto in a real Chromium: the verdict, and the egress moving by itsel
     expect(cp.state.changes).toBe(1);
     c.close();
   }, 90_000);
+
+  test('H5 (N3): one tab, a site per step, each host blocked twice on the exit, makes at most two changes, never the cap', async () => {
+    reset();
+    const c = await launch('direct');
+    await c.send('Target.createTarget', { url: `http://x.s0.localhost:${site.port}/dbl?n=0&k=0` });
+    await Bun.sleep(40_000);
+    // Before: 6 changes in 71.7 s (1 move, then 5 of its own hosts direct) and the browser's auto spent.
+    expect(cp.state.changes).toBeLessThanOrEqual(2);
+    expect(cp.changes[0]).toBe('residential:x.s0.localhost');
+    c.close();
+  }, 90_000);
+
+  test('H4 (N2): a page that plants a lone marker does not move the browser', async () => {
+    reset();
+    const c = await launch('direct');
+    const v = await visit(c, `http://fat.localhost:${site.port}/fat`, h1, 10_000);
+    expect(v.value).toBe('video');
+    await Bun.sleep(4000);
+    // Before: 1 move, and the page then pulled 60 MiB through the exit ($0.47 against $0.002 direct).
+    expect(cp.blocks).toEqual([]);
+    expect(cp.state.egress).toBe('direct');
+    c.close();
+  }, 60_000);
 });

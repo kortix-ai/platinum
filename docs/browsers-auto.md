@@ -8,7 +8,7 @@ A browser created with `mode: "auto"` chooses what you leave out. Your code open
 
 Auto mode is off until your organization is granted it. Without the grant, a create with `mode` answers `403 auto_mode_not_enabled`.
 
-Auto mode is for browsers **without** a saved profile. A [profile](browsers-profiles.md) is an identity: a signed-in account that changes address mid-session looks like a stolen session to the site. So a profile keeps the network it was created with, for life. Give it `proxy: { type: "managed", country }` for its own sticky residential exit, or nothing for the datacenter address. A create with both `mode: "auto"` and `profile_id` answers `400 auto_mode_profile`.
+Auto mode is for browsers **without** a saved profile. A [profile](browsers-profiles.md) is an identity: a signed-in account that changes address mid-session looks like a stolen session to the site. So a profile keeps the network it was created with, for life. Give it `proxy: { type: "managed", country }` for its own sticky residential exit, or nothing for the datacenter address. A create with both `mode: "auto"` and `profile_id` answers `400 auto_mode_profile`. The same goes for saved logins: a browser given `credentials` signs in, so `mode: "auto"` with `credentials` answers `400 auto_mode_credentials`.
 
 ## Turn it on
 
@@ -40,16 +40,16 @@ Anything you give beside `mode` is kept as given. With `proxy`, the network is f
    - a page for another country ("Select your country");
    - a page with nothing in it.
 
-   Text in a page never counts, so a forum post quoting a block message is not a block. A bare 403, such as a sign-in wall, is not one either.
+   Each block needs both the bot manager's answer (the page's status, or the URL it answers on) and its own script or frame. Text in a page never counts, so a forum post quoting a block message is not a block. An element id alone never counts either: a docs page whose heading reads "PX Captcha" is not a block. A bare 403, such as a sign-in wall, is not one.
 3. When a site blocks the datacenter address, the browser takes a residential exit the way a managed create does: fresh exits are checked from the control plane, and the first one that answers from the browser's country is used. Only then does the browser move to it and load the page again by itself. If the block page named the page it stood in for, that page is loaded instead.
    - If no exit answers from the country, the browser stays on the datacenter address. It never uses an exit outside the country.
    - Hosts that already loaded directly, and Google search (which blocks residential exits), stay on the datacenter address.
    - The blocked site's bot-management cookies are dropped, so the site judges the new address afresh. Sign-in cookies stay.
 4. On the exit, a host that is blocked twice and never tried the datacenter address goes back to the datacenter address. A browser does this for at most 8 hosts, and 2 per site.
-5. After 5 clean page loads on the exit of sites that never needed it, the browser goes back to the datacenter address. One false block does not keep billing the session at the residential rate.
+5. After 5 clean page loads on the exit, the browser goes back to the datacenter address. The site it moved for counts too, until that site blocks the datacenter address a second time. So one false block does not keep billing the session at the residential rate. Sites your organization already learned need the exit do not count.
 6. A CAPTCHA inside a page that loaded is [solved](browsers-captcha.md) when your organization has CAPTCHA solving. A Cloudflare challenge page goes the same way: changing the network does not get past it.
 
-A browser makes at most 6 network changes, failed attempts included. A host blocked on both routes is left as it is, and your code sees the page.
+A browser makes at most 6 network changes, failed attempts included. Hosts put back on the datacenter address never use the last 2, which stay for a move and the way back. One tab's pages cause at most 2 changes. A host blocked on both routes is left as it is, and your code sees the page.
 
 ## What it remembers
 
@@ -74,7 +74,7 @@ Auto mode adds no new charge:
 - solves are billed per success;
 - everything else is billed as for any browser.
 
-On a site that needs nothing, an auto browser pays no residential bytes. On a site that blocks the datacenter address, it pays about what a browser on the managed proxy would; the blocked first attempt goes out on the datacenter address.
+On a site that needs nothing, an auto browser pays no residential bytes. An auto browser uses at most 200 MiB through the exit. Past that, it goes back to the datacenter address within about 30 seconds and moves no more. On a site that blocks the datacenter address, it pays about what a browser on the managed proxy would; the blocked first attempt goes out on the datacenter address.
 
 ## Limits
 

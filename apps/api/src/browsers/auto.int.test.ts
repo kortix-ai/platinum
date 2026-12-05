@@ -16,7 +16,8 @@ import { K, loadConfig, setConfig } from '../config';
 import { residentialGrants } from '../residentialGrants';
 import { GUEST_PREFIX, captchaGuestRoute, mintCaptchaToken, __setCaptchaEventSinkForTests, __setCaptchaHoldForTests, __setCaptchaSleepForTests } from './captcha';
 import { __setSolverFetchForTests } from './captchaSolver';
-import { __setAutoDepsForTests, autoCreateFields, autoStart, checkExit, type AutoState, type CheckedExit } from './auto';
+import { RESIDENTIAL_BUDGET_BYTES, __setAutoDepsForTests, autoCreateFields, autoDirectFor, autoStart, checkExit, type AutoState, type CheckedExit } from './auto';
+import { browserNetworkUpdate, storedPolicy } from '../api/network';
 
 const ACTOR = 'auto.int';
 const pg = intPg(2);
@@ -28,6 +29,8 @@ const solverBodies: string[] = [];
 const host = { takes: false };
 const exits: Array<{ browserId: string; country: string; hostCommandsBefore: number }> = [];
 const exitAnswer: { v: CheckedExit | null } = { v: null };
+const exitDelay = { ms: 0 };
+const spent = { bytes: 0 };
 const events: Array<Record<string, unknown>> = [];
 let emu: ReturnType<typeof setInterval> | null = null;
 
@@ -91,8 +94,13 @@ beforeAll(async () => {
     checkExit: async (_org, browserId, country) => {
       const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands hc JOIN browsers b ON b.sandbox_id = hc.sandbox_id WHERE b.id = ${browserId}`;
       exits.push({ browserId, country, hostCommandsBefore: n });
-      return exitAnswer.v;
+      // The answer as it is when the race starts; a slow race (exitDelay) answers it late.
+      const v = exitAnswer.v, d = exitDelay.ms;
+      exitDelay.ms = 0;
+      if (d) await new Promise((r) => setTimeout(r, d));
+      return v;
     },
+    residentialBytes: async () => spent.bytes,
     emit: (_b, payload) => { events.push(payload); },
   });
   __setCaptchaHoldForTests(150);
@@ -109,7 +117,7 @@ beforeAll(async () => {
     pg`UPDATE host_commands SET status = 'done' WHERE host_id = ${HOST} AND status = 'pending' AND op = 'sandbox.egress_policy'`.catch(() => {});
   }, 30);
 });
-beforeEach(() => { host.takes = true; exitAnswer.v = EXIT; exits.length = 0; events.length = 0; solverBodies.length = 0; });
+beforeEach(() => { host.takes = true; exitAnswer.v = EXIT; exitDelay.ms = 0; spent.bytes = 0; exits.length = 0; events.length = 0; solverBodies.length = 0; });
 afterAll(async () => {
   if (emu) clearInterval(emu);
   __setAutoDepsForTests(null); __setSolverFetchForTests(null); __setCaptchaHoldForTests(null); __setCaptchaSleepForTests(null); __setCaptchaEventSinkForTests(null);
@@ -296,5 +304,56 @@ describe('A7 and the reports\' bookkeeping', () => {
     const b = await browser();
     expect((await call(b, '/egress', { url: 'ftp://x', signal: 'perimeterx', egress: 'direct' })).status).toBe(400);
     expect((await call(b, '/egress', { url: WALMART, signal: 'http_403', egress: 'direct' })).status).toBe(400);
+  });
+});
+
+describe('re-verify findings (reviews/4119.md RE-VERIFY)', () => {
+  dbTest('N1 (V3): a change that outlives its fence while a second report fails: the row follows the sandbox onto the exit', async () => {
+    const b = await browser();
+    exitDelay.ms = 13_000; // the first report's race (a slow race and a wait for the lock stand for it)
+    const first = call(b, '/egress', { url: WALMART, signal: 'perimeterx', egress: 'direct' }).then(json);
+    await new Promise((r) => setTimeout(r, 12_400));
+    exitAnswer.v = null; // the second report's race finds no exit in the country
+    const second = await json(await call(b, '/egress', { url: 'https://www.bestbuy.com/', signal: 'geo_wall', egress: 'direct' }));
+    expect(second).toMatchObject({ action: 'none', code: 'no_exit_in_country' });
+    const a = await first;
+    expect(a).toMatchObject({ action: 'reload', egress: 'residential' });
+    const r = await row(b.id);
+    // Before: row {egress: direct, proxy: null} while the sandbox had the residential policy and a grant.
+    expect((await meta(b.sid)).network?.residential).toBeTruthy();
+    expect(r.auto.egress).toBe('residential');
+    expect(r.proxy).toMatchObject({ type: 'managed' });
+    expect(r.auto.pending ?? null).toBeNull();
+  }, 40_000);
+
+  dbTest('N2: past its residential budget a browser on the exit goes back to direct when the agent asks, and moves no more', async () => {
+    const b = await browser();
+    expect(await json(await call(b, '/egress', { url: WALMART, signal: 'perimeterx', egress: 'direct' }))).toMatchObject({ action: 'reload', egress: 'residential' });
+    spent.bytes = RESIDENTIAL_BUDGET_BYTES;
+    const now = await json(await call(b, '/egress', undefined, 'GET'));
+    expect(now).toMatchObject({ egress: 'direct' });
+    expect((await meta(b.sid)).network?.residential ?? null).toBeNull();
+    expect(events.at(-1)).toMatchObject({ signal: 'byte_budget', from: 'residential', to: 'direct' });
+    expect(await json(await call(b, '/egress', { url: 'https://www.bestbuy.com/', signal: 'geo_wall', egress: 'direct' }))).toMatchObject({ action: 'none', code: 'byte_budget' });
+    expect(await grantOf(b.sid)).toBeNull();
+  });
+
+  dbTest('N5: one org\'s browsers blocked by the same site at once are each moved, one after another, none shed', async () => {
+    const fleet = await Promise.all([browser(), browser(), browser()]);
+    const answers = await Promise.all(fleet.map((b) => call(b, '/egress', { url: WALMART, signal: 'perimeterx', egress: 'direct' }).then(json)));
+    // Before: the org's one exit-move slot shed the others at once (egress_apply_failed, an attempt spent).
+    expect(answers.map((a) => [a.action, a.egress])).toEqual(fleet.map(() => ['reload', 'residential']));
+    for (const b of fleet) expect((await row(b.id)).auto.egress).toBe('residential');
+  }, 40_000);
+
+  dbTest('N6: a client\'s own network update of an auto browser on the exit keeps the hosts auto keeps direct', async () => {
+    const b = await browser();
+    await call(b, '/egress', { url: WALMART, signal: 'perimeterx', egress: 'direct', direct_ok: ['www.nytimes.com'] });
+    const direct = await autoDirectFor(b.id);
+    expect(direct).toEqual(expect.arrayContaining(['google.com', 'www.nytimes.com']));
+    const m = await meta(b.sid);
+    const upd = browserNetworkUpdate({ ...storedPolicy({ metadata: m } as any)!, residential: { country: 'us', bypass: [] } }, storedPolicy({ metadata: m } as any), direct);
+    // Before: the bypass went back to the API host alone, and auto's direct hosts went through the exit.
+    expect('policy' in upd && upd.policy.residential?.bypass).toEqual(expect.arrayContaining(['google.com', 'www.nytimes.com']));
   });
 });

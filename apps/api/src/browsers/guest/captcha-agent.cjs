@@ -151,13 +151,20 @@ const VERDICT = `(() => {
   out.signal = (() => {
     if (/^(just a moment|attention required|un instant|einen moment|un momento)/.test(title) && q('#challenge-form, #challenge-stage, #challenge-error-text')) { out.challenge = true; return null; }
     if (title === 'reddit - prove your humanity') { out.challenge = true; return null; }
-    if (q('#cf-error-details, .cf-error-details') && (status === 403 || /cloudflare/.test(title))) return 'cloudflare_block';
-    if (from(frames, /(^|\\.)captcha-delivery\\.com$/)) return 'datadome';
-    if (q('#px-captcha') || (u.pathname === '/blocked' && from(scripts, /(^|\\.)(px-cloud\\.net|px-cdn\\.net|perimeterx\\.net|pxchk\\.net)$/))) return 'perimeterx';
-    if (status === 403 && title === 'access denied' && (q('h1') || {}).textContent === 'Access Denied' && (document.body ? document.body.children.length : 0) <= 6) return 'akamai';
+    // Each block needs the bot manager's response (the status, or the URL it answers on) and its own
+    // script or frame together: an element id alone (a docs heading "PX Captcha" gets id="px-captcha")
+    // is never a block.
+    const small = (document.body ? Array.from(document.body.children).filter((e) => !/^(SCRIPT|STYLE|NOSCRIPT|LINK|META)$/.test(e.tagName)).length : 0) <= 6;
+    if (q('#cf-error-details, .cf-error-details') && status === 403) return 'cloudflare_block';
+    if (from(frames, /(^|\\.)captcha-delivery\\.com$/) && status >= 400) return 'datadome';
+    // walmart.com answers its block with 200 on /blocked (Dev, 2026-12-05); elsewhere PerimeterX answers 403.
+    if (q('#px-captcha') && (status === 403 || u.pathname === '/blocked')
+      && (from(scripts.concat(frames), /(^|\\.)(px-cloud\\.net|px-cdn\\.net|perimeterx\\.net|pxchk\\.net)$/) || from(scripts, /./, /^\\/(px\\/)?PX[A-Za-z0-9]+\\//))) return 'perimeterx';
+    if (status === 403 && title === 'access denied' && (q('h1') || {}).textContent === 'Access Denied' && small && /errors\\.edgesuite\\.net/.test((document.body && document.body.textContent) || '')) return 'akamai';
     if (/(^|\\.)google\\.[a-z.]+$/.test(u.hostname) && u.pathname.startsWith('/sorry/')) return 'google_sorry';
-    if (q('form[action*="validateCaptcha"]') || /^\\/errors\\/validatecaptcha/i.test(u.pathname)) return 'amazon_captcha';
-    if (from(frames.concat(scripts), /./, /\\/_Incapsula_Resource/)) return 'imperva';
+    if (/(^|\\.)amazon\\.[a-z.]+$/.test(u.hostname) && (q('form[action*="validateCaptcha"]') || /^\\/errors\\/validatecaptcha/i.test(u.pathname))) return 'amazon_captcha';
+    // Imperva's script rides every page of a site it protects; its block is the page that is only its frame.
+    if (from(frames, /./, /\\/_Incapsula_Resource/) && small) return 'imperva';
     if (from(scripts, /(^|\\.)awswaf\\.com$/, /challenge(\\.compact)?\\.js$/) && (status === 202 || u.searchParams.has('chal_t'))) return 'aws_waf_challenge';
     // A store that answers the datacenter's country, not the browser's (bestbuy.com from Paris), by its title.
     if (/select your (country|region)|choose (a|your) (country|region)/.test(title)) return 'geo_wall';
@@ -447,6 +454,12 @@ const EMPTY_AFTER_MS = 4000;
 const DIRECT_OK_MAX = 100;
 /** Block reports per host on one egress (the control plane wants auto.ts EVIDENCE_TO_DIRECT on the exit). */
 const REPORTS_PER_HOST = 2;
+/** Egress changes one tab's pages may cause: a chain of hostile pages in one tab cannot spend the
+ *  browser's changes (the control plane also keeps the last two for moves and the return). */
+const CHANGES_PER_TAB = 2;
+/** How often an agent on the exit asks the control plane for the egress: a browser past its
+ *  residential budget is taken back to the datacenter address there (auto.ts egressNow). */
+const STATE_EVERY_MS = 30_000;
 /** Clean loads on the exit that make one ask to go back to the datacenter address (auto.ts RETURN_AFTER). */
 const CLEAN_TO_ASK = 5;
 /** Chromium's connections are ended at most this often: a page cannot make the guest reset them in a loop. */
@@ -458,7 +471,7 @@ const RESET_EVERY_MS = 15_000;
  * the guest, the harness's in tests). `once`: one pass over the pages, the result returned.
  */
 class Agent {
-  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, resetSockets }) {
+  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
     // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
     // `egress`: mode "auto"'s egress now ('direct' | 'residential'), null when the browser's egress is
@@ -477,6 +490,7 @@ class Agent {
     this.reportBlock = reportBlock || null;
     this.reportWorked = reportWorked || (() => Promise.resolve());
     this.reportCleanFn = reportClean || null;
+    this.readEgress = readEgress || null; // () → the control plane's egress now (GET /egress)
     this.resetSockets = resetSockets || (() => Promise.resolve());
     this.directOk = new Set(); // hosts whose top document loaded on the datacenter address
     this.asked = new Map(); // host|egress → reports: at most REPORTS_PER_HOST per host on each egress
@@ -602,7 +616,8 @@ class Agent {
       if (was !== undefined) {
         this.changed.delete(host);
         this.reportWorked({ url: v.url, ...(was ? { signal: was } : {}) }).catch((e) => this.log('auto: worked not sent:', e.message));
-      } else if (on === 'residential' && !this.blockedDirect.has(host)) {
+      } else if (on === 'residential') {
+        // The control plane decides which loads count (a host moved for counts until confirmed).
         await this.cleanLoad(host);
       }
       return false;
@@ -610,7 +625,7 @@ class Agent {
     if (v.signal === 'empty' && Date.now() - t.navAt < EMPTY_AFTER_MS) return false;
     t.judged = nav;
     const key = `${host}|${on}`;
-    if (!this.reportBlock || (this.asked.get(key) || 0) >= REPORTS_PER_HOST) return false;
+    if (!this.reportBlock || (this.asked.get(key) || 0) >= REPORTS_PER_HOST || (t.changes || 0) >= CHANGES_PER_TAB) return false;
     this.asked.set(key, (this.asked.get(key) || 0) + 1);
     this.directOk.delete(host);
     if (on === 'direct') this.blockedDirect.add(host);
@@ -621,6 +636,7 @@ class Agent {
     // (it restarted, another tab's report moved it) takes it from there.
     if (ans && (ans.egress === 'direct' || ans.egress === 'residential')) this.learn(ans.egress);
     if (!ans || ans.action !== 'reload') return false;
+    if (ans.changed) t.changes = (t.changes || 0) + 1;
     if (ans.changed && ans.reset) this.changed.set(host, v.signal);
     if (ans.reset) await this.reset();
     // The site's anti-bot token for the old address goes with it.
@@ -639,6 +655,17 @@ class Agent {
     this.egress = egress;
     this.changedAt = Date.now();
     this.cleanOnExit = [];
+  }
+
+  /** On the exit, every STATE_EVERY_MS: the control plane's egress now. A browser past its residential
+   *  budget was taken back to the datacenter address there; its connections are then ended. */
+  async checkEgress() {
+    if (this.egress !== 'residential' || !this.readEgress) return;
+    const now = await this.readEgress().catch(() => null);
+    if (now !== 'direct') return;
+    this.learn('direct');
+    this.log('auto: back on the datacenter address (the control plane says so)');
+    await this.reset();
   }
 
   /** Ends Chromium's web connections after a whole-browser move, at most once per RESET_EVERY_MS. */
@@ -828,7 +855,7 @@ function controlPlane(cfg, log) {
     },
     /** Mode "auto": a blocked page; the answer comes once the egress changed (or why it did not). */
     async egress(body) {
-      const r = await call('POST', '/v1/browser-captcha/egress', body, 30_000);
+      const r = await call('POST', '/v1/browser-captcha/egress', body, 45_000);
       return r.status === 200 ? r.body : { action: 'none', code: (r.body && r.body.code) || 'egress_failed', error: (r.body && r.body.error) || `answered ${r.status}` };
     },
     /** Mode "auto": the page after a change passed. */
@@ -900,8 +927,9 @@ async function main(argv) {
     // The reset only where the control plane said so (the guest's config): it ends every web
     // connection of the machine it runs on.
     solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
-    resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null });
+    readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null });
   await agent.start();
+  if (!once && egress) setInterval(() => { agent.checkEgress().catch((e) => log('auto: egress check:', e.message)); }, STATE_EVERY_MS);
   if (once) {
     const out = await agent.once().catch((e) => [{ outcome: 'failed', code: 'agent_error', error: e.message }]);
     process.stdout.write(JSON.stringify({ captchas: out }) + '\n');

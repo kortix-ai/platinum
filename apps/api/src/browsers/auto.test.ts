@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { K, __setConfigValueForTest } from '../config';
 import { browserNetworkUpdate, unrestrictedNetworkPolicy } from '../api/network';
 import {
-  AutoError, DIRECT_PRIORS, EVIDENCE_TO_DIRECT, MAX_ADDED, MAX_ADDED_PER_SITE, MAX_CHANGES, RETURN_AFTER, autoCreateFields, autoStart, autoView,
+  AutoError, DIRECT_PRIORS, EVIDENCE_TO_DIRECT, MAX_ADDED, MAX_ADDED_PER_SITE, MAX_CHANGES, RESERVED_CHANGES, RETURN_AFTER, autoCreateFields, autoStart, autoView,
   cleanLoadsToReturn, decideEgress, directOf, directPolicy, egressPolicy, hostKey, matchHost, nextState, type AutoState,
 } from './auto';
 
@@ -63,15 +63,35 @@ describe('nextState and the bypass list', () => {
 });
 
 describe('the way back to direct', () => {
-  test(`${RETURN_AFTER} clean loads on the exit of hosts that never needed it take the browser back; remembered and blocked hosts do not count`, () => {
+  test(`${RETURN_AFTER} clean loads on the exit take the browser back; hosts the org remembers from other moves, and confirmed hosts, do not count`, () => {
     const s = onExit({ exit: ['www.booking.com'] });
     const five = ['a.example', 'b.example', 'a.example', 'c.example', 'd.example'];
     expect(cleanLoadsToReturn(s, five, new Set())).toBe(true);
-    expect(cleanLoadsToReturn(s, [...five.slice(0, 4), 'www.booking.com'], new Set())).toBe(false);
+    // N2: the host this browser moved for counts (a planted marker does not keep it on the exit), even
+    // once its own move was remembered; once blocked on the datacenter address again, it no longer does.
+    expect(cleanLoadsToReturn(s, [...five.slice(0, 4), 'www.booking.com'], new Set(['www.booking.com']))).toBe(true);
+    expect(cleanLoadsToReturn(onExit({ exit: ['www.booking.com'], confirmed: ['www.booking.com'] }), [...five.slice(0, 4), 'www.booking.com'], new Set())).toBe(false);
     expect(cleanLoadsToReturn(s, five, new Set(['a.example']))).toBe(false);
     expect(cleanLoadsToReturn(s, ['www.google.com', ...five.slice(0, 4)], new Set())).toBe(false);
     expect(cleanLoadsToReturn(direct(), five, new Set())).toBe(false);
     expect(cleanLoadsToReturn(onExit({ changes: MAX_CHANGES }), five, new Set())).toBe(false);
+  });
+});
+
+describe('N2/N3: what a page can spend', () => {
+  test('a host blocked on the datacenter address again after a return is confirmed; its first block is not', () => {
+    const first = nextState(direct(), { action: 'residential' }, 'www.walmart.com', []);
+    expect(first.confirmed ?? []).toEqual([]);
+    const back = { ...first, egress: 'direct' as const, changes: 2 };
+    expect(nextState(back, { action: 'residential' }, 'www.walmart.com', []).confirmed).toEqual(['www.walmart.com']);
+  });
+  test(`hosts put back direct never use the last ${RESERVED_CHANGES} changes: they stay for a move and the return`, () => {
+    const s = onExit({ changes: MAX_CHANGES - RESERVED_CHANGES, evidence: { 'x.s9.example': 1 } });
+    expect(decideEgress(s, 'x.s9.example', { residentialOk: true })).toEqual({ action: 'none', code: 'direct_cap' });
+    expect(decideEgress({ ...s, changes: MAX_CHANGES - RESERVED_CHANGES - 1 }, 'x.s9.example', { residentialOk: true })).toEqual({ action: 'direct', host: 'x.s9.example' });
+  });
+  test('a browser past its residential budget moves no more', () => {
+    expect(decideEgress(direct(), 'www.walmart.com', { residentialOk: true, overBudget: true })).toEqual({ action: 'none', code: 'byte_budget' });
   });
 });
 
@@ -119,6 +139,12 @@ describe('autoCreateFields', () => {
     grant('org_p');
     const e = await autoCreateFields('org_p', { profileId: 'bpf_01M93AAAAAAAAAAAAAAAAAAAAA' }, true).catch((x) => x);
     expect([e.status, e.code]).toEqual([400, 'auto_mode_profile']);
+  });
+  test('N4: a browser given saved logins is never auto: 400 auto_mode_credentials (a signed-in session must not change IP)', async () => {
+    grant('org_c');
+    const e = await autoCreateFields('org_c', { credentialIds: ['cred_01M93AAAAAAAAAAAAAAAAAAAAA'] }, true).catch((x) => x);
+    expect([e.status, e.code]).toEqual([400, 'auto_mode_credentials']);
+    expect((await autoCreateFields('org_c', { credentialIds: [] }, true)).auto.egress).toBe('direct');
   });
   test('fills only what the caller left out: direct in the fingerprint\'s country (US when none), CAPTCHA auto when allowed', async () => {
     grant('org_b');

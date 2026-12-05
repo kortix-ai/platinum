@@ -755,12 +755,13 @@ export const captchaGuestRoute = new Hono()
     return c.json(await egressForClean({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }, p.data.hosts));
   })
   // The browser's egress as it is now: what an agent (re)started in the guest works from, never the
-  // egress its config was written with at create.
+  // egress its config was written with at create, and what it asks on the exit to learn of a return
+  // past the residential budget (auto.ts egressNow).
   .get(`${GUEST_PREFIX}/egress`, async (c) => {
     const b = c.get('captchaBrowser' as never) as GuestBrowser;
     if (!b.auto) return c.json({ error: 'this browser is not in mode "auto"', code: 'auto_off' }, 409);
-    const { autoView } = await import('./auto');
-    return c.json(autoView(b.auto));
+    const { egressNow } = await import('./auto');
+    return c.json(await egressNow({ id: b.id, orgId: b.orgId, sandboxId: b.sandboxId, auto: b.auto }));
   });
 
 // ── the guest side of a create, and a manual pass ───────────────────────────

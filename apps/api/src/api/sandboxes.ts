@@ -12663,7 +12663,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const lite = await loadSbxLite(c);
     if (lite.sbx && !lite.sbx.deletedAt && typeof (lite.sbx.metadata as any)?.browser_id === 'string') {
       let upd: ReturnType<typeof browserNetworkUpdate>;
-      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx)); }
+      const direct = policy.residential ? await (await import('../browsers/auto')).autoDirectFor((lite.sbx.metadata as any).browser_id) : [];
+      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx), direct); }
       catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400); }
       if ('refused' in upd) return c.json({ error: upd.refused, code: 'browser_managed_proxy' }, 409);
       policy = upd.policy;

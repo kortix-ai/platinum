@@ -507,10 +507,11 @@ export function platformApiHost(): string | null {
  * service sets). A residential proxy in the request gets the browser's shape whatever the
  * request says of it (browserResidential), so re-sending GET's `owned` block keeps webOnly and
  * the bypass. A request without one, on a sandbox that has the managed proxy, is refused: it
- * would move the browser's traffic to the datacenter address.
+ * would move the browser's traffic to the datacenter address. `direct`: the hosts an auto browser
+ * on the exit keeps on the datacenter address (browsers/auto.ts autoDirectFor), kept in the bypass.
  */
-export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null): { policy: NetworkPolicy } | { refused: string } {
-  if (next.residential) return { policy: browserResidential(next) };
+export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null, direct: readonly string[] = []): { policy: NetworkPolicy } | { refused: string } {
+  if (next.residential) return { policy: browserResidential(next, platformApiHost(), direct) };
   if (stored?.residential?.webOnly) {
     return { refused: 'this sandbox is a browser\'s with the managed residential proxy, which its network policy keeps: '
       + 'send residential_proxy with the rest of the policy, or create a browser without a managed proxy' };
