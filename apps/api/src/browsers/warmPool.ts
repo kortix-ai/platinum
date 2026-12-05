@@ -32,7 +32,7 @@ import {
 } from '../config';
 import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { creditGateBlockReason } from '../billingGate';
-import { orgPoolViolation } from '../orgPool';
+import { effectiveOrgPool, orgPoolViolation, regionSupply } from '../orgPool';
 import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
 
@@ -158,7 +158,11 @@ export async function poolAdmits(orgId: string, b: PoolBucket, region: string | 
  * Idempotency-Key) throws, and nothing is claimed.
  */
 export async function claimPooled(orgId: string, key: string, f: ClaimFields): Promise<{ id: string; sandboxId: string } | null> {
+  const caps = effectiveOrgPool(orgId, await regionSupply());
   return db.transaction(async (tx) => {
+    // The org's admission lock, the one a cold create's admission takes (sandbox_spawn_check_pool):
+    // claims and creates of one org go one at a time, so the room checked below is the room there is.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`);
     const now = new Date();
     const pick = sql`(SELECT p.id FROM ${browsers} p JOIN ${sandboxes} s ON s.id = p.sandbox_id
       WHERE p.org_id = ${orgId} AND p.pool_key = ${key} AND p.deleted_at IS NULL AND p.failed_at IS NULL
@@ -182,6 +186,13 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
     // was deleted or stopped meanwhile, is not handed out (rolled back, the row stays pooled, and the
     // create takes the regular path).
     if (!moved.length) throw new PoolClaimRace();
+    // The claimed sandbox now counts against the org's resource pool (it lost the mark): with it, and with
+    // every create admitted and in flight, the pool must still be within its caps, as a create's admission
+    // would require; else nothing is claimed and the create takes the regular path, which refuses (429).
+    const [room] = await tx.execute(sql`
+      SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
+        ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint)`) as unknown as Array<{ admitted: boolean }>;
+    if (!room?.admitted) throw new PoolClaimRace();
     await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
              storage_billed_through = ${now.toISOString()}::timestamptz, updated_at = now()

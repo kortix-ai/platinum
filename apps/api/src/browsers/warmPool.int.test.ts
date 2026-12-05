@@ -12,6 +12,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../tes
 import { ingestNetUsage } from '../egressMetering';
 import { orgPoolUsage } from '../orgPool';
 import { db } from '../db/client';
+import { K, __setConfigValueForTest } from '../config';
 import { claimPooled, pooledRows } from './warmPool';
 import { getBrowser, listBrowsers, retirePoolBrowser } from './service';
 import { runningBrowsers } from './limits';
@@ -197,5 +198,27 @@ describe('a pooled browser is not the org\'s spend or capacity until its claim',
     expect(await hourly()).toBe(30_000);
     await pg`DELETE FROM sandbox_egress_hourly WHERE sandbox_id = ${p.sandboxId}`;
     await pg`DELETE FROM sandbox_egress_cursor WHERE sandbox_id = ${p.sandboxId}`;
+  });
+});
+
+describe('the claim takes the org\'s admission lock and re-checks room', () => {
+  dbTest('cap = one browser, four pooled, four creates at once: exactly one is served from the pool, the rest are not', async () => {
+    const org = await makeOrg(pg);
+    // makeSandbox sizes: 1 vCPU, 512 MB, 2 GB. One fits; a second would not.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { maxTotalCpu: 1, maxTotalRamMb: 100_000, maxTotalDiskGb: 1000 } });
+    try {
+      for (let i = 0; i < 4; i++) await pooled({ org });
+      const got = await Promise.all(Array.from({ length: 4 }, () => claimPooled(org, KEY, fields())));
+      expect(got.filter(Boolean).length).toBe(1);
+      // The other three are still pooled (rolled back), for a create once there is room.
+      expect((await pg`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${org} AND pool_key IS NOT NULL`)[0].n).toBe(3);
+      expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org} AND metadata->>'pool' = 'true'`)[0].n).toBe(3);
+    } finally {
+      __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+      await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+      await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+      await cleanupOrg(pg, org);
+    }
   });
 });

@@ -261,7 +261,8 @@ dbTest('a warm-pool browser\'s sandbox (metadata.pool): every route that reaches
   await pg!`INSERT INTO browsers (id, org_id, sandbox_id, ready_at, pool_key) VALUES (${BRW(9)}, ${ORG}, ${id}, now(), 'headless/test')`;
   const [m] = await pg!`SELECT metadata->>'pool' AS pool FROM sandboxes WHERE id = ${id}`;
   expect(m.pool).toBe('true');
-  for (const [method, path, body] of [['POST', '/exec', { cmd: ['true'] }], ['GET', `/files?path=${encodeURIComponent(COOKIES)}`], ['POST', '/expose', { port: 3000, public: false }], ['POST', '/fork', {}]] as const) {
+  for (const [method, path, body] of [['POST', '/exec', { cmd: ['true'] }], ['GET', `/files?path=${encodeURIComponent(COOKIES)}`], ['POST', '/expose', { port: 3000, public: false }], ['POST', '/fork', {}],
+    ['POST', '/volumes/data', { volume: 'vol_x' }], ['POST', '/layout', { work: { size_gb: 10 } }]] as const) {
     const r = await req('full', method, `/v1/sandboxes/${id}${path}`, body);
     expect([method, path, r.status, r.body?.code]).toEqual([method, path, 404, 'not_found']);
   }

@@ -17,7 +17,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { audit } from '../audit';
-import { browserSandboxSealed, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
@@ -1850,6 +1850,8 @@ async function sealedVolumeGate(c: any, next: () => Promise<void>) {
   const auth = c.get('auth') as AuthCtx;
   const [sbx] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes)
     .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  // A warm-pool browser's sandbox is no caller's until claimed: not found, as on every other route.
+  if (sbx && pooledBrowserSandbox(sbx.metadata)) return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
   if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next(); // the route's own answer
   const refusal = sealedRefusal(what);
   await audit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });

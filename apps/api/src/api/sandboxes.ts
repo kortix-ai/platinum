@@ -168,7 +168,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
-import { browserSandboxSealed, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
+import { browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -4286,7 +4286,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
     // claims it: nothing reaches its guest, and nothing is exposed, before. The browsers service's own
     // guest steps go to the guest agent directly, and the claim's expose comes after the mark is gone.
-    if (sbx && (sbx.metadata as Record<string, unknown> | null)?.pool === true && (sbx.metadata as Record<string, unknown>)?.browser_id) {
+    if (sbx && pooledBrowserSandbox(sbx.metadata)) {
       await discardUnreadBody(c.req.raw);
       return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     }

@@ -4070,7 +4070,9 @@ const server = Bun.serve(scopeServe({
         if (refused) return refused;
         // A sealed browser's sandbox gets no shell (browsers/sealedSandbox.ts); only browsers' sandboxes
         // are asked, once ownership is proven above, and an unsealed one is recorded as touched.
-        const { browserSandboxSealed } = await import('./browsers/sealedSandbox');
+        const { browserSandboxSealed, pooledBrowserSandbox } = await import('./browsers/sealedSandbox');
+        // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until claimed: not found.
+        if (pooledBrowserSandbox(row?.metadata)) return new Response('sandbox not found', { status: 404 });
         if (await browserSandboxSealed(sandboxId, row!.metadata, { touch: true })) {
           const sealedRefused = terminalPreflight(sandboxId, { ...row!, sealed: true }, auth, req.headers.get('upgrade'));
           if (sealedRefused) return sealedRefused;
