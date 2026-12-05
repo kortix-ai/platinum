@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `wait_timeout_ms=` to change it), as
+  `pause()` returns once it is `stopped`, in `platinum` and `platinum.aio`. It used to return as soon as the API accepted
+  the resume, so a command sent right after it got `409 sandbox_not_running`.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.

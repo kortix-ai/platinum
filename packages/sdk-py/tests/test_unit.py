@@ -2735,3 +2735,37 @@ def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
 
     run(scenario())
     assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+def _resume_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "sbx_1", "state": "starting"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_1", "state": "starting" if gets < 2 else "running"})
+    return handler
+
+
+def test_resume_waits_for_running_like_pause_waits_for_stopped():
+    # resume() used to return on the POST's `starting`, so a command sent right
+    # after it got 409 sandbox_not_running.
+    seen = []
+    dn = make_client(_resume_handler(seen))
+    platinum.Sandbox(dn, "sbx_1").resume()
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/sbx_1/resume"
+    assert post.url.params["wait_for_state"] == "running"
+    assert post.url.params["wait_timeout_ms"] == "30000"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_resume_waits_for_running():
+    seen = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_resume_handler(seen))) as adn:
+            await AsyncSandbox(adn, "sbx_1").resume()
+    run(go())
+    assert seen[0].url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2

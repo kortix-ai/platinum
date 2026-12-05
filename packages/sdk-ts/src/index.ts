@@ -2266,7 +2266,18 @@ export class Sandbox {
     });
     if (r?.state !== 'stopped') await this.waitState('stopped', { timeoutMs: waitMs });
   }
-  async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
+  /** Resume a paused sandbox (alias of start(): memory and disk come back) and
+   *  return once it is `running`, as pause() returns once it is `stopped`. A
+   *  command sent right after resume() reaches a running sandbox instead of a
+   *  409 `sandbox_not_running`. */
+  async resume(opts?: { waitTimeoutMs?: number }): Promise<void> {
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    const r = await this.client.request<{ state?: string }>('POST', `/v1/sandboxes/${this.id}/resume`, {}, {
+      query: { wait_for_state: 'running', wait_timeout_ms: waitMs },
+      timeoutMs: waitMs + 30_000,
+    });
+    if (r?.state !== 'running') await this.waitState('running', { timeoutMs: waitMs });
+  }
   async fork(): Promise<ForkResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {});
   }

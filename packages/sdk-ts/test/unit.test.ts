@@ -1376,3 +1376,28 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
   expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
 });
+
+// resume() used to return as soon as POST /resume was accepted (state
+// `starting`), so a command sent right after it got 409 sandbox_not_running.
+// It now waits for `running`, the way pause() waits for `stopped`.
+test('resume() asks the server to wait for running and returns only once running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(202, { id: 'sbx_1', state: 'starting' });
+    gets++;
+    return json(200, { id: 'sbx_1', state: gets < 2 ? 'starting' : 'running' });
+  });
+  await new Sandbox(dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 });
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/resume');
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('5000');
+  expect(gets).toBe(2);
+});
+
+test('resume() makes one request when the server already answers running', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'running' }));
+  await new Sandbox(dn, 'sbx_1').resume();
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('30000');
+});

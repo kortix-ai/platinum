@@ -1717,8 +1717,17 @@ class Sandbox:
         if not isinstance(r, dict) or r.get("state") != "stopped":
             self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
-    def resume(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
+    def resume(self, wait_timeout_ms: int = 30_000) -> None:
+        """Resume a paused sandbox (alias of start(): memory and disk come back)
+        and return once it is running, as pause() returns once it is stopped. A
+        command sent right after resume() reaches a running sandbox instead of
+        a 409 sandbox_not_running."""
+        r = self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={},
+            query={"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if not isinstance(r, dict) or r.get("state") != "running":
+            self.wait_state("running", timeout=wait_timeout_ms / 1000.0)
 
     def fork(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json={}))
