@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import checks_ci_gitlab as c
 import gutil as g
-from core import REGISTRY, Skip
+from core import REGISTRY, Fail, Skip
 
 # What the executor prints for each refused case; one log matches every case's pattern.
 REFUSED = "the API refused this job's OIDC token; PLATINUM_JOB_CACHES is not set; {project} needs a verified project"
@@ -19,7 +19,7 @@ def fake_bun(d: str) -> str:
     os.makedirs(d, exist_ok=True)
     p = os.path.join(d, "bun")
     with open(p, "w") as f:
-        f.write("#!/bin/sh\nexit 0\n")
+        f.write('#!/bin/sh\n[ "$2" = version ] && echo "platinum-gitlab-executor 0.1.0"\nexit 0\n')
     os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
     return p
 
@@ -92,6 +92,65 @@ class RefusesBeforeVmFindsBun(unittest.TestCase):
         for answer in [(200, b'{"sourceVersion":"git:../../etc"}'), (404, b""), (200, b"not json")]:
             with patch.object(g, "raw", return_value=answer):
                 self.assertEqual(c.lane_trees(ctx), [], answer)
+
+    def test_a_bun_the_box_cannot_exec_is_a_skip_not_an_error(self):
+        # Lane 6550c394d (07:51Z, a61851f02): the check was ERROR in 4 ms once bun was found. An exec failure of the
+        # runtime (here: no shebang, ENOEXEC) is the box's problem, so it must be a Skip that says so.
+        d = os.path.join(self.tmp.name, "nx", "bin"); os.makedirs(d)
+        bun = os.path.join(d, "bun")
+        with open(bun, "wb") as f:
+            f.write(b"\x7fELF-not-really")
+        os.chmod(bun, 0o755)
+        ctx = Mock(); ctx.t.api = "http://127.0.0.1:9"; ctx.t.key = "pt_test"; ctx.run_id = "t-1"
+        with patch.dict(os.environ, {"PATH": d}), patch.object(c, "lane_trees", return_value=[], create=True), \
+                self.assertRaises(Skip) as e:
+            c.refuses_before_vm(ctx)
+        self.assertIn(bun, str(e.exception))
+
+    def test_an_executor_that_does_not_start_is_a_skip_with_its_output(self):
+        d = os.path.join(self.tmp.name, "bad", "bin"); os.makedirs(d)
+        bun = os.path.join(d, "bun")
+        with open(bun, "w") as f:
+            f.write("#!/bin/sh\necho 'error: Cannot find module ./main.ts' >&2\nexit 1\n")
+        os.chmod(bun, 0o755)
+        with patch.object(c, "stage") as stage, self.assertRaises(Skip) as e:
+            self.run_check({"PATH": d})
+        self.assertIn("Cannot find module", str(e.exception))
+        stage.assert_not_called()
+
+
+class RefusedTokenGetsNoVm(unittest.TestCase):
+    def run_check(self, exchange, create):
+        ctx = Mock(); ctx.t.template = "pt-base"; ctx.run_id = "t-1"; ctx.calls = []
+        answers = {"/v1/auth/oidc/exchange": exchange, "/v1/sandboxes": create}
+        with patch.object(g, "raw", side_effect=lambda _c, m, path, **kw: answers[path]) as raw:
+            c.refused_token_gets_no_vm(ctx)
+        return ctx, raw
+
+    def test_registered_as_light_correctness(self):
+        self.assertEqual(REGISTRY["ci_gitlab.refused_token_gets_no_vm"].kind, "correctness")
+        self.assertEqual(REGISTRY["ci_gitlab.refused_token_gets_no_vm"].cost, "light")
+
+    def test_refused_exchange_and_refused_create_pass_without_the_shared_key(self):
+        ctx, raw = self.run_check((401, b'{"error":"no trust admits this issuer"}'), (401, b'{"error":"unauthorized"}'))
+        self.assertTrue(all(call.kwargs.get("auth") is False for call in raw.call_args_list))
+        self.assertTrue(raw.call_args_list[1].kwargs["headers"]["Authorization"].startswith("Bearer ey"))
+        ctx.adopt.assert_not_called()
+
+    def test_an_exchange_that_mints_a_key_fails(self):
+        with self.assertRaises(Fail):
+            self.run_check((200, b'{"api_key":"pt_live_abc"}'), (401, b""))
+
+    def test_a_server_error_is_not_a_refusal(self):
+        with self.assertRaises(Fail):
+            self.run_check((500, b'{"error":"OIDC exchange failed"}'), (401, b""))
+
+    def test_a_create_with_the_token_fails_and_the_vm_is_adopted_for_cleanup(self):
+        ctx = Mock(); ctx.t.template = "pt-base"; ctx.run_id = "t-1"; ctx.calls = []
+        answers = {"/v1/auth/oidc/exchange": (401, b"{}"), "/v1/sandboxes": (201, b'{"id":"sbx_abc"}')}
+        with patch.object(g, "raw", side_effect=lambda _c, m, path, **kw: answers[path]), self.assertRaises(Fail):
+            c.refused_token_gets_no_vm(ctx)
+        ctx.adopt.assert_called_once_with("sbx_abc")
 
 
 class FindTool(unittest.TestCase):

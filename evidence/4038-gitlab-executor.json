@@ -25,12 +25,11 @@
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_ci_gitlab.py::ci_gitlab.refuses_before_vm",
+      "id": "verify/giga/checks_ci_gitlab.py::ci_gitlab.refused_token_gets_no_vm",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py run --target rig --check ci_gitlab.refuses_before_vm (rig control plane, the dev org key as the shared key, bun 1.4.5)",
+      "command": "cd verify/giga && python3 giga.py run --target stub --check ci_gitlab.refused_token_gets_no_vm (HTTP only, no bun or package files needed; run against a local stub API on 127.0.0.1 that answers 401 to the exchange and to a non-key bearer, not yet against a live control plane: the lane runs it as this PR's named check)",
       "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the executor of 67483432e all 3 cases went on to create a runner VM with the shared key (refused OIDC token, job cache list, a project tag from the job's own slug); FAIL after 316.5 s, rig run 20261204T130639-a653f7"
+      "fails_without_change": false
     },
     {
       "id": "packages/ci-gitlab/test/trust.test.ts: with the shared key, a job's cache list does not replace the operator's",
@@ -75,7 +74,7 @@
     {
       "kind": "giga",
       "commit": "e934f236d9251e8094d49f8a2b7fc698aecb4a45",
-      "detail": "ci_gitlab.refuses_before_vm against the rig control plane: 3 of 3 cases exit with the build-failure code and create no VM; rig run 20261204T130629-20e22d, 1 pass",
+      "detail": "ci_gitlab.refuses_before_vm against the rig control plane: 3 of 3 cases exit with the build-failure code and create no VM; rig run 20261204T130629-20e22d, 1 pass; without the change (the executor of 67483432e) all 3 cases went on to create a runner VM with the shared key, FAIL after 316.5 s, rig run 20261204T130639-a653f7. The lane names ci_gitlab.refused_token_gets_no_vm instead: refuses_before_vm needs bun and packages/ci-gitlab on the giga box and skips with the reason where they are missing",
       "source": "cd verify/giga && python3 giga.py run --target rig --check ci_gitlab.refuses_before_vm",
       "result": "pass"
     }

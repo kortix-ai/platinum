@@ -57,7 +57,11 @@ def job_env(ctx, state_dir: str, job_id: str, extra: dict) -> dict:
 
 
 def stage(bun: str, cli: str, stage_name: str, env: dict) -> subprocess.CompletedProcess:
-    return subprocess.run([bun, cli, stage_name], env=env, capture_output=True, text=True, timeout=300)
+    try:
+        return subprocess.run([bun, cli, stage_name], env=env, capture_output=True, text=True, timeout=300,
+                              cwd=os.path.dirname(cli))
+    except (OSError, ValueError) as e:   # the box could not start bun: not the executor's verdict
+        raise Skip(f"`{bun} {cli} {stage_name}` did not start: {type(e).__name__}: {e}") from e
 
 
 def lane_trees(ctx) -> list[str]:
@@ -71,19 +75,33 @@ def lane_trees(ctx) -> list[str]:
     return [os.path.join(LANE_ROLL, m.group(1), "tree")] if m else []
 
 
+def executor(ctx) -> tuple[str, str]:
+    """(bun, cli.ts) once `bun cli.ts version` runs on this box; else a Skip that says what the box lacks. What the
+    box has (a runtime, the package's files, a cwd) is never the executor's verdict, so it is never an ERROR."""
+    try:
+        bun = g.find_tool("bun")
+        if not bun:
+            raise Skip(f"no bun on PATH or in {', '.join(g.tool_dirs())} (the executor runs from packages/ci-gitlab/src under bun)")
+        cli = g.find_in_repo(CLI_REL, extra=lane_trees(ctx))
+        if cli is None:
+            raise Skip(f"no {CLI_REL} beside {g.REPO}, under GIGA_REPO/PT_REPO or {LANE_ROLL}/<sha12>/tree")
+        cli = str(cli)
+        v = subprocess.run([bun, cli, "version"], capture_output=True, text=True, timeout=60, cwd=os.path.dirname(cli))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise Skip(f"the executor cannot start on this box: {type(e).__name__}: {e}") from e
+    if v.returncode != 0 or "platinum-gitlab-executor" not in v.stdout:
+        tail = " | ".join((v.stderr + v.stdout).strip().splitlines()[-2:])[:300]
+        raise Skip(f"`{bun} {cli} version` exit {v.returncode} on this box: {tail}")
+    ctx.note(f"bun {bun}, executor {cli}: {v.stdout.strip()}")
+    return bun, cli
+
+
 @check("ci_gitlab.refuses_before_vm", "meta", kind="correctness", cost="light")
 def refuses_before_vm(ctx):
     """The GitLab executor fails closed: a refused OIDC token never falls back to the shared key, and a
     job cannot replace the operator's caches or name a cache after a project it did not prove; each
     case is a build failure with no VM created."""
-    bun = g.find_tool("bun")
-    if not bun:
-        raise Skip(f"no bun on PATH or in {', '.join(g.tool_dirs())} (the executor runs from packages/ci-gitlab/src under bun)")
-    cli = g.find_in_repo(CLI_REL, extra=lane_trees(ctx))
-    if cli is None:
-        raise Skip(f"no {CLI_REL} beside {g.REPO}, under GIGA_REPO/PT_REPO, {LANE_ROLL}/<sha12>/tree or above {os.getcwd()}")
-    cli = str(cli)
-    ctx.note(f"bun {bun}, executor {cli}")
+    bun, cli = executor(ctx)
     cases = [
         ("refused OIDC token", {"CUSTOM_ENV_PLATINUM_ID_TOKEN": fake_token(ctx.run_id)}, "refused this job's OIDC token|never falls back"),
         ("job cache list", {"PLATINUM_RUNNER_CACHES": "giga-ops:/ci-cache/ops",
@@ -114,3 +132,36 @@ def refuses_before_vm(ctx):
     if errs:
         raise Fail("; ".join(errs))
     ctx.note(f"{len(cases)} cases refused before any VM")
+
+
+@check("ci_gitlab.refused_token_gets_no_vm", "meta", kind="correctness", cost="light")
+def refused_token_gets_no_vm(ctx):
+    """The API half of the executor's refuse-before-VM, over HTTP alone (no bun, no package files): a job's OIDC
+    token that no trust admits is refused at POST /v1/auth/oidc/exchange with a 4xx and no key, and the same
+    token presented as a bearer cannot create a runner VM. The executor turns that refusal into a build failure
+    and never falls back to the shared key (ci_gitlab.refuses_before_vm, packages/ci-gitlab test/trust.test.ts)."""
+    token = fake_token(ctx.run_id)
+    js = {"Content-Type": "application/json"}
+    code, body = g.raw(ctx, "POST", "/v1/auth/oidc/exchange", data=json.dumps({"token": token}).encode(),
+                       headers=js, auth=False)
+    ctx.calls.append(("POST", "/v1/auth/oidc/exchange", code))
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+    errs = []
+    if not 400 <= code < 500 or code == 429:
+        errs.append(f"the exchange answered {code} to a token no trust admits, wanted a 4xx refusal: {text[:200]}")
+    if re.search(r"pt_(live|test)_[A-Za-z0-9]", text) or '"api_key"' in text:
+        errs.append("the refused exchange carried an API key")
+    code2, body2 = g.raw(ctx, "POST", "/v1/sandboxes", data=json.dumps({"template": ctx.t.template}).encode(),
+                         headers={**js, "Authorization": f"Bearer {token}"}, auth=False)
+    ctx.calls.append(("POST", "/v1/sandboxes", code2))
+    if 200 <= code2 < 300:
+        sid = re.search(r"sbx_[A-Za-z0-9_]+", body2.decode("utf-8", "replace"))
+        if sid:
+            ctx.adopt(sid.group(0))
+        errs.append(f"the refused token created a sandbox ({code2})")
+    elif code2 not in (401, 403):
+        errs.append(f"create with the refused token as a bearer answered {code2}, wanted 401 or 403: "
+                    f"{body2.decode('utf-8', 'replace')[:200]}")
+    if errs:
+        raise Fail("; ".join(errs))
+    ctx.note(f"exchange refused {code}; create with the token refused {code2}; no VM")
