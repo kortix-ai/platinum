@@ -80,7 +80,8 @@ export async function recordBrowserEvent(
                ${type}, ${status}, b.sandbox_id, COALESCE(s.region, b.region), ${reason ?? null},
                date_trunc('milliseconds', clock_timestamp())
           FROM browsers b LEFT JOIN sandboxes s ON s.id = b.sandbox_id
-         WHERE b.id = ${browserId}
+         -- A pooled browser (warmPool.ts) is no caller's yet: its org hears of it from its claim on.
+         WHERE b.id = ${browserId} AND b.pool_key IS NULL
         RETURNING id, org_id, browser_id, seq, type, status, sandbox_id, region, reason, occurred_at
       `) as unknown as Record<string, any>[];
       const r = rows[0];

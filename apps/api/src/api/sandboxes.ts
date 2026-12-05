@@ -777,12 +777,13 @@ const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
  * Bun server. Only browser_id, and with it the browser's browser_profile_id and
  * residentialSession (the exit its profile last kept, browsers/exitSession.ts), each in the
  * shape the browsers service mints, and an exit race's deadline (residentialExitRaceUntil,
- * epoch ms, at most 10 s ahead) for a browser without a profile.
+ * epoch ms, at most 10 s ahead) for a browser without a profile, and `pool` for a warm-pool
+ * browser without one.
  */
 export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown } } | undefined)?.__serviceMetadata;
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown } } | undefined)?.__serviceMetadata;
   if (!s || typeof s !== 'object') return null;
-  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until } = s;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool } = s;
   if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
   const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
   const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
@@ -791,6 +792,9 @@ export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): Servi
     ...(hasProfile ? { browser_profile_id: profile as string } : {}),
     ...(typeof session === 'number' && Number.isSafeInteger(session) && session > 0 && session <= MAX_RESIDENTIAL_SESSION ? { residentialSession: session } : {}),
     ...(race ? { residentialExitRaceUntil: until as number } : {}),
+    // A warm-pool browser (browsers/warmPool.ts) has no profile: its sandbox is platform inventory
+    // (metadata.pool) until a create claims it.
+    ...(pool === true && !hasProfile ? { pool: true as const } : {}),
   };
 }
 
@@ -7094,7 +7098,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
     // net for the deploy window, where the old color still serves creates.
-    fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
+    // its org gets no webhook for it.
+    if (!serviceMeta?.pool) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
@@ -7304,8 +7310,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
-      // them only when explicitly asking for cross-org.
+      // them only when explicitly asking for cross-org. So is an org's own
+      // warm-pool browser (metadata.pool, browsers/warmPool.ts) until a create
+      // claims it: it is no caller's yet.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`(metadata->>'pool') IS DISTINCT FROM 'true'`,
     );
     const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
     let annotated = true;

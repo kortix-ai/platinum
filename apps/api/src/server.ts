@@ -97,6 +97,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { startBrowserWarmPool } from './browsers/warmPool';
 import { startBrowserTemplateCopies } from './browsers/regionCopies';
 import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
@@ -3618,6 +3619,8 @@ startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 startAppDeployReaper(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
+// Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).
+startBrowserWarmPool(() => regionLeader.isLeader());
 // Session recordings: the leader reads every running recorded browser's chunks out, settles open
 // recordings of browsers that stopped, and erases recordings past their retention (regional).
 startRecordingKeeper(() => regionLeader.isLeader());
