@@ -416,15 +416,17 @@ def runners_image_wiring(ctx):
 
 # run-job.sh's vsock path to the runner cache, alone, in the VM: socat from the VM's own address on
 # the cache port to vsock 18060, which the host agent relays to the cache (internal/rcrelay).
-# RJ: the run-job.sh to read.
+# RJ: the run-job.sh to read. The probe stops the socat it started by its pid ($! in the bash that
+# ran ci_cache_vsock), never with pkill -f: exec runs the probe as `sh -c <probe>`, so a pattern
+# from the probe's own text matched that shell too, and pkill killed it (exit -1) before it exited 0.
 CACHE_VSOCK_PROBE = (
     "rj=\"${RJ:-/opt/ci/run-job.sh}\"; command -v socat >/dev/null || { echo 'no socat'; exit 0; }; "
     "test -e /dev/vsock || { echo 'no /dev/vsock'; exit 0; }; "
     "f=\"$(sed -n '/^ci_cache_healthy() {/,/^}$/p; /^ci_cache_vsock() {/,/^}$/p' \"$rj\")\"; "
     "gw=\"$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == \"via\") { print $(i + 1); exit } }')\"; "
     "cd \"$(mktemp -d)\" && t0=$(date +%s%N); "
-    "bash -c \"$f\"'\nci_cache_vsock \"$0\" 7470; echo \"rc=$?\"' \"$gw\" 2>&1; "
-    "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; pkill -f 'VSOCK-CONNECT:2:' 2>/dev/null; true"
+    "bash -c \"$f\"'\nci_cache_vsock \"$0\" 7470; echo \"rc=$?\"; kill $! 2>/dev/null' \"$gw\" 2>&1; "
+    "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; true"
 )
 
 

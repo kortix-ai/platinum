@@ -76,16 +76,32 @@
       "n": 1,
       "where": "bench",
       "source": "ci-replay --pool iolab --vcpu 2 --label ev4001-vsock-probe2 /home/agent/ci-wf/wf/evidence/4001/probe.steps, step with: this branch's run-job.sh, 'ms=918' in /home/agent/rig-ci/runs/ev4001-vsock-probe2.log"
+    },
+    {
+      "name": "runners.cache_vsock_path probe, ci_cache_vsock fallback through the API's exec (rig jang, host-agent main)",
+      "unit": "ms",
+      "after": 915,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 verify/giga/giga.py run --target rig --check runners.cache_vsock_path --cost heavy, 3 runs, metric runner_cache_vsock_probe_ms 915, 917, 915 (median 915)"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_runners.py::runners.cache_vsock_path",
       "kind": "giga",
-      "command": "the check's CACHE_VSOCK_PROBE run as root in a 2 vCPU rig VM (jang) by ci-replay, label ev4001-vsock-probe2; on the PR head's lane via python3 verify/giga/giga.py run --check runners.cache_vsock_path",
+      "command": "giga.py run --target rig --check runners.cache_vsock_path: 3 pass on jang (host-agent main, no relay), fallback note, probe 915-917 ms. The rig cannot build the recipe image (podman refuses --cache-scope), so it ran on the rig runner template with socat and this tree's run-job.sh added after create. Lane: the same check",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Main's runner image (tpl_01M8YV7G1J2V46ZPYHMW3TZNP3): the probe printed 'no socat'. With socat installed by hand and main's run-job.sh: 'ci_cache_vsock: command not found', rc=127. Both fail the check. This branch's run-job.sh: socat started, rc=1 with the bridge fallback line, which passes."
+      "without_change": "Main's runner image: 'no socat'; with socat and main's run-job.sh: rc=127. Both fail. The check as first committed failed on the lane (0f8f82c34) and the rig with \"exec 'rj=...' exit -1\": its pkill -f 'VSOCK-CONNECT:2:' killed the sh -c running the probe. It now stops socat by pid."
+    },
+    {
+      "id": "verify/giga/test_runners_cache_vsock_probe.py",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_*.py', as tests.yml runs it (3 tests in this file pass: relayed host, host without relay, no pkill -f)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the probe as first committed: 3 fail. The relayed and fallback cases each raised \"exec 'rj=...' exit -1\" (the probe's sh -c killed by its own pkill -f), and the probe still held pkill -f."
     },
     {
       "id": "apps/api/src/runners/images/run-job.test.ts",
@@ -139,7 +155,7 @@
       "kind": "bench",
       "commit": "38a725b032971dcac4e4f6a0d6adb02cec5f06cc",
       "result": "pass",
-      "detail": "The giga check's probe in a fresh rig VM from main's runner template: this head's run-job.sh started socat and fell back to the bridge with its log line in 918 ms; main's image failed it ('no socat', then rc=127).",
+      "detail": "The giga check's probe in a fresh rig VM from main's runner template: this head's run-job.sh started socat and fell back to the bridge with its log line in 918 ms; main's image failed it ('no socat', then rc=127). ci-replay ran the probe from a step file, so its command line never held the probe's text; the giga check's exec runs it as sh -c, where the first probe's pkill -f killed its own shell.",
       "source": "/home/agent/rig-ci/bin/ci-replay --pool iolab --vcpu 2 --label ev4001-vsock-probe2 /home/agent/ci-wf/wf/evidence/4001/probe.steps; log /home/agent/rig-ci/runs/ev4001-vsock-probe2.log"
     }
   ],
@@ -159,6 +175,10 @@
     {
       "what": "pre-prod gate run",
       "why": "Not run before merge; the lane runs runners.cache_vsock_path on this head with the recipe's own runner image."
+    },
+    {
+      "what": "the check's relayed branch (rc=0) through the API's exec on a host that relays",
+      "why": "Both rig hosts run main's host-agent and offer guests no :7470, so the rig runs took the fallback branch; the relayed branch is covered by test_runners_cache_vsock_probe.py with a stand-in socat only."
     }
   ],
   "links": [
