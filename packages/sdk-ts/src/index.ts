@@ -3121,6 +3121,83 @@ export class Sandbox {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/restore-from-backup`, {});
   }
 
+  /** One PUT of the whole body (files.write's single-request path). */
+  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+    const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+    try {
+      await this.client.request('PUT', route, undefined,
+        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    } catch (e) {
+      // The route itself is missing → an older control plane. A genuinely
+      // missing sandbox is also a 404, but it carries `sandbox_not_found` and
+      // keeps its NotFoundError. Neither may read as a successful write.
+      if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
+        throw new AtomicReplaceUnsupportedError(e.status, e.body,
+          `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
+          + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * files.write() for a body over one request's limit: each part goes to a
+   * hidden sibling of `path` (same directory, so the rename stays on one
+   * filesystem), up to four at a time, then one exec joins them and removes the
+   * parts. A plain write joins in place, so an existing file keeps its inode and
+   * mode as a single write does; `atomic` joins into a temp file, flushes it and
+   * renames it over `path`. Parts are removed on failure too.
+   */
+  private async writeFileInParts(path: string, body: Exclude<FileBody, string>, size: number, partBytes: number,
+    opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }, retried = false): Promise<void> {
+    const slash = path.lastIndexOf('/');
+    const dir = slash < 0 ? '' : path.slice(0, slash + 1);
+    const base = path.slice(slash + 1);
+    const tag = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const parts: string[] = [];
+    for (let off = 0; off < size; off += partBytes) parts.push(`${dir}.${base}.pt-part-${tag}-${parts.length}`);
+    const removeParts = async () => {
+      await this.exec(['rm', '-f', '--', ...parts], { timeoutMs: 60_000 }).catch(() => undefined);
+    };
+    let next = 0;
+    let smallerLimit: number | null = null;
+    const upload = async (): Promise<void> => {
+      while (next < parts.length && smallerLimit === null) {
+        const i = next++;
+        const start = i * partBytes;
+        try {
+          await this.putFileOnce(parts[i], fileBodySlice(body, start, Math.min(size, start + partBytes)),
+            { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        } catch (e) {
+          const limit = writeLimitFrom(e);
+          if (limit !== null && limit < partBytes && !retried) { smallerLimit = limit; return; }
+          throw e;
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(FILE_WRITE_PARTS_IN_FLIGHT, parts.length) }, upload));
+    } catch (e) {
+      await removeParts();
+      throw e;
+    }
+    if (smallerLimit !== null) {
+      await removeParts();
+      return this.writeFileInParts(path, body, size, smallerLimit, opts, true);
+    }
+    const argv = opts?.atomic
+      ? ['sh', '-c', JOIN_PARTS_ATOMIC_SH, 'sh', path, `${dir}.${base}.pt-part-${tag}-all`, ...parts]
+      : ['sh', '-c', JOIN_PARTS_SH, 'sh', path, ...parts];
+    const r = await this.exec(argv, { timeoutMs: MAX_EXEC_TIMEOUT_MS, signal: opts?.signal }).catch(async (e) => {
+      await removeParts();
+      throw e;
+    });
+    if (r.exit_code !== 0) {
+      throw new PlatinumError(500, { stderr: r.stderr, exit_code: r.exit_code },
+        `files.write(${path}): joining ${parts.length} parts failed (exit ${r.exit_code}): ${r.stderr.slice(0, 300)}`, 'file_write_join_failed');
+    }
+  }
+
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). `resume: true`
@@ -3375,22 +3452,27 @@ export class Sandbox {
      *
      *  It is not the default because it swaps the inode: a symlink at `path`
      *  becomes a regular file, hard links keep the old bytes, and the old
-     *  file's ownership and mode are not inherited. */
+     *  file's ownership and mode are not inherited.
+     *
+     *  Any size: a body over `FILE_WRITE_PART_BYTES` (64 MiB; the edge refuses a
+     *  request over 100 MB), or over a control plane's own per-write limit (its
+     *  413 states `max_bytes`), goes up in parts to hidden siblings of `path`
+     *  and one exec joins them. `atomic` still holds: the parts are joined into
+     *  a temp file that is flushed and renamed over `path`. */
     write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
-      const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+      const sized = sizedFileBody(body);
+      if (sized.size > FILE_WRITE_PART_BYTES) {
+        return this.writeFileInParts(path, sized.body as Exclude<FileBody, string>, sized.size, FILE_WRITE_PART_BYTES, opts);
+      }
       try {
-        await this.client.request('PUT', route, undefined,
-          { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        await this.putFileOnce(path, sized.body, opts);
       } catch (e) {
-        // The route itself is missing → an older control plane. A genuinely
-        // missing sandbox is also a 404, but it carries `sandbox_not_found` and
-        // keeps its NotFoundError. Neither may read as a successful write.
-        if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
-          throw new AtomicReplaceUnsupportedError(e.status, e.body,
-            `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
-            + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
-        }
-        throw e;
+        // A control plane whose per-write limit is below this body says so: send it in parts of that size.
+        const limit = writeLimitFrom(e);
+        if (limit === null || limit >= sized.size) throw e;
+        const bytes = typeof sized.body === 'string' ? new TextEncoder().encode(sized.body) : sized.body;
+        const size = typeof sized.body === 'string' ? (bytes as Uint8Array).byteLength : sized.size;
+        return this.writeFileInParts(path, bytes, size, limit, opts);
       }
     },
     /** `write(path, body, { atomic: true })`, named for what it guarantees.
@@ -3574,6 +3656,50 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 // re-issuing the POST: a create cannot be re-sent, and re-sending /start after
 // a failure would start the sandbox again.
 const WAIT_CONTINUE_INTERVAL_MS = 1_000;
+
+/**
+ * The largest file body files.write() sends in one request. The edge in front
+ * of the API refuses a request body over 100 MB with an HTML 413 that never
+ * reaches the API, so a larger write goes up in parts of this size and the
+ * guest joins them. A control plane whose per-write limit is lower answers 413
+ * with `max_bytes`, and the write is redone in parts of that size.
+ */
+export const FILE_WRITE_PART_BYTES = 64 * 1024 * 1024;
+const FILE_WRITE_PARTS_IN_FLIGHT = 4;
+
+type FileBody = Uint8Array | string | ArrayBuffer | Blob;
+
+/** The body's size in bytes, encoding a string only when it might exceed one part. */
+function sizedFileBody(body: FileBody): { body: FileBody; size: number } {
+  if (typeof body === 'string') {
+    // UTF-8 is at most 3 bytes per UTF-16 unit: a short string fits one part unencoded.
+    if (body.length * 3 <= FILE_WRITE_PART_BYTES) return { body, size: body.length * 3 };
+    const bytes = new TextEncoder().encode(body);
+    return { body: bytes, size: bytes.byteLength };
+  }
+  if (body instanceof Uint8Array) return { body, size: body.byteLength };
+  if (body instanceof ArrayBuffer) return { body, size: body.byteLength };
+  return { body, size: (body as Blob).size };
+}
+
+function fileBodySlice(body: Exclude<FileBody, string>, start: number, end: number): Uint8Array | Blob {
+  if (body instanceof Uint8Array) return body.subarray(start, end);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body, start, end - start);
+  return (body as Blob).slice(start, end);
+}
+
+/** The per-write limit a 413 from the API states (`max_bytes`), or null (the edge's HTML 413 states none). */
+function writeLimitFrom(e: unknown): number | null {
+  if (!(e instanceof PlatinumError) || e.status !== 413) return null;
+  const max = (e.body as { max_bytes?: unknown } | null)?.max_bytes;
+  return typeof max === 'number' && Number.isSafeInteger(max) && max > 0 ? max : null;
+}
+
+/** Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
+ *  part must exist first, so a join that cannot complete never truncates the destination. */
+const JOIN_PARTS_SH = 'd=$1; shift; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; cat -- "$@" > "$d"; rc=$?; rm -f -- "$@"; exit $rc';
+/** Joins the parts into a sibling temp file, flushes it and renames it over the destination. */
+const JOIN_PARTS_ATOMIC_SH = 'd=$1; t=$2; shift 2; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; rm -f -- "$@" "$t"; exit $rc';
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).

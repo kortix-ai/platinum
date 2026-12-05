@@ -33,7 +33,15 @@ from . import (
     ExecResult,
     NotFoundError,
     PlatinumConnectionError,
+    FILE_WRITE_PART_BYTES,
+    MAX_EXEC_TIMEOUT_MS,
     PlatinumError,
+    _FILE_WRITE_PARTS_IN_FLIGHT,
+    _file_parts,
+    _join_argv,
+    _join_failed,
+    _sized_file_body,
+    _write_limit_from,
     PlatinumTimeoutError,
     ProcessEvent,
     ProcessLogs,
@@ -1524,6 +1532,7 @@ class _AsyncSandboxFiles:
     def __init__(self, sbx: "AsyncSandbox"):
         self._c = sbx._c
         self._id = sbx.id
+        self._sbx = sbx
 
     async def read(self, path: str, timeout: Optional[float] = None) -> bytes:
         return cast("bytes", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
@@ -1551,6 +1560,20 @@ class _AsyncSandboxFiles:
         becomes a regular file, hard links keep the old bytes, and the old
         file's ownership and mode are not inherited.
         """
+        body, size = _sized_file_body(body)
+        if size > FILE_WRITE_PART_BYTES:
+            return await self._write_in_parts(path, body, FILE_WRITE_PART_BYTES, timeout, atomic)
+        try:
+            await self._put_once(path, body, timeout, atomic)
+        except PlatinumError as e:
+            # A control plane whose per-write limit is below this body says so: send it in parts of that size.
+            limit = _write_limit_from(e)
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            if limit is None or limit >= len(data):
+                raise
+            await self._write_in_parts(path, data, limit, timeout, atomic)
+
+    async def _put_once(self, path: str, body: _Bytes, timeout: Optional[float], atomic: bool) -> None:
         route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
         if atomic:
             route += "/atomic"
@@ -1563,6 +1586,47 @@ class _AsyncSandboxFiles:
             if atomic and e.code != "sandbox_not_found":
                 raise _atomic_route_missing(route, e) from e
             raise
+
+    async def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
+                        atomic: bool, retried: bool = False) -> None:
+        """``write()`` for a body over one request's limit: each part goes to a
+        hidden sibling of ``path``, up to four at a time, then one exec joins
+        them and removes the parts. A plain write joins in place, so an existing
+        file keeps its inode and mode; ``atomic`` joins into a temp file, flushes
+        it and renames it over ``path``. Parts are removed on failure too."""
+        data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
+        parts, tmp = _file_parts(path, len(data), part_bytes)
+
+        async def remove_parts() -> None:
+            try:
+                await self._sbx.exec(["rm", "-f", "--", *parts], timeout_ms=60_000)
+            except Exception:
+                pass
+
+        async def put(i: int) -> None:
+            async with gate:
+                await self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+
+        smaller: Optional[int] = None
+        gate = asyncio.Semaphore(_FILE_WRITE_PARTS_IN_FLIGHT)
+        errors = await asyncio.gather(*(put(i) for i in range(len(parts))), return_exceptions=True)
+        failed = [e for e in errors if isinstance(e, BaseException)]
+        if failed:
+            await remove_parts()
+            limit = _write_limit_from(failed[0])
+            if limit is not None and limit < part_bytes and not retried:
+                smaller = limit
+            else:
+                raise failed[0]
+        if smaller is not None:
+            return await self._write_in_parts(path, data.tobytes(), smaller, timeout, atomic, retried=True)
+        try:
+            r = await self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
+        except Exception:
+            await remove_parts()
+            raise
+        if r.exit_code != 0:
+            raise _join_failed(path, parts, r)
     async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
 

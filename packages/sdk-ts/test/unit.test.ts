@@ -7,7 +7,7 @@ import {
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
-  MAX_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS, FILE_WRITE_PART_BYTES,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -1530,4 +1530,74 @@ test('resume() spends one budget across the server hold and its polls, and a fai
   expect(Date.now() - t0).toBeLessThan(1_500);
   const failed = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: call.method === 'POST' ? 'starting' : 'failed-start' }));
   await expect(new Sandbox(failed.dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 })).rejects.toThrow();
+
+// files.write of any size: the edge refuses a request body over 100 MB before it
+// reaches the API, and a control plane may state a lower per-write limit.
+describe('files.write in parts', () => {
+  const bodyText = async (b: unknown) => new TextDecoder().decode(b instanceof Blob ? new Uint8Array(await b.arrayBuffer()) : b as Uint8Array);
+  const filesFake = (opts: { put?: (call: Call) => Response | undefined; exitCode?: number } = {}) => client((call) => {
+    if (call.method === 'PUT') return opts.put?.(call) ?? json(200, { ok: true });
+    return json(200, { result: { stdout: '', stderr: opts.exitCode ? 'cat: write error' : '', exit_code: opts.exitCode ?? 0 } });
+  });
+  const putPaths = (calls: Call[]) => calls.filter((c) => c.method === 'PUT').map((c) => c.url.searchParams.get('path')!).sort();
+  const execArgv = (calls: Call[]) => calls.filter((c) => c.method === 'POST').map((c) => JSON.parse(c.body as string).cmd as string[]);
+
+  test('a 413 that states max_bytes resends the body in parts of that size, joined in place by one exec', async () => {
+    const { dn, calls } = filesFake({
+      put: (c) => c.url.searchParams.get('path') === '/w/out.txt'
+        ? json(413, { error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: 4 })
+        : undefined,
+    });
+    await new Sandbox(dn, 'sbx_1').files.write('/w/out.txt', 'abcdefghij');
+    const parts = putPaths(calls).filter((p) => p !== '/w/out.txt');
+    expect(parts.length).toBe(3);
+    for (const [i, p] of parts.entries()) expect(p).toMatch(new RegExp(`^/w/\\.out\\.txt\\.pt-part-[0-9a-f]{12}-${i}$`));
+    const bodies = await Promise.all(calls.filter((c) => parts.includes(c.url.searchParams.get('path')!))
+      .sort((a, b) => a.url.searchParams.get('path')!.localeCompare(b.url.searchParams.get('path')!)).map((c) => bodyText(c.body)));
+    expect(bodies).toEqual(['abcd', 'efgh', 'ij']);
+    const [join] = execArgv(calls);
+    expect(join.slice(0, 2)).toEqual(['sh', '-c']);
+    expect(join[2]).toContain('cat -- "$@" > "$d"');
+    expect(join.slice(3)).toEqual(['sh', '/w/out.txt', ...parts]);
+  });
+
+  test('a body over one part never tries a single request; an atomic write joins into a temp file and renames it', async () => {
+    const { dn, calls } = filesFake();
+    await new Sandbox(dn, 'sbx_1').files.write('/big.bin', new Uint8Array(FILE_WRITE_PART_BYTES + 5), { atomic: true });
+    const puts = calls.filter((c) => c.method === 'PUT');
+    expect(puts.every((c) => c.url.pathname === '/v1/sandboxes/sbx_1/files')).toBe(true);
+    expect(putPaths(calls).some((p) => p === '/big.bin')).toBe(false);
+    const sizes = puts.map((c) => (c.body as Uint8Array).byteLength).sort((a, b) => a - b);
+    expect(sizes).toEqual([5, FILE_WRITE_PART_BYTES]);
+    const [join] = execArgv(calls);
+    expect(join[2]).toContain('mv -f -- "$t" "$d"');
+    expect(join[4]).toBe('/big.bin');
+    expect(join[5]).toMatch(/^\/\.big\.bin\.pt-part-[0-9a-f]{12}-all$/);
+    expect(join.slice(6)).toEqual(putPaths(calls));
+  });
+
+  test('a failed part removes the parts and throws; nothing is joined', async () => {
+    const { dn, calls } = filesFake({ put: (c) => c.url.searchParams.get('path')!.endsWith('-1') ? json(500, { error: 'boom' }) : undefined });
+    await expect(new Sandbox(dn, 'sbx_1').files.write('rel.bin', new Uint8Array(FILE_WRITE_PART_BYTES * 2 + 1))).rejects.toBeInstanceOf(PlatinumError);
+    const argv = execArgv(calls);
+    expect(argv.length).toBe(1);
+    expect(argv[0].slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect([...argv[0].slice(3)].sort()).toEqual(putPaths(calls));
+    expect(argv[0].slice(3).every((p) => /^\.rel\.bin\.pt-part-[0-9a-f]{12}-[0-2]$/.test(p))).toBe(true);
+  });
+
+  test('a join that exits non-zero throws file_write_join_failed', async () => {
+    const { dn } = filesFake({ exitCode: 1 });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(FILE_WRITE_PART_BYTES + 1)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.code).toBe('file_write_join_failed');
+  });
+
+  test('the edge\'s HTML 413 (no max_bytes) on a small write is thrown as it was', async () => {
+    const { dn, calls } = filesFake({ put: () => new Response('<html>413 Payload Too Large</html>', { status: 413 }) });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', 'hi').catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
+  });
 });
