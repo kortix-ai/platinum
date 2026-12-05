@@ -134,7 +134,8 @@
 // credentialGuest.ts) types a stored password in a tab of a browser context of its own, made on
 // Chromium's own DevTools port, and names that context in PRIVATE_DIR (a file per context id, only
 // root writes there) before it opens the tab. For a client, such a context and everything in it
-// does not exist: no Target event about one of its targets reaches it, an attach Chromium makes
+// does not exist: no event naming one of its targets or the context reaches it (a Target event, an
+// origin guard's Platinum.navigationBlocked, any other: privateMessage), an attach Chromium makes
 // for it (a browser-wide setAutoAttach) is released and detached on its behalf before it hears
 // (a window the login's page opens, a page with an opener, is only detached: Chromium runs such a
 // window on the first release of any session holding it, and only the login component may let it
@@ -259,6 +260,9 @@ function privateContext(id) {
   if (named) { if (privateSeen.size >= 4096) privateSeen.clear(); privateSeen.add(id); }
   return named;
 }
+/** A private context's target, by its id: one this connection learned is (st.hidden), or one its
+ *  discovery session (watchTargets) saw in a private context, though the client never heard of it. */
+const privateTarget = (st, id) => typeof id === 'string' && (st.hidden.has(id) || !!(st.targets.get(id) || {}).private);
 
 const v4 = (h) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h); return m ? m.slice(1).map(Number) : null; };
 /** An IPv6 literal as 8 numbers ("[::1]" or a bare "::1"), or null. */
@@ -578,7 +582,8 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   if (!policy.methods.has(m.method)) return { reply: answer(id, m.sessionId, -32601, `${m.method} is refused: ${policy.refused}`) };
   if (m.sessionId !== undefined) {
     const t = typeof m.sessionId === 'string' ? sessions.get(m.sessionId) : undefined;
-    if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${JSON.stringify(m.sessionId)} on this connection`) };
+    // An object is not stringified: a deeply nested one would throw before the nesting guard below (#4115).
+    if (!t) return { reply: answer(id, m.sessionId, -32001, `No session ${m.sessionId !== null && typeof m.sessionId === 'object' ? 'object' : JSON.stringify(m.sessionId)} on this connection`) };
     // As this connection last heard (attach, its own navigation events), where its main frame is
     // going, and the target as the discovery session sees it now: any one of them closes it.
     const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
@@ -594,7 +599,7 @@ function command(text, sessions, st = newState(sessions), policy = RESTRICTED) {
   const p = m.params === undefined ? {} : m.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { reply: answer(id, m.sessionId, -32602, "'params' must be an object") };
   // A private context's targets and the context itself do not exist for a client (header).
-  if (typeof p.targetId === 'string' && st.hidden.has(p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
+  if (privateTarget(st, p.targetId)) return { reply: answer(id, m.sessionId, -32602, 'No target with given id found') };
   if (privateContext(p.browserContextId)) return { reply: answer(id, m.sessionId, -32602, 'Failed to find browser context for id ' + p.browserContextId) };
   const check = policy.checks.get(m.method);
   // A message nested deeper than the stack goes no further: the parameter walks below recurse (#4115).
@@ -761,6 +766,9 @@ function privateMessage(m, st) {
     if (m.method === 'Target.detachedFromTarget' && st.hiddenSessions.delete(p.sessionId)) return null;
     return undefined;
   }
+  // Any other event that names a private target (by its id, or its main frame's, which is the same)
+  // or a private context goes no further: an origin guard's, a download's, whatever its domain.
+  if (typeof m.method === 'string' && p && (privateContext(p.browserContextId) || privateTarget(st, p.targetId) || privateTarget(st, p.frameId))) return null;
   // Answers are cut by their shape, never by which command this connection says it sent: a
   // client that reuses one id for two commands cannot get an uncut list past it.
   if (m.id === undefined || !m.result || typeof m.result !== 'object') return undefined;
@@ -901,7 +909,11 @@ function watchTargets(port, onReady, onLost) {
       try { m = JSON.parse(String(e.data)); } catch { return; }
       if (m.id === 1) return m.error ? lost('Chromium refused target discovery') : onReady();
       const t = m.params && m.params.targetInfo;
-      if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) targets.set(t.targetId, { type: t.type, url: t.url });
+      // Whether it is a private context's, read once: a context is named before anything is made in it.
+      if ((m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') && t) {
+        const was = targets.get(t.targetId);
+        targets.set(t.targetId, { type: t.type, url: t.url, private: was ? was.private : privateContext(t.browserContextId) });
+      }
       else if (m.method === 'Target.targetDestroyed' && m.params) targets.delete(m.params.targetId);
     };
     ws.onerror = () => {};

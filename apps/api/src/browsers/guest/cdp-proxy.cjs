@@ -563,13 +563,16 @@ function unpause() {
   injector.call('Fetch.disable');
 }
 
-/** A window a saved login's page opens: a page with an opener, in a browser context the login
- *  component named private (cdp-filter.cjs header). Only a restricted browser has such contexts
- *  (the component runs only beside the filter), so the filter says which are. */
+/** A window a saved login's page opens: a page with an opener, in a private context. */
 function loginWindow({ type, openerId, browserContextId }) {
-  if (type !== 'page' || !openerId) return false;
+  return type === 'page' && !!openerId && privateContext(browserContextId);
+}
+/** A browser context the login component named private (cdp-filter.cjs header). Only a restricted
+ *  browser has such contexts (the component runs only beside the filter), so the filter says which
+ *  are: for the injector (loginWindow) and the origin guard (origin-guard.cjs), which leave them alone. */
+function privateContext(id) {
   const f = cdpFilter();
-  return !!(f && f.privateContext && f.privateContext(browserContextId));
+  return !!(f && f.privateContext && f.privateContext(id));
 }
 
 function startInjector() {
@@ -1375,7 +1378,7 @@ const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: clos
 let guardJs = null, originGuard = null;
 try {
   guardJs = require(path.join(path.dirname(process.argv[1]), 'origin-guard.cjs'));
-  originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log });
+  originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log, privateContext });
 } catch (e) { log('origin guard: not loaded, limited live links are refused:', e.message); }
 /** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
 let clients = 0;

@@ -56,6 +56,10 @@
 // site is trusted to be the site, as frames inside it are. A service worker's own update check is
 // the worker's request, not a page, and goes too.
 //
+// A private context's tabs (the browser's login component's, cdp-filter.cjs header) are left alone:
+// their requests go unjudged, they are not watched, sent back or closed, and no connection is told
+// of them. For a client they do not exist.
+//
 // Rules are canonical strings, as the control plane writes them (live.ts originRules):
 //   https://www.example.com         that origin only (scheme, host, port)
 //   https://*.example.com           example.com and every host under it, same scheme and port
@@ -136,11 +140,12 @@ const NAV = /"(?:Page\.navigate|Page\.navigateToHistoryEntry|Page\.reload|Target
 
 /**
  * The guard (the top of this file). `browserPath()` names Chromium's browser target, `port` is its
- * DevTools port. `open(rules, {emit, kill})` starts a guarded connection: a handle once the pause is
+ * DevTools port, `privateContext(id)` says whether a browser context is private (the restricted
+ * filter's). `open(rules, {emit, kill})` starts a guarded connection: a handle once the pause is
  * on ({close, attach}), or null when it could not be. `command(...)` reads each client message of
  * every connection the proxy relays (hide), before it goes on.
  */
-function createGuard({ browserPath, port, log = () => {} }) {
+function createGuard({ browserPath, port, log = () => {}, privateContext = () => false }) {
   const links = new Set();
   /** The session: its socket, a call, and whether the pause is on (`ready`, a promise). */
   let sess = null;
@@ -197,7 +202,8 @@ function createGuard({ browserPath, port, log = () => {} }) {
         if (msg.id) { const r = s.pending.get(msg.id); if (r) { s.pending.delete(msg.id); r(msg.error ? null : (msg.result || {})); } return; }
         const p = msg.params || {};
         if (msg.method === 'Fetch.requestPaused') paused(s, p);
-        else if ((msg.method === 'Target.targetCreated' || msg.method === 'Target.targetInfoChanged') && p.targetInfo && p.targetInfo.type === 'page') {
+        else if ((msg.method === 'Target.targetCreated' || msg.method === 'Target.targetInfoChanged') && p.targetInfo && p.targetInfo.type === 'page'
+          && !privateContext(p.targetInfo.browserContextId)) {
           const t = p.targetInfo, was = pages.get(t.targetId);
           const pg = { ...(was || { at: Date.now(), reverts: [] }), url: t.url, title: t.title, opener: t.openerId };
           if (links.size && [...links].every((l) => shows(l.rules, t.url))) pg.last = t.url;
@@ -217,12 +223,13 @@ function createGuard({ browserPath, port, log = () => {} }) {
     return s;
   }
 
-  /** A page's main frame: its frame id is the page target's (a frame inside a page is not a page). */
+  /** A page's main frame: its frame id is the page target's (a frame inside a page is not a page).
+   *  Not a private context's page: those are never judged (the top). */
   async function top(s, frameId) {
     if (typeof frameId !== 'string') return false;
     if (pages.has(frameId)) return true;
     const r = await s.call('Target.getTargetInfo', { targetId: frameId });
-    return !!(r && r.targetInfo && r.targetInfo.type === 'page');
+    return !!(r && r.targetInfo && r.targetInfo.type === 'page' && !privateContext(r.targetInfo.browserContextId));
   }
 
   /** Whether a tab may be the one a new tab's ticket asked for, before Target.createTarget has said

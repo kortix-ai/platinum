@@ -1498,21 +1498,27 @@ async function initializeSteps(
     // Dev guests with a warm page cache, 2026-12-03). Until a read's own probe gets an answer
     // (checkedView marks Chromium answered), a read shows such a browser `starting` (deriveStatus).
     // Anything else, or a restored guest whose proxy does not listen in time, waits for Chromium as
-    // before. A restricted browser waits too: its filter goes in first.
+    // before. A restricted browser takes the restored path too (its port is not exposed until the end, so
+    // `exposed` does not apply): its filter goes in while Chromium starts, and the proof below (which waits
+    // for Chromium inside the guest) passes before the mint at the end exposes the port and hands a URL out.
+    // Fail-closed as before: nothing reaches its CDP until then. Measured on Dev 2026-12-05 (main): a
+    // restricted create 3,970 ms p50 against 1,448 ms with full access, CDP connected 4,125 against 3,098 ms.
     // A profile step marked early (the state loader: its script waits for Chromium inside the guest,
     // profileGuest.ts connect) runs below on the restored path too, so writing the state and starting
     // the script overlap Chromium's start; the create still answers only once loaded. Any other step
     // still waits for Chromium first.
     const sid = sandboxId;
     // Extensions restart Chromium on them (extensionsGuest.ts), so such a create waits for it too.
-    const restorable = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && (exposed || !!input.pool)
-      && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !restricted && !input.extensions?.length;
+    // A warm-pool fill's port is never exposed (its claim exposes it): it is restorable all the same.
+    const restorable = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && (exposed || restricted || !!input.pool)
+      && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !input.extensions?.length;
     // browsers.answer_at_restore: a restored managed create answers once its CDP proxy listens, as
     // one with no proxy does, and its exit check finishes after the answer (finishAfterAnswer). The
     // proxy holds every client from before the answer until the check releases it. Not with a
     // profile to load: that create answers after its exit check, as with the flag off.
-    // Not for a warm-pool fill: nobody waits for its answer, and it is claimable only once its exit is checked.
-    answerEarly = restorable && !input.prepare && !input.profileId && !follow && proxy?.type === 'managed' && !input.pool && browserAnswerAtRestoreOn(auth.orgId);
+    // Not a restricted one: its proof is a client of the CDP proxy, which the exit hold would keep out.
+    // Not a warm-pool fill: nobody waits for its answer, and it is claimable only once its exit is checked.
+    answerEarly = restorable && !input.prepare && !input.profileId && !follow && proxy?.type === 'managed' && !restricted && !input.pool && browserAnswerAtRestoreOn(auth.orgId);
     const restored = restorable && await proxyListening(sid, answerEarly);
     if (restored) {
       // flags.browser_agent_compat: the create answers once a client's upgrade is answered at once. A
@@ -1521,11 +1527,19 @@ async function initializeSteps(
       // took 1.6-6.5 s, later ones 0.1 s, and agent-browser's connect timed out at 5.1 s. Off: no probe
       // runs, as before. Not with answer_at_restore (answerEarly): its exit hold keeps every client
       // out until the check after the answer, by design. Same total time to a working connection.
-      const ready: Promise<Error | null> = agentCompat && !answerEarly
+      // A restricted one's proof below waits for Chromium itself (restrictedCdpProbeCmd).
+      const ready: Promise<Error | null> = agentCompat && !answerEarly && !restricted
         ? waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS, gone).then(() => null, (e: Error) => e)
         : Promise.resolve(null);
-      // The exit check runs while Chromium starts; a dead exit still fails the create.
-      if (proxy && !answerEarly) await proxyStep(sid, false);
+      // The exit check runs while Chromium starts; a dead exit still fails the create. A restricted
+      // browser's filter (and its policy and network layer, as the supervisor wrote them from the env)
+      // goes in beside it: each fails the create alone, with its own code.
+      const steps = await Promise.allSettled([
+        restricted ? restrictCdp(auth, id, sid, 'write') : null,
+        proxy && !answerEarly ? proxyStep(sid, false) : null,
+      ]);
+      const failed = steps.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
       const notReady = await ready;
       if (notReady) throw notReady;
     } else {
@@ -1598,7 +1612,8 @@ async function initializeSteps(
     // restored one's mark is a read's probe's (checkedView), never overwritten here.
     if (!answerEarly) {
       const now = new Date();
-      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored ? {} : { chromiumAnsweredAt: now }) })
+      // A restricted one's proof saw Chromium answer, on either path.
+      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored && !restricted ? {} : { chromiumAnsweredAt: now }) })
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
       if (readied.length) await recordBrowserEvent(id, 'browser.ready', 'running');
     }

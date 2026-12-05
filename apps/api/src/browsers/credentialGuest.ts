@@ -52,15 +52,15 @@
 // covers the requests Chromium's request interception sees: not WebSocket handshakes, not a value
 // in another encoding (base64, or any a script picks), not DNS lookups. A page's own scripts,
 // third-party ones it loads included, can still send what is typed there anywhere, as when a
-// person types there. A window the login's page opens is closed before its first request: it is
-// held from its start, and only this script lets it go (Chromium runs such a window on the first
-// release of any session holding it, so the CDP proxy's own session and the filter, for a client,
-// leave it held). Each value is typed at most once, in order (username, password, then a code
-// right after the password); a code field must say it is one (autocomplete one-time-code or
-// one-time-code wording; never a zip, postal, promo or coupon code). A form is typed into only
-// when the submit Enter makes (the form's first submit button in tree order, shown or not, inside
-// it or tied to it by form=) and the button a click would press both send to this origin, in this
-// window.
+// person types there. A window the login's page opens is closed before its first request, and a
+// shared worker it starts is closed before it runs: each is held from its start, and only this
+// script lets it go (the CDP proxy's own session, the filter for a client, and another login
+// running at the same time do not). Each value is typed at most once, in order (username,
+// password, then a code right after the password); a code field must say it is one (autocomplete
+// one-time-code or one-time-code wording; never a zip, postal, promo or coupon code). A form is
+// typed into only when the submit Enter makes (the form's first submit button in tree order, shown
+// or not, inside it or tied to it by form=) and the button a click would press both send to this
+// origin, in this window.
 //
 // Statuses: logged_in (typed, and no login form is left), no_login_form (nothing to type: the
 // browser is already signed in, or the page needs a click to show its form), login_failed (the
@@ -237,11 +237,21 @@ function carries(r, values) {
   return values.some((v) => [v, Buffer.from(v, 'utf8').toString('latin1')].some((n) => hay.some((h) => h.includes(n.toLowerCase()))));
 }
 
-/** The login never needs a second window: one its page opens (window.open, a form or link with a
- *  target) is caught paused before it starts (browser-wide auto-attach, waiting for the debugger),
- *  every request of it is refused, and it is closed. Every other new page, the agent's in its own
- *  context, is released at once and left alone. Set once the login's tab exists, so the tab is not
- *  taken for one. */
+/** A context another login named private: a second credential's, on this browser at the same time
+ *  (the lock is per credential). Its windows and shared workers are that login's to let go. */
+function otherLogin(ctx, c) {
+  return c !== ctx && typeof c === 'string' && /^[0-9A-Fa-f]{16,64}$/.test(c) && fs.existsSync(path.join(PRIVATE_DIR, c));
+}
+
+/** The login never needs a second window, nor a shared worker: one its page opens (window.open, a
+ *  form or link with a target) or starts is caught paused before it starts (browser-wide
+ *  auto-attach, waiting for the debugger). A window has every request refused, and is closed. A
+ *  shared worker is closed before it runs (Fetch does not see a shared worker's requests).
+ *  Another login's (otherLogin) is detached without being released: Chromium runs a window on the
+ *  first release of any session holding it, and a shared worker on a release sent as it is
+ *  attached, as below. Every other new page or shared worker, the agent's in its own context, is
+ *  released at once and left alone (a target whose only holder detaches stays held). Set once the
+ *  login's tab exists, so the tab is not taken for one. */
 async function closeNewWindows(cdp, ctx, ours, state) {
   const caught = new Set();
   cdp.handlers.add((m) => {
@@ -252,16 +262,21 @@ async function closeNewWindows(cdp, ctx, ours, state) {
     if (m.method !== 'Target.attachedToTarget' || m.sessionId) return;
     const t = m.params.targetInfo, ps = m.params.sessionId;
     if (t.browserContextId === ctx && t.targetId !== ours) {
+      if (t.type === 'shared_worker') { cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); return; }
       caught.add(ps); state.windows++;
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, ps).catch(() => {})
         .then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {}))
         .then(() => cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}));
       return;
     }
+    if (((t.type === 'page' && t.openerId) || t.type === 'shared_worker') && otherLogin(ctx, t.browserContextId)) {
+      cdp.send('Target.detachFromTarget', { sessionId: ps }).catch(() => {});
+      return;
+    }
     cdp.send('Runtime.runIfWaitingForDebugger', {}, ps).catch(() => {})
       .then(() => cdp.send('Target.detachFromTarget', { sessionId: ps }).catch(() => {}));
   });
-  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }] });
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'page' }, { type: 'shared_worker' }] });
 }
 
 // ── the tab ─────────────────────────────────────────────────────────────────

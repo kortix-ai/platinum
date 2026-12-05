@@ -1461,7 +1461,11 @@ test('the fence: a cold process whose database does not answer opens the agent h
   expect(JSON.parse(s.toGuest.at(-1)!)).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 1 } });
   expect(client.send(consoleMsg)).toBe(1);
   expect(s.toClient).toEqual([]);
+  // A command waits for a read (agentWaits), then, none landing, is refused as fenced.
+  _test.setAgentWaitMs(150);
   expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
+  expect(s.toClient).toEqual([]);
+  await Bun.sleep(300);
   expect(JSON.parse(s.toClient.at(-1)!).result.exceptionDetails.text).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has control of this '
     + 'browser: it has no read of the handoffs yet (its database is not answering), so it holds every agent until a read lands; retry in a few seconds');
   // The stalled poll lands at last: its ack write ran when the database answered, and the read
@@ -1471,6 +1475,65 @@ test('the fence: a cold process whose database does not answer opens the agent h
   expect(_test.fenced()).toBe(false);
   client.send(frameMsg(2));
   expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(2);
+});
+
+test('an agent that reconnects as this process goes idle waits for the read its connection starts, and is not refused (Prod 2026-12-05)', async () => {
+  // Prod: a second connection within a second of the first one's close was refused
+  // "Browser.setDownloadBehavior is refused: ... it has no read of the handoffs yet" (2 of 12).
+  // The connect saw a fresh read (ensureFresh returned at once), then the poll timer found no socket
+  // and went idle (lastReadAt 0) before the new socket was tracked.
+  const fake = fakeDb({ ms: 20 });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.markFresh();
+  _test.setAcked();
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data);
+  await _test.goIdle();
+  expect(_test.fenced()).toBe(true);
+  ws.data.wrapClient(ws);
+  // Playwright's and agent-browser's connect sends these at once.
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Browser.getVersion' }))).toBe(true);
+  expect(cdpMessage(ws, msg({ id: 2, method: 'Browser.setDownloadBehavior', params: { behavior: 'allowAndName', downloadPath: '/tmp', eventsEnabled: true } }))).toBe(true);
+  expect(s.toClient).toEqual([]);
+  await Bun.sleep(200);
+  expect(_test.fenced()).toBe(false);
+  // Both went on to the browser, in order, under the agent's own ids; nothing was refused.
+  expect(s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method])).toEqual([[1, 'Browser.getVersion'], [2, 'Browser.setDownloadBehavior']]);
+  expect(s.toClient).toEqual([]);
+  // Read now: the next command goes straight on.
+  expect(cdpMessage(ws, msg({ id: 3, method: 'Browser.getVersion' }))).toBe(false);
+});
+
+test('a first read slower than the connect\'s own 2 s wait: the agent opens fenced, and its commands wait for that read instead of being refused', async () => {
+  // A process's first read opens its own database client: it can outlast ensureFresh's 2 s.
+  const fake = fakeDb({ ms: 900 });
+  const { ws, s, openedMs } = await agentOn(fake);
+  expect(openedMs).toBeGreaterThanOrEqual(1900);
+  expect(_test.fenced()).toBe(true);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Browser.setDownloadBehavior', params: { behavior: 'default' } }))).toBe(true);
+  expect(s.toClient).toEqual([]);
+  // The read (an ack write, the read, its ack: 3 x 0.9 s) lands; the command goes on.
+  await Bun.sleep(1500);
+  expect(_test.fenced()).toBe(false);
+  expect(s.toGuest.map((m) => JSON.parse(m).method)).toContain('Browser.setDownloadBehavior');
+  expect(s.toClient).toEqual([]);
+});
+
+test('a read that shows a handoff holds the waiting commands under it, never lets them through unjudged', async () => {
+  const fake = fakeDb({ ms: 20, active: () => [handoff({ block: 'all' })] });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  const { ws, s } = socket();
+  _test.setAgentWaitMs(1000);
+  await tagCdpSocket(ws.data);
+  await _test.goIdle();
+  ws.data.wrapClient(ws);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.cookie' } }))).toBe(true);
+  await Bun.sleep(200);
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_A');
+  expect(s.toGuest.filter((m) => JSON.parse(m).method === 'Runtime.evaluate')).toEqual([]);
+  expect(JSON.stringify(JSON.parse(s.toClient.at(-1)!))).toContain('a person has control of this browser (handoff hnd_A)');
 });
 
 test('no fence before FENCE_AFTER_MS (8 s): a process whose reads stop landing keeps its agents for 8 s after the last one was sent, then holds them', async () => {

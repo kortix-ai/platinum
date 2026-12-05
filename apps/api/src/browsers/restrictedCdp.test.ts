@@ -107,7 +107,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // (#4063 with #3923's per-answer filter, private contexts and remote objects, and #4121's login
 // window left held). #4116's action speed rides along without a raise of its own: its fast path runs
 // only when the CDP proxy passes fastAnswers, which only a browser created with the flag's env does.
-const PINNED = { generation: 4, filter: '2dee0b633ebfee6377a82e864e94c8fc12d2181039159054b39c5c03a79735dc', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// So does the wave-3 check's fix (still 4, unreleased): no event names a private target or context,
+// one only the discovery session saw included, no command names one, and a deeply nested sessionId
+// is not walked.
+const PINNED = { generation: 4, filter: '9744dde07b9915be5057d9abea5da5519b0a9eb9e67809c6ccceeb260b2ee639', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
