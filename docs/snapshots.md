@@ -133,6 +133,11 @@ Files created after the snapshot are gone. Files deleted after it come back. The
 
 Boot a new sandbox from one of this sandbox's snapshots. With no id, it uses the latest snapshot.
 
+```sandbox-motion
+clone
+One snapshot starts many sandboxes with the same prepared state.
+```
+
 ```ts
 const c = await sbx.clone({ snapshotId: snap.id });
 const copy = await client.sandboxes.connect(c.id);
@@ -159,6 +164,11 @@ A clone has the size of its source, counts against your organization's total, an
 In the dashboard, open the menu of a running sandbox and click **Fork**.
 
 Fork a `running` sandbox to snapshot it and boot a copy in one call.
+
+```sandbox-motion
+fork
+A fork snapshots the source and boots a copy. The source keeps running.
+```
 
 ```ts
 const f = await sbx.fork();

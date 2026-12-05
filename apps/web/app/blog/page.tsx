@@ -42,8 +42,8 @@ function Byline({ post }: { post: Post }) {
 
 function Card({ post }: { post: Post }) {
   return (
-    <article className="pt-bl-card">
-      <div className="pt-bl-img pt-bl-img-video"><BlogCover post={post} /></div>
+    <article className="pt-bl-card sx-hover">
+      <div className="pt-bl-img pt-bl-img-video"><BlogCover post={post} motion="hover" /></div>
       <time className="pt-bl-time" dateTime={post.date}>{formatDate(post.date)}</time>
       <h3 className="pt-bl-h3"><a className="pt-bl-link" href={post.url}>{post.title}</a></h3>
       <p className="pt-bl-desc">{post.description}</p>

@@ -222,7 +222,9 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
 - **Hard rules on the site:** `border-radius: 0` everywhere (forced by `.landing-root *`); 1px hairlines
   (`--pt-hair`) are the only border; one frame per artifact (no nested boxes, floating strips or overlapping
   cards); no shadows on the page; hover changes colour in 140–160 ms ease; content does not move on its own
-  (the console showcase is the one sanctioned exception); honour `prefers-reduced-motion` (the WebGL journey
+  (the console showcase is one sanctioned exception; the sandbox scenes in `components/sandbox-motion` are the
+  other, owner call 2026-12-05: a scene moves only to show a real state change, loops in the docs and on the
+  newest blog post, plays on hover on a blog card, and never fades in on scroll); honour `prefers-reduced-motion` (the WebGL journey
   holds still and moves only with the scroll: `app/_landing/motion.ts`, pinned by `test/landing-motion.test.ts`).
 - **Themes:** dark is the default. Light applies only when `localStorage['pt-theme'] === 'light'`, set pre-paint
   by the script in `app/layout.tsx` and toggled by `theme-toggle.tsx`. Never follow `prefers-color-scheme` on

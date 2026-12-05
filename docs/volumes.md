@@ -168,6 +168,11 @@ On a block volume, `detach` commits first. Pass `commit: false` to drop the unco
 
 Share a volume by mounting the same shared volume in each sandbox. Every mount reads and writes the same files.
 
+```sandbox-motion
+volume
+Two sandboxes mount the same shared volume. Each mount goes from `pending` to `mounted`.
+```
+
 ```ts
 const team = await client.volumes.create("team");
 const workers = await Promise.all([1, 2, 3].map(() =>

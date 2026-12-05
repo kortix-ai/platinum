@@ -7,6 +7,11 @@ description: Create, find, rename, configure and delete sandboxes, the isolated 
 
 A sandbox is an isolated microVM created from a [template](templates.md). Use it to run untrusted code, agents, or a full development workload.
 
+```sandbox-motion
+create
+A new sandbox boots from its template. Its state goes from `provisioning` to `running`.
+```
+
 Manage sandboxes in the **Sandboxes** tab of the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A sandbox keeps its disk until you delete it, or until a [cleanup timer](sandboxes-auto-stop.md) deletes it.
 
 ## Quickstart

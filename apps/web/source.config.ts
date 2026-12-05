@@ -6,6 +6,7 @@ import { applyMdxPreset, defineCollections, defineConfig, defineDocs, frontmatte
 import { rehypeCodeDefaultOptions, remarkMdxMermaid } from 'fumadocs-core/mdx-plugins';
 import remarkCodeTabs from './lib/remark-code-tabs';
 import remarkCallouts from './lib/remark-callouts';
+import remarkSandboxMotion from './lib/remark-sandbox-motion';
 import remarkMdLinks from './lib/remark-md-links';
 import remarkExpandableTables from './lib/remark-expandable-tables';
 import remarkBlog from './lib/remark-blog';
@@ -73,7 +74,7 @@ export default defineConfig({
     // Plain .md → Fumadocs components: adjacent multi-language code blocks
     // become Tabs; **Lead-in:** blockquotes become Callouts. Keeps the source
     // markdown portable (still renders fine as raw .md on the control plane).
-    remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts, remarkMdLinks, remarkExpandableTables],
+    remarkPlugins: [remarkSandboxMotion, remarkMdxMermaid, remarkCodeTabs, remarkCallouts, remarkMdLinks, remarkExpandableTables],
     rehypeCodeOptions,
   },
 });
