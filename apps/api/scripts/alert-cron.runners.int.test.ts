@@ -130,14 +130,14 @@ describe('runner alerts: evaluate', () => {
 
     expect(fired({ runnerWebhookSilentSec: 3599 })).toEqual([]);
     const w = fired({ runnerWebhookSilentSec: 3 * 3600 });
-    expect(w.map((a) => [a.key, a.severity, a.count])).toEqual([['runner_webhooks_silent', 'critical', 180]]);
+    expect(w.map((a) => [a.key, a.severity, a.count])).toEqual([['runner_webhooks_silent', 'critical', 3]]);
   });
 });
 
 describe('runner alerts: on Postgres', () => {
   dbTest('gather() answers every runner check on the migrated schema', async () => {
     const g = await gather(pg!, cfg);
-    for (const k of RUNNER_KEYS) {
+    for (const k of [...RUNNER_KEYS, 'runnerControllerAgeSec', 'runnerQueueP90Sec', 'runnerOrgsAtCap', 'runnerCapDetail'] as const) {
       expect(g.keys).toContain(k);
       expect(g.failed).not.toContain(k);
     }
@@ -246,5 +246,109 @@ describe('runner alerts: on Postgres', () => {
     expect(silent).toBeGreaterThanOrEqual(180 * 60);
     expect(silent).toBeLessThan(182 * 60);
     expect(fired({ runnerWebhookSilentSec: silent }).map((a) => a.key)).toEqual(['runner_webhooks_silent']);
+  });
+});
+
+// The runner cap. The controller's heartbeat carries, per org, when its pass
+// first and last saw the org at its runner cap (capped: since, seen_at), and
+// every stretch at cap, ended or not (cap_spans). Only waits that began while
+// the org was already at its cap are the cap's: a job already waiting when the
+// cap was reached still counts, and an observation no pass renewed for 5
+// minutes is not current.
+describe('runner alerts: the runner cap', () => {
+  type Seen = { sinceMin: number; seenMin: number; live: number; cap: number; waiting: number };
+  /** The controller heartbeat, its times given in minutes before the transaction's now(). */
+  async function capBeat(tx: Tx, o: { capped?: Record<string, Seen>; ended?: Record<string, Array<{ sinceMin: number; untilMin: number }>> }) {
+    const [row] = await tx`SELECT now() AS t`;
+    const at = (min: number) => new Date(new Date(row!.t).getTime() - min * 60_000).toISOString();
+    const capped: Record<string, unknown> = {};
+    const spans: unknown[] = [];
+    for (const [k, c] of Object.entries(o.capped ?? {})) {
+      capped[k] = { live: c.live, cap: c.cap, waiting: c.waiting, since: at(c.sinceMin), seen_at: at(c.seenMin) };
+      spans.push({ org: k, since: at(c.sinceMin), until: at(c.seenMin), open: true });
+    }
+    for (const [k, ss] of Object.entries(o.ended ?? {})) for (const s of ss) spans.push({ org: k, since: at(s.sinceMin), until: at(s.untilMin) });
+    await tx`DELETE FROM region_state WHERE key = 'runners.controller'`;
+    await tx`INSERT INTO region_state (key, value, updated_by) VALUES ('runners.controller',
+             ${tx.json({ passed_at: at(0), capped, cap_spans: spans } as any)}, 'alert-cron.runners.int.test')`;
+  }
+  /** A job that started: created `createdMin` and started `startedMin` minutes before now(). */
+  async function started(tx: Tx, createdMin: number, startedMin: number) {
+    const id = 9_500_000 + ++seq;
+    await tx`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, created_at, seen_at, started_at)
+             VALUES (${org}, ${id}, ${id}, 'acme/app', 'build', 'platinum-4cpu', 'in_progress',
+                     now() - make_interval(mins => ${createdMin}), now() - make_interval(mins => ${createdMin}),
+                     now() - make_interval(mins => ${startedMin}))`;
+  }
+  const atCap = (sinceMin: number, seenMin = 0): Record<string, Seen> => ({ [org]: { sinceMin, seenMin, live: 3, cap: 3, waiting: 2 } });
+
+  dbTest('p90: slow starts that began before the org reached its cap still count', async () => {
+    const p90 = await onEmptyRunners(async (tx) => {
+      await repo(tx, 'acme/app', true);
+      for (let i = 0; i < 3; i++) await started(tx, 12, 2);       // 10 min waits, begun before the cap (8 min ago)
+      await capBeat(tx, { capped: atCap(8) });
+      return measure(tx, 'runnerQueueP90Sec');
+    });
+    expect(p90).toBe(600);
+  });
+
+  dbTest('p90: waits that began at cap are left out', async () => {
+    const p90 = await onEmptyRunners(async (tx) => {
+      await repo(tx, 'acme/app', true);
+      for (let i = 0; i < 3; i++) await started(tx, 7, 1);        // began 1 min after the cap was reached
+      for (let i = 0; i < 3; i++) await job(tx, { repo: 'acme/app', status: 'queued', createdMin: 6, seenMin: 6 });
+      await capBeat(tx, { capped: atCap(8) });
+      return measure(tx, 'runnerQueueP90Sec');
+    });
+    expect(p90).toBe(0);
+  });
+
+  dbTest('p90: after the cap ends, only the wait past its end counts', async () => {
+    const p90 = await onEmptyRunners(async (tx) => {
+      await repo(tx, 'acme/app', true);
+      // At cap from 20 to 10 min ago; these began waiting 15 min ago and started 4 min ago.
+      for (let i = 0; i < 3; i++) await started(tx, 15, 4);
+      await capBeat(tx, { ended: { [org]: [{ sinceMin: 20, untilMin: 10 }] } });
+      return measure(tx, 'runnerQueueP90Sec');
+    });
+    expect(p90).toBe(360);
+  });
+
+  dbTest('queue_stuck: a job queued before the cap was reached still pages; one queued at cap does not', async () => {
+    const r = await onEmptyRunners(async (tx) => {
+      await repo(tx, 'acme/app', true);
+      await capBeat(tx, { capped: atCap(25) });
+      await job(tx, { repo: 'acme/app', status: 'queued', createdMin: 20, seenMin: 20 });   // began at cap
+      const capOnly = [await measure(tx, 'runnerQueueStuck'), await measure(tx, 'runnerQueueDetail')];
+      await job(tx, { repo: 'acme/app', status: 'queued', createdMin: 40, seenMin: 40 });   // waiting before the cap
+      return { capOnly, before: [await measure(tx, 'runnerQueueStuck'), await measure(tx, 'runnerQueueDetail')] };
+    });
+    expect(r.capOnly).toEqual([0, '']);
+    expect(r.before[0]).toBe(1);
+    expect(r.before[1]).toBe(`${org} acme/app platinum-4cpu (1 queued, oldest 40m)`);
+  });
+
+  dbTest('an observation no pass renewed ages out, though the heartbeat is fresh', async () => {
+    const r = await onEmptyRunners(async (tx) => {
+      await repo(tx, 'acme/app', true);
+      // Last seen at cap 30 min ago (a suspended org, a failing per-org pass).
+      await capBeat(tx, { capped: atCap(60, 30) });
+      await job(tx, { repo: 'acme/app', status: 'queued', createdMin: 20, seenMin: 20 });   // after the last sighting
+      return { atCap: await measure(tx, 'runnerOrgsAtCap'), detail: await measure(tx, 'runnerCapDetail'), stuck: await measure(tx, 'runnerQueueStuck') };
+    });
+    expect(r).toEqual({ atCap: 0, detail: '', stuck: 1 });
+  });
+
+  dbTest('a fresh observation: the org is at cap, named with its live runner VMs', async () => {
+    const r = await onEmptyRunners(async (tx) => {
+      await capBeat(tx, { capped: atCap(3) });
+      return { n: await measure(tx, 'runnerOrgsAtCap'), detail: await measure(tx, 'runnerCapDetail') };
+    });
+    expect(r).toEqual({ n: 1, detail: `${org}: 3/3 live runner VMs, 2 jobs waiting` });
+    const a = evaluate({ ...zero, runnerOrgsAtCap: r.n } as Metrics, cfg, undefined, '', '', '', '', '', '', '', '', '', r.detail)
+      .find((x) => x.key === 'runner_org_at_cap')!;
+    // The cap counts every live VM (creating, booting, idle, busy, reaping), not the busy ones.
+    expect(a.message).toContain('live runner VMs (creating, booting, idle, busy or reaping)');
+    expect(a.message).not.toMatch(/runners busy|allows busy/);
   });
 });

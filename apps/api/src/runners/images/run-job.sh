@@ -85,11 +85,16 @@ cd "$ROOT/home/runner/actions-runner"
 # /healthz; otherwise the bridge, as before. CI_RUNNER_CACHE_VSOCK=0: bridge only.
 CI_CACHE_URL=
 ci_cache_healthy() { # url: 0 when it is the runner cache; prints its answer otherwise
-  local body=
-  for _ in 1 2 3; do
-    body="$(curl -fsS --max-time 2 "${1}healthz" 2>/dev/null)" || body=
+  # The runner starts only after this answer, so a missing cache must cost
+  # little: nothing listening (curl 7, refused) is an answer at once, a port
+  # the host's firewall drops gives up after 1 s per try, and a cache that
+  # accepts but does not answer gets two tries, not three.
+  local body= rc
+  for _ in 1 2; do
+    rc=0
+    body="$(curl -fsS --connect-timeout 1 --max-time 2 "${1}healthz" 2>/dev/null)" || { rc=$?; body=; }
     [ "$body" = "platinum-runner-cache ok" ] && return 0
-    [ -n "$body" ] && break
+    [ -n "$body" ] || [ "$rc" = 7 ] && break
     sleep 0.3
   done
   printf '%s' "$body"

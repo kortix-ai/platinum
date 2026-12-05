@@ -130,6 +130,13 @@ func (c *Client) LibRenameFlags(p1 uint64, n1 string, p2 uint64, n2 string, flag
 	return c.renameEntry(p1, n1, p2, n2, flags)
 }
 
+// LibRenameIf is LibRename over a target that must still be ifDest ("*":
+// it exists; "<ino>.<ver>": that inode at that version), checked in
+// metad's rename transaction: ESTALE (nothing done) when it is not.
+func (c *Client) LibRenameIf(p1 uint64, n1 string, p2 uint64, n2 string, ifDest string) syscall.Errno {
+	return c.renameEntryIf(p1, n1, p2, n2, 0, ifDest)
+}
+
 // LibCreate: open(O_CREAT|O_EXCL) of an empty file, closed at once.
 func (c *Client) LibCreate(parent uint64, name string, mode uint32) (uint64, syscall.Errno) {
 	in, _, errno := c.createEntry(wire2.OCreate, parent, name, mode, 0, 0, true, "", 0)

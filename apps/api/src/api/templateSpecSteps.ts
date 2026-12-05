@@ -8,6 +8,53 @@ import { z } from 'zod';
 export const TEMPLATE_CMD_MAX = 16_384;
 export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_CMD_MAX} characters`);
 
+// A GLOBAL template's entrypoint (org_id NULL: made by a platform admin or the
+// control plane, such as the browser recipes in browsers/image.ts, whose guest
+// programs ride in it) may be longer. The templates column is text, and every
+// build hands it to template-from-docker.sh as one argument (host-agent
+// templates.go), which writes it into /sbin/pt-app as `exec sh -c
+// "<entrypoint>"`, one argument of one exec in the guest: Linux holds one
+// argument to MAX_ARG_STRLEN, 131072 bytes. A spec build also writes it as one
+// Dockerfile line, `CMD ["sh", "-c", <the entrypoint as Go's JSON>]`
+// (specToDockerfile), and the hosts' builder keeps a line only up to
+// SPEC_LINE_MAX_BYTES. So a global entrypoint takes up to
+// TEMPLATE_ENTRYPOINT_MAX_GLOBAL bytes of UTF-8 whose line is at most
+// SPEC_LINE_MAX_BYTES, on every route, so the template can be built either way.
+// Both are bytes, not characters: a character may take up to 4 bytes in the
+// argument and the line. The browser supervisor's line is 1.03 times its length
+// (mostly base64), so it has room to about 63500 characters. Tenant templates
+// keep TEMPLATE_CMD_MAX (characters, at most 65536 bytes).
+export const TEMPLATE_ENTRYPOINT_MAX_GLOBAL = 65_536;
+/** The longest Dockerfile line the hosts' builder keeps. podman 4.9.3 (Ubuntu 24.04's, what
+ *  host-install.sh installs), building as uid 1000: a CMD line of 65535 bytes is kept whole; one
+ *  of 65536 bytes or more is dropped with every line after it, and the build still exits 0. */
+export const SPEC_LINE_MAX_BYTES = 65_535;
+/** The entrypoint's Dockerfile line as host-agent specToDockerfile writes it, in bytes. Go's
+ *  json.Marshal also escapes <, > and & and U+2028/U+2029 as \uXXXX, where JSON.stringify writes
+ *  them as they are; everything else they write alike (a lone surrogate counts 6 bytes here,
+ *  fewer in Go, so this never undercounts). */
+export function specCmdLineBytes(entrypoint: string): number {
+  const json = JSON.stringify(entrypoint).replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return Buffer.byteLength(`CMD ["sh", "-c", ${json}]`, 'utf8');
+}
+const templateEntrypointGlobal = z.string()
+  .refine((s) => Buffer.byteLength(s, 'utf8') <= TEMPLATE_ENTRYPOINT_MAX_GLOBAL,
+    { message: `at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} bytes of UTF-8`, abort: true })
+  .refine((s) => specCmdLineBytes(s) <= SPEC_LINE_MAX_BYTES,
+    `at most ${SPEC_LINE_MAX_BYTES} bytes as a spec build's Dockerfile line (CMD ["sh", "-c", <the entrypoint as JSON>]); <, > and & take 6 bytes there`);
+/** The entrypoint field of a route that can make or edit a global template (from-image,
+ *  from-spec, from-build, PATCH). Only a platform admin can make a template global or edit one:
+ *  anyone else's is templateCmd, exactly as before. An admin's is read as any string (the /v1
+ *  body cap bounds it) and held to its template's bound by scopedEntrypoint once the route knows
+ *  the scope, so an admin's tenant template gets the same 400 as anyone's. */
+export const entrypointFor = (auth: { role: string }) => (auth.role === 'admin' ? z.string() : templateCmd);
+/** An entrypoint over its template's bound: TEMPLATE_CMD_MAX for a tenant template (orgId set),
+ *  TEMPLATE_ENTRYPOINT_MAX_GLOBAL and SPEC_LINE_MAX_BYTES for a global one. Throws the ZodError the
+ *  route's body parse would, which the route's onError answers 400. */
+export function scopedEntrypoint(orgId: string | null, entrypoint: string | null | undefined): void {
+  z.object({ entrypoint: (orgId === null ? templateEntrypointGlobal : templateCmd).nullish() }).parse({ entrypoint });
+}
+
 // A template's version string. PATCH held it to 64; from-image and from-spec
 // took any length (only the 8 MiB /v1 body cap bounded it). Longest on prod: 19.
 export const TEMPLATE_VERSION_MAX = 64;

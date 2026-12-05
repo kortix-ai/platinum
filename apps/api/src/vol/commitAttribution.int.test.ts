@@ -297,8 +297,9 @@ dbTest('control plane: two commit calls of one upload that the stand-in gateway 
   const a = await app();
   const p = await json(await post(a, `/v1/volumes/${volId}/files/upload`, planBody({})));
   // This pins the control plane only: the answer is read from the recorded
-  // row. It does not make such calls safe on a real gateway, which builds the
-  // commit twice (see commitUpload); the API does not support them.
+  // row. The stand-in builds the same image twice; a real gateway builds an
+  // upload's commit once (uploadRemoves.int.test.ts, volgw
+  // upload_removes_test.go).
   // The stand-in answers neither call until both have reached it, so both read
   // the upload as not committed before either one lands the commit.
   let release!: () => void;
@@ -372,7 +373,10 @@ dbTest('a new folder answers with the commit result, files and path, and no pair
   // the CommitResult fields plus the two named beside them. No pair.
   const declared = RESPONSES['POST /v1/volumes/{v}/files/folder'] ?? {};
   expect(Object.keys(declared)).toEqual([String(r.status)]);
-  const [commitResult, beside] = (declared['201'] as any).allOf;
+  // A block volume's answer is the first of the two kinds (a shared volume's is the second).
+  const [block, shared] = (declared['201'] as any).oneOf;
+  expect(shared).toEqual({ $ref: '#/components/schemas/SharedfsFileWrite' });
+  const [commitResult, beside] = block.allOf;
   expect(commitResult).toEqual({ $ref: '#/components/schemas/CommitResult' });
   const declaredKeys = [...Object.keys((COMPONENTS.CommitResult as any).properties), ...Object.keys(beside.properties)];
   expect(declaredKeys.sort()).toEqual(Object.keys(answer).sort());

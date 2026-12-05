@@ -7,6 +7,7 @@
 // top: the template pin, waiting until Chromium's CDP endpoint answers, the
 // CDP URL, and a status read off the sandbox's state.
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, count, desc, eq, inArray, isNull, like, or, sql } from 'drizzle-orm';
@@ -27,10 +28,11 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { cfgBool, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
-  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
+  BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HEADFUL_WORK_AREA, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  SUM_ENV,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type Fingerprint, type FingerprintInput } from './fingerprint';
 import type { Geo } from './geo';
@@ -315,7 +317,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
  *  (admin only, checked there too). Optional: the home region builds it by itself. Elsewhere it
  *  only reads it: a build there would pin every create that names no region to that region. */
 export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
-  const { template: name, build } = BROWSER_KINDS[kind];
+  const { template: name, build, route } = BROWSER_KINDS[kind];
   const t = await currentTemplate(kind);
   if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
   if (!isHomeRegion()) {
@@ -325,7 +327,7 @@ export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
   app.route('/', templatesRoute);
-  const res = await app.request('/from-image', {
+  const res = await app.request(route, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(build),
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };
@@ -456,6 +458,9 @@ type CreateInput = {
   proxy?: ProxyRequest;
   /** "restricted": every CDP client goes through the guest's filter (guest/cdp-filter.cjs). */
   cdp_access?: CdpAccess;
+  /** CDP clients' Runtime domain reaches Chromium: they get the page's console calls and uncaught
+   *  errors, and pages can tell a client is attached (guest/cdp-proxy.cjs part 4). Off by default. */
+  console_events?: boolean;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
   /** With web_bot_auth: sign under this org key (signingKeys.ts keyForCreate) instead of the platform's. */
@@ -531,6 +536,23 @@ async function setUpProxy(
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
+/**
+ * START=2 and SUM for an env that releases a restored guest (it carries PT_BROWSER_START): the
+ * guest exports it only once the file it reads holds exactly these lines (image.ts
+ * ENV_COMPLETE_WAIT). SUM is the sha256 of the PT_BROWSER_ lines but SUM, as KEY=VALUE, sorted
+ * bytewise, each ending in a newline: what `grep | LC_ALL=C sort | sha256sum` computes there.
+ */
+export function withEnvSum(env: Record<string, string>): Record<string, string> {
+  if (!(START_ENV_KEY in env)) return env;
+  const out: Record<string, string> = { ...env, [START_ENV_KEY]: '2' };
+  delete out[SUM_ENV];
+  const lines = Object.entries(out).filter(([k]) => k.startsWith('PT_BROWSER_')).map(([k, v]) => `${k}=${v}`)
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  out[SUM_ENV] = createHash('sha256').update(lines.map((l) => l + '\n').join('')).digest('hex');
+  return out;
+}
+const START_ENV_KEY = 'PT_BROWSER_START';
+
 async function initialize(
   auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
@@ -546,15 +568,16 @@ async function initialize(
     const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
     const proxyCountry = proxy?.country?.toUpperCase();
     if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
-    // Headful: the screen is the virtual display's and the window is maximized on it, so the
-    // fingerprint says what the page will read (image.ts HEADFUL_SCREEN) rather than a drawn size.
+    // Headful: the screen is the virtual display's and the window is maximized in its work area,
+    // so the fingerprint says what the page will read (image.ts HEADFUL_SCREEN, HEADFUL_WORK_AREA)
+    // rather than a drawn size.
     const draw = (fin: FingerprintInput): Fingerprint => {
       const drawn = fingerprintFor(input.profileId ?? id, fin);
       return kind === 'headful' ? {
         ...drawn,
         screen: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
-        workArea: { top: 0, bottom: 0 },
-        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height },
+        workArea: { ...HEADFUL_WORK_AREA },
+        window: { width: HEADFUL_SCREEN.width, height: HEADFUL_SCREEN.height - HEADFUL_WORK_AREA.top - HEADFUL_WORK_AREA.bottom },
       } : drawn;
     };
     const fp = input.fingerprint === false || template.name !== BROWSER_KINDS[kind].template ? null : draw(fpIn);
@@ -573,10 +596,12 @@ async function initialize(
     // the create answers. Measured on Dev 2026-12-03: 4.6-6.0 s per managed create against 1.2 s.
     const quickProxy = proxy?.type === 'managed' && fp !== null && !follow;
     // The mode in the env too: the guest's CDP proxy refuses every client until the filter is in.
-    const envVars = {
+    // console_events in the env as well, so every start and resume of the box keeps it.
+    const envVars = withEnvSum({
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}), ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed').join(' ') } : {}),
-    };
+    });
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
       envVars: Object.keys(envVars).length ? envVars : undefined,
@@ -616,7 +641,7 @@ async function initialize(
     // load) is handed out once its sandbox runs and its CDP proxy listens: its Chromium starts as
     // the restore ends, and the proxy holds a client's upgrade until Chromium answers and the
     // fingerprint's session is on it (guest/cdp-proxy.cjs). The listening check also releases a
-    // guest whose host did not write the create's env (image.ts CAPTURE_HOLD). The CDP probe still
+    // guest whose host did not write the create's env (image.ts captureHold). The CDP probe still
     // runs, unawaited. Anything else, or a restored guest whose proxy does not listen in time,
     // waits for Chromium as before. A restricted browser waits too: its filter goes in first.
     const sid = sandboxId;
@@ -638,6 +663,7 @@ async function initialize(
     }
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
+    if (input.console_events) await markConsoleEvents(auth, id, sid);
     if (input.prepare) {
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
@@ -663,7 +689,20 @@ async function initialize(
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
-  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full' };
+  return { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
+}
+
+// console_events in the guest as a file too (image.ts CONSOLE_EVENTS_FILE), written before the
+// create answers, so the CDP proxy sees it at the first client even on a guest restored from the
+// template's image that started before the host wrote the create's env (image.ts CAPTURE_HOLD). A
+// create that asked for it fails rather than hand out a browser whose clients get no console events.
+async function markConsoleEvents(auth: AuthCtx, id: string, sandboxId: string): Promise<void> {
+  let ok = false;
+  try { ok = ((await execInvm(sandboxId, consoleEventsMarkCmd(), 15_000))?.exit_code ?? 1) === 0; } catch { /* reported below */ }
+  if (ok) return;
+  const why = 'console events could not be turned on in the browser';
+  await failAndClean(auth, id, why);
+  throw new BrowserError(500, 'browser_console_events_failed', why);
 }
 
 /** How long the proof waits for a client to get through the filter (Chromium may be starting). */

@@ -1,10 +1,10 @@
 ---
 icon: FilePy
 title: Python SDK
-description: The typed Python client for Platinum, in sync and async form.
+description: The Python client for the Platinum API, sync and async, with every method listed by resource.
 ---
 
-`platinum-sdk` is the typed Python client for the Platinum API. It covers sandboxes, templates, volumes, and webhooks. Use it in server-side Python; the [TypeScript SDK](typescript.md) has the same surface.
+`platinum-sdk` is the Python client for the Platinum API. This page lists its methods by resource, with one example each. The [TypeScript SDK](typescript.md) page has the same sections in the same order.
 
 ## Install
 
@@ -12,35 +12,47 @@ description: The typed Python client for Platinum, in sync and async form.
 pip install platinum-sdk
 ```
 
-The package requires Python 3.9+ and has one dependency (`httpx`). It is fully typed (PEP 561).
+The package needs Python 3.9 or later and depends only on `httpx`. It ships type hints (PEP 561). Use it on a server, because the client holds your API key.
 
-## Quickstart
+Optional extras run other frameworks' agent tools in a sandbox:
+
+| Framework | Install | Guide |
+| --- | --- | --- |
+| OpenAI Agents SDK | `pip install 'platinum-sdk[openai-agents]'` | [OpenAI Agents SDK](../frameworks/openai-agents.md) |
+| LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](../frameworks/deepagents.md) |
+| Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]'` | [Pydantic AI](../frameworks/pydantic-ai.md) |
+| Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](../frameworks/adk.md) |
+
+## Create a client
+
+Create a client with your API key and the API URL.
 
 ```python
+import os
 from platinum import Platinum
 
-client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
 
-sbx = client.sandboxes.create(
-    template="pt-base",
-    expose=[{"port": 8000, "public": True}],
-    wait_for_running=True,
-)
-print(sbx.exposed_url(8000))
-
-print(sbx.exec(["python3", "-c", "print(2 + 2)"]).check().stdout)
-sbx.sh("echo $HOME && ls /")
-
+sbx = client.sandboxes.create(template="pt-base", wait_for_running=True)
+r = sbx.exec(["echo", "hello"])
+print(r.exit_code, r.stdout)   # 0 'hello\n'
 sbx.delete()
+client.close()
 ```
 
-## Client
+| Argument | Default |
+| --- | --- |
+| `token` | `PT_TOKEN`. The constructor raises `ValueError` when neither is set |
+| `api_url` | `PLATINUM_API_URL`, then `PT_API_URL`, then `https://api.platinum.dev` |
+| `timeout` | `60.0` seconds, the deadline for one request |
+| `retries` | `3`. See [Handle errors and retries](#handle-errors-and-retries) |
+| `transport` | The default `httpx` transport |
 
-The `timeout` argument bounds each request. The default is 60 seconds. Close the client with `client.close()`.
+Close the client with `client.close()`, or use it as a context manager (`with Platinum() as client:`).
 
-## Async
+### Use the async client
 
-`AsyncPlatinum` mirrors `Platinum` one to one over `httpx.AsyncClient`. The methods and arguments are the same, awaited. Everything below applies to both clients.
+`AsyncPlatinum` has the same methods and arguments as `Platinum`. Await each call.
 
 ```python
 from platinum import AsyncPlatinum
@@ -48,367 +60,372 @@ from platinum import AsyncPlatinum
 async with AsyncPlatinum() as client:
     sbx = await client.sandboxes.create(template="pt-base", wait_for_running=True)
     print((await sbx.exec(["uname", "-a"])).stdout)
-
     async for row in client.sandboxes.iter(state="running"):
         print(row["id"])
-
     await sbx.delete()
 ```
 
-Close a standalone async client with `await client.aclose()`. The async client builds templates with `await client.templates.build(tpl, name)`. The sync client uses `tpl.build(client, name)`.
+Close a standalone async client with `await client.aclose()`.
 
-## Sandboxes
+## Manage sandboxes
 
-`create` returns a `Sandbox` handle. Pass `template` (a prebuilt name or id) or `image` (a `Template` builder). Do not pass both.
+Create a sandbox by template name. `wait_for_running=True` returns when the sandbox is `running`.
 
 ```python
 sbx = client.sandboxes.create(
-    template="pt-base",
-    cpu=2, ram_mb=2048,
-    env={"STAGE": "prod"},
+    template="pt-base", name="worker-1", cpu=2, ram_mb=2048, env={"STAGE": "dev"},
     wait_for_running=True,
 )
+page = client.sandboxes.list(state="running", limit=20)
+# {"rows": [...], "total": ..., "offset": 0, "limit": 20, "has_more": ...}
 ```
 
-`create` also accepts lifecycle timers, `ssh_keys`, `gpus`, `metadata`, and `volumes`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [networking](../networking.md), and [volumes](#volumes).
+`create(**kwargs)` returns a `Sandbox` handle. Pass `template` or `image` (a [`Template`](#build-templates) builder), not both. The other keyword arguments are `name`, `region`, `runtime`, `pool`, `pool_fallback`, `cpu`, `ram_mb`, `disk_gb`, `env`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `auto_resume`, `parent_id`, `metadata`, `expose`, `network`, `secrets` and `volumes`. See [Sandboxes](../sandboxes.md) for what each one does.
 
-Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the handle with `sbx.exposed_url(port)`.
+`wait_for_running` and `wait_timeout_ms` control the wait. A wait that expires raises `PlatinumTimeoutError`.
 
-**Find and list:**
+| `client.sandboxes` | Returns |
+| --- | --- |
+| `create(**kwargs)` | `Sandbox` |
+| `get(sandbox_id)` | The sandbox state (`dict`) |
+| `connect(sandbox_id)` | `Sandbox` for an existing sandbox. Raises `NotFoundError` when it does not exist |
+| `list(limit=50, offset=0, state=None, runtime=None, parent_id=None, roots_only=False)` | `{rows, total, offset, limit, has_more}` |
+| `iter(state=None, page_size=100)` | A generator over every sandbox |
+| `children(sandbox_id)` | The sandboxes created with `parent_id=sandbox_id` |
+| `rename(sandbox_id, name)` | The sandbox state. `None` clears the name |
+| `update(sandbox_id, name=None, auto_resume=None)` | The sandbox state |
+| `delete(sandbox_id)` | `None` |
 
-| Method | Returns |
-|---|---|
-| `sandboxes.get(id)` | raw row (`dict`) |
-| `sandboxes.connect(id)` | hydrated `Sandbox` handle (404 raises `NotFoundError`) |
-| `sandboxes.list(limit=50, offset=0, state=None, runtime=None)` | `{rows, total, has_more}` |
-| `sandboxes.iter(state=None, page_size=100)` | generator over every page |
-| `sandboxes.rename(id, name)` | set or clear the name (`None` clears; 409 if taken) |
-| `sandboxes.delete(id)` | delete (also `sbx.delete()`) |
+### Control a sandbox
 
-### Lifecycle
+| `Sandbox` | Returns |
+| --- | --- |
+| `refresh()` | The sandbox state |
+| `wait_running(timeout=30.0, interval=0.25)` | The state once `running`. A failed state raises |
+| `wait_state(target, timeout=30.0, interval=0.25)` | The state once it reaches `target` |
+| `stop(wait_for_stopped=False, wait_timeout_ms=None)` | `{id, state}`. The disk and identity stay |
+| `start(wait_for_running=False, wait_timeout_ms=None)` | `{id, state}` |
+| `pause()` / `resume()` | `None` |
+| `resize(cpu=None, ram_mb=None, disk_gb=None)` | The new size. Resize a stopped sandbox, or grow the disk of a running one |
+| `rename(name)` | The sandbox state |
+| `set_env(env)` | The env keys. A `None` value removes a key |
+| `set_auto_resume(enabled)` | The sandbox state |
+| `archive()` | `None` |
+| `delete()` / `kill()` | `None` |
+| `metrics()` | Live CPU, memory and disk |
+| `usage(since_ms=None)` | Billed usage |
+| `events(limit=None, before=None)` | `{events, next_cursor}`, newest first |
 
-The `Sandbox` handle carries `id`, `name`, and `exposed` (ports exposed at create). See [sandboxes](../sandboxes.md).
+### Snapshot and fork a sandbox
 
-| Method | Notes |
-|---|---|
-| `refresh()` | re-fetch the row (includes `state`) |
-| `wait_running(timeout=30, interval=0.25)` | poll until running; raises on a terminal state |
-| `wait_state(target, timeout=30, interval=0.25)` | poll until any target state |
-| `stop(wait_for_stopped=False)` | stop the sandbox; identity and disk persist |
-| `start(wait_for_running=False)` | start a stopped or archived sandbox |
-| `pause()` / `resume()` | suspend and resume the running sandbox |
-| `resize(cpu=, ram_mb=, disk_gb=)` | stopped sandboxes, or `disk_gb` alone on a running one (grows in place); `disk_gb` can only grow |
-| `rename(name)` | set or clear the name |
-| `delete()` / `kill()` | `kill` is an alias |
+| `Sandbox` | Returns |
+| --- | --- |
+| `snapshot(name=None, scrub_env=None, clear_tmp=None, clear_ssh_keys=None)` | The new snapshot |
+| `list_snapshots()` | The snapshots of this sandbox |
+| `delete_snapshot(snapshot_id)` | `{id, deleted}` |
+| `restore(snapshot_id=None)` | `{id, snapshot_id, state}`. The latest snapshot when you omit the id |
+| `clone(snapshot_id=None)` | A new sandbox from a snapshot. The source keeps running |
+| `fork()` | A running copy, from a snapshot taken now |
+| `backup()` / `restore_from_backup()` | An off-host backup, and a cold boot from the latest one |
 
-### Run commands
+See [Snapshots](../snapshots.md).
 
-The call returns output when the command exits. See [exec](../exec.md).
+## Work inside a sandbox
+
+### Run a command
+
+Run a command by passing an argv list or a shell string.
 
 ```python
-sbx.exec(["ls", "-la", "/"])           # argv, direct execve
-sbx.exec("echo hi && ls")              # string, wrapped in sh -c
-sbx.sh("for i in 1 2 3; do echo $i; done")
-sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
+r = sbx.exec(["python3", "-c", "print(2 + 2)"])
+r.check()                                    # raises when exit_code is not 0
+print(r.exit_code, r.stdout, r.stderr)
+
+code = sbx.run_code("print(2 + 2)", lang="python")
+print(code.stdout)                           # '4\n'
 ```
 
-| Method | Notes |
-|---|---|
-| `exec(cmd, timeout_ms=30_000)` | argv list or string; returns `ExecResult`; `.check()` raises on nonzero exit |
-| `sh(script, timeout_ms=30_000)` | sugar for `exec(["sh", "-c", script])` |
-| `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python`, `bash`, `node`, or `sh`; defaults to the create-time `language` |
+| `Sandbox` | Returns |
+| --- | --- |
+| `exec(cmd, timeout_ms=30000)` | `ExecResult`. A list runs directly, a string runs in `sh -c` |
+| `sh(script, timeout_ms=30000)` | `ExecResult`, the same as `exec(["sh", "-c", script])` |
+| `run_code(code, lang=None, timeout_ms=30000)` | `ExecResult`. `lang` is `python`, `bash`, `node` or `sh` |
+
+The output comes back when the command exits. See [Exec](../exec.md).
 
 ### Run something that outlives the call
 
-Use `sbx.process` for a server, build, watcher, or REPL that should keep running
-after the starting request returns.
+Start a long-running process with `sbx.process.start`. It keeps running after the call returns.
 
 ```python
 p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
-
 for ev in p.stream():
-    if ev.type in ("stdout", "stderr"):
+    if ev.type == "stdout":
         print(ev.data, end="")
     if ev.type == "stdout" and "ready" in ev.data.lower():
-        break                                    # the server is up
-
+        break
 p.signal("SIGTERM")
 ```
 
-`sbx.process.start()` returns a `Process`. Use it to stream or read output, send
-input, wait for completion, stop the program, or resize a PTY. Use
-`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
-processes in a sandbox.
+| `sbx.process` | Returns |
+| --- | --- |
+| `start(cmd, cwd=None, env=None, pty=None, cols=None, rows=None, timeout_ms=None)` | `Process` |
+| `list()` | The processes in this sandbox |
+| `get(handle)` | `Process` for an existing process |
 
-See [managed processes](../processes.md) for when to use this API and the
-[API reference](/docs/api) for its complete contract.
+`Process` has `refresh()`, `logs()`, `stream()`, `stdin(data)`, `close_stdin()`, `signal(sig)`, `kill()`, `resize(cols, rows)` and `wait()`. See [Processes](../processes.md).
 
-### Files
+### Work with files
 
-`sbx.files` reads and writes anywhere in the guest filesystem. See [filesystem](../filesystem.md).
+Write and read files by absolute path.
 
 ```python
-sbx.files.write("/workspace/app.py", "print('hi')")
-data = sbx.files.read("/workspace/app.py")   # bytes
-
-for ev in sbx.files.watch("/workspace", max_seconds=60):
-    if ev["event"] == "change":
-        print(ev["data"]["type"], ev["data"]["path"])
+sbx.files.write("/tmp/hello.txt", "hi")
+data = sbx.files.read("/tmp/hello.txt")   # b'hi'
+print(sbx.files.list("/tmp"))
+# [{"name": "hello.txt", "size": 2, "mode": 420, "is_dir": False}]
 ```
 
-| Method | Notes |
-|---|---|
-| `read(path)` / `write(path, body)` | `read` returns `bytes`; `body` is `str` or `bytes` |
-| `delete(path, recurse=False)` | |
-| `list(path)` / `stat(path)` / `mkdir(path)` | |
-| `exists(path)` | returns `False` instead of raising |
-| `find(path, pattern, max=None)` | filename glob; returns matched paths |
-| `grep(path, pattern, max=None)` | content search; returns `file:line:content` lines |
-| `replace(path, find, replace, glob="*")` | in-place `sed -E` across files |
-| `watch(path, max_seconds=300)` | generator of change events; the server ends it after `max_seconds` |
+| `sbx.files` | Returns |
+| --- | --- |
+| `read(path)` | `bytes` |
+| `write(path, body, atomic=False)` | `None`. `body` is `str` or `bytes` |
+| `replace_file(path, body)` | `None`. Replaces the file in one step |
+| `delete(path, recurse=False)` | `None` |
+| `exists(path)` | `bool` |
+| `list(path)` / `stat(path)` / `mkdir(path)` | Entries / metadata / `None` |
+| `find(path, pattern, max=None)` | Paths that match a filename glob |
+| `grep(path, pattern, max=None)` | `file:line:content` strings |
+| `replace(path, find, replace, glob="*")` | `{ok, stdout, stderr}` |
+| `watch(path, interval_ms=None, max_seconds=300)` | A generator of `ready`, `change` and `heartbeat` events. It ends after `max_seconds` |
 
-### Networking
+The Python SDK has no ranged read of a sandbox file. Read part of a file with `exec`, for example `tail -c`. See [Filesystem](../filesystem.md) for the size limits.
 
-Expose a port through the edge proxy. See [networking](../networking.md).
+### Expose a port
+
+Expose a port by number. The URL is private and carries a token, unless you pass `public=True`.
 
 ```python
-r = sbx.expose(8000)             # private, HMAC-token URL
-print(r["url"])
-sbx.expose(8000, public=True)    # public URL, no token
+res = sbx.expose(8000)
+# {"sandbox_id": ..., "port": 8000, "url": ..., "token": ..., "public": False, "protocol": "http"}
+print(sbx.exposed_url(8000))
+sbx.unexpose(8000)
 ```
 
-| Method | Notes |
-|---|---|
-| `expose(port, public=None, ttl_seconds=None)` | returns `{url, …}`; `public=True` drops the token |
-| `unexpose(port)` | tear the port down; kills all tokens ever minted |
-| `exposed_url(port)` | URL of an already-exposed port, else `None` |
-| `revoke_expose_token(token, reason=None)` | kill one leaked token; the port stays up |
-| `set_egress_policy(mode, cidrs)` | `mode="allow"`: block the listed CIDRs. `mode="deny"`: allow only the listed CIDRs |
-| `add_ssh_keys(keys)` | replace the full `/root/.ssh/authorized_keys` set |
+| `Sandbox` | Returns |
+| --- | --- |
+| `expose(port, public=None, ttl_seconds=None, protocol=None, proxy_protocol=None, direct=None)` | The exposure. `protocol="tcp"` exposes a raw TCP port |
+| `unexpose(port)` | `None`. Every token for the port stops working |
+| `exposed_url(port)` | The URL, or `None` |
+| `revoke_expose_token(token, reason=None)` | `{ok}`. The port stays exposed |
+| `set_egress_policy(mode, cidrs)` | `{ok, mode, cidrs}` |
+| `update_network(network)` / `get_network()` | The network policy in force |
+| `add_ssh_keys(keys)` | `{ok, count}`. Replaces the authorized keys |
 
-**Metrics:** `sbx.metrics()` returns allocated resources plus live cpu/mem/disk. Live values are `None` until the first sample. `sbx.usage(since_ms=None)` returns cumulative billed usage.
+See [Networking](../networking.md).
 
-**Events:** `sbx.events(limit=None, before=None)` returns what happened to the sandbox, newest first: `{"events": [{"id", "time", "type", "severity", "message", "detail"}], "next_cursor": ...}`. Pass `next_cursor` as `before` for older events.
+## Manage volumes
 
-### Snapshots and forking
-
-Disk snapshots and clones. See [snapshots](../snapshots.md).
-
-| Method | Notes |
-|---|---|
-| `snapshot(scrub_env=, clear_tmp=, clear_ssh_keys=)` | point-in-time disk snapshot; the sandbox must run |
-| `list_snapshots()` / `delete_snapshot(id)` | snapshots of this sandbox |
-| `restore(snapshot_id=None)` | roll this sandbox back (latest when omitted) |
-| `clone(snapshot_id=None)` | boot a new sandbox from a snapshot; the source keeps running |
-| `fork()` | snapshot and clone in one call |
-| `archive()` / `backup()` / `restore_from_backup()` | cold storage |
-
-## Volumes
-
-`client.volumes` manages persistent, versioned disks. Mount them at create with `volumes=`, or on a running sandbox with `sbx.volumes`. `vol.files` works without a sandbox. The async client has the same methods, awaited. See [volumes](../volumes.md).
+Create a volume, write a file to it, and mount it at create.
 
 ```python
-vol = client.volumes.open("data")                      # get or create
+vol = client.volumes.open("data")   # get or create
 vol.files.write("/config.json", '{"debug": true}')
 
-sbx = client.sandboxes.create(
-    template="pt-base",
-    volumes={"/data": vol, "/models": client.volumes.get("models").read_only()},
-    wait_for_running=True,
-)
+sbx = client.sandboxes.create(template="pt-base", volumes={"/data": vol}, wait_for_running=True)
 sbx.exec("echo done > /data/result.txt")
-r = sbx.volumes.get("/data").commit()                  # durable on return
-print(r["commit_id"], r["overwritten"])
+r = sbx.volumes.get("/data").commit()
+# {"commit_id": "vc_…", "outcome": "fast", "head_commit_id": "vc_…", "overwritten": [], …}
+print(vol.files.read_text("/result.txt"))   # 'done\n'
 ```
 
-| `client.volumes` | |
-|---|---|
-| `open(name)` / `create(name)` | get or create; create only (`VolumeExistsError` when taken) |
-| `get(name_or_id)` | a `Volume` handle |
-| `list(limit=None, before=None, include_temporary=False)` | iterate every volume, or `.page()` for `volumes` and `next_cursor` |
-| `rename(old_name, new_name)` / `delete(name_or_id, missing_ok=False)` | rename, or delete (refused while mounted) |
-| `temp()` | a temporary volume, deleted by `close()` or on leaving `with` |
-| `limits()` | this organization's volume limits and usage |
+| `client.volumes` | Returns |
+| --- | --- |
+| `open(name, sync_mode=None)` | `Volume`. Creates it when the name is free |
+| `create(name, sync_mode=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
+| `get(name_or_id)` | `Volume` |
+| `list(limit=None, before=None, include_temporary=False)` | Iterate it for every volume, or call `.page()` for one page with `volumes` and `next_cursor` |
+| `rename(old_name, new_name)` | `Volume` |
+| `set_sync_mode(name_or_id, sync_mode)` | `Volume`. `sync_mode` is `drive` or `git` |
+| `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
+| `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
+| `limits()` | The volume limits and usage of your organization |
 
-| `Volume` | |
-|---|---|
-| `files.list(path="/", recursive=False, at=None, limit=None)` / `files.stat(path, at=None)` | entries / metadata, at head or a commit or tag |
-| `files.read(path, at=None, offset=None, length=None)` / `files.read_text(path, at=None)` | bytes (optionally a range), or text |
-| `files.write(path, data, overwrite=True, mode=None)` | write one file as one commit |
-| `files.upload(overwrite=False)` | `with ... as up:` then `up.dir(src, dst)`, `up.file(src, dst)`, `up.mkdir(dst)`; the answer is on `up.result`. Data the volume already holds is not sent |
-| `files.copy(src, dst, recursive=False, overwrite=False)` / `files.move(src, dst, overwrite=False)` / `files.remove(path, recursive=False)` | change files, one commit each |
-| `history(limit=None, before=None)` / `get_commit(ref)` | `{"commits", "next_cursor"}`, newest first; one commit by id, tag, or `head` |
-| `tag(name, commit=None)` / `untag(name)` / `tags()` | pin a commit by name |
-| `restore(ref)` / `fork(name, at=None)` | make a version current again; start a new volume from one |
-| `subdir(path)` / `read_only()` / `optional()` | mount specs for `volumes=` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
-| `mounts()` / `refresh()` / `rename(name)` / `delete()` | live mounts, re-read, rename, delete |
-| `health(probe=True)` | why the volume is stuck: `status`, `reason`, `reasons` |
+| `Volume` | Returns |
+| --- | --- |
+| `files.list(path="/", recursive=False, at=None, limit=None)` / `files.stat(path, at=None)` | Entries / metadata, at head or at a commit or tag |
+| `files.read(path, at=None, offset=None, length=None)` / `files.read_text(path, at=None)` | Bytes, optionally a range / text |
+| `files.write(path, data, overwrite=True, mode=None)` | The commit. One write is one commit |
+| `files.upload(overwrite=False)` | Use `with ... as up:`, then `up.dir(src, dst)` and `up.file(src, dst)`. The result is on `up.result`. Data the volume already holds is not sent |
+| `files.copy(src, dst, ...)` / `files.move(src, dst, ...)` / `files.remove(path, ...)` | The commit |
+| `files.usage(path="/")` | The size of a folder |
+| `history(limit=None, before=None)` | `{commits, next_cursor}`, newest first |
+| `get_commit(ref)` / `diff(from_=None, to=None, path=None)` | One commit / the changed files |
+| `tag(name, commit=None)` / `untag(name)` / `tags()` | Named commits |
+| `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume` |
+| `subdir(path)` / `read_only()` / `optional()` | Mount specs for `volumes=` and `attach` |
+| `mounts()` / `health()` | The live mounts / why a volume is stuck |
+| `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / `None` |
 
-| `sbx.volumes` | |
-|---|---|
-| `attach(path, volume)` / `detach(path, commit=True)` / `list()` | mount on a running sandbox, unmount (commits first), list mounts |
-| `get(path).commit()` | commit now, durable on return (`ReadOnlyMountError` on a read-only mount) |
-| `get(path).pull()` | commit, then switch to the latest version (`VolumeBusyError` with `.holders` while files are open) |
-| `get(path).info()` | mount state and uncommitted bytes |
+| `sbx.volumes` | Returns |
+| --- | --- |
+| `attach(path, volume)` | The mount. Mounts a volume on a running sandbox |
+| `detach(path, commit=True)` | `{commit}`. Commits first unless `commit=False` |
+| `list()` | The mounts of this sandbox |
+| `get(path).commit()` | The commit, durable when the call returns |
+| `get(path).pull()` | Commits, then moves the mount to the latest head |
+| `get(path).info()` | The mount state |
 
-## Browsers
+See [Volumes](../volumes.md).
 
-`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. The async client has the same methods, awaited. See [browsers](../browsers.md).
+## Manage browsers
+
+Create a browser and connect to it over CDP.
 
 ```python
+from playwright.sync_api import sync_playwright
+
 browser = client.browsers.create(name="checkout-bot", idempotency_key="checkout-bot-1")
-pw = p.chromium.connect_over_cdp(browser["cdp_url"])
+with sync_playwright() as p:
+    pw = p.chromium.connect_over_cdp(browser["cdp_url"])
+    # … drive pages with Playwright …
+client.browsers.delete(browser["id"])
 ```
 
-| `client.browsers` | |
-|---|---|
-| `create(name=, idle_timeout_minutes=, region=, idempotency_key=, profile_id=, fingerprint=, metadata=)` | Create a browser, signed in from a saved profile when `profile_id` is given, presenting the [fingerprint](../browsers.md#fingerprint) drawn from it; returns it with `cdp_url` and `cdp_url_expires_at` |
-| `list(limit=, offset=, metadata=)` / `get(browser_id)` | One page `{rows, total, has_more}` / one browser; neither returns a CDP URL. `metadata` keeps the browsers [tagged](../browsers.md#tag-browsers-and-profiles) with every pair |
-| `pause(browser_id)` / `resume(browser_id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
-| `cdp_url(browser_id, ttl_seconds=, rotate=)` | Mint `{cdp_url, expires_at}`; `rotate` invalidates every earlier URL |
-| `delete(browser_id)` | Delete the browser and its profile permanently |
-| `save_profile(browser_id, profile_id)` | Overwrite a saved profile with this running browser's cookies and localStorage |
-| `profiles.create(name, exportable=, metadata=)` / `profiles.list(limit=, offset=, metadata=)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values. `exportable=False` makes a [sealed profile](../browsers.md#sealed-profiles) |
-| `profiles.update(profile_id, exportable=, metadata=)` | Seal a profile (`exportable=False`, permanent) or replace its metadata |
-| `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | Replace or read the state as Playwright `storageState` JSON |
-| `signing_keys.create(name=, signature_agent=, private_key=)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=)` / `signing_keys.delete(key_id)` | Manage your organization's [Web Bot Auth keys](../browsers.md#web-bot-auth); `create(web_bot_auth={"key_id": ...})` signs with one |
+| `client.browsers` | Returns |
+| --- | --- |
+| `create(name=None, idle_timeout_minutes=None, region=None, idempotency_key=None, profile_id=None, fingerprint=None, proxy=None, cdp_access=None, headful=None, web_bot_auth=None, metadata=None)` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
+| `list(limit=None, offset=None, metadata=None)` | `{rows, total, has_more}`. Rows carry no CDP URL. `metadata` keeps the browsers [tagged](../browsers-manage.md#tag-browsers-and-profiles) with every pair |
+| `get(browser_id)` | The browser |
+| `pause(browser_id)` | The browser. Every CDP connection closes |
+| `resume(browser_id)` | The browser with a fresh `cdp_url` |
+| `cdp_url(browser_id, ttl_seconds=None, rotate=None)` | `{cdp_url, expires_at}`. `rotate` stops every earlier URL and live link |
+| `live_url(browser_id, mode=None, ttl_seconds=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}` / `{id, revoked: True}` |
+| `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A control link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `delete(browser_id)` | `{id, status: "deleted"}`. The profile goes too |
+| `save_profile(browser_id, profile_id)` | The saved profile. It holds the browser's cookies and localStorage |
+| `profiles.create(name, exportable=None, metadata=None)` / `profiles.list(limit=None, offset=None, metadata=None)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | [Saved profiles](../browsers-profiles.md). Reads carry counts and origins, never values. `exportable=False` [seals](../browsers-profiles.md#seal-a-profile) a profile |
+| `profiles.update(profile_id, exportable=None, metadata=None)` | The profile, sealed (`exportable=False`, permanent) or with new metadata |
+| `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | The profile / its Playwright `storageState` JSON |
+| `signing_keys.create(name=None, signature_agent=None, private_key=None)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=None, private_key=None)` / `signing_keys.delete(key_id)` | Your organization's [Web Bot Auth keys](../browsers-identity.md#create-a-signing-key). Never the private key |
 
-## Templates
+`create` and `resume` wait until CDP is ready. Their deadline is 260 seconds, or `timeout` when it is longer. `create` takes no `max_duration_minutes` or `on_expire`. Send those with `client.request`. See [Browsers](../browsers.md).
 
-`Template` builds a custom image. Use it inline in `create(image=...)`, or build a named, reusable template. See [templates](../templates.md) and the [declarative builder](../declarative-builder.md).
+## Build templates
+
+Build a template from an image and a chain of steps.
 
 ```python
-from platinum import Platinum, Template
+from platinum import Template
 
-client = Platinum()
 image = (Template.from_python_image("3.12-slim")
-                 .pip_install(["fastapi", "uvicorn"])
-                 .workdir("/app"))
+         .pip_install(["fastapi", "uvicorn"])
+         .workdir("/app"))
 
-# Boot straight from the spec (cache-hit on repeat)
-sbx = client.sandboxes.create(image=image, wait_for_running=True, wait_timeout_ms=600_000)
-
-# Or build a reusable named template
-result = image.build(client, name="my-agent")
+image.build(client, "my-api")
+sbx = client.sandboxes.create(template="my-api", wait_for_running=True)
 ```
 
-Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. Chain steps to install packages, copy files, and set env, workdir, user, and entrypoint. Full step list: [declarative builder](../declarative-builder.md).
+You can also pass `image=` to `sandboxes.create` without a build. Raise `wait_timeout_ms` for the first create, because it builds the image. The async client builds with `await client.templates.build(image, "my-api")`.
 
-`build()` waits until the build finishes. Pass `wait_ms=0` to skip the wait and poll later.
+| `Template` | Returns |
+| --- | --- |
+| `from_image(ref)` | A builder. `from_python_image`, `from_node_image`, `from_bun_image`, `from_ubuntu_image`, `from_debian_image` and `from_alpine_image` take a version |
+| `env(key, value)` / `workdir(path)` / `user(user)` | The builder |
+| `run_cmd(cmd)` / `pip_install(pkgs)` / `npm_install(pkgs)` / `apt_install(pkgs)` | The builder |
+| `copy(src, dst, mode=None)` / `entrypoint(cmd)` / `ready_cmd(cmd)` | The builder |
+| `build(client, name, version="1.0.0", wait_ms=300000)` | `{id, name, state}` once the build ends. `wait_ms=0` returns at once |
+
+| `client.templates` | Returns |
+| --- | --- |
+| `list()` | The templates you can use |
+| `get(template_id)` | One template with its build fields |
+| `delete(template_id)` | `None`. Refused while a sandbox uses it |
+
+See [Templates](../templates.md) and [Declarative builder](../declarative-builder.md).
 
 ## Spend a secret without holding it
 
-`client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
-
-A binding grants the authority to make those requests, not access to the credential. It is not a claim that the sandbox can never read the value: a host you allow that echoes it back discloses it. Allow only hosts that consume the credential — see [secrets](../secrets.md#choose-the-allowed-hosts).
+Store a credential that a sandbox can spend but never reads. The proxy writes it into the headers you name, for the hosts you allow.
 
 ```python
-secret = client.secrets.create(
+client.secrets.create(
     "search-api",
-    f"Bearer {os.environ['SEARCH_API_KEY']}",   # the FINISHED header value
-    allow=["api.example.com"],         # exact hostnames, no wildcards
+    f"Bearer {os.environ['SEARCH_API_KEY']}",
+    allow=["api.example.com"],
     headers=["authorization"],
 )
-# attach at create — the egress it needs is applied before the VM boots
 sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"])
-sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy adds the header
 ```
 
-Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
+| `client.secrets` | Returns |
+| --- | --- |
+| `create(name, value, allow=, headers=, description=None, on_echo=None)` | The secret metadata. No method returns the value |
+| `list(limit=None, cursor=None)` | A page of secrets |
+| `get(secret_id)` | The metadata and the live bindings |
+| `update(secret_id, name=None, description=None, allow=None, headers=None, on_echo=None)` | The metadata |
+| `rotate(secret_id, value)` | The metadata. Bound sandboxes keep their bindings |
+| `delete(secret_id)` | Revokes every binding and erases the value |
+| `bind(sandbox_id, secret, alias=None)` / `unbind(binding_id)` | The binding |
 
-To leave client code untouched, use placeholder mode instead. The sandbox's env holds a `pt_secret_…` placeholder, and the proxy swaps it for the value where the client put it. Store the bare key. See [Use placeholder mode](../secrets.md#use-placeholder-mode).
+| `sbx.secrets` | Returns |
+| --- | --- |
+| `list()` | The secrets this sandbox carries, and their state |
+| `set(entries)` | The new set. The attached set becomes exactly `entries` |
+| `detach(alias)` | The new set |
 
-```python
-client.secrets.create("openai", os.environ["OPENAI_API_KEY"], allow=["api.openai.com"], mode="placeholder")
-sbx = client.sandboxes.create(template="pt-base", secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
-sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"')
-```
+An entry is a secret name, or `{"secret": ..., "alias": ..., "header": ...}`. Read [Secrets](../secrets.md) before you choose the allowed hosts.
 
-| `client.secrets` | |
-|---|---|
-| `create(name, value, *, allow, headers?, description?, on_echo?, mode?)` | Store a credential; returns metadata. `mode`: `"header"` (default, `headers` required) or `"placeholder"` |
-| `list(limit?, cursor?)` | `{items, total, cursor}` |
-| `get(id)` | Metadata plus this secret's live bindings |
-| `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
-| `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
-| `delete(id)` | Revoke every binding and erase the value |
-| `bind(sandbox_id, secret, alias=…)` | Let one sandbox spend it (`env_name` is the same field, still accepted positionally) |
-| `unbind(binding_id)` | Revoke one binding |
+## Call other endpoints
 
-| On a sandbox | |
-|---|---|
-| `sandboxes.create(…, secrets=[...])` | Attach at create (≤16). Entries are `"name"` or `{"secret": …, "alias": …, "header": …}` |
-| `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
-| `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
-| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
+| Method | Returns |
+| --- | --- |
+| `client.webhooks.create(url, secret=None, events=None)` | The webhook, with its signing secret once |
+| `client.webhooks.list()` / `update(webhook_id, ...)` / `delete(webhook_id)` | Webhooks |
+| `client.webhooks.test(webhook_id)` / `deliveries(webhook_id, ...)` / `retry_delivery(webhook_id, delivery_id)` | Deliveries |
+| `client.regions.list()` | `[{"region": "eu-west", "label": "EU West", "gpuAvailable": False}, …]` |
+| `client.me()` | `{orgId, role, userId, orgRole}` |
+| `client.health.check()` | `{status, ts, version, commit}` |
+| `client.request(method, path, json=None, query=None, ...)` | The parsed response, with the same errors and retries |
 
-The allowlist is the security boundary: a sandbox can spend the credential against any host on it. A header transform carries a static, pre-formatted credential and cannot carry anything the client computes over (AWS SigV4, HMAC body signing, presigned URLs). Read [secrets](../secrets.md) before you widen an allowlist or design around the boundary.
+Use `client.request` for API keys, the audit log and billing. The [API reference](/docs/api) lists every route. See [Webhooks](../webhooks.md).
 
-## Other client methods
+## Handle errors and retries
 
-| Method | |
-|---|---|
-| `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery` (see [webhooks](../webhooks.md)) |
-| `client.templates` | `build` / `list` / `get` / `delete` (see [templates](../templates.md)) |
-| `client.regions.list()` | regions that can place a sandbox now |
-| `client.me()` | identity and role of the current API key |
-| `client.health.check()` | API health (`{status, ts}`) |
-| `client.request(method, path, ...)` | escape hatch for any endpoint, with typed errors and timeouts |
-| `client.close()` | close the HTTP client |
-
-API keys, audit, and billing have no typed wrapper. Call `client.request()` with routes from the [API reference](/docs/api). The interactive [terminal](../terminal.md) is a raw WebSocket; connect to it directly.
-
-## Errors
-
-Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, and `.code` (the API's machine-readable code, also part of `str(err)`).
-
-| Error | Raised when |
-|---|---|
-| `ValidationError` | the request is invalid |
-| `AuthenticationError` | the API key is missing, invalid, or revoked |
-| `ForbiddenError` | the API key lacks the scope for that call |
-| `NotFoundError` | the sandbox or template does not exist |
-| `ConflictError` | the resource is in the wrong state for the call |
-| `RateLimitError` | too many requests; back off with `.retry_after_seconds` |
-| `ServerError` | the API failed |
-| `PlatinumTimeoutError` | a client deadline or a wait helper expired |
-| `PlatinumConnectionError` | the connection failed; the original error is on `__cause__` |
-
-Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
-
-The SDK retries a `429` or `503` (and a `502` or `504` on a GET or DELETE) up to 3 times with backoff, honoring `Retry-After`; `Platinum(retries=0)` turns that off. A `RateLimitError` means those retries ran out.
+Every error subclasses `PlatinumError`, with `.status`, `.code` and `.body`. Catch a subclass, or branch on `.code`.
 
 ```python
-import time
 from platinum import ConflictError, NotFoundError, RateLimitError
 
 try:
-    sbx.exec("true")
-except NotFoundError:
-    ...                                   # gone
-except ConflictError:
-    sbx.start(wait_for_running=True)      # wrong state, e.g. stopped
+    client.sandboxes.get("sbx_missing")
+except NotFoundError as e:
+    print(e.status, e.code)            # 404 sandbox_not_found
+except ConflictError as e:
+    print(e.code)                      # e.g. sandbox_not_running
 except RateLimitError as e:
-    time.sleep(e.retry_after_seconds or 1)
+    print(e.retry_after_seconds)
 ```
 
-Branch on `.code` for conflict detail, for example `sandbox_not_running`.
-## Workers
+| Error | When |
+| --- | --- |
+| `ValidationError` | `400` or `422`: the request is invalid |
+| `AuthenticationError` | `401`: the key is missing, invalid or revoked |
+| `ForbiddenError` | `403`: the key lacks the scope |
+| `NotFoundError` | `404`: the resource does not exist |
+| `ConflictError` | `409`: the resource is in the wrong state |
+| `RateLimitError` | `429` after the retries ran out. Read `.retry_after_seconds` |
+| `ServerError` | A `5xx` answer |
+| `PlatinumTimeoutError` | A client deadline or a wait expired |
+| `PlatinumConnectionError` | The connection failed. The cause is on `__cause__` |
 
-```python
-client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.jsonc").read_text()), bundle=Path("dist/worker.js").read_bytes())
-client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
-client.workers.activate("pi-agent", version)
-```
+Volume calls raise subclasses keyed on `.code`. These are `VolumeNotFoundError`, `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError`, `QuotaExceededError` (with `.limit` and `.max`), `CommitFailedError` and `VolumeLockedError`. See [Volumes](../volumes.md).
 
-## Use with agent frameworks
+The client retries a request up to `retries` times (default 3), with backoff. It waits for `Retry-After` when the API sends it. These requests are retried:
 
-Optional extras run other frameworks' agent tools in Platinum sandboxes:
+- a request the API marks as retryable;
+- a `429` or `503` answer, on any method;
+- a `502` or `504` answer, a timeout or a dropped connection, on `GET`, `HEAD`, `OPTIONS` and `DELETE`;
+- a connection that never opened, on any method.
 
-| Framework | Install | Guide |
-|---|---|---|
-| OpenAI Agents SDK | `pip install 'platinum-sdk[openai-agents]'` | [OpenAI Agents SDK](openai-agents.md) |
-| LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](deepagents.md) |
-| Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` | [Pydantic AI](pydantic-ai.md) |
-| Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](adk.md) |
-
+All retries stay inside the request's `timeout`. Set `retries=0` to turn them off.

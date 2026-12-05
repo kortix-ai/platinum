@@ -1,76 +1,118 @@
 ---
 icon: Webhook
 title: Webhooks
-description: Signed HTTP events for sandbox, template, and billing changes.
+description: "Signed HTTP events for sandbox, snapshot, template, spend, and balance changes."
 ---
 
-Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://www.platinum.dev/dashboard#webhooks) or with the API.
+A webhook sends your organization's events to your endpoint as signed HTTP `POST` requests. Use webhooks to react to [sandbox](sandboxes.md) changes, [template](templates.md) builds, and [billing](billing.md) alerts without polling.
 
-## Configure a webhook
+Manage webhooks in the **Webhooks** tab of the [dashboard](https://www.platinum.dev/dashboard#webhooks). Webhook routes are account routes: an API key needs the `*` scope, and only owners and admins can change a webhook.
 
-| Field | Rules |
-|---|---|
-| `url` | Required. `http(s)`. Must resolve to a public address. |
-| `events` | Optional. Defaults to `["*"]` (all events). |
-| `secret` | Optional. Your own secret, minimum 16 characters. Generated if omitted. |
+## Quickstart
 
-An org can have a maximum of 20 webhooks. The API rejects the 21st create.
+Subscribe an endpoint, send it a test event, read the result, then delete the webhook.
 
-The API rejects URLs that resolve to loopback, link-local, or private addresses with 400. To test a local server, expose it through a public tunnel URL.
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const wh = await client.webhooks.create({
+  url: "https://your.app/hooks/platinum",
+  events: ["sandbox.created", "sandbox.deleted"],
+});
+const secret = wh.secret_returned_once;   // store it now: no later call returns it
+
+await client.webhooks.test(wh.id);        // { delivery_id: "whd_01M8…", status: "sent — poll deliveries for the result" }
+const { rows } = await client.webhooks.deliveries(wh.id);
+// rows[0]: { event: "ping", status: "success" | "failed", response_code: 200, … }
+
+await client.webhooks.delete(wh.id);
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+wh = client.webhooks.create(
+    "https://your.app/hooks/platinum",
+    events=["sandbox.created", "sandbox.deleted"],
+)
+secret = wh["secret_returned_once"]       # store it now: no later call returns it
+
+client.webhooks.test(wh["id"])
+rows = client.webhooks.deliveries(wh["id"])["rows"]
+
+client.webhooks.delete(wh["id"])
+```
+
+The test sends a `ping` event through the real delivery path, with the same signing and retries.
+
+## Choose events
+
+A webhook gets every event (`["*"]`) unless you name events. Name them exactly: a pattern such as `"sandbox.*"` is refused.
+
+| Event | Fires when | `data` fields |
+|---|---|---|
+| `sandbox.created` | A sandbox create succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` or `"cold-boot"`) |
+| `sandbox.state_updated` | A sandbox changes state | `sandbox_id, state, internal_ip`. A stop the host confirms adds `memory_saved`. See [Sandboxes](sandboxes.md). |
+| `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
+| `sandbox.volume_mount_updated` | A mount with `required: false` is held, fails, attaches again, or mounts | `sandbox_id, mount` |
+| `snapshot.created` | A snapshot you take, or a fork's snapshot, is recorded. Once per snapshot. | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` or `"fork"`) |
+| `snapshot.removed` | A snapshot is deleted, alone or with its sandbox. Once per snapshot. | `snapshot_id, sandbox_id, reason` (`"deleted"` or `"sandbox_deleted"`) |
+| `template.state_updated` | An async template build ends | `template_id, state` (`ready` or `failed`), `image` |
+| `org.usage_alert` | Month-to-date spend crosses the alert amount | `spend_micros, alert_micros` |
+| `org.usage_limit_reached` | Spend crosses 50, 80, 90, or 100% of the spend limit. Once per step per month. | `pct, spend_micros, limit_micros, blocked` (`true` at 100%) |
+| `billing.credits_low` | The balance drops below the low-balance threshold. Again only after it recovers. | `balance_micros, balance_usd, threshold_usd` |
+| `billing.credits_exhausted` | The balance goes below zero | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` |
+| `billing.auto_topup_paused` | Auto top-up stops charging the saved card. Once per pause. | `cause, reason, balance_micros, balance_usd, resumes_automatically` |
+
+The `ping` event comes only from `test`. Spend limits and alerts are set on [Billing](billing.md#set-spend-limits).
 
 ## Create a webhook
 
-The create response is the only place the signing secret appears. Save `secret_returned_once` now. No later call returns it.
+Create a webhook by its URL and its events. The response holds the signing secret once.
+
+In the dashboard:
+
+1. Open **Webhooks**.
+2. Click **New webhook**.
+3. Enter the **Endpoint URL**, then pick **All events** or a list.
+4. Click **Add webhook**, then copy the **Secret**.
 
 ```ts
 const wh = await client.webhooks.create({
   url: "https://your.app/hooks/platinum",
   events: ["sandbox.created", "sandbox.deleted"],
 });
-const secret = wh.secret_returned_once;
+// { id: "wh_01M8…", url: "https://your.app/hooks/platinum", events: [...], secret_returned_once: "…" }
 ```
-
 ```python
 wh = client.webhooks.create(
     "https://your.app/hooks/platinum",
     events=["sandbox.created", "sandbox.deleted"],
 )
-secret = wh["secret_returned_once"]
 ```
-
 ```bash
-pt webhook create --url https://your.app/hooks/platinum \
-  --events sandbox.created,sandbox.deleted
+pt webhook create --url https://your.app/hooks/platinum --events sandbox.created,sandbox.deleted
 ```
-
 ```curl
-# REST route: see the API reference (/docs/api)
+curl -X POST "$PT_API_URL/v1/webhooks" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://your.app/hooks/platinum", "events": ["sandbox.created", "sandbox.deleted"]}'
 ```
 
-## Choose events
+| Field | Rule |
+|---|---|
+| `url` | Required. A URL of at most 2048 characters that resolves to a public address. |
+| `events` | Optional. Default `["*"]`. |
+| `secret` | Optional. Your own signing secret, at least 16 characters. Generated when you leave it out. |
 
-Subscribe with exact event names or `["*"]`. The API rejects patterns like `"sandbox.*"` with 400.
+A URL that resolves to a loopback, link-local, or private address is refused. To test a local server, expose it through a public tunnel.
 
-| Event | Fires when | `data` fields |
-|---|---|---|
-| `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
-| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip`; a host-confirmed stop to `stopped` adds `memory_saved` (`true` \| `false` \| `null`, see [What a stop saved](sandboxes.md#what-a-stop-saved)) |
-| `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
-| `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
-| `snapshot.created` | A snapshot finishes on the host and is recorded: one from `POST /v1/sandboxes/:id/snapshot` (also when that call answered `202` `in_progress`), or the snapshot a `POST /v1/sandboxes/:id/fork` takes. Once per snapshot | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` \| `"fork"`) |
-| `snapshot.removed` | `DELETE /v1/sandboxes/:id/snapshots/:snapshot_id` deletes a snapshot, or `DELETE /v1/sandboxes/:id` deletes its sandbox (one event per snapshot, sent with `sandbox.deleted`; a snapshot still running at the delete gets it when it finishes). Once per snapshot | `snapshot_id, sandbox_id, reason` (`"deleted"` \| `"sandbox_deleted"`) |
-| `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
-| `org.usage_limit_reached` | Org spend crosses 50 / 80 / 90 / 100 % of its hard limit, once per threshold per period | `pct, spend_micros, limit_micros, blocked` (`true` only at ≥100 %) |
-| `sandbox.volume_mount_updated` | A volume mount marked `required: false` changes state: held pending or failed (with its code), attached again, or mounted | `sandbox_id, mount` |
-| `billing.credits_low` | The org's balance drops below the low-balance threshold. Sent once, and again only after the balance recovers | `balance_micros, balance_usd, threshold_usd` |
-| `billing.credits_exhausted` | The balance goes below zero. Running sandboxes stop after the grace period; nothing is deleted | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` (`"sandboxes_stopped_after_grace"`) |
-| `billing.auto_topup_paused` | Auto top-up stops charging the saved card (a decline, an authentication request, or the daily limit). Sent once per pause | `cause, reason, balance_micros, balance_usd, resumes_automatically`; a daily-limit pause adds `daily_cap_usd, resumes_at` |
+## Verify a delivery
 
-The `ping` event comes only from the test endpoint.
-
-## Receive a delivery
-
-Each delivery is a signed `POST`:
+Every delivery is a `POST` with a JSON body and these headers:
 
 ```http
 POST /hooks/platinum HTTP/1.1
@@ -89,20 +131,11 @@ x-pt-signature:           sha256=<hex>
 }
 ```
 
-Every delivery has this shape. `data` holds the event-specific fields.
+`ts` is the time of this attempt, so each retry has a new `ts`. `delivery_id` is the same on every retry of one delivery. New fields can appear in the body: ignore fields you do not use.
 
-| Field | Meaning |
-|---|---|
-| `ts` | When this attempt was sent. Each retry gets a new `ts`. |
-| `delivery_id` | One id per delivery. Every retry of a delivery carries the same id. It matches `x-pt-delivery-id` and the `id` in the deliveries list. |
+### Check the signature
 
-New fields may be added to the envelope. Ignore fields you do not use.
-
-## Verify the signature
-
-Compute the HMAC over the raw request bytes, not re-serialized JSON. Re-encoding changes whitespace and breaks the signature.
-
-`x-pt-signature` is `sha256=` + hex `HMAC-SHA-256(secret, raw_body)`:
+Check the signature by computing the HMAC over the raw request bytes. `x-pt-signature` is `sha256=` and the hex `HMAC-SHA-256(secret, raw_body)`. Parsed and re-encoded JSON does not match.
 
 ```ts
 import crypto from "node:crypto";
@@ -114,7 +147,6 @@ function verify(sig: string, rawBody: string, secret: string): boolean {
     crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect));
 }
 ```
-
 ```python
 import hmac, hashlib
 
@@ -123,14 +155,12 @@ def verify(sig: str, raw_body: bytes, secret: str) -> bool:
     return hmac.compare_digest(sig, expect)
 ```
 
-## Reject replays
+### Reject replays
 
-A valid signature proves Platinum sent the body. It does not prove the request is new. Someone who captures a delivery can send it again. After the signature check, read `ts` and `delivery_id` from the body, not the headers:
+A valid signature proves Platinum sent the body, not that the request is new. After the signature check, read `ts` and `delivery_id` from the body, which the signature covers:
 
 1. Reject a delivery whose `ts` is more than 5 minutes from your clock.
-2. Reject a `delivery_id` you have already processed.
-
-Keep processed ids for at least 8 hours. That covers the automatic retry schedule, so a retry of a delivery you already handled is also dropped.
+2. Reject a `delivery_id` you already processed. Keep processed ids for at least 8 hours, which covers every retry.
 
 ```ts
 const seen = new Map<string, number>(); // delivery_id -> processed at (use a shared store in production)
@@ -144,7 +174,6 @@ function accept(sig: string, rawBody: string, secret: string): boolean {
   return true;
 }
 ```
-
 ```python
 import json, time
 from datetime import datetime
@@ -166,66 +195,86 @@ def accept(sig: str, raw_body: bytes, secret: str) -> bool:
 
 ## Handle retries
 
-Respond with a 2xx status within 5 seconds. Any other result counts as a failure: non-2xx, timeout, or connection error. Platinum does not follow redirects. A 3xx counts as failed.
+Answer with a `2xx` status within 5 seconds. Any other status, a timeout, or a connection error is a failure. Platinum does not follow redirects, so a `3xx` is a failure too.
 
 | Attempt | 1 | 2 | 3 | 4 | 5 | 6 |
 |---|---|---|---|---|---|---|
-| Delay | immediate | 30 s | 2 min | 10 min | 1 h | 6 h |
+| After the previous failure | immediate | 30 s | 2 min | 10 min | 1 h | 6 h |
 
-After the sixth failure, Platinum marks the delivery `dead_letter`. Deliveries for a deleted or paused webhook dead-letter at their next retry.
+After the sixth failure the delivery is `dead_letter`. A delivery for a deleted or paused webhook goes to `dead_letter` at its next retry.
 
-### Inspect and retry deliveries
+### Retry a delivery by hand
 
-Only `failed` and `dead_letter` deliveries are retryable. A manual retry resets the attempt counter and revives `dead_letter` rows.
+Retry a `failed` or `dead_letter` delivery by its id. The retry sends it again now and resets its attempt count.
 
 ```ts
-await client.webhooks.deliveries(wh.id, { status: "failed" });
+const failed = await client.webhooks.deliveries(wh.id, { status: "failed" });
 await client.webhooks.retryDelivery(wh.id, "whd_01K…");
 ```
-
 ```python
-client.webhooks.deliveries(wh["id"], status="failed")
+failed = client.webhooks.deliveries(wh["id"], status="failed")
 client.webhooks.retry_delivery(wh["id"], "whd_01K…")
 ```
-
 ```bash
-pt webhook deliveries wh_01K… --status failed
-pt webhook retry wh_01K… whd_01K…
+pt webhook deliveries "$WH" --status failed
+pt webhook retry "$WH" whd_01K…
 ```
-
 ```curl
-# REST routes: see the API reference (/docs/api)
+curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliveries?status=failed"
+curl -X POST -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH/deliveries/whd_01K…/retry"
 ```
 
-`deliveries` lists each attempt with its `status`, `response_code`, and error.
+Each delivery row has `event`, `status` (`pending`, `success`, `failed`, `dead_letter`), `attempt`, `response_code`, `error_message`, and `next_retry_at`.
 
-## List, update, test, delete
+## Pause, change, and delete a webhook
 
-`update` with `enabled: false` pauses delivery and keeps the subscription. `test` sends a synthetic `ping` event through the real delivery path, with the same signing and retries. Check the webhook deliveries for the result.
+Pause a webhook with `enabled: false`. It keeps its subscription and its secret.
 
 ```ts
 await client.webhooks.list();
 await client.webhooks.update(wh.id, { enabled: false });
-await client.webhooks.test(wh.id);
 await client.webhooks.delete(wh.id);
 ```
-
 ```python
 client.webhooks.list()
 client.webhooks.update(wh["id"], enabled=False)
-client.webhooks.test(wh["id"])
 client.webhooks.delete(wh["id"])
 ```
-
 ```bash
 pt webhook list
-pt webhook update wh_01K… --disable
-pt webhook test wh_01K…
-pt webhook rm wh_01K…
+pt webhook update "$WH" --disable
+pt webhook rm "$WH"
 ```
-
 ```curl
-# REST routes: see the API reference (/docs/api)
+curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks"
+curl -X PATCH "$PT_API_URL/v1/webhooks/$WH" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"enabled": false}'
+curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/webhooks/$WH"
 ```
 
-Full request and response shapes: [API reference](/docs/api).
+`update` also takes a new `url` or `events`. A list never shows the signing secret.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Webhooks per organization | 20 |
+| URL length | 2048 characters |
+| Signing secret | At least 16 characters |
+| Response time | 5 seconds |
+| Attempts per delivery | 6 |
+| Test sends | 5 per webhook, then 1 every 10 s. 20 per organization, then 1 every 3 s |
+| Manual retries | 10 per webhook, then 1 every 10 s. 60 per organization, then 1 per second |
+| `list` and `deliveries` page size | Default 50, at most 200 |
+
+## Errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | `bad_request` | An event pattern such as `sandbox.*`, or a URL that resolves to a private address. |
+| `409` | | The organization has 20 webhooks. |
+| `429` | `rate_limited` | Over the test or manual retry rate. |
+
+## Billing
+
+Webhooks are not billed.

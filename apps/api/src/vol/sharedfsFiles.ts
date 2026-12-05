@@ -12,13 +12,14 @@
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
-//                            carries (sharedfsAccess.ts)
+//                            carries (sharedfsAccess.ts); a comma list
+//                            (rotation) sends and signs with its first entry
 //
 // Unset: every call answers 503 sharedfs_files_unavailable.
 
 import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
-import { mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
+import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -59,7 +60,8 @@ export function __setSharedfsFilesForTests(c: { url: string; token: string } | n
 
 function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
-  const token = override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
+  // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
+  const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
   const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
@@ -346,11 +348,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and org (whose store of the block volumes holds its chunks; a
+ * no room; no_limit = none) and org (whose store of the block volumes holds its chunks; a
  * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }
