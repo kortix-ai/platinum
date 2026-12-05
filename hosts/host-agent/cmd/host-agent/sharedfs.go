@@ -503,6 +503,7 @@ func sharedfsStop(volumeID string) {
 	sharedfsForgetRefusal(volumeID)
 	delete(sharedfsBackoffs, volumeID)
 	delete(sharedfsRefusedNoted, volumeID)
+	delete(sharedfsIdleSince, volumeID)
 	sharedfsNoteStopped(volumeID)
 	log.Printf("[host-agent] sharedfs: stopped the client of %s", volumeID)
 }
@@ -549,7 +550,8 @@ func sharedfsRunning() []string {
 var sharedfsRefusedNoted = map[string]bool{}
 
 // sharedfsReconcile starts the client of every wanted volume that is down
-// and stops every client no attachment names any more. Only after the
+// and stops every client no attachment names any more (after
+// PT_SHAREDFS_KEEP_S when it is set, sharedfs_keep.go). Only after the
 // registry was read: before that every client would look unwanted.
 //
 // A volume is wanted while an attachment of a sandbox that still lives on
@@ -563,10 +565,14 @@ func sharedfsReconcile() {
 	}
 	volSharePruneGone()
 	want := sharedfsWanted()
+	now := time.Now()
 	for _, v := range sharedfsRunning() {
-		if !want[v] {
+		if !want[v] && !sharedfsKeeps(v, now) {
 			sharedfsStop(v)
 		}
+	}
+	for v := range want {
+		sharedfsWantedAgain(v)
 	}
 	if !sharedfsEnabled() {
 		return
