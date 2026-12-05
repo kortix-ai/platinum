@@ -25,7 +25,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
@@ -56,6 +56,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -158,7 +159,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
-import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -193,6 +194,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { stopMemoryOption } from '../stopMemoryOption';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -201,6 +203,7 @@ import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
+import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
@@ -738,23 +741,32 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // browser_id marks the sandbox the browsers service made for a browser, and
 // deleting the browser deletes it (browsers/service.ts deleteSandboxes): a
 // caller's tag put any sandbox in the reach of a browsers:write key. The
-// service sets it through serviceMetadataOf below.
+// service sets it through serviceMetadataOf below. browser_profile_id is the
+// saved profile that browser started from, and picks its residential session
+// (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
+// another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
+// is the residential provider a sandbox's grants come from, which keeps it
+// there: a caller's would pick the provider the operator chooses.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, ...rest } = m;
   return rest;
 }
 
 const BROWSER_ID = /^brw_[0-9A-HJKMNP-TV-Z]{26}$/;
+const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
 /**
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
- * Bun server. Only browser_id, in the shape the browsers service mints.
+ * Bun server. Only browser_id, and with it the browser's browser_profile_id,
+ * each in the shape the browsers service mints.
  */
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown } } | undefined)?.__serviceMetadata;
-  const id = s && typeof s === 'object' ? s.browser_id : undefined;
-  return typeof id === 'string' && BROWSER_ID.test(id) ? { browser_id: id } : null;
+export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string; browser_profile_id?: string } | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown } } | undefined)?.__serviceMetadata;
+  if (!s || typeof s !== 'object') return null;
+  const { browser_id: id, browser_profile_id: profile } = s;
+  if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
+  return typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile) ? { browser_id: id, browser_profile_id: profile } : { browser_id: id };
 }
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
@@ -792,10 +804,10 @@ const CreateBody = z.object({
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
   metadata: z.record(z.string(), z.unknown()).default({}).refine(
-    (m) => JSON.stringify(m).length <= 16 * 1024,
-    { message: 'metadata too large (16 KiB max)' },
+    metadataFits,
+    { message: METADATA_TOO_LARGE },
   ).transform((m) => {
-    return stripReservedMetadata(m as Record<string, unknown>);
+    return dropLifetime(stripReservedMetadata(m as Record<string, unknown>));
   }),
   envVars: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).optional(),   // E2B-style key
@@ -2201,8 +2213,13 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * Markers other services find their own sandboxes by: `browser_id` is the
  * browser a sandbox was made for, and deleting the browser deletes every live
  * sandbox carrying it (browsers/service.ts deleteSandboxes), so a copy that
- * carried it would be deleted with someone else's browser. `probationProbe`
- * marks a host-probation probe, which probation.ts evaluates and removes.
+ * carried it would be deleted with someone else's browser. `browser_profile_id`
+ * is that browser's saved profile, which keys its residential session
+ * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
+ * own. `probationProbe` marks a host-probation probe, which probation.ts
+ * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
+ * is the provider the source's residential grants come from (residentialGrants.ts);
+ * a copy has its own session and gets its provider on its own first grant.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2220,8 +2237,10 @@ const UNCARRIED_METADATA = new Set([
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
+  LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
-  'browser_id', 'probationProbe',
+  'browser_id', 'browser_profile_id', 'probationProbe',
+  'residentialProvider', 'residentialProviderMovedAt',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -3985,6 +4004,16 @@ const memoryForkBusy = (c: any) => {
   return err(c, 409, 'memory_fork_in_progress',
     'a memory fork of this sandbox is still starting from its stop image; retry in a few seconds');
 };
+// A browser's memory is one running Chromium, its own random generators included: a memory image
+// restored into many guests resumes the same crypto.getRandomValues() and Math.random() in each
+// (browsers/image.ts CAPTURE_HOLD, which captures the browser template before Chromium starts for
+// exactly that reason). With flags.fork_stop_keeps_memory a browser's stop saves its memory, so a
+// memory fork of one would hand one Chromium's state to every fork. Refused for both sources.
+const browserMemoryForkRefusal = (c: any, sbx: any): Response | null =>
+  typeof (sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_id === 'string'
+    ? err(c, 409, 'memory_fork_unsupported',
+      "a browser's sandbox cannot be memory-forked: every fork would continue the same Chromium, with the same random state; create another browser instead")
+    : null;
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
@@ -4023,6 +4052,8 @@ async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser; // before the stop: a refused fork never pauses the browser
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4074,6 +4105,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser;
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4270,6 +4303,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
+    const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {
@@ -4486,6 +4522,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
       const e = new ResidentialProxyRequiresPayment();
       return c.json({ error: e.message, code: e.code }, 402);
+    }
+    // The deployment's residential spend ceiling (residentialBudget.ts): at it,
+    // every grant is refused, so a new residential sandbox would only fail its
+    // web connections. Same place as the payment rule, for the same reasons.
+    if (netPolicy?.residential) {
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -5293,10 +5336,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
           // A shared volume on a template whose guest agent predates shared
-          // volumes (its caps, as observed, lack the share cap): the guest
-          // answers every share mount 'unknown op'. Refused up front; an
-          // optional one is held failed and the create goes on.
-          if (preparedMounts.some((p) => p.sharedfs) && guestSharesFromCaps(tpl.guestCaps) === false) {
+          // volumes (its caps, as observed, lack the share cap) and cannot be
+          // moved onto the host's agent: the guest answers every share mount
+          // 'unknown op'. Refused up front; an optional one is held failed and
+          // the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && (await templateGuestShares(tpl.guestCaps)) === false) {
             if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
               return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
             }
@@ -6990,7 +7034,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const lines = Object.entries(body.envVars)
         .filter(([k]) => ENV_KEY_RE.test(k))
         .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
+      // Replaced atomically (the agent's replace_file: a temp file, then rename): the host wrote
+      // this file a moment ago and a restored browser's guest reads it now; a truncate-then-write
+      // gave that reader a torn file, and about 1 browser in 8 ran with no fingerprint (e2e
+      // 2026-12-03). A guest agent without replace_file gets the plain write, as before.
+      const envBytes = new TextEncoder().encode(lines);
+      await writeFileStream(sbxId, '/etc/pt-env', new Blob([envBytes]).stream(), envBytes.byteLength, 0o644, 120000, undefined, {}, { atomic: true })
+        .catch((e) => {
+          // Only an agent without replace_file gets the plain write; any other failure is reported, not redone.
+          if (!isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) throw e;   // as PUT /files does
+          return writeFile(sbxId, '/etc/pt-env', envBytes, 0o644);
+        })
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
         execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)
@@ -9411,6 +9465,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // egress per stop, prod 2026-11-05).
     const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const memory = await stopMemoryOption(c);
+    if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
@@ -9422,7 +9478,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // stop's S3 upload, then its late failure changed an already-stopped row
     // back to running.  A statement snapshot must now see either running with
     // no new command, or stopping with its pending stop command -- never half.
-    const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
+    const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
     if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id); // transaction committed before cache invalidation and host wake
     await audit(auth, 'sandbox.stop', id, c);
@@ -9557,8 +9613,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND deleted_at IS NULL AND ${notDeletingSql()}
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
          AND NOT ${memoryForkPending(id)}
@@ -9596,6 +9652,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(claimed as any[]).length) {
       // A memory fork still pinning this box's stop image holds the claim.
       if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a start in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
@@ -11628,12 +11686,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const memory = await stopMemoryOption(c);
+    if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     // Same claim+enqueue invariant as /stop above.  /pause is an alias that
     // emits the identical host operation, so leaving it split would preserve
     // the same reconciler race through a second public route.
-    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
+    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
@@ -11753,11 +11813,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
@@ -12465,6 +12527,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
       }
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

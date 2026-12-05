@@ -17,6 +17,22 @@ export interface paths {
         delete: operations["deleteV1BrowsersProfilesId"];
         options?: never;
         head?: never;
+        patch: operations["patchV1BrowsersProfilesId"];
+        trace?: never;
+    };
+    "/v1/browsers/signing-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersSigningkeysId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersSigningkeysId"];
+        options?: never;
+        head?: never;
         patch?: never;
         trace?: never;
     };
@@ -31,6 +47,22 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/live-url/{link}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdLiveurlLink"];
         options?: never;
         head?: never;
         patch?: never;
@@ -366,6 +398,22 @@ export interface paths {
         get: operations["getV1BrowsersProfilesIdState"];
         put: operations["putV1BrowsersProfilesIdState"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/signing-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersSigningkeys"];
+        put?: never;
+        post: operations["postV1BrowsersSigningkeys"];
         delete?: never;
         options?: never;
         head?: never;
@@ -996,6 +1044,22 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/browsers/signing-keys/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersSigningkeysIdRotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/cdp-url": {
         parameters: {
             query?: never;
@@ -1006,6 +1070,54 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdHandoff"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/handoff/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdHandoffComplete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/live-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLiveurl"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1396,6 +1508,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/folder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVFilesFolder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/move": {
         parameters: {
             query?: never;
@@ -1682,6 +1810,43 @@ export interface components {
         SandboxKeyMinted: components["schemas"]["SandboxKey"] & {
             token: string;
         };
+        /**
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
+         * @enum {string}
+         */
+        BrowserLiveMode: "view" | "control" | "drive";
+        /** @enum {string} */
+        BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
+        /**
+         * @description What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+         * @enum {string}
+         */
+        BrowserHandoffBlock: "input" | "all";
+        /** @description A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}. */
+        BrowserLiveUrl: {
+            /** @description lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it. */
+            id: string;
+            mode: components["schemas"]["BrowserLiveMode"];
+            /** @description The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees. */
+            url: string;
+            /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
+            cdp_url: string;
+            expires_at: string;
+        };
+        /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
+        BrowserHandoff: {
+            /** @description hnd_<ulid> */
+            id: string;
+            status: components["schemas"]["BrowserHandoffStatus"];
+            block: components["schemas"]["BrowserHandoffBlock"];
+            instructions: string | null;
+            started_at: string;
+            /** @description When an active handoff ends by itself, as timeout. */
+            expires_at: string;
+            ended_at: string | null;
+            /** @description What the person or the API said when it ended. */
+            note: string | null;
+        };
         Browser: {
             /** @description brw_<ulid> */
             id: string;
@@ -1694,9 +1859,19 @@ export interface components {
             sandbox_id: string | null;
             /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
             headful: boolean;
+            /** @description The longest the browser runs in one go, as created; null = no limit. */
+            max_duration_minutes?: number | null;
+            /** @description "pause" or "delete": what happens at expires_at. null without max_duration_minutes. */
+            on_expire?: string | null;
+            /** @description When the running browser is paused (or deleted, with on_expire "delete"): the clock's start plus max_duration_minutes. The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes. */
+            expires_at?: string | null;
+            /** @description On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request. */
+            usage?: Record<string, never>;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing. */
+            web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
             last_error: string | null;
@@ -1704,6 +1879,12 @@ export interface components {
             proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+            /** @description How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready. */
+            started_in_ms: number | null;
+            /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
+            metadata: {
+                [key: string]: string;
+            };
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -1721,7 +1902,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1733,7 +1914,7 @@ export interface components {
             username?: string;
             /** @description Sealed at rest; never returned, logged or echoed in an error. */
             password?: string;
-            /** @description Exit country. Omitted: the country an exit-IP lookup through the proxy reports. */
+            /** @description ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports. */
             country?: string;
         } | {
             /** @enum {string} */
@@ -1749,6 +1930,13 @@ export interface components {
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+            /**
+             * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+             * @enum {string}
+             */
+            cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
+            console_events?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -1764,6 +1952,12 @@ export interface components {
             saved_at: string | null;
             created_at: string;
             updated_at: string;
+            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. */
+            exportable: boolean;
+            /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given. */
+            metadata: {
+                [key: string]: string;
+            };
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -1787,6 +1981,45 @@ export interface components {
                     value: string;
                 }[];
             }[];
+        };
+        /** @description A public key as a JWK, as the key directory lists it. */
+        BrowserSigningKeyJwk: {
+            /** @enum {string} */
+            kty: "OKP";
+            /** @enum {string} */
+            crv: "Ed25519";
+            /** @description base64url public key. */
+            x: string;
+            /** @description Its thumbprint. */
+            kid: string;
+        };
+        /** @enum {string} */
+        BrowserSigningKeySource: "generated" | "uploaded";
+        /**
+         * @description `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+         * @enum {string}
+         */
+        BrowserSigningKeyStatus: "active" | "retiring" | "retired";
+        /** @description An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned. */
+        BrowserSigningKey: {
+            /** @description The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes. */
+            id: string;
+            name: string | null;
+            public_key: components["schemas"]["BrowserSigningKeyJwk"];
+            source: components["schemas"]["BrowserSigningKeySource"];
+            /** @description The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create. */
+            signature_agent: string;
+            /** @description Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it. */
+            directory_url: string;
+            status: components["schemas"]["BrowserSigningKeyStatus"];
+            /** @description The key this one rotated. */
+            replaces: string | null;
+            /** @description The key that rotated this one. */
+            replaced_by: string | null;
+            /** Format: date-time */
+            retires_at: string | null;
+            /** Format: date-time */
+            created_at: string;
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -2553,6 +2786,15 @@ export interface components {
             path: string;
             reason: string;
         };
+        /** @description Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted. */
+        OnBehalfOf: {
+            /** @description e.g. user, agent, system. */
+            kind: string;
+            /** @description An opaque id in the caller's system. */
+            id: string;
+            /** @description A display name. */
+            label: string;
+        };
         VolumeCommit: {
             id: string;
             volume_id: string;
@@ -2569,6 +2811,10 @@ export interface components {
                 id?: string | null;
                 mount_id?: string | null;
             };
+            /** @description Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with. */
+            on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+            /** @description Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs. */
+            message?: string | null;
             created_at: string;
             logical_bytes?: number;
             file_count?: number;
@@ -2592,6 +2838,16 @@ export interface components {
             skipped: components["schemas"]["PathReport"][];
             overwritten_count?: number;
             duration_ms?: number;
+        };
+        /** @description A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it. */
+        SharedfsFileWrite: {
+            /** @enum {string} */
+            outcome: "created" | "moved" | "removed";
+            /** @description The same value as stamp. */
+            commit_id: string;
+            stamp: string;
+            /** @description The folder created, the path moved to, or the path removed. */
+            path: string;
         };
         VolumeMount: {
             /** @description vm_<ulid> */
@@ -2963,6 +3219,73 @@ export interface components {
             };
             secrets: components["schemas"]["AttachedSecret"][];
         };
+        /** @description An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing. */
+        BrowserUsage: {
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description The browser's creation. */
+            since: string;
+            /** @description Billed running time: vCPU-seconds over the sandbox's vCPUs. */
+            running_seconds: number;
+            /** @description Bytes the browser sent to the internet. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+        };
+        /** @description Estimated dollars by what was used. */
+        BrowserCostBreakdown: {
+            /** @description vCPU and RAM while running. */
+            compute: number;
+            /** @description Disk, when the installation bills storage. */
+            storage: number;
+            requests: number;
+            egress: number;
+            residential: number;
+        };
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        BrowserLimits: {
+            /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
+            running: number;
+            /** @description Browsers the pool fits with nothing else running. */
+            max_running: number;
+            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            available: number;
+            browser_size: components["schemas"]["BrowserSize"];
+            pool: components["schemas"]["BrowserPoolUse"];
+            /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
+            default_idle_timeout_minutes: number;
+            /** @description The largest max_duration_minutes a create takes. */
+            max_duration_minutes_max: number;
+            prices: components["schemas"]["BrowserPrices"];
+        };
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
+        BrowserPrices: {
+            /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
+            residential_gib_usd: number;
+            /** @description Per GiB the browser sends to the internet. */
+            egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk. */
+            running_hour_usd: number;
+        };
+        /** @description The sandbox every browser runs in. */
+        BrowserSize: {
+            cpu: number;
+            ram_mb: number;
+            disk_gb: number;
+        };
+        /** @description Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization. */
+        BrowserPoolUse: {
+            cpu: components["schemas"]["BrowserPoolResource"];
+            ram_mb: components["schemas"]["BrowserPoolResource"];
+            disk_gb: components["schemas"]["BrowserPoolResource"];
+        };
+        BrowserPoolResource: {
+            used: number;
+            cap: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -3034,6 +3357,108 @@ export interface operations {
             };
         };
     };
+    patchV1BrowsersProfilesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed. */
+                    exportable?: boolean;
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Replaces the profile's metadata whole. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersSigningkeysId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersSigningkeysId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersId: {
         parameters: {
             query?: never;
@@ -3051,7 +3476,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Browser"];
+                    "application/json": components["schemas"]["Browser"] & {
+                        /** @description The active handoff, or the last one to end; null when none. */
+                        handoff: components["schemas"]["BrowserHandoff"] | null;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -3084,6 +3512,40 @@ export interface operations {
                         id: string;
                         /** @enum {string} */
                         status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdLiveurlLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                link: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        revoked: true;
                     };
                 };
             };
@@ -3973,6 +4435,10 @@ export interface operations {
             query: {
                 path: string;
                 recursive?: boolean;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: never;
             path: {
@@ -3988,7 +4454,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -4433,8 +4899,13 @@ export interface operations {
     getV1Browsers: {
         parameters: {
             query?: {
+                /** @description metadata[key]=value: only browsers whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400. */
+                metadata?: {
+                    [key: string]: string;
+                };
                 limit?: number;
                 offset?: number;
+                regions?: string;
             };
             header?: never;
             path?: never;
@@ -4452,6 +4923,15 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
                     };
                 };
             };
@@ -4485,11 +4965,30 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
+                    /** @description The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit. */
+                    max_duration_minutes?: number;
+                    /**
+                     * @description pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.
+                     * @default pause
+                     * @enum {string}
+                     */
+                    on_expire?: "pause" | "delete";
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /**
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @default full
+                     * @enum {string}
+                     */
+                    cdp_access?: "full" | "restricted";
+                    /**
+                     * @description false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on("pageerror") never fires; page.on("console") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
-                        /** @description ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default: the proxy's country when it names one, else US. */
+                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
                         country?: string;
                         /** @description IANA timezone, over the country's. */
                         timezone?: string;
@@ -4508,10 +5007,17 @@ export interface operations {
                      */
                     headful?: boolean;
                     /**
-                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
                      */
-                    web_bot_auth?: boolean;
+                    web_bot_auth?: boolean | {
+                        /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
+                        key_id: string;
+                    };
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
                 };
             };
         };
@@ -4546,6 +5052,10 @@ export interface operations {
     getV1BrowsersProfiles: {
         parameters: {
             query?: {
+                /** @description metadata[key]=value: only profiles whose metadata has every pair given, each value exactly. At most 5 keys; any other metadata parameter is a 400. */
+                metadata?: {
+                    [key: string]: string;
+                };
                 limit?: number;
                 offset?: number;
             };
@@ -4589,6 +5099,15 @@ export interface operations {
                 "application/json": {
                     /** @description Unique in the org. */
                     name: string;
+                    /**
+                     * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
+                     * @default true
+                     */
+                    exportable?: boolean;
+                    /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it. */
+                    metadata?: {
+                        [key: string]: string;
+                    };
                 };
             };
         };
@@ -4662,6 +5181,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersSigningkeys: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserSigningKey"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersSigningkeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /** @description Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization. */
+                    signature_agent?: string;
+                    /** @description Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type. */
+                    private_key?: string | {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
                 };
             };
             /** @description Unauthorized */
@@ -4873,7 +5465,7 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                         residential_proxy?: boolean | {
                             country?: string;
                             bypass?: string[];
@@ -6094,6 +6686,10 @@ export interface operations {
                 overwrite?: boolean;
                 mode?: string;
                 mtime_ms?: number;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
@@ -6260,6 +6856,12 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
+                    removes?: string[];
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
+                    message?: string | null;
                 };
             };
         };
@@ -6278,7 +6880,18 @@ export interface operations {
                         reserved_bytes?: number;
                         /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
                         codecs?: string[];
+                        /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
+                        removes?: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6287,6 +6900,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -6707,6 +7356,49 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersSigningkeysIdRotate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description How long the old key stays published and signing beside the new one.
+                     * @default 86400
+                     */
+                    overlap_seconds?: number;
+                    /** @description The new key, as for create. Omitted: Platinum generates one. */
+                    private_key?: string | {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -6737,6 +7429,144 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdHandoff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description What the person should do, shown on the live page. */
+                    instructions?: string;
+                    /**
+                     * @description The handoff ends by itself (timeout) after this.
+                     * @default 600
+                     */
+                    timeout_seconds?: number;
+                    /**
+                     * @description What connections made with the browser's CDP URL (the agent's) lose meanwhile.
+                     * @default input
+                     * @enum {string}
+                     */
+                    block?: "input" | "all";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLiveUrl"] & {
+                        handoff: components["schemas"]["BrowserHandoff"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdHandoffComplete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default done
+                     * @enum {string}
+                     */
+                    result?: "done" | "failed";
+                    note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        handoff: components["schemas"]["BrowserHandoff"];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLiveurl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
+                     * @default view
+                     * @enum {string}
+                     */
+                    mode?: "view" | "control" | "drive";
+                    /**
+                     * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
+                     * @default 3600
+                     */
+                    ttl_seconds?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLiveUrl"];
                 };
             };
             /** @description Unauthorized */
@@ -7131,7 +7961,7 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
                     residential_proxy?: boolean | {
                         country?: string;
                         bypass?: string[];
@@ -7909,6 +8739,10 @@ export interface operations {
                     dst: string;
                     recursive?: boolean;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };
@@ -7920,6 +8754,53 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesFolder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The folder, created with any missing parents. */
+                    path: string;
+                    /** @description Shared volumes: the folder's mode. */
+                    mode?: number;
+                    /** @description Shared volumes: its modification time, unix ms. */
+                    mtime_ms?: number;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["CommitResult"] & {
+                        files?: number;
+                        path?: string;
+                    }) | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -7946,6 +8827,10 @@ export interface operations {
                     src: string;
                     dst: string;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };
@@ -7956,7 +8841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -7980,7 +8865,12 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
+                };
             };
         };
         responses: {
@@ -7992,6 +8882,10 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommitResult"] & {
                         files?: number;
+                        /** @description Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent. */
+                        on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                        /** @description Paired with on_behalf_of: read from the same commit. */
+                        message?: string | null;
                     };
                 };
             };
@@ -8001,6 +8895,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -8084,6 +8996,10 @@ export interface operations {
                 "application/json": {
                     /** @description A commit id or tag. */
                     to: string;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };

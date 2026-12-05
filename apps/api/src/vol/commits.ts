@@ -16,6 +16,7 @@ import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } f
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
+import type { Attribution, OnBehalfOf } from './validate';
 import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
@@ -170,6 +171,9 @@ type SubmitArgs = {
   stats?: Record<string, unknown>;
   authorKind: 'sandbox' | 'api_key' | 'user' | 'system';
   authorId?: string | null;
+  /** Who the author wrote it for, and why (vol/validate.ts Attribution): stored beside the author, never in place of it. */
+  onBehalfOf?: OnBehalfOf | null;
+  message?: string | null;
   /** Kind recorded when the commit lands on the head directly. */
   headKind?: 'fast' | 'api' | 'import';
   /** Kind recorded when it has to be merged. */
@@ -327,6 +331,13 @@ function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
 
 type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
+  /**
+   * The row of the commit `commitId` names, as this submit wrote or read it:
+   * the new commit, the one recorded before under the same id, or the base
+   * on a noop. A caller reads its fields from here, not with a second read
+   * that can fail after the commit landed.
+   */
+  record?: CommitRecord | null;
   /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
   commandsFinished?: string[];
 };
@@ -876,6 +887,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
+      // A commit the gateway built for an API write (headKind 'api',
+      // vol/files.ts) is built once. The same id with another image is a
+      // second build of it, whose files replaced the recorded ones under that
+      // id: it is never answered as the recorded commit. A host's submit
+      // keeps the answer it always had.
+      if (args.headKind === 'api' && (prior.imageSha !== args.imageSha || (args.indexSha != null && prior.indexSha !== args.indexSha))) {
+        throw new VolConflict(409, 'conflict', `commit ${prior.id} is recorded with another image: this submission is a second build of it`, { commit_id: prior.id });
+      }
       if (prior.onHead) {
         // The commit is on the head already: whatever fenced it was decided
         // by the try that landed it. Only the caller's authority (authorize,
@@ -885,11 +904,11 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
           finishedRows = await finishedWith(tx, args, f);
           finishedIds = finishedRows.map((r) => r.id);
         }
-        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
+        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id, record: prior };
       }
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
       queuedUnsettled = job?.state !== 'done';
-      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
+      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id, record: prior };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
     if (!ended) checkRootWriter(root, vol, args);
@@ -942,7 +961,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (base && args.imageSha === base.imageSha && (args.indexSha === base.indexSha || args.indexSha == null) && subPath === ''
       && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
-      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
+      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id, record: base };
     }
     // Without an index only the single writer's fast-forward (checkRootWriter
     // held it to base == head): a side commit is merged, and a merge reads
@@ -965,6 +984,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const common = {
       id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
+      onBehalfOf: args.onBehalfOf ?? null, message: args.message ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount,
       generation: args.mountId && args.generation != null ? Number(args.generation) : null,
@@ -1091,6 +1111,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (row.sandboxId) notifySandbox(row.sandboxId);
   }
   if (finishedIds.length) result.commandsFinished = finishedIds;
+  if (written && result.record === undefined) result.record = written;
   if (written) void writeCommitJson(written);
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);
@@ -1117,12 +1138,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 export async function appendHead(tx: Tx, vol: VolumeRecord, c: {
   id: string; kind: 'init' | 'restore' | 'fork'; ref: CommitRef; logicalBytes: number; fileCount: number;
   authorKind: SubmitArgs['authorKind']; authorId: string | null; baseId?: string | null; stats?: Record<string, unknown>;
+  onBehalfOf?: OnBehalfOf | null; message?: string | null;
 }): Promise<CommitRecord> {
   const now = new Date();
   const seq = Number(vol.commitSeq) + 1;
   const [row] = await tx.insert(volumeCommits).values({
     id: c.id, volumeId: vol.id, orgId: vol.orgId, seq, onHead: true, kind: c.kind, parentId: vol.headCommitId,
     baseId: c.baseId ?? vol.headCommitId, authorKind: c.authorKind, authorId: c.authorId,
+    onBehalfOf: c.onBehalfOf ?? null, message: c.message ?? null,
     // '' is refOf's "no index yet" (a fork or restore of a commit whose index
     // has not landed): stored as NULL, never as a sha.
     imageSha: c.ref.imageSha, indexSha: c.ref.indexSha || null, sizeBytes: c.ref.sizeBytes,
@@ -1157,6 +1180,9 @@ export async function writeCommitJson(c: CommitRecord): Promise<boolean> {
   }
 }
 
+/** How long the reconciler waits on one commit.json write before moving to the next row. */
+export const COMMIT_JSON_WRITE_DEADLINE_MS = 60_000;
+
 /**
  * Retry commit.json for rows whose write did not land. Also rewrites after a
  * merge set `overwritten_count`. Reads the partial index on s3_written=false
@@ -1168,7 +1194,17 @@ export async function flushPendingCommitJson(limit = 2000): Promise<number> {
     .orderBy(asc(volumeCommits.createdAt)).limit(limit);
   let n = 0;
   let next = 0;
-  const worker = async () => { while (next < rows.length) if (await writeCommitJson(rows[next++]!)) n++; };
+  // One write that never settles (an S3 call or a statement left hanging by a
+  // dropped connection) holds only its own row: the worker moves on after
+  // COMMIT_JSON_WRITE_DEADLINE_MS and the next pass retries the row.
+  const bounded = (c: CommitRecord) => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      writeCommitJson(c),
+      new Promise<boolean>((resolve) => { t = setTimeout(() => resolve(false), COMMIT_JSON_WRITE_DEADLINE_MS); }),
+    ]).finally(() => clearTimeout(t));
+  };
+  const worker = async () => { while (next < rows.length) if (await bounded(rows[next++]!)) n++; };
   await Promise.all(Array.from({ length: Math.min(16, rows.length) }, worker));
   return n;
 }
@@ -1632,6 +1668,27 @@ type MergeCompleteBody = {
 };
 
 /**
+ * The on_behalf_of and message a merge commit carries: the pair its side
+ * commits carry when every one of them carries the same pair, else none
+ * (null, null). A write that lost the race to head lands through a merge,
+ * and history lists head commits: with one side commit (or several written
+ * for the same party and reason), head shows who and why. Each side commit
+ * keeps its own pair either way (GET /commits?include_side=true).
+ */
+export async function mergedAttribution(tx: Tx, sideCommitIds: string[]): Promise<Attribution> {
+  const none: Attribution = { onBehalfOf: null, message: null };
+  if (!sideCommitIds.length) return none;
+  const rows = await tx.select({ onBehalfOf: volumeCommits.onBehalfOf, message: volumeCommits.message }).from(volumeCommits)
+    .where(inArray(volumeCommits.id, sideCommitIds));
+  if (rows.length !== new Set(sideCommitIds).size) return none;
+  const key = (r: { onBehalfOf: OnBehalfOf | null; message: string | null }) =>
+    JSON.stringify([r.onBehalfOf?.kind ?? null, r.onBehalfOf?.id ?? null, r.onBehalfOf?.label ?? null, r.message ?? null]);
+  const first = rows[0]!;
+  if (rows.some((r: typeof first) => key(r) !== key(first))) return none;
+  return { onBehalfOf: first.onBehalfOf ?? null, message: first.message ?? null };
+}
+
+/**
  * The merge actor's hand-off (contract section 6, "Merge handoff"). The head it
  * merged onto must still be the head: anything else means a fast commit landed
  * while it ran, so its jobs go back to pending and the next batch re-merges
@@ -1704,9 +1761,11 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       .where(eq(volumeCommits.id, vol.headCommitId!)).limit(1);
     const sameTree = !!prev && prev.indexSha === body.indexSha;
     const ordered = [...jobs].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
+    const said = await mergedAttribution(tx, ordered.map((j: any) => j.sideCommitId));
     [written] = await tx.insert(volumeCommits).values({
       id: body.commitId, volumeId, orgId: vol.orgId, seq, onHead: true, kind: 'merge', parentId: vol.headCommitId,
       baseId: vol.headCommitId, mergedFrom: ordered.map((j: any) => j.sideCommitId), authorKind: 'system', authorId: null,
+      onBehalfOf: said.onBehalfOf, message: said.message,
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();

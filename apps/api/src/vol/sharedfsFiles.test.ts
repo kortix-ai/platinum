@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createServer } from 'node:net';
-import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsRange, sfsTryOrder, sharedfsFilesReachable, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
+import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsMeterBatch, sfsRange, sfsTryOrder, sharedfsFilesReachable, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { VolConflict } from './volConflict';
 
 test('a listing cursor carries the stamp of its first page', () => {
@@ -181,6 +181,37 @@ test('a read moves to the next address when the first refuses the connection, an
   }
 });
 
+test('a streamed upload never rides a pooled connection, so a dead address refuses it before any byte', async () => {
+  // CI flake (12-03, ~3% under parallel load): after a head() on A, A stopped and the upload reused
+  // the pooled socket to A, which took the body and reset. That reads as a write A may have got, so
+  // it was not resent and the upload failed with 503. Each upload now opens its own connection.
+  const ports: Array<[string, number | undefined]> = [];
+  const srv = Bun.serve({
+    port: 0,
+    async fetch(req, server) {
+      ports.push([req.method, server.requestIP(req)?.port]);
+      if (req.method === 'PUT') return Response.json({ entry: { path: '/a.bin', size: (await req.arrayBuffer()).byteLength }, stamp: null });
+      return Response.json({ stamp: '0000000000000000002a' });
+    },
+  });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: 't' });
+  const body = () => new ReadableStream<Uint8Array>({ start(ctl) { ctl.enqueue(new Uint8Array(1000).fill(1)); ctl.close(); } });
+  try {
+    await sfsFiles.head('vol_ka');
+    await sfsFiles.head('vol_ka');
+    await sfsFiles.put('vol_ka', '/a.bin', body());
+    await sfsFiles.put('vol_ka', '/a.bin', body());
+    const [h1, h2, p1, p2] = ports.map(([, port]) => port);
+    expect(ports.map(([m]) => m)).toEqual(['GET', 'GET', 'PUT', 'PUT']);
+    expect(h2).toBe(h1);                 // reads still share a pooled connection
+    expect(p1).not.toBe(h1);             // an upload does not take it
+    expect(p2).not.toBe(p1);             // nor the previous upload's
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
+  }
+});
+
 test('a streamed upload goes to the next address when the first refused it before reading the body', async () => {
   // A answered a moment ago, so it is not probed: the refusal comes from the upload's own connect.
   const a = fileApi();
@@ -244,5 +275,27 @@ test('the health check answers true when any address answers', async () => {
   } finally {
     __setSharedfsFilesForTests(null);
     b.srv.stop(true);
+  }
+});
+
+test('a comma list of tokens (rotation) sends only the first as the bearer, on file calls and the batch usage call', async () => {
+  const seen: string[] = [];
+  const srv = Bun.serve({ port: 0, fetch: (req) => {
+    const auth = req.headers.get('authorization') ?? '';
+    seen.push(auth);
+    // metad's authAny: the bearer must equal one entry of its own list
+    if (auth !== 'Bearer new-key' && auth !== 'Bearer old-key') return new Response('unauthorized', { status: 401 });
+    if (new URL(req.url).pathname === '/v1/usage') return Response.json({ volumes: { vol_rot: { files: 1, bytes: 2, stored: 2, stored_exact: true, exists: true } }, errors: {} });
+    return Response.json({ stamp: null, entries: [], next_cursor: null });
+  } });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: ' new-key , old-key' });
+  try {
+    const r = await sfsMeterBatch([{ id: 'vol_rot', org: 'org_x' }]);
+    expect(r.volumes.vol_rot?.files).toBe(1);
+    await sfsFiles.list('vol_rot', { path: '/' });
+    expect(seen).toEqual(['Bearer new-key', 'Bearer new-key']);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
   }
 });

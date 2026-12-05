@@ -12,7 +12,7 @@ import { residencyFor } from "./templateResidency";
 import { publicRegionForDatacenter } from "./regions";
 import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { orgGrantedPools, orgSpecLimits } from "./config";
@@ -24,6 +24,7 @@ import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 import { creditGateBlockReason, type GateBlockReason } from "./billingGate";
+import { warmBrowserTemplates } from "./browsers/currentTemplates";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -305,15 +306,23 @@ function statefulCfgFor(tpl: { id: string; name: string; orgId?: string | null; 
 // and anything still used by a sandbox; an idle template can cold-boot from S3.
 // Both the baker and the host's keep-list must use this predicate, or eviction
 // merely starts another bake on every host.
-const statefulWarmEligible = sql`(
+//
+// The current global browser templates are always eligible, used or not (browsers/currentTemplates.ts):
+// a region where nobody opened a headful browser for a week must still start the next from memory,
+// not a cold boot (60 s on a host's first, 2026-12-03).
+async function statefulWarmEligible() {
+  const always = await warmBrowserTemplates();
+  return sql`(
   COALESCE(${templates.lastUsedAt}, ${templates.createdAt}) >= NOW() - INTERVAL '7 days'
   OR EXISTS (SELECT 1 FROM sandboxes
               WHERE template_id = ${templates.id} AND ${SANDBOX_PINS_TEMPLATE})
+  ${always.length ? sql`OR (${templates.orgId} IS NULL AND ${inArray(templates.name, always)})` : sql``}
 )`;
+}
 
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
   const wanted = new Set(rows.map(t => `stateful-${t.id}`));
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
@@ -415,7 +424,7 @@ export async function desiredSnapshotNames(): Promise<string[]> {
   for (const c of dynamicResolved.values()) names.add(c.snapshotName);
   const rows = await db.select({ id: templates.id })
     .from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
   for (const r of rows) names.add(`stateful-${r.id}`);
   return [...names];
 }

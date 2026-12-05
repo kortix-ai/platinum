@@ -88,6 +88,37 @@ func (c *txc) xattrListL(ino uint64) ([]wire2.Xattr, bool) {
 	return out, legacy
 }
 
+// xattrsAny: whether each inode has xattrs (what getxattrs would list), all
+// rows requested together: one round trip for a readdir page. A volume
+// none of whose layers ever had one (xused) reads nothing more.
+func (c *txc) xattrsAny(inos []uint64) []bool {
+	out := make([]bool, len(inos))
+	used := false
+	for _, l := range c.layers() {
+		if must(c.tx.SnapGet(l.k.xused())) != nil {
+			used = true
+			break
+		}
+	}
+	if !used {
+		return out
+	}
+	type pend struct {
+		x   *vfut
+		leg RangeFuture
+	}
+	ps := make([]pend, len(inos))
+	for i, ino := range inos {
+		b, e := prefixRange(c.k.xattrPrefix(ino))
+		ps[i] = pend{c.vget(kX, ino), c.tx.GetRange(b, e, 1)}
+	}
+	for i, p := range ps {
+		v, _ := p.x.Get()
+		out[i] = v != nil || len(mustRange(p.leg)) > 0
+	}
+	return out
+}
+
 // writeXattrs stores ino's whole list as its kX row (a tombstone when empty)
 // and folds away any legacy per-name rows.
 func (c *txc) writeXattrs(ino uint64, xs []wire2.Xattr, legacy bool) {
@@ -197,7 +228,7 @@ func (c *txc) setxattr() (*wire2.Resp, error) {
 		return nil, fail(wire2.ENOSPC, "xattrs of ino %d would exceed %d bytes", r.Ino, wire2.XattrListMax)
 	}
 	grow := int64(total+len(r.Name)+len(r.Data)) - xattrBytes(cur)
-	if max := c.v.quotaMax(); grow > 0 && max > 0 {
+	if max := c.v.quotaMax(); grow > 0 && max >= 0 {
 		// against the volume's bytes as committed (a snapshot read: no
 		// conflict with every write that moves them), as a grant is
 		used := leInt(must(c.tx.SnapGet(c.k.stat("bytes")))) + c.dBytes

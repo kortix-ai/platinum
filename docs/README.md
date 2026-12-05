@@ -9,10 +9,15 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 ## Published pages
 
 - **[Quickstart](quickstart.md)** — product intro + first sandbox
-- **Sandboxes** — [sandboxes](sandboxes.md) · [templates](templates.md) · [declarative-builder](declarative-builder.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
-- **Work inside** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
-- **Platform** — [webhooks](webhooks.md) · [billing](billing.md) · [audit](audit.md) · [secrets](secrets.md) · [api-keys](api-keys.md)
-- **Clients** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
+- **Sandboxes** — [sandboxes](sandboxes.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
+- **Inside a sandbox** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
+- **Templates & volumes** — [templates](templates.md) · [declarative-builder](declarative-builder.md) · [volumes](volumes.md)
+- **SDKs & tools** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
+- **Agent frameworks** — [frameworks/adk](frameworks/adk.md) · [frameworks/deepagents](frameworks/deepagents.md) · [frameworks/mastra](frameworks/mastra.md) · [frameworks/openai-agents](frameworks/openai-agents.md) · [frameworks/pydantic-ai](frameworks/pydantic-ai.md)
+- **Organization** — [api-keys](api-keys.md) · [secrets](secrets.md) · [webhooks](webhooks.md) · [audit](audit.md) · [billing](billing.md) · [referrals](referrals.md)
+- **More products** — [browsers](browsers.md) · [inference](inference.md)
+- **Migrate** — [sdk/daytona](sdk/daytona.md) · [migrate-from-e2b](migrate-from-e2b.md) · [migrate-from-modal](migrate-from-modal.md)
+- **Compare** — [compare/](compare/)
 - **API reference** — generated at `/docs/api` from the live [OpenAPI spec](https://api.platinum.dev/openapi.json)
 
 ## Internal (excluded from the site)

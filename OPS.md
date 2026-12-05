@@ -682,13 +682,126 @@ Watch for:
 
 ---
 
-## 6c. Residential proxy traffic (IPRoyal)
+## 6c. Residential proxy providers and traffic
 
 A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
-through IPRoyal with this deployment's credential. That credential is an IPRoyal
-**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
-`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
-traffic left answers `407`, and every residential connection fails closed.
+through a residential proxy provider with this deployment's credential. The host
+only ever gets an `http://user:pass@host:port` CONNECT URL for one sandbox
+(`POST /internal/hosts/:id/residential-proxy`), so a provider is a control-plane
+setting; hosts do not change.
+
+| Provider | Env keys (dotenvx in `apps/api/.env.<env>`) | Endpoint | Session |
+|---|---|---|---|
+| `iproyal` | `IPROYAL_PROXY_USERNAME`, `IPROYAL_PROXY_PASSWORD` (a sub-user); `IPROYAL_API_TOKEN` for the refill below | `geo.iproyal.com:12321` | 8 characters, 7 days |
+| `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
+| `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
+
+Bright Data residential is for KYC-verified companies only. Port 44445 goes
+with Bright Data's current certificate; 22225 and 33335 went with the
+certificates that expired on 2026-09-25. Sources and the username grammar of
+each provider: the comments in `apps/api/src/residentialProxy.ts`.
+
+**Where each credential goes.** A grant URL carries the provider's proxy
+credential to the host of every sandbox it serves. For IPRoyal and Bright Data
+that is a proxy-only credential (a sub-user, a zone password). For Massive it is
+`MASSIVE_API_KEY` itself: Massive's residential docs use the account API key as
+the proxy password and document no proxy-only credential (its subaccounts are a
+username suffix on the same key, for invoicing). So listing `massive` puts the
+account API key on every host that runs a Massive session. Rotate it at Massive
+after any host compromise, not only the env profile.
+
+**Which providers.** `RESIDENTIAL_PROXY_PROVIDERS=brightdata,iproyal` lists
+them in order of preference. `RESIDENTIAL_PROXY_PROVIDER=<one>` is the older
+spelling of a list of one; with neither set the list is `iproyal`. A listed
+provider without all of its keys is skipped, so a provider can be added by
+setting its keys and its name in the same deploy. Adding or reordering
+providers changes where new sessions go; a session that already has a provider
+keeps it. Removing a provider from the list moves its sessions on their next
+grant.
+
+**Which provider serves a session** (`residentialGrants.ts`, every grant, so
+within 5 minutes of a change). A session is one exit IP: a browser started from
+a saved profile shares the profile's session (org, profile, country); any other
+sandbox is its own session.
+
+1. A session that has a provider keeps it. A grant refresh never moves it, and
+   neither a provider that recovers nor the org's override pulls it back: a new
+   provider is a new exit IP. It moves only when its provider is **down** on the
+   node serving the grant (failing on probe passes at least a minute apart with
+   no success between, not one bad pass), and not within 10 minutes of its last
+   move, to the first provider in the list that is healthy and not exhausted.
+2. A session's first grant: `limits.org_overrides[orgId].residentialProvider`,
+   while it is configured and healthy (set it with
+   `PATCH /internal/admin/org-overrides/<orgId> {"set":{"residentialProvider":"brightdata"}}`;
+   a name this deployment does not configure is ignored), else the first
+   healthy provider in the list, else the first in the list.
+3. An **exhausted** provider (below) refuses instead: a session on it, or a
+   first grant whose turn lands on it, gets no grant
+   (`residential_provider_exhausted`) and the host fails its connections closed.
+   It never moves to the next provider unless
+   `residential.failover_past_cap` is on.
+
+The record: a profile's session in `region_state` under
+`residential.session.<key>` (value `{provider, movedAt, orgId}`, written with a
+compare-and-set, touched daily while in use, pruned 30 days idle by the region
+leader); a sandbox's own session in `sandboxes.metadata.residentialProvider` and
+`residentialProviderMovedAt`. Every residential sandbox row also carries
+`residentialProvider` for attribution. `region_state` is per region, so a profile
+used in two regions has a record in each; they differ only after one region
+failed over alone. A running sandbox with no record that already sent
+residential traffic (one granted before the provider list existed) is recorded
+on IPRoyal, where it already is.
+
+**Spend ceiling and refusals.** `residential.monthly_cap_gb` (default 100) is
+the GB (10^9 bytes) this deployment may move through residential providers in
+the current UTC month, **every provider together**, from the bytes the hosts
+metered (`sandbox_egress_hourly.residential_bytes`, `residentialBudget.ts`, read
+at most once a minute per node). At the cap every grant is refused and a new
+residential request answers `503`. Each control-plane database counts its own
+sandboxes, so a region with its own database has its own ceiling; with
+`billing.mode` disabled nothing is metered and the ceiling sees nothing.
+
+| Refusal code | When | Lifted by |
+|---|---|---|
+| `residential_proxy_budget_exhausted` | This month's metered residential bytes reached `residential.monthly_cap_gb` | `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}` (or `0`, no cap), or the next month |
+| `residential_provider_exhausted` | The session's provider is out of traffic: the IPRoyal sub-user is empty because its refill hit the cap or the pool is empty | Refill traffic (raise the cap, fix the auto top-up), or `PUT /internal/admin/config/residential.failover_past_cap {"value":true}` to move those sessions to the next provider, each with a new IP |
+
+The host is told only "no grant"; the code is in the control-plane log
+(`grep 'grant refused'`) and in the pages below.
+
+**Health.** While two or more providers are configured, every control-plane
+node sends one CONNECT through each provider every minute
+(`residentialHealth.ts`). Anything but `200`, twice in a row (a `407`, a
+`5xx`/`47x`, a refused dial), skips that provider for NEW sessions for 10
+minutes on that node, and each later failure restarts the 10 minutes; a failure
+that persists to the next pass makes it down, which moves sessions. A `407` from
+IPRoyal whose sub-user holds no traffic (read with `IPROYAL_API_TOKEN`) is not a
+failure: it marks IPRoyal **exhausted**, which refuses its sessions, and the
+next `200` clears it. Without the token the probe cannot tell, and the `407`
+counts as a failure. The probe needs the provider to accept the control plane's
+address; a provider zone limited to host IPs reads as unhealthy.
+
+Pages (`alertKey`), once per incident:
+
+| `alertKey` | Meaning |
+|---|---|
+| `residential.provider_unhealthy.<name>` | A healthy provider failed two probes in a row |
+| `residential.provider_exhausted.<name>` | The provider is out of traffic; its sessions are refused, not moved |
+| `residential.budget_exhausted` | The month's metered residential bytes reached `residential.monthly_cap_gb`; every grant is refused |
+
+```bash
+journalctl -u platinum-control-plane | grep residential-health
+# Which provider serves which sandboxes (attribution):
+psql "$DATABASE_URL" -c "SELECT metadata->>'residentialProvider' AS provider, count(*) FROM sandboxes WHERE state = 'running' AND metadata->'network' ? 'residential' GROUP BY 1"
+# Residential GB metered this UTC month, against residential.monthly_cap_gb:
+psql "$DATABASE_URL" -c "SELECT round(sum(residential_bytes) / 1e9, 3) AS gb FROM sandbox_egress_hourly WHERE hour >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+```
+
+### IPRoyal traffic
+
+The IPRoyal credential is an IPRoyal **sub-user**, one per environment. A
+sub-user with no traffic left answers `407`, and every residential connection
+that uses it fails closed. The refill runs whenever `iproyal` is in the list.
 
 Traffic is bought on demand and moved where it is used:
 
@@ -701,14 +814,17 @@ Traffic is bought on demand and moved where it is used:
    nothing.
 3. **The cap.** Once the account's orders this UTC month (every environment
    together) reach `residential.monthly_cap_gb` (default 100), the leader stops
-   moving traffic. The most a month can spend is the cap plus one top-up.
+   moving traffic. The most a month can spend is the cap plus one top-up. The
+   sub-user then drains, and IPRoyal turns exhausted: its sessions are refused
+   (`residential_provider_exhausted`), not moved to another provider. The same
+   number is also the ceiling on every provider together (above).
 
 Pages (`alertKey`), once per condition until it clears:
 
 | `alertKey` | Meaning | Action |
 |---|---|---|
 | `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
-| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month. Until then IPRoyal sessions are refused once the sub-user is empty |
 | `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
 
 ```bash

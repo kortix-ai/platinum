@@ -12,13 +12,14 @@
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
-//                            carries (sharedfsAccess.ts)
+//                            carries (sharedfsAccess.ts); a comma list
+//                            (rotation) sends and signs with its first entry
 //
 // Unset: every call answers 503 sharedfs_files_unavailable.
 
 import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
-import { mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
+import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -59,7 +60,8 @@ export function __setSharedfsFilesForTests(c: { url: string; token: string } | n
 
 function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
-  const token = override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
+  // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
+  const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
   const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
@@ -152,7 +154,8 @@ async function withFailover(c: Conf, idempotent: boolean, canResend: () => boole
 /**
  * A request body that can be offered to several addresses: each attempt gets
  * its own stream over one reader of `src`, and the body can be resent while
- * no attempt has read from it (Bun reads it only once connected).
+ * no attempt has read from it (Bun reads it only once connected, and each attempt
+ * connects afresh: call() never offers it a pooled connection).
  */
 function resendable(src: ReadableStream<Uint8Array>) {
   const reader = src.getReader();
@@ -245,6 +248,12 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
+        // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
+        // lost its failover: a socket left from an earlier call to an address that has since gone
+        // away takes the body, then resets, which reads as a write that address may have received
+        // (not resent). A fresh connect to that address is refused before any byte, and the upload
+        // goes to the next one.
+        ...(stream ? { keepalive: false } : {}),
         // a streamed request body
         ...(stream ? { duplex: 'half' } : {}),
       } as RequestInit).catch((e) => { attempt.stop(); throw e; });
@@ -339,11 +348,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
- * none) and org (whose store of the block volumes holds its chunks; a
+ * no room; no_limit = none) and org (whose store of the block volumes holds its chunks; a
  * volume's org never changes) and read every volume's counters, in one call. A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

@@ -98,6 +98,26 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
+  it('browser_get carries the usage estimate and the maximum run time', async () => {
+    const usage = { estimate: true, since: '2026-12-03T08:00:00Z', running_seconds: 5400, egress_bytes: 3 * 2 ** 20, residential_bytes: 2 ** 20,
+      estimated_cost_usd: 0.1376, breakdown_usd: { compute: 0.1296, storage: 0, requests: 0, egress: 0, residential: 0.008 } };
+    const { c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_c', respond: () => ({ json: row({ id: 'brw_c', max_duration_minutes: 120, on_expire: 'delete', expires_at: '2026-12-03T12:00:00Z', usage }) }) },
+      { method: 'GET', path: '/v1/browsers/brw_p', respond: () => ({ json: row({ id: 'brw_p' }) }) },
+    ]);
+    const g = await call('browser_get', { browser_id: 'brw_c' });
+    expect(g.structuredContent).toMatchObject({
+      id: 'brw_c', expires_at: '2026-12-03T12:00:00Z', max_duration_minutes: 120, on_expire: 'delete',
+      usage: { running_seconds: 5400, egress_bytes: 3 * 2 ** 20, residential_bytes: 2 ** 20, estimated_cost_usd: 0.1376 },
+    });
+    expect(g.text).toContain('ran 90 min, sent 3.0 MiB (1.0 MiB residential), about $0.1376 so far (an estimate)');
+    expect(g.text).toContain('deleted at 2026-12-03T12:00:00Z: it runs at most 120 min in one go');
+    // An older API without these fields still reads as before.
+    const p = await call('browser_get', { browser_id: 'brw_p' });
+    expect(p.structuredContent).toMatchObject({ expires_at: null, max_duration_minutes: null, usage: null });
+    await c.close();
+  });
+
   it('a page tool on a failed browser explains instead of connecting; on an unresponsive one it tries and says what it saw', async () => {
     const { m, c, call } = await server([
       { method: 'GET', path: '/v1/browsers/brw_f', respond: () => ({ json: row({ id: 'brw_f', status: 'failed', last_error: 'chromium crashed' }) }) },
@@ -252,6 +272,61 @@ describe('BrowserPool across callers', () => {
     ]);
     return new Platinum({ token, apiUrl: 'http://mock', fetch: m.fetch, retries: 0 });
   };
+
+  // A paused browser woken by the connect: the edge refuses the upgrades that beat its CDP server
+  // (the resume is a cold boot). Dev 2026-12-03: browser_tab_list after a pause failed this way.
+  const wakingCdp = (refuseFirst: number) => {
+    let tries = 0;
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) {
+        if (tries++ < refuseFirst) return new Response('bad gateway', { status: 502 });
+        return srv.upgrade(req, { data: undefined }) ? undefined : new Response('no', { status: 400 });
+      },
+      websocket: { message(ws, m) { const { id } = JSON.parse(String(m)); ws.send(JSON.stringify({ id, result: {} })); } },
+    });
+    return { url: `ws://127.0.0.1:${s.port}/devtools/browser?t=tok`, get tries() { return tries; }, stop: () => s.stop(true) };
+  };
+  const statusCaller = (statuses: string[], cdpUrl: string) => {
+    let n = 0;
+    const m = routeMock([
+      { method: 'GET', path: '/v1/browsers/brw_w', respond: () => ({ json: row({ id: 'brw_w', status: statuses[Math.min(n++, statuses.length - 1)] }) }) },
+      { method: 'POST', path: '/v1/browsers/brw_w/cdp-url', respond: () => ({ json: { cdp_url: cdpUrl, expires_at: later() } }) },
+    ]);
+    return new Platinum({ token: 'key-W', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 });
+  };
+
+  it('a connect that wakes a paused browser dials again while its CDP server starts', async () => {
+    const cdp = wakingCdp(2);
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, wokeRedialStepMs: 50 });
+    try {
+      const notes: string[] = [];
+      const link = await pool.link(statusCaller(['paused', 'running'], cdp.url), 'brw_w', notes);
+      expect(link.conn.closed).toBe(false);
+      expect(cdp.tries).toBe(3);
+      expect(notes.join(' ')).toMatch(/was paused; connecting woke it/);
+    } finally { pool.closeAll(); cdp.stop(); }
+  });
+
+  it('a running browser whose upgrade is refused is not dialled again', async () => {
+    const cdp = wakingCdp(1_000);
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, wokeRedialStepMs: 50 });
+    try {
+      await expect(pool.link(statusCaller(['running'], cdp.url), 'brw_w', [])).rejects.toThrow(/refused or dropped while opening/);
+      expect(cdp.tries).toBe(1);
+    } finally { pool.closeAll(); cdp.stop(); }
+  });
+
+  it('a woken browser that never opens gives up after the redial window', async () => {
+    const cdp = wakingCdp(1_000);
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, wokeRedialMs: 300, wokeRedialStepMs: 50 });
+    try {
+      const t0 = Date.now();
+      await expect(pool.link(statusCaller(['paused', 'running'], cdp.url), 'brw_w', [])).rejects.toThrow(/Could not open a CDP connection/);
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(cdp.tries).toBeGreaterThan(2);
+    } finally { pool.closeAll(); cdp.stop(); }
+  });
 
   it("one caller's made-up browser ids never displace another caller's live connection", async () => {
     const cdp = cdpServer();

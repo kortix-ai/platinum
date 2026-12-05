@@ -114,12 +114,25 @@ run_alert --
 [ "$(calls)" = 0 ] || fail 'neither set: nothing to post'
 ok 'neither set is a no-op'
 
-# The incident this fixes: one destination dead must not cost the other, and a
-# failed POST must not fail the alert unit.
-CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc \
-  || fail 'a failed POST failed the alert unit'
+# The incident this fixes: one destination dead must not cost the other. When
+# every destination refuses, the exit status says so (1), so a caller that
+# repeats alerts does not count a lost one as sent.
+rc=0; CURL_EXIT=22 run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc 2>/dev/null || rc=$?
 [ "$(calls)" = 2 ] || fail 'a failed first POST skipped the second'
-ok 'failed POSTs neither fail the unit nor skip a destination'
+[ "$rc" = 1 ] || fail "every destination refused, yet the exit status was $rc"
+ok 'a failed POST does not skip a destination; all refused exits 1'
+
+# One destination accepting is a delivered alert: the stand-in curl fails only
+# for the webhook URL.
+cat > "$TMP/bin/curl-half" <<'SH'
+#!/bin/bash
+for a in "$@"; do case "$a" in https://hooks.example/*) exit 22 ;; esac; done
+cat >/dev/null; exit 0
+SH
+chmod +x "$TMP/bin/curl-half"; cp "$TMP/bin/curl" "$TMP/bin/curl-full"; cp "$TMP/bin/curl-half" "$TMP/bin/curl"
+run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-cas-gc || fail 'one destination accepted, yet the exit status was not 0'
+cp "$TMP/bin/curl-full" "$TMP/bin/curl"
+ok 'one destination accepting exits 0'
 
 # Each unit that calls the script must load a file the DSN is written to, or the
 # fix above reaches only some of them. /etc/platinum.env on a CP, host.env on a host,

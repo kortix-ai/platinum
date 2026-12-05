@@ -36,8 +36,10 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
+import { noteBillingSamplerHere, refreshBillingCycleGauges } from './billingCycleGauges';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
+import { pruneResidentialSessions } from './residentialGrants';
 import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
 import { catchUpHostCommandCosts } from './internalCosts';
@@ -123,6 +125,7 @@ let workerStorageRunning = false;
 export function startBillingSampler(): void {
   if (started) return;
   started = true;
+  noteBillingSamplerHere();
   const boot = billingSinks();
   console.log(boot.metering
     ? `[billing] uptime sampler starting (cycle=60s, mode=${boot.mode})`
@@ -177,6 +180,8 @@ export function startBillingSampler(): void {
           lastMeterSweepAt = Date.now();
           try { await sampleEgressBilling(); } catch (e: any) { console.warn(`[billing] egress-metering err: ${e.message}`); }
           try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
+          // Residential profile-session records (residentialGrants.ts) idle for 30 days: region_state, like the meter.
+          try { await pruneResidentialSessions(); } catch (e: any) { console.warn(`[billing] residential-session prune err: ${e.message}`); }
           try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
         }
         // Worker object storage: listing the bucket can take minutes, so it
@@ -191,6 +196,10 @@ export function startBillingSampler(): void {
             .finally(() => { workerStorageRunning = false; });
         }
       }
+      // The two /metrics billing gauges too slow to compute per scrape, read once
+      // this cycle's settlement has landed (billingCycleGauges.ts). Beside the
+      // loop, not awaited: a slow read must never delay the next settlement.
+      void refreshBillingCycleGauges(db);
       // Absorbed work per org (internalCosts.ts): not metering, so it runs in
       // every billing mode.
       if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
@@ -1697,6 +1706,20 @@ export async function getOrgUsageFromRollup(orgId: string, sinceMs?: number,
   return out;
 }
 
+/**
+ * Sandboxes this org created since `sinceMs`, deleted ones included. Counted
+ * from the sandboxes table: no billing event is written per create, so the
+ * roll-up's by_event never carried one and the dashboard's count was always 0.
+ * Rows are hard-deleted about 30 days after a soft delete, so a window longer
+ * than that can undercount sandboxes deleted early in it.
+ */
+export async function countSandboxesCreated(orgId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
+  const [r] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM ${sandboxes}
+     WHERE org_id = ${orgId} AND created_at >= ${new Date(sinceMs).toISOString()}::timestamptz`) as any[];
+  return Number(r?.n ?? 0);
+}
+
 // Volumes keep their own receipts (volumeMetering.ts) and never write
 // usage_events, so the org readers add them as their own resource lines:
 // `units` is GiB-hours, `rows` is receipt-days.
@@ -1896,7 +1919,14 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
   // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
   // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
   // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
-  const rows = await ex.execute(sql`
+  // Whole settled hours come from the hourly rollup, only the edges are read
+  // raw: the same split getOrgUsageFromRollup uses for the totals. A raw read
+  // of 30 days apportions every storage segment of every archived sandbox per
+  // bucket, which on an org with hundreds of them ran long enough that the
+  // chart sat on its loading state.
+  const nowMs = Date.now();
+  const sinceMs0 = since.getTime();
+  const raw = (fromMs: number, toMs: number) => ex.execute(sql`
     SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store
@@ -1906,13 +1936,39 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
            COALESCE(SUM(${usageMicros()}), 0) AS micros
-      FROM ${usageSeries(since, Date.now(), b)} usage_events
+      FROM ${usageSeries(fromMs, toMs, b)} usage_events
      WHERE org_id = ${orgId}
-     GROUP BY 1
-     ORDER BY 1
-  `);
+     GROUP BY 1`) as Promise<any[]>;
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const lo = cov ? Math.max(Math.ceil(sinceMs0 / HOUR_MS) * HOUR_MS, Math.ceil(cov.from / HOUR_MS) * HOUR_MS) : NaN;
+  const hi = cov ? Math.min(Math.floor(cov.to / HOUR_MS) * HOUR_MS, Math.floor(nowMs / HOUR_MS) * HOUR_MS - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  let rows: any[];
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) {
+    rows = await raw(sinceMs0, nowMs);
+  } else {
+    const rolled = await ex.execute(sql`
+      SELECT to_char(date_trunc(${b}, bucket AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
+             COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
+                               WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+             COALESCE(SUM(micros), 0) AS micros
+        FROM admin_usage_hourly
+       WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+       GROUP BY 1`) as any[];
+    // A day bucket can hold raw edge hours and rollup hours: sum them per bucket.
+    const merged = new Map<string, any>();
+    for (const r of [...(await raw(sinceMs0, lo)), ...rolled, ...(await raw(hi, nowMs))]) {
+      const m = merged.get(r.bucket) ?? merged.set(r.bucket, { bucket: r.bucket, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, micros: 0 }).get(r.bucket);
+      m.cpu_seconds += Number(r.cpu_seconds ?? 0);
+      m.ram_gib_seconds += Number(r.ram_gib_seconds ?? 0);
+      m.requests += Number(r.requests ?? 0);
+      m.micros += Number(r.micros ?? 0);
+    }
+    rows = [...merged.values()];
+  }
   // Volume cost joins the cost line only; it has no cpu/ram/request shape.
-  const vols = await volumeSeriesSpend(orgId, since.getTime(), b);
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b, ex);
   const points = (rows as any[]).map((r) => {
     const bucketIso = new Date(r.bucket).toISOString();
     const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);

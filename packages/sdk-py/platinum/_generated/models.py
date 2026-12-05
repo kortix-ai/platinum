@@ -118,6 +118,55 @@ class SandboxKeyMinted(SandboxKey):
     token: str
 
 
+class BrowserLiveMode(Enum):
+    """
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
+    """
+    view = 'view'
+    control = 'control'
+    drive = 'drive'
+
+
+class BrowserHandoffStatus(Enum):
+    active = 'active'
+    done = 'done'
+    failed = 'failed'
+    timeout = 'timeout'
+
+
+class BrowserHandoffBlock(Enum):
+    """
+    What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+    """
+    input = 'input'
+    all = 'all'
+
+
+class BrowserLiveUrl(BaseModel):
+    """
+    A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.
+    """
+    id: str = Field(..., description='lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.')
+    mode: BrowserLiveMode
+    url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
+    cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    expires_at: str
+
+
+class BrowserHandoff(BaseModel):
+    """
+    A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.
+    """
+    id: str = Field(..., description='hnd_<ulid>')
+    status: BrowserHandoffStatus
+    block: BrowserHandoffBlock
+    instructions: str | None
+    started_at: str
+    expires_at: str = Field(..., description='When an active handoff ends by itself, as timeout.')
+    ended_at: str | None
+    note: str | None = Field(..., description='What the person or the API said when it ended.')
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
@@ -156,7 +205,7 @@ class Type1(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -165,7 +214,7 @@ class BrowserProxy1(BaseModel):
     server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
     username: constr(max_length=255) | None = None
     password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
-    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country. Omitted: the country an exit-IP lookup through the proxy reports.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.')
 
 
 class Type2(Enum):
@@ -174,7 +223,7 @@ class Type2(Enum):
 
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -184,12 +233,20 @@ class BrowserProxy2(BaseModel):
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
 
 
 class BrowserCdpUrl(BaseModel):
     cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
     expires_at: str
+
+
+class CdpAccess(Enum):
+    """
+    On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+    """
+    full = 'full'
+    restricted = 'restricted'
 
 
 class BrowserProfile(BaseModel):
@@ -204,6 +261,8 @@ class BrowserProfile(BaseModel):
     saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
     created_at: str
     updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
 
 
 class SameSite(Enum):
@@ -239,6 +298,55 @@ class BrowserStorageState(BaseModel):
     """
     cookies: list[Cookie] | None = None
     origins: list[Origin] | None = None
+
+
+class Kty(Enum):
+    OKP = 'OKP'
+
+
+class Crv(Enum):
+    Ed25519 = 'Ed25519'
+
+
+class BrowserSigningKeyJwk(BaseModel):
+    """
+    A public key as a JWK, as the key directory lists it.
+    """
+    kty: Kty
+    crv: Crv
+    x: str = Field(..., description='base64url public key.')
+    kid: str = Field(..., description='Its thumbprint.')
+
+
+class BrowserSigningKeySource(Enum):
+    generated = 'generated'
+    uploaded = 'uploaded'
+
+
+class BrowserSigningKeyStatus(Enum):
+    """
+    `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+    """
+    active = 'active'
+    retiring = 'retiring'
+    retired = 'retired'
+
+
+class BrowserSigningKey(BaseModel):
+    """
+    An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned.
+    """
+    id: str = Field(..., description="The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.")
+    name: str | None
+    public_key: BrowserSigningKeyJwk
+    source: BrowserSigningKeySource
+    signature_agent: str = Field(..., description="The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create.")
+    directory_url: str = Field(..., description="Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it.")
+    status: BrowserSigningKeyStatus
+    replaces: str | None = Field(..., description='The key this one rotated.')
+    replaced_by: str | None = Field(..., description='The key that rotated this one.')
+    retires_at: AwareDatetime | None
+    created_at: AwareDatetime
 
 
 class Object(Enum):
@@ -958,6 +1066,18 @@ class PathReport(BaseModel):
     reason: str
 
 
+class OnBehalfOf(BaseModel):
+    """
+    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: constr(min_length=1, max_length=32) = Field(..., description='e.g. user, agent, system.')
+    id: constr(min_length=1, max_length=128) = Field(..., description="An opaque id in the caller's system.")
+    label: constr(min_length=1, max_length=200) = Field(..., description='A display name.')
+
+
 class Kind1(Enum):
     init = 'init'
     fast = 'fast'
@@ -986,6 +1106,8 @@ class VolumeCommit(BaseModel):
     base_id: str | None = None
     merged_from: list[str] | None = None
     author: Author | None = None
+    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.")
+    message: str | None = Field(None, description="Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs.")
     created_at: str
     logical_bytes: int | None = None
     file_count: int | None = None
@@ -1014,6 +1136,22 @@ class CommitResult(BaseModel):
     skipped: list[PathReport]
     overwritten_count: int | None = None
     duration_ms: int | None = None
+
+
+class Outcome1(Enum):
+    created = 'created'
+    moved = 'moved'
+    removed = 'removed'
+
+
+class SharedfsFileWrite(BaseModel):
+    """
+    A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.
+    """
+    outcome: Outcome1
+    commit_id: str = Field(..., description='The same value as stamp.')
+    stamp: str
+    path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
 
 
 class State3(Enum):
@@ -1453,24 +1591,67 @@ class SandboxSecrets(BaseModel):
     secrets: list[AttachedSecret]
 
 
+class BrowserCostBreakdown(BaseModel):
+    """
+    Estimated dollars by what was used.
+    """
+    compute: float = Field(..., description='vCPU and RAM while running.')
+    storage: float = Field(..., description='Disk, when the installation bills storage.')
+    requests: float
+    egress: float
+    residential: float
+
+
+class BrowserPrices(BaseModel):
+    """
+    What a browser bills at now, in US dollars, read from the live pricing configuration.
+    """
+    residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
+    egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
+
+
+class BrowserSize(BaseModel):
+    """
+    The sandbox every browser runs in.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+
+
+class BrowserPoolResource(BaseModel):
+    used: int
+    cap: int
+
+
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
     status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
     sandbox_id: str | None
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
+    max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
+    on_expire: str | None = Field(None, description='"pause" or "delete": what happens at expires_at. null without max_duration_minutes.')
+    expires_at: str | None = Field(None, description='When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.')
+    usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request.')
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str
     updated_at: str
+    started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
 
 
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+    cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
+    console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
 
 
 class RootDisk(BaseModel):
@@ -1554,6 +1735,28 @@ class VolumeDetail(Volume):
     transfer: VolumeTransfer
 
 
+class BrowserUsage(BaseModel):
+    """
+    An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.
+    """
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    since: str = Field(..., description="The browser's creation.")
+    running_seconds: int = Field(..., description="Billed running time: vCPU-seconds over the sandbox's vCPUs.")
+    egress_bytes: int = Field(..., description='Bytes the browser sent to the internet.')
+    residential_bytes: int = Field(..., description='Bytes through the residential (managed) proxy, both directions. Billed on top of egress.')
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserCostBreakdown
+
+
+class BrowserPoolUse(BaseModel):
+    """
+    Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.
+    """
+    cpu: BrowserPoolResource
+    ram_mb: BrowserPoolResource
+    disk_gb: BrowserPoolResource
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -1592,3 +1795,17 @@ class SandboxState(BaseModel):
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
     work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
     home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")
+
+
+class BrowserLimits(BaseModel):
+    """
+    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
+    """
+    running: int = Field(..., description="Browsers whose sandbox runs now; the same count as the list's X-Total-Running header.")
+    max_running: int = Field(..., description='Browsers the pool fits with nothing else running.')
+    available: int = Field(..., description='Browsers that fit now, beside everything the organization runs (its sandboxes included).')
+    browser_size: BrowserSize
+    pool: BrowserPoolUse
+    default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
+    max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
+    prices: BrowserPrices

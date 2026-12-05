@@ -65,7 +65,7 @@ import { hostVolV } from './fastack';
 import { prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
-import { admitSharedfsWriter, GUEST_SHARE_CAP, hostSharedfsV, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
+import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
 import { sfsFiles, sharedfsFilesConfigured, type SfsEntry } from './sharedfsFiles';
 import { gatewayVolumeSide, type VolEntry, type VolumeSide } from './source/volumeSide';
 
@@ -505,19 +505,22 @@ export { GUEST_SHARE_CAP };
 /**
  * The sandboxes holding a mount row of the volume (running, stopped, archived)
  * whose template's guest, as last seen, cannot mount a node share. After the
- * flip their next mount of the volume would be a share, and a guest without
- * vol_share_mount refuses it ('unknown op') where the drive used to mount:
- * the share attach, unlike a block mount, does not move the guest onto the
- * host's agent first. Unknown caps count as unable.
+ * flip their next mount of the volume would be a share. A guest without
+ * vol_share_mount is moved onto the host's agent first (host-agent
+ * vol_share.go), once every host that serves shared volumes does that
+ * (fleetMovesAgents) and if its agent takes the move (GUEST_UPGRADE_CAP);
+ * else it would refuse the share ('unknown op') where the drive used to
+ * mount. Unknown caps count as unable.
  */
-async function oldGuests(volumeId: string): Promise<string[]> {
+async function oldGuests(volumeId: string): Promise<{ moves: boolean; old: string[] }> {
+  const moves = await fleetMovesAgents();
   const rows = await db.execute(sql`
     SELECT DISTINCT m.sandbox_id, s.template_id FROM volume_mounts m
       JOIN sandboxes s ON s.id = m.sandbox_id LEFT JOIN templates t ON t.id = s.template_id
      WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND s.deleted_at IS NULL
-       AND NOT COALESCE(t.guest_caps ? ${GUEST_SHARE_CAP}, false)
+       AND NOT COALESCE(t.guest_caps ? ${GUEST_SHARE_CAP} OR (${moves}::boolean AND t.guest_caps ? ${GUEST_UPGRADE_CAP}), false)
      ORDER BY m.sandbox_id`) as Array<{ sandbox_id: string; template_id: string | null }>;
-  return rows.map((r) => `${r.sandbox_id} (template ${r.template_id ?? 'none'})`);
+  return { moves, old: rows.map((r) => `${r.sandbox_id} (template ${r.template_id ?? 'none'})`) };
 }
 
 /** Why a volume cannot be moved, or null. */
@@ -549,8 +552,9 @@ export async function convertDrive(volumeId: string, hooks: Hooks = {}): Promise
   if (!(await sharedfsServed(db))) return stop('blocked', 'check', 'no live host serves shared volumes');
   const rows0 = await liveRows(volumeId);
   if (rows0.some((r) => r.exclusive)) return stop('blocked', 'check', 'an exclusive mount holds it');
-  const old = await oldGuests(volumeId);
-  if (old.length) return stop('blocked', 'check', `a sandbox's guest cannot mount a shared volume (no ${GUEST_SHARE_CAP}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}`);
+  const { moves, old } = await oldGuests(volumeId);
+  const why0 = moves ? `no ${GUEST_SHARE_CAP} or ${GUEST_UPGRADE_CAP}` : `no ${GUEST_SHARE_CAP}, and a host serving shared volumes is below sharedfsV ${SHAREDFS_V_MOVES_AGENT}`;
+  if (old.length) return stop('blocked', 'check', `a sandbox's guest cannot mount a shared volume (${why0}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}`);
   for (const r of rows0.filter(switchable)) {
     const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
     if (hostSharedfsV(h) < 1) return stop('blocked', 'check', `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes`);

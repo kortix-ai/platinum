@@ -1,0 +1,66 @@
+// `pt browser live-url`, `revoke-live-url` and `handoff start|status|complete`: what each sends,
+// what it prints (the page URL alone, so it pipes), and bad values refused before any request.
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { join } from 'node:path';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+const BRW = 'brw_01JQXY7Z8Q0000000000000001';
+let server: ReturnType<typeof Bun.serve>;
+const seen: Array<[string, string, unknown]> = [];
+const handoff = { id: 'hnd_1', status: 'active', block: 'input', instructions: null, started_at: 's', expires_at: 'e', ended_at: null, note: null };
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      seen.push([req.method, path, req.method === 'GET' || req.method === 'DELETE' ? undefined : await req.json()]);
+      if (path.endsWith('/handoff/complete')) return Response.json({ handoff: { ...handoff, status: 'done' } });
+      if (req.method === 'GET') return Response.json({ id: BRW, handoff });
+      if (req.method === 'DELETE') return Response.json({ id: 'lvl_1', revoked: true });
+      return Response.json({ id: 'lvl_1', mode: 'view', url: 'https://platinum.dev/live#wss://x', cdp_url: 'wss://x', expires_at: 'z', handoff });
+    },
+  });
+});
+afterAll(() => server?.stop(true));
+
+async function pt(args: string[]) {
+  const proc = Bun.spawn([process.execPath, MAIN, ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
+    stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table' },
+  });
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  return { out, err, code };
+}
+
+test('live-url prints the page (or the CDP URL with --cdp); a bad mode is refused before any request', async () => {
+  seen.length = 0;
+  const v = await pt(['browser', 'live-url', BRW, '--mode', 'view']);
+  expect(v.code).toBe(0);
+  expect(v.out.trim()).toBe('https://platinum.dev/live#wss://x');
+  const c = await pt(['browser', 'live-url', BRW, '--mode', 'control', '--ttl', '600', '--cdp']);
+  expect(c.out.trim()).toBe('wss://x');
+  expect(seen).toEqual([
+    ['POST', `/v1/browsers/${BRW}/live-url`, { mode: 'view' }],
+    ['POST', `/v1/browsers/${BRW}/live-url`, { mode: 'control', ttl_seconds: 600 }],
+  ]);
+  const bad = await pt(['browser', 'live-url', BRW, '--mode', 'admin']);
+  expect(bad.code).not.toBe(0);
+  expect(bad.err).toContain('--mode must be view or control');
+  expect(seen).toHaveLength(2);
+});
+
+test('revoke-live-url and the handoff: start, status, complete', async () => {
+  seen.length = 0;
+  expect((await pt(['browser', 'revoke-live-url', BRW, 'lvl_1'])).code).toBe(0);
+  const s = await pt(['browser', 'handoff', 'start', BRW, '--instructions', 'Enter the code', '--timeout', '300', '--block', 'all']);
+  expect(s.out.trim()).toBe('https://platinum.dev/live#wss://x');
+  expect((await pt(['browser', 'handoff', 'status', BRW])).out).toContain('hnd_1  active  block=input');
+  expect((await pt(['browser', 'handoff', 'complete', BRW, '--failed', '--note', 'no code'])).code).toBe(0);
+  expect(seen).toEqual([
+    ['DELETE', `/v1/browsers/${BRW}/live-url/lvl_1`, undefined],
+    ['POST', `/v1/browsers/${BRW}/handoff`, { instructions: 'Enter the code', timeout_seconds: 300, block: 'all' }],
+    ['GET', `/v1/browsers/${BRW}`, undefined],
+    ['POST', `/v1/browsers/${BRW}/handoff/complete`, { result: 'failed', note: 'no code' }],
+  ]);
+  expect((await pt(['browser', 'handoff', 'start', BRW, '--block', 'some'])).err).toContain('--block must be input or all');
+});

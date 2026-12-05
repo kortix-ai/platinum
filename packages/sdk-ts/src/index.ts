@@ -1000,14 +1000,64 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** The longest it runs in one go, as created; null = no limit. */
+  max_duration_minutes?: number | null;
+  /** What happens at `expires_at`; null without `max_duration_minutes`. */
+  on_expire?: 'pause' | 'delete' | null;
+  /** When the running browser is paused (or deleted): the clock's start plus `max_duration_minutes`.
+   *  The clock starts when the browser is ready, and again at a resume or a CDP client waking it;
+   *  a host move, a restart or a failed pause does not restart it. null while it is not running. */
+  expires_at?: string | null;
+  /** On `get` only: what it has used and about what it has cost so far. null when the usage read
+   *  failed or another region forwarded the request. */
+  usage?: BrowserUsage | null;
   /** Whether the browser signs its requests (Web Bot Auth). */
   web_bot_auth: boolean;
+  /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
+  web_bot_auth_key_id?: string | null;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
   proxy?: BrowserProxyView | null;
   created_at: string;
   updated_at: string;
+  /** How long the create took, in ms: from the request to the browser taking CDP connections.
+   *  null while it starts, and for a browser that never became ready. */
+  started_in_ms?: number | null;
+  /** The tags the create gave (`{}` for none). List one end user's browsers with `list({ metadata })`. */
+  metadata: Record<string, string>;
+}
+
+/** An estimate of a browser's usage and cost since it was created (`browsers.get`). Running time
+ *  and compute come from the same billed usage as the sandbox's `/usage`; bytes from the egress
+ *  meter at the current per-GiB prices. The newest minute or two is not in it yet. */
+export interface BrowserUsage {
+  estimate: true;
+  since: string;
+  /** Billed running time, in seconds. */
+  running_seconds: number;
+  egress_bytes: number;
+  /** Bytes through the residential (managed) proxy, billed on top of egress. */
+  residential_bytes: number;
+  estimated_cost_usd: number;
+  breakdown_usd: { compute: number; storage: number; requests: number; egress: number; residential: number };
+}
+
+/** `browsers.limits()`: the organization's running browsers against how many its pool fits, in this region. */
+export interface BrowserLimits {
+  running: number;
+  /** Browsers the pool fits with nothing else running. */
+  max_running: number;
+  /** Browsers that fit now, beside everything else the organization runs. */
+  available: number;
+  browser_size: { cpu: number; ram_mb: number; disk_gb: number };
+  pool: Record<'cpu' | 'ram_mb' | 'disk_gb', { used: number; cap: number }>;
+  /** What a create that names no `idle_timeout_minutes` gets (0 = never). */
+  default_idle_timeout_minutes: number;
+  max_duration_minutes_max: number;
+  /** Dollars per GiB, as billed now: through the managed (residential) proxy, both directions, on
+   *  top of egress for bytes sent. */
+  prices: { residential_gib_usd: number; egress_gib_usd: number };
 }
 
 /** Bring your own proxy. Credentials go beside `server` or inside it
@@ -1047,6 +1097,52 @@ export interface BrowserProxyView {
   locale: string | null;
 }
 
+/** A live link: the browser's screen for someone who must not hold its CDP URL. The control
+ *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text; `drive`
+ *  also opens, closes and moves tabs on the public web (an address, back, forward, stop). None
+ *  can run script in the browser's existing pages or read cookies, storage or network traffic. */
+export interface BrowserLiveUrl {
+  /** lvl_<ulid>: `browsers.revokeLiveUrl(id, link)` cuts it off. */
+  id: string;
+  mode: 'view' | 'control' | 'drive';
+  /** The page to show, or embed in an iframe. The link rides in its fragment. */
+  url: string;
+  /** The same link as a CDP WebSocket URL, for a viewer of your own. */
+  cdp_url: string;
+  /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
+  expires_at: string;
+}
+
+export interface BrowserLiveUrlOptions {
+  /** `view` (default), `control` or `drive`. */
+  mode?: 'view' | 'control' | 'drive';
+  /** 60..86400 seconds (server default 3600). */
+  ttlSeconds?: number;
+}
+
+/** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
+ *  (the agent's) lose what would race the person, answered with a CDP error. Live links are not held. */
+export interface BrowserHandoff {
+  id: string;
+  status: 'active' | 'done' | 'failed' | 'timeout';
+  /** `input`: Input, navigation, tab and dialog commands. `all`: everything but what keeps the browser responsive. */
+  block: 'input' | 'all';
+  instructions: string | null;
+  started_at: string;
+  expires_at: string;
+  ended_at: string | null;
+  note: string | null;
+}
+
+export interface BrowserHandoffOptions {
+  /** What the person should do, shown on the live page (at most 2000 characters). */
+  instructions?: string;
+  /** 30..3600 seconds (server default 600); the handoff then ends as `timeout`. */
+  timeoutSeconds?: number;
+  /** What connections made with the browser's CDP URL (the agent's) lose meanwhile (default `input`). */
+  block?: 'input' | 'all';
+}
+
 /** A CDP URL is a credential: it carries a token and expires. */
 export interface BrowserCdpUrl {
   cdp_url: string;
@@ -1057,13 +1153,25 @@ export interface BrowserCdpUrl {
 export interface BrowserWithCdp extends Browser {
   cdp_url: string;
   cdp_url_expires_at: string;
+  /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
+  cdp_access?: 'full' | 'restricted';
+  /** On the create's answer: whether CDP clients get the page's console calls and uncaught errors. Never changes. */
+  console_events?: boolean;
 }
 
 export interface BrowserCreateOptions {
   name?: string;
+  /** String tags returned on reads, such as your own user's id: `list({ metadata })` finds the
+   *  browsers that carry them. At most 50 keys (1-64 of `A-Za-z0-9_.:-`), values up to 512 characters. */
+  metadata?: Record<string, string>;
   /** Minutes idle before the browser pauses itself. 0 = never. */
   idle_timeout_minutes?: number;
   region?: string;
+  /** Pause the browser once it has run this long in one go (1-10080). Its clock starts again at
+   *  each resume. Omitted: no limit. */
+  max_duration_minutes?: number;
+  /** At `expires_at`: `'pause'` (default, the browser is kept) or `'delete'`. */
+  on_expire?: 'pause' | 'delete';
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
@@ -1071,22 +1179,59 @@ export interface BrowserCreateOptions {
    *  machine every time for one profile. `country` picks languages and timezone (give your
    *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
-  /** Route the browser through a proxy. Its timezone and languages follow the exit country and
-   *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
-   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`. */
+  /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
+   *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
+   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. */
   proxy?: BrowserProxy;
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */
   headful?: boolean;
-  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
-   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
-  web_bot_auth?: boolean;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421), so sites that verify
+   *  signed agents recognise it. `true`: under the platform's key. `{ key_id }`: under one of your
+   *  organization's own keys (`browsers.signingKeys`). Off by default. */
+  web_bot_auth?: boolean | { key_id: string };
+  /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
+   *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
+  cdp_access?: 'full' | 'restricted';
+  /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
+   *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
+   *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
+  console_events?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
 }
 
-export interface BrowserListOptions { limit?: number; offset?: number }
+export interface BrowserListOptions {
+  limit?: number;
+  offset?: number;
+  /** Only rows whose metadata has every pair given, each value exactly (at most 5 keys). */
+  metadata?: Record<string, string>;
+}
+
+export interface BrowserProfileCreateOptions {
+  /** `false` makes a sealed profile: it loads into browsers and takes saves and uploads, but
+   *  `download` is refused (403 `profile_sealed`) for every key. A sealed profile stays sealed. */
+  exportable?: boolean;
+  /** String tags returned on reads; `profiles.list({ metadata })` finds the profiles that carry them. */
+  metadata?: Record<string, string>;
+}
+
+export interface BrowserProfileUpdate {
+  /** `false` seals the profile for good; `true` on a sealed profile is refused (409 `profile_sealed`). */
+  exportable?: boolean;
+  /** Replaces the profile's metadata whole. */
+  metadata?: Record<string, string>;
+}
+
+/** `{ owner: 'u1' }` as the `metadata[owner]=u1` query a browser list filters on. An empty value
+ *  throws: the query drops empty values, and a filter dropped on the way lists every row. */
+const metadataQuery = (m?: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(m ?? {}).map(([k, v]) => {
+    if (typeof v !== 'string' || v === '') throw new TypeError(`metadata filter ${k}: give a non-empty string value`);
+    return [`metadata[${k}]`, v];
+  }));
 
 /** A saved profile: a browser's cookies and localStorage under a name. Reads
  *  carry counts and origins, never the values. */
@@ -1102,6 +1247,10 @@ export interface BrowserProfile {
   saved_at: string | null;
   created_at: string;
   updated_at: string;
+  /** `false`: a sealed profile, whose state is never downloaded. */
+  exportable: boolean;
+  /** The profile's tags (`{}` for none). */
+  metadata: Record<string, string>;
 }
 
 /** Playwright's storageState JSON: what `context.storageState()` writes and
@@ -1121,6 +1270,43 @@ export interface BrowserCdpUrlOptions {
   ttlSeconds?: number;
   /** Invalidate every earlier CDP URL for this browser. Needs a running browser. */
   rotate?: boolean;
+}
+
+/** An organization's own Web Bot Auth signing key. Reads show the public key only. */
+export interface BrowserSigningKey {
+  /** The key's JWK thumbprint: the `keyid` sites see, and the `key_id` for `browsers.create`. */
+  id: string;
+  name: string | null;
+  public_key: { kty: 'OKP'; crv: 'Ed25519'; x: string; kid: string };
+  source: 'generated' | 'uploaded';
+  /** The Signature-Agent its signatures carry. */
+  signature_agent: string;
+  /** Where Platinum serves this key's signed directory. */
+  directory_url: string;
+  /** `retiring`: rotated, still published and signing until `retires_at`. */
+  status: 'active' | 'retiring' | 'retired';
+  replaces: string | null;
+  replaced_by: string | null;
+  retires_at: string | null;
+  created_at: string;
+}
+
+/** An Ed25519 private key to upload: PKCS#8 PEM text, or a JWK with `kty: 'OKP'`, `crv: 'Ed25519'` and `d`. */
+export type BrowserSigningKeyPrivateKey = string | { kty: 'OKP'; crv: 'Ed25519'; d: string; x?: string };
+
+export interface BrowserSigningKeyCreateOptions {
+  name?: string;
+  /** Your own directory URL. Omitted: Platinum hosts a directory for your organization. */
+  signature_agent?: string;
+  /** Upload your own key. Omitted: Platinum generates one. Never returned. */
+  private_key?: BrowserSigningKeyPrivateKey;
+}
+
+export interface BrowserSigningKeyRotateOptions {
+  /** How long the old key stays published and signing (0..2592000 s, server default 86400). */
+  overlap_seconds?: number;
+  /** The new key, as for create. Omitted: Platinum generates one. */
+  private_key?: BrowserSigningKeyPrivateKey;
 }
 
 export interface RegionInfo {
@@ -1560,31 +1746,74 @@ export class Platinum {
       if (opts?.name !== undefined) body.name = opts.name;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
+      if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
+      if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
+      if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
+      if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
         headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
       });
     },
-    /** GET /v1/browsers — one page; rows carry no `cdp_url`. */
+    /** GET /v1/browsers — one page; rows carry no `cdp_url`. `metadata` filters on tags. */
     list: async (opts?: BrowserListOptions): Promise<{ rows: Browser[]; total: number; has_more: boolean }> =>
-      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
+    /** GET /v1/browsers/limits — running browsers against how many the organization's pool fits. */
+    limits: async (): Promise<BrowserLimits> =>
+      this.request('GET', '/v1/browsers/limits'),
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** POST /v1/browsers/:id/live-url — a link to the browser's screen: `url` to show or embed,
+     *  `cdp_url` for a viewer of your own. Rotating the CDP URL revokes every link. */
+    liveUrl: async (id: string, opts?: BrowserLiveUrlOptions): Promise<BrowserLiveUrl> => {
+      const body: Record<string, unknown> = {};
+      if (opts?.mode !== undefined) body.mode = opts.mode;
+      if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
+    },
+    /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */
+    revokeLiveUrl: async (id: string, linkId: string): Promise<{ id: string; revoked: true }> =>
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url/${resourceIdSegment(linkId, 'live link id')}`),
+    /** A person takes the browser for a while (2FA, a CAPTCHA), then hands it back. */
+    handoff: {
+      /** POST /v1/browsers/:id/handoff — a control link for the person; the agent's CDP
+       *  connections are held (`block`) until it ends. One at a time (409 handoff_active). */
+      start: async (id: string, opts?: BrowserHandoffOptions): Promise<BrowserLiveUrl & { handoff: BrowserHandoff }> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.instructions !== undefined) body.instructions = opts.instructions;
+        if (opts?.timeoutSeconds !== undefined) body.timeout_seconds = opts.timeoutSeconds;
+        if (opts?.block !== undefined) body.block = opts.block;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff`, body);
+      },
+      /** The browser's `handoff` (GET /v1/browsers/:id): the active one, or the last to end; null when none. */
+      get: async (id: string): Promise<{ handoff: BrowserHandoff | null }> => {
+        const b = await this.request<{ handoff?: BrowserHandoff | null }>('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`);
+        return { handoff: b.handoff ?? null };
+      },
+      /** POST /v1/browsers/:id/handoff/complete — ends it (409 no_active_handoff when none) and lets the agent go. */
+      complete: async (id: string, opts?: { result?: 'done' | 'failed'; note?: string }): Promise<{ handoff: BrowserHandoff }> => {
+        const body: Record<string, unknown> = {};
+        if (opts?.result !== undefined) body.result = opts.result;
+        if (opts?.note !== undefined) body.note = opts.note;
+        return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff/complete`, body);
+      },
+    },
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
@@ -1599,23 +1828,49 @@ export class Platinum {
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, { profile_id: profileId }),
     /** Saved profiles. A profile holds live session cookies: treat it as a credential. */
     profiles: {
-      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`. */
-      create: async (name: string): Promise<BrowserProfile> =>
-        this.request('POST', '/v1/browsers/profiles', { name }),
-      /** GET /v1/browsers/profiles — one page. */
+      /** POST /v1/browsers/profiles — an empty profile; fill it with `saveProfile` or `upload`.
+       *  `{ exportable: false }` makes it sealed: never downloaded. */
+      create: async (name: string, opts?: BrowserProfileCreateOptions): Promise<BrowserProfile> => {
+        const body: Record<string, unknown> = { name };
+        if (opts?.exportable !== undefined) body.exportable = opts.exportable;
+        if (opts?.metadata !== undefined) body.metadata = opts.metadata;
+        return this.request('POST', '/v1/browsers/profiles', body);
+      },
+      /** GET /v1/browsers/profiles — one page. `metadata` filters on tags. */
       list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserProfile[]; total: number; has_more: boolean }> =>
-        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+        this.request('GET', '/v1/browsers/profiles', undefined, { query: { limit: opts?.limit, offset: opts?.offset, ...metadataQuery(opts?.metadata) } }),
       get: async (id: string): Promise<BrowserProfile> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
+      /** PATCH /v1/browsers/profiles/:id — seal it (`{ exportable: false }`, for good) or replace its metadata. */
+      update: async (id: string, patch: BrowserProfileUpdate): Promise<BrowserProfile> =>
+        this.request('PATCH', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`, patch),
       /** DELETE /v1/browsers/profiles/:id — browsers started from it keep what they loaded. */
       delete: async (id: string): Promise<{ id: string; deleted: true }> =>
         this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}`),
       /** PUT /v1/browsers/profiles/:id/state — replace the state with a storageState (at most 4 MiB). */
       upload: async (id: string, state: BrowserStorageState): Promise<BrowserProfile> =>
         this.request('PUT', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`, state),
-      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`. */
+      /** GET /v1/browsers/profiles/:id/state — the state, ready for `newContext({ storageState })`.
+       *  A sealed profile refuses it (403 `profile_sealed`). */
       download: async (id: string): Promise<BrowserStorageState> =>
         this.request('GET', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/state`),
+    },
+    /** Your organization's own Web Bot Auth keys. Sign with one: `create({ web_bot_auth: { key_id } })`. */
+    signingKeys: {
+      /** POST /v1/browsers/signing-keys — generate a key, or upload `private_key`. */
+      create: async (opts?: BrowserSigningKeyCreateOptions): Promise<BrowserSigningKey> =>
+        this.request('POST', '/v1/browsers/signing-keys', opts ?? {}),
+      /** GET /v1/browsers/signing-keys — one page. */
+      list: async (opts?: BrowserListOptions): Promise<{ rows: BrowserSigningKey[]; total: number; has_more: boolean }> =>
+        this.request('GET', '/v1/browsers/signing-keys', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+      get: async (id: string): Promise<BrowserSigningKey> =>
+        this.request('GET', `/v1/browsers/signing-keys/${resourceIdSegment(id, 'signing key id')}`),
+      /** POST /v1/browsers/signing-keys/:id/rotate — a new key beside this one; this one retires after the overlap. */
+      rotate: async (id: string, opts?: BrowserSigningKeyRotateOptions): Promise<BrowserSigningKey> =>
+        this.request('POST', `/v1/browsers/signing-keys/${resourceIdSegment(id, 'signing key id')}/rotate`, opts ?? {}),
+      /** DELETE /v1/browsers/signing-keys/:id — browsers using it move to the newest key of its line, or stop signing. */
+      delete: async (id: string): Promise<{ id: string; deleted: true }> =>
+        this.request('DELETE', `/v1/browsers/signing-keys/${resourceIdSegment(id, 'signing key id')}`),
     },
   };
 
@@ -2092,12 +2347,14 @@ export class Sandbox {
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
    *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
    *  A waited stop carries `memory_saved`: false when the host could save only
-   *  the disk (the next start cold-boots it), null when unknown. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
+   *  the disk (the next start cold-boots it), null when unknown.
+   *  `memory: 'discard'` stops without a memory image: the next start
+   *  cold-boots the kept disk, for a box whose memory is the problem. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number; memory?: 'keep' | 'discard' }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, opts?.memory ? { memory: opts.memory } : {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });

@@ -693,6 +693,75 @@ func TestASecondStopSupersedesARealInFlightUpload(t *testing.T) {
 	}
 }
 
+// sandbox.delete removes the staging clone a push reads. Cancelled first
+// (cancelSnapUploadForDelete), the push publishes nothing, posts no snap-ref
+// clear for the tombstoned row, schedules no retry, and lets go of its lock.
+func TestADeleteCancelsTheInFlightUploadWithoutAClearOrARetry(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	stagingRunnableOrSkip(t, dataRoot)
+	hold := make(chan struct{})
+	s3RefusingHeld(t, hold)
+	t.Cleanup(func() { close(hold) }) // registered after the server's Close, so it runs first
+	rec := cpStub(t)
+
+	id := "sbx_async_upload_deleted"
+	jail := stagedJail(t, id)
+
+	if cancelSnapUploadForDelete(id) {
+		t.Fatal("a delete with no push running reported one cancelled")
+	}
+	mu := getSnapUploadLock(id)
+	mu.Lock()
+	if !startSnapUploadInBackground(id, jail, mu) {
+		mu.Unlock()
+		t.Fatal("startSnapUploadInBackground declined to run with s3Client configured")
+	}
+	regDeadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, ok := snapUploadCauses.Load(id); ok {
+			break
+		}
+		if time.Now().After(regDeadline) {
+			t.Fatal("the upload never registered a cause — a delete could not cancel it")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !cancelSnapUploadForDelete(id) {
+		t.Fatal("the delete found no push to cancel")
+	}
+	// The push ends: it releases the upload lock on its way out.
+	released := make(chan struct{})
+	go func() { mu.Lock(); mu.Unlock(); close(released) }()
+	select {
+	case <-released:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the cancelled push kept the upload lock — a later stop or retry would wait on it")
+	}
+	if rec.refs.Load() != 0 {
+		t.Fatalf("the cancelled push published %d snap-refs for a deleted sandbox", rec.refs.Load())
+	}
+	if rec.cleared.Load() != 0 {
+		t.Fatalf("the cancelled push posted %d snap-ref clears for a tombstoned row, want 0", rec.cleared.Load())
+	}
+	snapPushRetryMu.Lock()
+	_, retried := snapPushRetries[id]
+	snapPushRetryMu.Unlock()
+	if retried {
+		t.Fatal("the cancelled push scheduled a retry for a deleted sandbox")
+	}
+	if _, ok := snapUploadCauses.Load(id); ok {
+		t.Fatal("the cancelled push left its cause registered")
+	}
+	if _, ok := snapUploadCancels.Load(id); ok {
+		t.Fatal("the cancelled push left its cancel registered")
+	}
+	if _, err := os.Stat(snapUploadStagingDir(id)); !os.IsNotExist(err) {
+		t.Fatalf("the staging clone survived a cancelled push (err=%v)", err)
+	}
+}
+
 // ───────────────── the host-wide cap on concurrent pushes ────────────────────
 //
 // node-4, 2026-09-15 18:4x UTC: 109 pushes in flight against 64 PUT slots, and

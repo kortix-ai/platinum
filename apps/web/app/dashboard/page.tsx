@@ -6698,7 +6698,6 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
   let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
-    if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
     // RAM: new rows are ram_gib (GiB-seconds, used directly); legacy ram_mb
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
@@ -6706,6 +6705,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
     if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
+  // Counted server-side from the sandboxes table; no billing event marks a create.
+  sbxCreated = Number(usage?.sandboxes_created ?? 0);
   const ready = usage != null;
 
   // Usage — the history chart renders at once (its own fetch); the totals and
@@ -6723,7 +6724,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
           h(UiFrame, { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + fmtUsd(total) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
@@ -9097,7 +9098,7 @@ const TAB_META = {
 // the button.
 const TAB_DOCS = {
   sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
-  apps: '/docs/cli#deploy-apps',
+  apps: '/docs',
   inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
   audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
 };

@@ -3,8 +3,11 @@ Description=Platinum shared-volume metadata service on FoundationDB (pt-sharedfs
 # The metad boxes' variant of platinum-sharedfs-metad.service: pt-sharedfs
 # built with -tags fdb (infra/fdb/build-sharedfs-fdb.sh), the store is the
 # box's FoundationDB cluster. docs/internal/sharedfs-fdb-runbook.md.
-After=network-online.target foundationdb.service platinum-fdb-firewall.service
+After=network-online.target foundationdb.service platinum-base-firewall.service platinum-fdb-firewall.service
 Wants=network-online.target
+# Never listen without the box firewall: a ruleset that failed to load keeps
+# metad stopped (infra/systemd/platinum-*-firewall.service).
+Requires=platinum-base-firewall.service platinum-fdb-firewall.service
 # The chunk cache and the file API's writer cache live on the data disk.
 RequiresMountsFor=/var/platinum/data
 OnFailure=platinum-sharedfs-metad-fdb-alert.service

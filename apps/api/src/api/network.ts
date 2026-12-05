@@ -4,6 +4,7 @@ import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
 import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
+import { isoCountryProblem } from '../isoCountry';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -421,6 +422,9 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   if (country !== null && !/^[a-z]{2}$/.test(country)) {
     throw new Error(`residential_proxy.country must be an ISO 3166-1 alpha-2 code such as "us" (got ${JSON.stringify(opts.country)})`);
   }
+  // Two letters is not a country: `uk` would reach the provider, which targets by ISO code.
+  const notIso = country === null ? null : isoCountryProblem(opts.country!.trim());
+  if (notIso) throw new Error(`residential_proxy.country: ${notIso}`);
   const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
   if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
   return { country, bypass };

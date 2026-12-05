@@ -25,9 +25,12 @@
 // timezone); a managed one is looked up the same way, straight out (the host
 // re-originates it). Then Chromium restarts with the proxy, a WebRTC policy that
 // never sends UDP around it, no QUIC, and a timezone and languages that match the
-// exit (geo.ts). A custom proxy that refuses the credentials fails the create with
-// 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable;
-// the browser is cleaned up either way.
+// exit (geo.ts); a managed one whose switches came with the create's env and are seen
+// in the running Chromium is not restarted (service.ts quickProxy). A custom proxy that refuses the credentials fails the create with
+// 400 proxy_auth_failed, one that cannot be reached with 502 proxy_unreachable. A
+// managed one whose lookup gets no answer is asked once more through the same exit
+// (EXIT_CHECK_URL): no answer there either is a dead exit, 502
+// proxy_exit_unreachable. The browser is cleaned up in every case.
 
 import { z } from 'zod';
 import { decryptWithAad, encryptWithAad } from '../secrets';
@@ -35,11 +38,16 @@ import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { BrowserError } from './service';
 import { LAUNCH_DIR, PROXY_FORWARDER_JS_PATH, PROXY_FORWARDER_PORT } from './image';
 import { launchGeo, parseLookup, type Geo } from './geo';
+import { isoCountryProblem } from '../isoCountry';
 import type { Fingerprint } from './fingerprint';
 
 // ── input ───────────────────────────────────────────────────────────────────
 
-const Country = z.string().regex(/^[A-Za-z]{2}$/, 'an ISO 3166-1 alpha-2 country code, e.g. US').transform((s) => s.toUpperCase());
+// Assigned codes only (isoCountry.ts): `uk` is refused with the code meant, never sent on.
+const Country = z.string().superRefine((s, ctx) => {
+  const why = /^[A-Za-z]{2}$/.test(s) ? isoCountryProblem(s) : 'an ISO 3166-1 alpha-2 country code, e.g. US';
+  if (why) ctx.addIssue({ code: 'custom', message: why });
+}).transform((s) => s.toUpperCase());
 // RFC 1929 caps each at 255 bytes; the same cap holds for every scheme.
 const Cred = z.string().max(255).refine((s) => Buffer.byteLength(s) <= 255 && !/[\u0000-\u001f\u007f]/.test(s), 'at most 255 bytes, no control characters');
 
@@ -168,9 +176,26 @@ export function proxyView(p: ResolvedProxy, applied?: { exitIp: string | null; g
 // ── the guest step ──────────────────────────────────────────────────────────
 
 /** The HTTPS lookup the check makes through the proxy: the exit IP, its country and timezone.
- *  A lookup that does not answer still passes the check (the tunnel was made); only the geo
- *  falls back to the caller's country, or the defaults. */
+ *  A lookup that does not answer still passes a custom proxy's check (the tunnel was made); only
+ *  the geo falls back to the caller's country, or the defaults. A managed proxy shows the guest
+ *  no tunnel, so a lookup with no answer is followed by EXIT_CHECK_URL. */
 export const GEO_LOOKUP_URL = 'https://ipinfo.io/json';
+/**
+ * A managed proxy's second request, made only when the lookup got no HTTP answer at all.
+ *
+ * The guest dials straight out; the host takes every :80/:443 connection, reads the name, and
+ * re-originates it through the residential exit (host-agent egressproxy.go handleTLS, upstream.go
+ * dialForEntry), failing closed. The guest's connect is accepted by the host either way, so a dead
+ * exit only shows as a TLS session that never completes: the probe's ok with status 0. That alone
+ * cannot tell a dead exit from ipinfo.io being down, slow, or dropping residential addresses.
+ *
+ * This request decides. It goes to another operator than the lookup, and its name is not on the
+ * residential bypass list (residentialProxy.ts RESIDENTIAL_DEFAULT_BYPASS, the only bypass a
+ * browser's sandbox gets), so policy.go ViaUpstream sends it through the same exit. Any HTTP
+ * status proves the exit carries traffic, since TLS to the real origin completed through it. No
+ * answer from either fails the create: every page load would fail the same way.
+ */
+export const EXIT_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace';
 const STEP_TIMEOUT_MS = 45_000;
 const UPSTREAM_FILE = `${LAUNCH_DIR}/upstream.json`;
 const LANG_TOKEN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
@@ -213,6 +238,18 @@ const sh = async (sandboxId: string, script: string, timeoutMs = 15_000) => {
   if ((r.exit_code ?? 1) !== 0) throw new Error(`guest step exited ${r.exit_code ?? 'without a status'}`);
   return r;
 };
+
+/**
+ * Whether the browser's main Chromium runs with the managed proxy's switches from the create's env
+ * (image.ts LAUNCH_FLAGS_ENV). On a restore the host writes that env best-effort, so a guest can start
+ * Chromium without it. Waits up to `waitS` for the main process (the restored path checks while
+ * Chromium starts): exit 0 when it carries --disable-quic, 1 when it runs without it, 2 when none
+ * started in time. Processes are told apart by comm, never by matching this script's own text.
+ */
+export const switchesInForceCmd = (waitS = 5, proc = '/proc') => `i=0; while [ $i -lt ${Math.round(waitS * 10)} ]; do
+for d in ${proc}/[0-9]*; do n=; read -r n <"$d/comm" 2>/dev/null; [ "$n" = chromium ] || continue
+c=$(tr '\\0' ' ' <"$d/cmdline" 2>/dev/null); case "$c" in ''|*--[t]ype=*) continue;; esac
+case "$c" in *--disable-quic*) exit 0;; *) exit 1;; esac; done; i=$((i+1)); sleep 0.1; done; exit 2`;
 
 /** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
 const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
@@ -262,18 +299,23 @@ export async function applyLaunch(sandboxId: string, launch: { flags: string[]; 
   await sh(sandboxId, RESTART_CHROMIUM);
 }
 
-/** The forwarder's check, run as `nobody`: one HTTPS lookup through `conf` (or straight out). */
-const probeCmd = (conf: string) => ['sh', '-c',
-  `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${GEO_LOOKUP_URL}'`];
+/** The forwarder's check, run as `nobody`: one HTTPS GET of `url` through `conf` (or straight out). */
+const probeCmd = (conf: string, url = GEO_LOOKUP_URL) => ['sh', '-c',
+  `exec setpriv --reuid=nobody --regid=nogroup --clear-groups -- node ${PROXY_FORWARDER_JS_PATH} probe ${conf} '${url}'`];
+
+/** The probe got an HTTP answer from the far end, whatever its status or body. */
+const answered = (a: any): boolean => a?.ok === true && typeof a.status === 'number' && a.status > 0;
 
 /**
  * Put the proxy in place in a running browser's guest, check it, and restart Chromium on it.
  * opts.geo false: something else (the fingerprint) owns the timezone and languages. opts.follow:
  * a fingerprint that named no place is drawn again for the exit's geo (null when it cannot be),
  * and the browser's whole identity follows it: Chromium's switches and env and the CDP proxy's.
+ * opts.launch false (with opts.geo false and no follow that applies): the switches are already in
+ * Chromium's env, and the check alone runs.
  */
 export async function applyProxy(
-  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null } = {},
+  sandboxId: string, p: ResolvedProxy, opts: { geo?: boolean; follow?: (geo: Geo) => Fingerprint | null; launch?: boolean } = {},
 ): Promise<{ exitIp: string | null; geo: Geo; fingerprint?: Fingerprint }> {
   // The supervisor makes the launch directory and writes the forwarder at boot.
   await sh(sandboxId, `i=0; until [ -f ${PROXY_FORWARDER_JS_PATH} ] && [ -d ${LAUNCH_DIR} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 3; sleep 0.1; done`);
@@ -295,9 +337,20 @@ export async function applyProxy(
       throw new BrowserError(502, 'proxy_unreachable', `proxy: ${why}`);
     }
   } else {
-    // The host re-originates the lookup through the residential exit; one that does not
-    // answer only leaves the geo to the caller's country.
-    answer = await execInvm(sandboxId, probeCmd('direct'), STEP_TIMEOUT_MS).then(answerOf).catch(() => ({ ok: false }));
+    // The host re-originates both requests through the residential exit (EXIT_CHECK_URL says
+    // why there are two). A lookup that fails only leaves the geo to the caller's country; an
+    // exit that answers neither request is dead, and fails the create.
+    const run = (url: string): Promise<any> => execInvm(sandboxId, probeCmd('direct', url), STEP_TIMEOUT_MS).then(answerOf)
+      .catch((e) => ({ ok: false, error: `the check could not run (${(e as Error).message})` }));
+    answer = await run(GEO_LOOKUP_URL);
+    if (!answered(answer)) {
+      const second = await run(EXIT_CHECK_URL);
+      if (!answered(second)) {
+        const why = second.ok ? '' : ` (${String(second.error ?? 'no answer').slice(0, 300)})`;
+        throw new BrowserError(502, 'proxy_exit_unreachable',
+          `proxy: the residential exit carries no connection: neither ${new URL(GEO_LOOKUP_URL).host} nor ${new URL(EXIT_CHECK_URL).host} answered through it${why}. Create the browser again for a new exit`);
+      }
+    }
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
@@ -308,6 +361,15 @@ export async function applyProxy(
     return { exitIp: lookup?.ip ?? null, geo, fingerprint: followed };
   }
   const withGeo = opts.geo !== false;
+  // opts.launch false: Chromium started with these switches (the create's env, image.ts
+  // LAUNCH_FLAGS_ENV), so nothing is written and Chromium is not restarted, once the running
+  // Chromium is seen to carry them. A guest whose env never arrived (a restore's best-effort env
+  // write) gets them the old way: the launch file and a restart.
+  if (opts.launch === false && !withGeo) {
+    const seen = await execInvm(sandboxId, ['sh', '-c', switchesInForceCmd()], 10_000).catch(() => null);
+    if ((seen?.exit_code ?? 1) === 0) return { exitIp: lookup?.ip ?? null, geo };
+    console.warn(`[browsers] ${sandboxId}: Chromium runs without the managed proxy's switches (check exit ${seen?.exit_code ?? 'failed'}); restarting it with them`);
+  }
   await applyLaunch(sandboxId, {
     flags: launchFlags(withGeo ? geo : null, p.type),
     env: withGeo ? launchEnv(geo) : [],

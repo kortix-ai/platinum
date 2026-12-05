@@ -91,7 +91,7 @@ func (g *orgStores) open(org string) (*ChunkStore, error) {
 		return nil, err
 	}
 	s.org, s.legacy, s.group = org, b, g
-	s.syncDir, s.auth = b.syncDir, b.auth
+	s.syncDir, s.openDir, s.auth = b.syncDir, b.openDir, b.auth
 	c := *b.s3
 	c.Prefix = g.volRoot + "/" + org + "/"
 	if err := s.enableS3(&c, b.durability, b.cacheMax, b.quit, 1<<16); err != nil {

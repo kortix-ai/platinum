@@ -18,7 +18,7 @@
 
 import {
   PlatinumError, ValidationError, NotFoundError, CommitFailedError, RateLimitError, PlatinumTimeoutError,
-  PlatinumConnectionError, errorFromResponse,
+  PlatinumConnectionError, ConflictError, errorFromResponse,
 } from './errors.js';
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
@@ -246,6 +246,13 @@ export interface VolumeCommit {
   base_id: string | null;
   merged_from: string[];
   author: { kind: 'sandbox' | 'api_key' | 'user' | 'system' | string; id: string | null; mount_id?: string | null };
+  /** Who `author` wrote this commit for, as a REST write, upload, copy, move, removal, new folder or restore named it
+   *  (`on_behalf_of`); null when none was named. Stored as the caller sent it, beside `author`, never in its place.
+   *  A merge commit carries its side commits' pair when all carry the same one, else null. Null on a shared volume's own
+   *  commits; a volume moved from block to shared keeps the pair on its earlier block commits. */
+  on_behalf_of?: { kind: string; id: string; label: string } | null;
+  /** Why, as the same request named it (`message`); null when none was named. */
+  message?: string | null;
   created_at: string;
   logical_bytes: number;
   file_count: number;
@@ -832,6 +839,7 @@ export interface UploadFileOptions { mode?: number; mtime?: number; }
 export class VolumeUploader {
   /** @internal */ readonly _entries: Array<Promise<PlannedFile | PlannedFile[] | string[]>> = [];
   /** @internal */ readonly _dirs: string[] = [];
+  /** @internal */ readonly _removes: string[] = [];
 
   /**
    * Upload one file to `dst`. `src` is a local file path, or the bytes
@@ -886,6 +894,19 @@ export class VolumeUploader {
   /** Create an empty directory (and its parents) at `dst`. */
   mkdir(dst: string): this {
     this._dirs.push(absPath(dst, 'dst'));
+    return this;
+  }
+
+  /**
+   * Remove `path` in the same commit as the files and folders of this
+   * upload. Removes run first, so removing `/a` and writing `/b` is a rename;
+   * a folder is removed with its contents. A path the volume does not hold
+   * refuses the whole commit (409 `path_not_found`) and nothing changes. The
+   * removes go with the first 10,000 files: an upload that fits one plan is
+   * one commit.
+   */
+  remove(path: string): this {
+    this._removes.push(absPath(path, 'path'));
     return this;
   }
 }
@@ -1453,10 +1474,18 @@ export class Volume {
       let result: CommitResult & { files?: number } | undefined;
       let left = Infinity;
       for (let stale = 0; !result;) {
-        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
-          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+        const removes = i === 0 ? up._removes : [];
+        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[]; removes?: number }>('POST', `${this.base}/files/upload`, {
+          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [], ...(removes.length ? { removes } : {}),
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+        // An API that predates removes plans the files alone: it does not
+        // count the removes it took. Its plan is cancelled, never committed.
+        if (removes.length && plan.removes !== removes.length) {
+          await this.cancelPlan(uploadId);
+          throw new ConflictError(409, { code: 'removes_unsupported', removes: removes.length },
+            'this API does not take removes in an upload; nothing was planned or changed', 'removes_unsupported');
+        }
         stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
         left = (plan.missing ?? []).length;
         try {
