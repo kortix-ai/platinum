@@ -46,6 +46,6 @@ With a real key, those requests carry the real key, and the agent still cannot r
 | Egress allowlist | Connections to unlisted hosts | Data sent to a host you allowed |
 | Secrets | Reading or printing the key | Spending the key on allowed hosts |
 
-Two details matter in practice. Secrets ride HTTP/1.1 only, and the proxy refuses WebSocket upgrades to a host it writes a key for, so set Codex to HTTPS as in [Run Codex in a cloud sandbox](/docs/codex). And an allowed host that echoes request headers back would reveal the key, so allow API hosts, not debugging endpoints.
+Two details matter in practice. Secrets ride HTTP/1.1 only, and the proxy refuses WebSocket upgrades to a host it writes a key for, so set Codex to HTTPS rather than WebSockets (see [credential headers](/docs/egress#use-a-secret-instead)). And an allowed host that echoes request headers back would reveal the key, so allow API hosts, not debugging endpoints.
 
 Sources, checked November 2026: [secrets](/docs/secrets), [networking](/docs/networking), [sandboxes](/docs/sandboxes). Tests run 2026-11-19 on Platinum's development environment with Claude Code 2.1.328, Codex 0.170.0 and a fake key.

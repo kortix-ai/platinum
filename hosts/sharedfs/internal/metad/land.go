@@ -32,7 +32,7 @@ import (
 // reader can reach changes in one transaction (when it fits; Atomic in the
 // result), with all of the land's events.
 
-const landHolder = "metad-land"
+const landHolder = wire2.LandBy
 
 type landKey struct {
 	kind byte // 'd' dentry, 'i' inode, 'p' parent pointer, 'x' an inode's xattr row

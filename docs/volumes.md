@@ -1,26 +1,26 @@
 ---
 icon: HardDrive
 title: Volumes
-description: Persistent storage that outlives sandboxes. Mount it into one sandbox or ten thousand.
+sidebarTitle: Overview
+description: Named file systems that outlive sandboxes. Mount one into one sandbox or many.
 ---
 
-A volume is a named disk that lives on after your sandboxes are gone. Mount it into any sandbox in your organization, read and write it from the API or any S3 client, and roll it back to an earlier version.
+A volume is a named file system that outlives your sandboxes. Mount it into any sandbox in your organization to keep home directories, agent memory, datasets and build caches.
 
-Use one for anything a sandbox should not lose: a user's home directory, agent memory, datasets and model weights, build caches.
+Manage volumes in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes).
 
 ## Quickstart
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
-const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 const vol = await client.volumes.create("data");
 
-const sbx = await client.sandboxes.create(
-  { template: "my-template", volumes: { "/data": vol } },
-  { waitForRunning: true },
-);
+const sbx = await client.sandboxes.create({ volumes: { "/data": vol } }, { waitForRunning: true });
 await sbx.exec("echo hello > /data/hello.txt");
+await sbx.delete();
+
 console.log(await vol.files.readText("/hello.txt")); // hello
 ```
 ```python
@@ -30,40 +30,46 @@ from platinum import Platinum
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
 vol = client.volumes.create("data")
 
-sbx = client.sandboxes.create(template="my-template", volumes={"/data": vol}, wait_for_running=True)
+sbx = client.sandboxes.create(volumes={"/data": vol}, wait_for_running=True)
 sbx.exec("echo hello > /data/hello.txt")
+sbx.delete()
+
 print(vol.files.read_text("/hello.txt"))  # hello
 ```
 
-The file is still there after the sandbox is deleted. Mount `data` into the next one and pick up where you left off.
-
-Mounting needs a recent template. Build one from any image with `pt template build my-template --image ubuntu:24.04 --wait` (see [Templates](templates.md)). An older template fails the mount with `template_lacks_volume_support`.
+The sandbox is gone and the file is still on the volume. Mount `data` into the next sandbox to continue.
 
 ## Pick a type
 
-Every volume is one of two types, fixed when you create it.
+A volume is shared unless you ask for a block volume. The type is fixed at create.
 
 | | **Shared** (default) | **Block** |
-|---|---|---|
-| What a mount sees | One live file system. A write is visible to every mount. | Its own copy. Changes travel as commits. |
-| Many writers | Yes, thousands of read/write mounts at once | Yes, merged file by file |
-| Locks across sandboxes | `flock` and `fcntl`, held across every mount | Within one sandbox only |
+| --- | --- | --- |
+| What a mount sees | One live file system. Every mount sees each write. | Its own copy. Changes move between mounts as commits. |
+| Many writers | Yes | Yes. Commits merge file by file. |
+| Locks across sandboxes | `flock`, POSIX `fcntl` and OFD locks | No. Locks hold inside one sandbox. |
 | History, tags, restore, fork | Yes | Yes |
-| Ask for it with | nothing, or `type: "sharedfs"` | `type: "block"` |
+| Create it from | dashboard, SDK, CLI, MCP, API | SDK, CLI, MCP or API, with `type: "block"` |
 
-Pick **shared** when sandboxes work on the same files at the same time. Pick **block** when each sandbox should work on its own copy and publish when it is ready.
+Pick **shared** when sandboxes work on the same files at the same time. Pick **block** when each sandbox works on its own copy and publishes changes when it is ready.
 
 ## Create a volume
 
+Create a volume by name. `open` returns the volume, and creates it first if it doesn't exist.
+
+1. Open the **Volumes** tab and click **New volume**.
+2. Enter a **Name**.
+3. Click **Create volume**.
+
 ```ts
-const shared = await client.volumes.create("models");
-const disk = await client.volumes.create("builds", { type: "block" });
-const vol = await client.volumes.open("data"); // get it, or create it
+const vol = await client.volumes.create("models");
+const data = await client.volumes.open("data"); // get it, or create it
+const builds = await client.volumes.create("builds", { type: "block" });
 ```
 ```python
-shared = client.volumes.create("models")
-disk = client.volumes.create("builds", type="block")
-vol = client.volumes.open("data")  # get it, or create it
+vol = client.volumes.create("models")
+data = client.volumes.open("data")  # get it, or create it
+builds = client.volumes.create("builds", type="block")
 ```
 ```bash
 pt vol create models
@@ -74,40 +80,18 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "builds", "type": "block"}'
+curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{}'
 ```
 
-`create` fails with `volume_exists` when the name is taken. If shared volumes are unavailable, a create that names no type makes a block volume, and one that asks for `"sharedfs"` fails with `503 sharedfs_unavailable`.
+## Mount a volume
 
-List, rename and delete work as you would expect:
-
-```ts
-for await (const v of client.volumes.list()) console.log(v.name);
-await client.volumes.rename("data", "data-v2");
-await client.volumes.delete("data-v2");
-```
-```python
-for v in client.volumes.list():
-    print(v.name)
-client.volumes.rename("data", "data-v2")
-client.volumes.delete("data-v2")
-```
-```bash
-pt vol list
-pt vol rename data data-v2
-pt vol delete data-v2
-```
-
-Delete fails with `409 volume_busy` while the volume is mounted. Deleting a volume deletes its history too.
-
-## Mount when you create a sandbox
-
-Pass `volumes`, keyed by mount path. Narrow a mount to one folder with `subdir`, or make it read-only.
+Mount a volume by passing `volumes` at sandbox create, keyed by mount path. Mount one folder with `subdir`, and stop writes with `readOnly`.
 
 ```ts
 const users = await client.volumes.open("users");
 const models = await client.volumes.get("models");
 const sbx = await client.sandboxes.create({
-  template: "my-template",
   volumes: {
     "/home/app": users.subdir("/users/42"),
     "/models": models.readOnly(),
@@ -118,7 +102,6 @@ const sbx = await client.sandboxes.create({
 users = client.volumes.open("users")
 models = client.volumes.get("models")
 sbx = client.sandboxes.create(
-    template="my-template",
     volumes={
         "/home/app": users.subdir("/users/42"),
         "/models": models.read_only(),
@@ -127,35 +110,38 @@ sbx = client.sandboxes.create(
 )
 ```
 ```bash
-pt sandbox create -t my-template -v users:/home/app:subdir=/users/42 -v models:/models:ro
+pt sandbox create -v users:/home/app:subdir=/users/42 -v models:/models:ro
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template": "my-template", "volumes": {
+  -d '{"volumes": {
         "/home/app": {"volume": "users", "subdir": "/users/42"},
         "/models": {"volume": "models", "read_only": true}}}'
 ```
 
-The mounts are ready before your code starts. A sandbox can have up to 64 mounts.
+The mounts are in place before your first command runs.
 
-### Optional mounts
+### Start the sandbox when a mount fails
 
-By default, a mount that fails fails the create. Mark it optional and the sandbox starts without it. The platform keeps retrying and attaches it once it can.
+By default, a mount that fails fails the create. Mark a mount optional to start the sandbox without it. Platinum retries the mount and attaches it when it can.
 
 ```ts
-volumes: { "/drives/team": drive.subdir("/team").optional() }
+volumes: { "/team": team.subdir("/team").optional() }
 ```
 ```python
-volumes={"/drives/team": drive.subdir("/team").optional()}
+volumes={"/team": team.subdir("/team").optional()}
+```
+```bash
+# No CLI flag for an optional mount. Use the SDK or the API.
 ```
 ```curl
-"volumes": {"/drives/team": {"volume": "drive", "subdir": "/team", "required": false}}
+"volumes": {"/team": {"volume": "team", "subdir": "/team", "required": false}}
 ```
 
-`sbx.volumes.list()` shows each mount's `state` (`pending`, `mounted`, `failed`) with a `code` saying why. The `sandbox.volume_mount_updated` webhook fires on every change.
+The `sandbox.volume_mount_updated` webhook fires each time the mount's state changes.
 
-## Attach to a running sandbox
+### Attach to a running sandbox
 
 ```ts
 const mount = await sbx.volumes.attach("/scratch", await client.volumes.open("scratch"));
@@ -176,205 +162,123 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`attach` waits up to 30 seconds. A slower mount comes back with `state: "pending"` and finishes on its own. On a block volume, `detach` commits first; pass `commit: false` to throw the changes away.
+On a block volume, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
 
-## Share one volume across many sandboxes
+## Share a volume across sandboxes
 
-Mount a shared volume everywhere it is needed. Every mount reads and writes the same files.
+Share a volume by mounting the same shared volume in each sandbox. Every mount reads and writes the same files.
 
 ```ts
 const team = await client.volumes.create("team");
-const workers = await Promise.all(
-  [1, 2, 3].map(() => client.sandboxes.create(
-    { template: "my-template", volumes: { "/team": team } },
-    { waitForRunning: true },
-  )),
-);
+const workers = await Promise.all([1, 2, 3].map(() =>
+  client.sandboxes.create({ volumes: { "/team": team } }, { waitForRunning: true })));
+
 await workers[0].exec("echo ready > /team/status");
 console.log((await workers[1].exec("cat /team/status")).stdout); // ready
 ```
 ```python
 team = client.volumes.create("team")
-workers = [
-    client.sandboxes.create(template="my-template", volumes={"/team": team}, wait_for_running=True)
-    for _ in range(3)
-]
+workers = [client.sandboxes.create(volumes={"/team": team}, wait_for_running=True) for _ in range(3)]
+
 workers[0].exec("echo ready > /team/status")
 print(workers[1].exec("cat /team/status").stdout)  # ready
 ```
 
-What you can count on:
+What every mount of a shared volume can count on:
 
-- **Close-to-open.** Once a writer closes a file, every `open` after that, on any sandbox, sees the new contents.
-- **Real locks.** `flock`, POSIX `fcntl` and OFD locks hold across every mount, on any host. A lock held by a sandbox that dies is released when its lease runs out.
-- **Thousands of writers.** A shared volume takes thousands of read/write mounts at once. Past its limit, the next one fails with `409 sharedfs_writers_full`. Read-only mounts never count, and neither do stopped sandboxes.
+- **Close-to-open.** After a writer closes a file, every later `open` on any sandbox sees the new contents.
+- **Locks.** `flock`, POSIX `fcntl` and OFD locks hold across every mount. Locks of a sandbox that stops answering expire with its lease.
+- **Writer limit.** A shared volume takes a fixed number of live read/write mounts. Read-only mounts and stopped sandboxes do not count.
 
-## Commit and pull
+## Commit and pull a block volume
 
-This section is for **block** volumes. Each mount is a private copy, and a commit publishes it.
+Each mount of a block volume is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
 
-Commits happen on their own in the background as you write. Force one when the next step needs your changes durable:
+A block mount commits on its own in the background. Force a commit when the next step needs your changes in the volume now:
 
 ```ts
-const r = await sbx.volumes.get("/data").commit();
-const p = await sbx.volumes.get("/data").pull(); // bring in other mounts' commits now
+const mount = sbx.volumes.get("/data");
+await mount.commit();
+await mount.pull();
 ```
 ```python
-r = sbx.volumes.get("/data").commit()
-p = sbx.volumes.get("/data").pull()
+mount = sbx.volumes.get("/data")
+mount.commit()
+mount.pull()
 ```
 ```bash
-pt-vol commit /data     # inside the sandbox
-pt-vol pull /data
+pt vol commit $SBX:/data
+pt vol pull $SBX:/data
+# Inside the sandbox, name the mount path only: pt vol commit /data
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/commit" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
-Other mounts pick up new commits on their own. When two mounts change the same file, the newer write wins the whole file and the older version is kept beside it as a conflict copy, `notes (conflict ...).txt`. Nothing is mixed inside a file.
+When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-## Browse history, tag, restore, and fork
+## Delete a volume
 
-Every volume keeps versions. A commit pins one, a tag names one, `restore` brings one back and `fork` starts a new volume from one.
+Delete a volume by name. Detach it from every sandbox first.
+
+> **Warning:** Deleting a volume deletes its history and its tags. You cannot restore it.
 
 ```ts
-const { commits } = await vol.history({ limit: 20 });
-await vol.tag("before-migration");
-await vol.restore("before-migration");
-const copy = await vol.fork("data-experiment", { at: "before-migration" });
+await client.volumes.delete("data");
 ```
 ```python
-commits = vol.history(limit=20)["commits"]
-vol.tag("before-migration")
-vol.restore("before-migration")
-copy = vol.fork("data-experiment", at="before-migration")
+client.volumes.delete("data")
 ```
 ```bash
-pt vol log data
-pt vol tag data before-migration
-pt vol restore data before-migration
-pt vol fork data data-experiment --at before-migration
+pt vol delete data
 ```
 ```curl
-curl "$PT_API_URL/v1/volumes/data/commits?limit=20" -H "Authorization: Bearer $PT_TOKEN"
-curl -X PUT "$PT_API_URL/v1/volumes/data/tags/before-migration" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{}'
-curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"to": "before-migration"}'
-curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
+curl -X DELETE "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-- **Restore** adds a new version that matches the one you name. Nothing is lost. On a shared volume, every mount sees it live, and you can restore one path with `"path": "/config"`.
-- **Fork** shares the source's data instead of copying it, so a big volume forks as easily as a small one.
-- **Shared volumes** take a commit on their own every 10 minutes when something changed. Call `vol.commit()` to take one now.
-- **Retention.** History keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. Tags are kept until you remove them, so tag anything you want to keep longer.
-
-## Read and write files without a sandbox
-
-`vol.files` works straight on the volume. No sandbox needs to be running.
-
-```ts
-await vol.files.write("/config.json", JSON.stringify({ debug: true }));
-const text = await vol.files.readText("/config.json");
-const entries = await vol.files.list("/", { recursive: true });
-await vol.files.move("/config.json", "/etc/config.json");
-await vol.files.remove("/etc", { recursive: true });
-```
-```python
-vol.files.write("/config.json", '{"debug": true}')
-text = vol.files.read_text("/config.json")
-entries = vol.files.list("/", recursive=True)
-vol.files.move("/config.json", "/etc/config.json")
-vol.files.remove("/etc", recursive=True)
-```
-```bash
-pt vol cp ./config.json data:/config.json
-pt vol cat data:/config.json
-pt vol ls data:/ -r
-pt vol rm -r data:/etc
-```
-```curl
-curl -X PUT "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" \
-  -H "Authorization: Bearer $PT_TOKEN" --data-binary @config.json
-curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-Pass `at` (a commit id or a tag) to any read to see an older version. On a block volume, `vol.files.upload()` sends a whole directory and skips data the volume already holds, and `copy` copies within the volume. Both are block-only; on a shared volume, use a mount or S3.
-
-## Use any S3 client
-
-Every volume is also an S3 bucket, and a file's path is its key. Get credentials for your API key once:
-
-```curl
-curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN"
-# {"access_key_id": "...", "secret_access_key": "...", "endpoint": "https://.../v1/s3", "region": "auto"}
-```
-
-Then point any S3 tool at the `endpoint`:
-
-```bash
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=auto
-aws s3 cp model.bin s3://models/weights/model.bin --endpoint-url "$S3_ENDPOINT"
-aws s3 ls s3://models/ --recursive --endpoint-url "$S3_ENDPOINT"
-```
-
-The credentials act as the API key that asked for them, with its scopes. Revoke the key and they stop working. Get, put, list, delete, copy and multipart uploads all work. Creating a bucket creates a volume.
-
-## Connect your own bucket
-
-Start a volume from objects in your own bucket and sync changes back. Amazon S3, Cloudflare R2, Google Cloud Storage, Tigris and any https S3 endpoint work.
-
-```ts
-const vol = await client.volumes.create("datasets", {
-  source: { provider: "aws", bucket: "my-bucket", prefix: "train/", region: "eu-west-1", accessKeyId, secretAccessKey },
-});
-await vol.syncSource("export"); // or "import"
-```
-```bash
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
-pt vol create datasets --bucket my-bucket --prefix train/ --region eu-west-1
-pt vol source sync datasets --export
-```
-
-A sync is a copy, not a mirror, and moves at most 10,000 objects and 10 GiB per run. The Python SDK does not connect buckets yet.
 
 ## Limits
 
-| | `free` | Paid tiers |
-|---|---|---|
-| Volumes per organization | 3 | Unlimited |
-| Size of one volume | 10 GiB | 1 TiB |
-| Stored data per organization, history included | 120 GiB | 2,000 GiB and up |
-| Read/write mounts of one shared volume | Thousands | Thousands |
-| Block volume mounts per sandbox | 8 | 8 |
-| Mounts per sandbox, any type | 64 | 64 |
-| Tags per volume | 100 | 100 |
-| One file write over the REST API | 64 MiB | 64 MiB |
+Some limits depend on your tier. `pt vol limits` shows your organization's values and usage.
 
-A full volume behaves like a full disk inside the sandbox. Read your organization's live limits and usage with `client.volumes.limits()` or `pt vol limits`.
+| Limit | Value |
+| --- | --- |
+| Name | 1 to 63 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
+| Volumes per organization | Depends on your tier: `max_volumes` (`null` is no limit) |
+| Size of one volume | Depends on your tier: `max_bytes_per_volume` |
+| Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
+| Block volume mounts per sandbox | 8 |
+| Mounts per sandbox, any type | 64 |
+| Live read/write mounts of one shared volume | Fixed per volume |
 
-## Errors
+A full volume behaves like a full disk inside the sandbox. The limits of the files API and the S3 API are on [Volume files and S3](volumes-files.md#limits).
 
-| Code | Status | Meaning |
-|---|---|---|
+### Errors
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
 | `volume_not_found` | 404 | No volume has that name in this organization. |
-| `volume_exists` | 409 | The name is taken. Use `open` to get it. |
+| `volume_exists` | 409 | The name is taken. |
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
-| `sharedfs_writers_full` | 409 | The shared volume is at its writer limit. Mount read-only or retry later. |
-| `sharedfs_unavailable` | 503 | Shared volumes are unavailable right now. Retry, or create a block volume. |
-| `sharedfs_unsupported` | 422 | The call is block-only (pull, `upload`, `copy`). |
-| `quota_exceeded` | 403 | A limit was hit. `limit` names which one. |
-| `template_lacks_volume_support` | 409 | The template is too old. Build a new one. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
-| `payload_too_large` | 413 | A single REST write was over 64 MiB. Use the SDK or `pt vol cp`. |
+| `sharedfs_writers_full` | 409 | The shared volume is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
+| `template_lacks_shared_volume_support` | 409 | The template is too old to mount a shared volume. Build a new template from any image (see [Templates](templates.md)). |
+| `template_lacks_volume_support` | 409 | The template is too old to mount volumes. Build a new template. |
+| `quota_exceeded` | 403 | A limit was hit. `limit` names it, with `max` and `used`. |
+| `sharedfs_unsupported` | 422 | The call works on block volumes only. |
+| `sharedfs_unavailable` | 503 | Shared volumes are unavailable now. Retry, or create a block volume. |
 
-The SDKs raise a matching error class, such as `VolumeBusyError`.
+The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.
+
+## Billing
+
+A volume bills for the data it stores, its history included, until you delete it. See [Billing](billing.md) for the rate and how Platinum measures it.
 
 ## See also
 
-- **[Sandboxes](sandboxes.md)**: create options and lifecycle
-- **[Snapshots](snapshots.md)**: point-in-time copies of a sandbox's own disk
-- **[CLI](cli.md#manage-volumes)**: every `pt vol` command
-- **[API reference](/docs/api)**: full request and response shapes
+- [Volume files and S3](volumes-files.md): read and write files without a sandbox, use any S3 client, sync a bucket
+- [Volume history](volumes-history.md): browse versions, tag, restore and fork
+- [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
+- [CLI](cli.md): every `pt vol` command

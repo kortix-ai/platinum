@@ -67,13 +67,14 @@
    Same idea as app/_landing/grid.css: the page is a lighter ground, and every region on it (the sidebar, the
    article, "On this page", the automation note) is a card with 8 px rounded corners, 1 px from its neighbours.
    The cards are the only rounded things; everything inside them stays square. Inter is the only face except code
-   (pre, code, kbd). Section names are `// name` eyebrows, the slashes in the accent. */
+   (pre, code, kbd). A page's group shows over its title as an outlined chip with the group's icon in an accent circle. */
 :root {
   --pt-docs-gap: hsl(240 7% 86%);
   --pt-docs-cell: var(--color-fd-background);
   --pt-docs-cell-2: hsl(240 10% 99%);
   --pt-docs-line: hsl(234 8% 86%);
-  --pt-docs-r: 8px;
+  /* square cards: the owner rejected the rounded corners (2026-12-04) */
+  --pt-docs-r: 0px;
   --pt-docs-sans: var(--font-inter, ui-sans-serif), system-ui, sans-serif;
   --pt-docs-mono: var(--font-obel, ui-monospace), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -219,6 +220,10 @@
 /* phones and tablets: the bar on top and the "On this page" strip are cards too */
 .pt-docs-root #nd-subnav { background: var(--pt-docs-cell); border: 0; margin-bottom: 1px; }
 .pt-docs-root [class*='[grid-area:toc-popover]'] > header { background: var(--pt-docs-cell); border: 0; }
+/* below xl the "On this page" bar sits on top of the article: a rounded card of its own, 1 px above it, so the
+   article's corners don't meet a square strip */
+.pt-docs-root [class*='[grid-area:toc-popover]'] > header { border-radius: var(--pt-docs-r) !important; border-bottom-width: 0 !important; }
+.pt-docs-root [class*='[grid-area:toc-popover]'] { margin-bottom: 1px; }
 
 @media (max-width: 47.99rem) {
   .pt-docs-root #nd-page { min-height: 0; }
@@ -295,15 +300,12 @@
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; gap: 0.25rem; }
 /* the automation policy, one quiet line at the foot of the sidebar */
-.pt-foot-note { margin: 0.25rem 0 0; font-size: 0.75rem; line-height: 1.5; color: var(--color-fd-muted-foreground); text-wrap: pretty; }
-.pt-foot-note a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-@media (hover: hover) and (pointer: fine) { .pt-foot-note a:hover { color: var(--color-fd-foreground); } }
 
 /* the sidebar's foot (components/docs-theme-toggle.tsx): the theme buttons on the left, the X link on the right, all
    32 px icon buttons; the current theme is filled */
 .pt-theme-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .pt-theme-seg { display: inline-flex; gap: 2px; }
-.pt-theme-row :is(.pt-theme-seg button, .pt-foot-x) {
+.pt-theme-row .pt-theme-seg button {
   display: inline-grid;
   place-items: center;
   width: 2rem;
@@ -321,7 +323,7 @@
   border-color: var(--pt-docs-line);
 }
 @media (hover: hover) and (pointer: fine) {
-  .pt-theme-row :is(.pt-theme-seg button[aria-checked='false'], .pt-foot-x):hover { color: var(--color-fd-foreground); }
+  .pt-theme-row .pt-theme-seg button[aria-checked='false']:hover { color: var(--color-fd-foreground); }
 }
 
 /* ── article ── */
@@ -341,14 +343,41 @@
 /* API reference pages (no "On this page") lay the playground and the code sample side by side: a wider column */
 .pt-docs-root #nd-docs-layout:not(:has(#nd-toc)) { --pt-content-w: 76rem; }
 /* the page's section, over its title: `// Sandboxes` */
+/* The eyebrow over a page's title: an outlined chip. A solid accent circle holds the group's icon, then the group's
+   name and, muted, where the page sits in it ("· 1 of 2"). One quiet line, no fill, so it never reads as a box. */
 .pt-docs-eyebrow {
-  display: block;
-  font-size: 0.9375rem;
-  line-height: 1.5rem;
-  color: var(--color-fd-muted-foreground);
-  margin-bottom: -0.25rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 3px 12px 3px 3px;
+  border: 1px solid var(--pt-docs-line);
+  color: var(--color-fd-foreground);
+  font-size: 12px;
+  line-height: 1rem;
+  font-weight: 500;
+  margin-bottom: 0.125rem;
 }
-.pt-docs-eyebrow::before, .pt-eyebrow-slash::before { content: '// '; color: var(--pt-accent); }
+.pt-docs-root #nd-page > .pt-docs-eyebrow {
+  /* the article's children fill a centred reading column; the chip hugs its text at that column's left edge */
+  width: max-content;
+  max-width: min(100%, var(--pt-content-w));
+  margin-inline: max(0px, calc((100% - var(--pt-content-w)) / 2)) auto;
+}
+.pt-docs-eyebrow-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  background: var(--pt-accent);
+  color: var(--pt-docs-cell);
+}
+.pt-docs-eyebrow-icon svg { width: 12px; height: 12px; }
+/* the one round thing inside a card (owner pick, option G): beats the square-inside-the-cards rule above */
+.pt-docs-root .pt-docs-eyebrow, .pt-docs-root .pt-docs-eyebrow-icon { border-radius: 999px !important; }
+.pt-docs-eyebrow-pos { margin-inline-start: -0.25rem; color: var(--color-fd-muted-foreground); }
+.pt-eyebrow-slash::before { content: '// '; color: var(--pt-accent); }
 .pt-docs-root #nd-page > h1 {
   font-size: clamp(1.75rem, 3vw, 2.25rem);
   line-height: 1.15;
@@ -580,35 +609,86 @@
   background: var(--pt-docs-cell);
 }
 .pt-index > * { width: 100%; max-width: 68rem; margin-inline: auto; }
-.pt-index-hero { padding-block: 0.75rem 2.5rem; }
-.pt-index-eyebrow { font-size: 1rem; line-height: 1.5rem; color: var(--color-fd-muted-foreground); }
-.pt-index-eyebrow::before { content: '// '; color: var(--pt-accent); }
+.pt-index-hero { padding-block: 0.75rem 1rem; display: flex; flex-direction: column; align-items: flex-start; }
 .pt-index-title {
-  margin: 1rem 0 0;
-  font-size: clamp(1.875rem, 3.6vw, 2.5rem);
-  line-height: 1.1;
+  margin: 1.25rem 0 0;
+  font-size: clamp(2rem, 4.2vw, 3rem);
+  line-height: 1.05;
   font-weight: 600;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.035em;
   text-wrap: balance;
   color: var(--color-fd-muted-foreground);
 }
 .pt-index-title strong { font-weight: 600; color: var(--color-fd-foreground); }
 .pt-index-lede {
-  margin: 1.25rem 0 0;
+  margin: 1.125rem 0 0;
   max-width: 40rem;
   font-size: 1.0625rem;
   line-height: 1.6;
   color: var(--color-fd-muted-foreground);
   text-wrap: pretty;
 }
-/* a plain grid of link cards, 12 px apart */
-.pt-index-row { display: grid; gap: 0.75rem; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
-@media (max-width: 1100px) { .pt-index-row { --cols: 2; } }
-@media (max-width: 640px) { .pt-index-row { --cols: 1; } }
-.pt-index-section { margin-top: 2.75rem; }
-.pt-index-head { padding-bottom: 0.875rem; }
-.pt-index-head h2 { margin: 0; font-size: 1rem; font-weight: 500; color: var(--color-fd-muted-foreground); display: flex; gap: 0.5rem; align-items: baseline; }
-.pt-index-head h2::before { content: '//'; color: var(--pt-accent); }
+.pt-index-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.75rem; }
+.pt-index-btn {
+  display: inline-flex; align-items: center; gap: 0.5rem;
+  height: 2.25rem; padding: 0 1rem;
+  border: 1px solid var(--pt-docs-line);
+  color: var(--color-fd-foreground); text-decoration: none;
+  font-size: 0.875rem; font-weight: 500;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.pt-index-btn-primary { background: var(--color-fd-foreground); border-color: var(--color-fd-foreground); color: var(--pt-docs-cell); }
+@media (hover: hover) and (pointer: fine) {
+  .pt-index-btn:hover { background: var(--pt-docs-cell-2); }
+  .pt-index-btn-primary:hover { background: color-mix(in oklab, var(--color-fd-foreground) 86%, var(--pt-docs-cell)); }
+}
+.pt-index-install { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; margin-top: 1.25rem; }
+.pt-index-install code { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); background: none; padding: 0; border: 0; }
+.pt-index-prompt { color: var(--pt-accent); margin-inline-end: 0.375rem; user-select: none; }
+.pt-index-section { margin-top: 3.25rem; }
+.pt-index-h2 {
+  margin: 0 0 1rem; font-size: 0.8125rem; font-weight: 500; letter-spacing: 0;
+  color: var(--color-fd-muted-foreground);
+}
+/* the product map: one card per product, its icon in an accent circle (the page eyebrow's circle, larger) */
+.pt-index-products { display: grid; gap: 1px; grid-template-columns: repeat(3, minmax(0, 1fr)); background: var(--pt-docs-line); border: 1px solid var(--pt-docs-line); }
+@media (max-width: 1100px) { .pt-index-products { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .pt-index-products { grid-template-columns: minmax(0, 1fr); } }
+.pt-product {
+  position: relative; display: flex; flex-direction: column; gap: 0.5rem;
+  padding: 1.5rem 1.375rem 1.625rem;
+  background: var(--pt-docs-cell); color: inherit; text-decoration: none;
+  transition: background-color 150ms ease;
+}
+.pt-product-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 2.25rem; height: 2.25rem; margin-bottom: 0.5rem;
+  background: var(--pt-accent); color: var(--pt-docs-cell);
+}
+.pt-docs-root .pt-product-icon { border-radius: 999px !important; }
+.pt-product-title { font-size: 1rem; font-weight: 600; color: var(--color-fd-foreground); }
+.pt-product-desc { font-size: 0.875rem; line-height: 1.55; color: var(--color-fd-muted-foreground); max-width: 22rem; }
+.pt-product-arrow { position: absolute; top: 1.5rem; right: 1.375rem; color: var(--color-fd-muted-foreground); transition: color 150ms ease; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-product:hover { background: var(--pt-docs-cell-2); }
+  .pt-product:hover .pt-product-arrow { color: var(--pt-accent); }
+}
+/* every other group: a compact column of links under the group's icon and name */
+.pt-index-groups { display: grid; gap: 2rem 1.5rem; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-bottom: 1rem; }
+@media (max-width: 1100px) { .pt-index-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .pt-index-groups { grid-template-columns: minmax(0, 1fr); } }
+.pt-index-group h3 {
+  display: flex; align-items: center; gap: 0.5rem; margin: 0 0 0.625rem;
+  font-size: 0.875rem; font-weight: 600; color: var(--color-fd-foreground);
+}
+.pt-index-group h3 svg { color: var(--pt-accent); }
+.pt-index-group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.125rem; }
+.pt-index-group a {
+  display: block; padding: 0.25rem 0; font-size: 0.875rem; color: var(--color-fd-muted-foreground); text-decoration: none;
+  transition: color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) { .pt-index-group a:hover { color: var(--color-fd-foreground); } }
+.pt-index-group a:focus-visible { color: var(--color-fd-foreground); }
 .pt-api-count { font-size: 0.8125rem; color: var(--color-fd-muted-foreground); font-variant-numeric: tabular-nums; }
 /* a link card: a hairline box with a title, one line, and on the start row an arrow that brightens on hover (it never moves) */
 .pt-card {
@@ -640,6 +720,7 @@
 
 /* ── API index: a section per resource, a row per operation ── */
 .pt-api-cell { margin-top: 2.75rem; }
+.pt-api-h2 { display: flex; align-items: baseline; gap: 0.5rem; font-size: 0.9375rem; font-weight: 600; color: var(--color-fd-foreground); }
 .pt-api-list { display: flex; flex-direction: column; border-bottom: 1px solid var(--pt-docs-line); }
 .pt-api-row {
   display: flex;
@@ -876,3 +957,54 @@
 /* A table wider than its column is a focusable region (components/scroll-table.tsx): the ring above, plus a
    transparent outline that forced-colors mode paints in the system colour. */
 .pt-docs-root .pt-table-scroll:focus-visible { outline: 2px solid transparent !important; outline-offset: 2px; }
+
+/* ── callouts ──
+   Built like the code-tab blocks (owner pick, "C"): a hairline card with a header row (the icon in the callout's
+   colour and the label) over the text. Fumadocs' side bar, shadow and filled icon are gone. The card is a grid: the
+   label's wrapper is display: contents, so the icon and label share row one and the text spans row two; the header
+   band and its hairline are painted by the card's background, so they always run its full width. */
+.pt-docs-root #nd-page div[style*='--callout-color'] {
+  --pt-callout-head: 2.375rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0;
+  margin-block: 1.5rem;
+  padding: 0;
+  border-radius: var(--pt-docs-r) !important;
+  border: 1px solid var(--pt-docs-line);
+  background:
+    linear-gradient(var(--pt-docs-line), var(--pt-docs-line)) 0 var(--pt-callout-head) / 100% 1px no-repeat,
+    linear-gradient(var(--pt-docs-cell-2), var(--pt-docs-cell-2)) 0 0 / 100% var(--pt-callout-head) no-repeat,
+    var(--pt-docs-cell);
+  box-shadow: none;
+  font-size: 0.9rem;
+  overflow: hidden;
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div[role='none'] { display: none; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > svg {
+  align-self: center;
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0 0.5rem 0 0.875rem !important;
+  color: var(--callout-color);
+  fill: none !important;
+  stroke-width: 2;
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div { display: contents; }
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > p:first-child {
+  display: flex;
+  align-items: center;
+  height: var(--pt-callout-head);
+  margin: 0 !important;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > div {
+  grid-column: 1 / -1;
+  padding: 0.75rem 0.875rem 0.8rem;
+  color: var(--color-fd-foreground);
+  opacity: 0.86;
+  line-height: 1.6;
+}
+.pt-docs-root #nd-page div[style*='--callout-color'] > div > div code { font-size: 0.8125rem; }

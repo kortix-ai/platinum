@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
-import { SECURITY_HEADERS } from "./lib/security-headers";
+import { LIVE_HEADERS, SECURITY_HEADERS } from "./lib/security-headers";
 import { apiRewrites } from "./lib/api-proxy";
 import { BLOG_MD_REWRITE } from "./lib/blog-routes";
 
@@ -43,6 +43,12 @@ const nextConfig: NextConfig = {
       source: "/:path*",
       headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY_HEADER }],
     }, {
+      // The live view (app/live) is made to sit in another site's iframe. Its link rides in the
+      // URL fragment and is the only access, so whoever can frame the page already holds the
+      // link: framing it gives nothing away. The later rule wins for the keys both set.
+      source: "/live",
+      headers: [...LIVE_HEADERS],
+    }, {
       source: "/",
       headers: [
         { key: "Link", value: AGENT_LINK_HEADER },
@@ -63,6 +69,15 @@ const nextConfig: NextConfig = {
       // The Referrals page is a dashboard view (app/dashboard/ReferralsTab.tsx); a
       // readable path to it for links and emails.
       { source: "/dashboard/referrals", destination: "/dashboard#referrals", permanent: false },
+      // The four example pages were removed from the docs (2026-12-04); posts and outside links still name them.
+      { source: "/docs/code-interpreter", destination: "/docs/exec#keep-state-between-calls", permanent: true },
+      { source: "/docs/claude-code", destination: "/docs/agents", permanent: true },
+      { source: "/docs/codex", destination: "/docs/agents", permanent: true },
+      { source: "/docs/dev-sandbox", destination: "/docs/sandboxes", permanent: true },
+      // The Docker tutorial was retired; dockerd runs as a managed process.
+      { source: "/docs/docker", destination: "/docs/processes", permanent: true },
+      // The agent-framework pages moved to their own tab (2026-12-04).
+      { source: "/docs/sdk/:fw(adk|browser-use|deepagents|mastra|openai-agents|pydantic-ai)", destination: "/docs/frameworks/:fw", permanent: true },
       // /pricing is a page of its own (app/pricing) since 2026-11-30; the old redirect to /#pricing is gone.
     ];
   },

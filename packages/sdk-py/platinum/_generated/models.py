@@ -118,6 +118,54 @@ class SandboxKeyMinted(SandboxKey):
     token: str
 
 
+class BrowserLiveMode(Enum):
+    """
+    view: watch. control: watch and send mouse, keys and text.
+    """
+    view = 'view'
+    control = 'control'
+
+
+class BrowserHandoffStatus(Enum):
+    active = 'active'
+    done = 'done'
+    failed = 'failed'
+    timeout = 'timeout'
+
+
+class BrowserHandoffBlock(Enum):
+    """
+    What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+    """
+    input = 'input'
+    all = 'all'
+
+
+class BrowserLiveUrl(BaseModel):
+    """
+    A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.
+    """
+    id: str = Field(..., description='lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.')
+    mode: BrowserLiveMode
+    url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
+    cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    expires_at: str
+
+
+class BrowserHandoff(BaseModel):
+    """
+    A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.
+    """
+    id: str = Field(..., description='hnd_<ulid>')
+    status: BrowserHandoffStatus
+    block: BrowserHandoffBlock
+    instructions: str | None
+    started_at: str
+    expires_at: str = Field(..., description='When an active handoff ends by itself, as timeout.')
+    ended_at: str | None
+    note: str | None = Field(..., description='What the person or the API said when it ended.')
+
+
 class Status(Enum):
     """
     Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
@@ -156,7 +204,7 @@ class Type1(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -174,7 +222,7 @@ class Type2(Enum):
 
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -184,7 +232,7 @@ class BrowserProxy2(BaseModel):
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
 
 
 class BrowserCdpUrl(BaseModel):
@@ -1017,6 +1065,18 @@ class PathReport(BaseModel):
     reason: str
 
 
+class OnBehalfOf(BaseModel):
+    """
+    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: constr(min_length=1, max_length=32) = Field(..., description='e.g. user, agent, system.')
+    id: constr(min_length=1, max_length=128) = Field(..., description="An opaque id in the caller's system.")
+    label: constr(min_length=1, max_length=200) = Field(..., description='A display name.')
+
+
 class Kind1(Enum):
     init = 'init'
     fast = 'fast'
@@ -1045,6 +1105,8 @@ class VolumeCommit(BaseModel):
     base_id: str | None = None
     merged_from: list[str] | None = None
     author: Author | None = None
+    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.")
+    message: str | None = Field(None, description="Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs.")
     created_at: str
     logical_bytes: int | None = None
     file_count: int | None = None
@@ -1563,6 +1625,7 @@ class Browser(BaseModel):
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str
     updated_at: str
+    started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
 
 
@@ -1570,6 +1633,7 @@ class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
+    console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
 
 
 class RootDisk(BaseModel):

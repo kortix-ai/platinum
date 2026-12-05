@@ -1,10 +1,10 @@
 ---
 icon: TerminalWindow
 title: CLI
-description: The pt command. Manage sandboxes, templates, volumes, apps, and webhooks from your terminal.
+description: The pt command manages sandboxes, volumes, templates, browsers, secrets and webhooks from your terminal.
 ---
 
-The Platinum CLI is the `pt` command. It creates sandboxes, builds templates, and manages volumes, apps, and webhooks. Use it for interactive work, scripts, and CI.
+The Platinum CLI is the `pt` command. It manages sandboxes, volumes, templates, browsers, secrets and webhooks from a terminal, a script or CI.
 
 ```bash
 npm install -g @platinum-dev/cli
@@ -12,318 +12,305 @@ pt init
 pt sandbox create -t pt-base
 ```
 
+The CLI needs Node 18 or later. `pt update` installs the latest published version.
+
 ## Authenticate
 
-`pt login` mints an API key in your browser and passes it to the CLI. The CLI stores the API key in your OS keychain. Without a keychain, it uses `~/.config/platinum/credentials`.
+`pt login` opens the dashboard in your browser. You approve the request, and the dashboard sends a new API key back to the CLI. The CLI stores the key in `~/.config/platinum/credentials`, with mode `0600`.
 
 | Command | What it does |
-|---|---|
-| `pt init` | First-run setup. Logs in if needed and prints next steps. Idempotent. |
-| `pt login` | Browser flow: approve in the dashboard, and the key returns to the CLI. `--no-browser` pastes a key instead. `--token pt_live_…` skips the browser. |
-| `pt logout` | Remove stored credentials for the current profile. |
-| `pt configure --token pt_live_… [--region r]` | Set an API key and defaults without prompts. Verifies the key before it saves. |
-| `pt whoami` | Show user, org, role, key source, and enabled features. |
+| --- | --- |
+| `pt init` | Logs in when needed, then prints the next steps |
+| `pt login [--org org] [--no-browser] [--token pt_live_…]` | Logs in. `--no-browser` asks you to paste a key from the dashboard. `--token` saves a key you already have |
+| `pt configure [--token pt_live_…] [--region r]` | Saves a key and a default region for a profile, without a browser. It checks the key first |
+| `pt logout` | Removes the stored key of the current profile |
+| `pt whoami` | Shows the user, organization, role, profile, API URL and enabled features |
 
-In CI, set the API key in the environment. The environment wins over stored credentials and never touches disk.
+In CI, set the key in the environment. The environment wins over the stored key, and nothing is written to disk.
 
 ```bash
 export PLATINUM_API_KEY=pt_live_…
+pt sandbox list
 ```
 
-Mint scoped API keys for automation: `pt key create --name ci --scope sandboxes:read --expires-in 30`. See [API keys](api-keys.md).
+Create a key with fewer scopes for automation, for example `pt key create --name ci --scope sandboxes:read --expires-in 30`. See [API keys](api-keys.md).
 
-## Global flags and environment variables
+## Set flags, environment and profiles
 
-Every command accepts these flags, before or after the subcommand.
+Every command takes these flags.
 
 | Flag | Meaning |
-|---|---|
-| `-o, --output table\|json\|yaml` | Output format (default `table`). |
-| `-q, --quiet` | Minimal output — `pt sandbox create -q` prints only the id. |
-| `--profile <name>` | Named profile to use. |
-| `--api-url <url>` | Override the API base URL. |
-| `--no-input` | Never prompt (CI). |
-| `--debug` | Log HTTP to stderr. |
+| --- | --- |
+| `-o, --output table\|json\|yaml` | Output format. The default is `table` |
+| `-q, --quiet` | Minimal output. `pt sandbox create -q` prints only the id |
+| `--profile <name>` | The profile to use |
+| `--api-url <url>` | The API base URL |
+| `--no-input` | Never prompt |
+| `--debug` | Log each HTTP request to stderr |
 
-| Env var | Meaning |
-|---|---|
-| `PLATINUM_API_KEY` | API key. Wins over stored credentials (`PT_TOKEN` also honored). |
-| `PLATINUM_PROFILE` | Profile to use. |
-| `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
-| `PLATINUM_OUTPUT` | Default output format. |
-| `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. Default: the API URL without its `api` label (`api.platinum.dev` → `platinum.dev`, `api-staging.platinum.dev` → `staging.platinum.dev`). |
+| Variable | Meaning |
+| --- | --- |
+| `PLATINUM_API_KEY` | The API key. `PT_TOKEN` also works |
+| `PLATINUM_API_URL` | The API base URL. `PT_API_URL` also works. The default is `https://api.platinum.dev` |
+| `PLATINUM_PROFILE` | The profile to use |
+| `PLATINUM_OUTPUT` | The default output format |
+| `PLATINUM_REGION` | The default region |
+| `PLATINUM_WEB_URL` | The dashboard URL for `pt login` and `pt open`. The default is the API URL without its `api` label |
+| `XDG_CONFIG_HOME` | Moves the config folder from `~/.config/platinum` |
+| `NO_COLOR` | Turns off color in tables |
 
-Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
+A flag wins over a variable, a variable wins over the profile, and the profile wins over the default.
 
-### Switch profiles
-
-Non-secret settings live in `~/.config/platinum/config.toml` as named profiles. Each profile carries its own org-scoped API key. Use one profile per org to switch accounts.
+A profile keeps its own key, API URL, dashboard URL, region and output format. Use one profile for each organization.
 
 | Command | What it does |
-|---|---|
-| `pt config get` | Resolved settings for the current profile. |
-| `pt config list` | List profiles (default marked). |
-| `pt config use <profile>` | Switch the default profile. |
-| `pt config set <key> <value>` | Set `url` \| `web` \| `region` \| `output` per profile. |
-
-```bash
-pt login --profile staging --api-url https://api.staging.example.com
-pt config use staging
-```
+| --- | --- |
+| `pt config get` | Shows the settings of the current profile |
+| `pt config list` | Lists the profiles |
+| `pt config use <profile>` | Makes a profile the default |
+| `pt config set <url\|web\|region\|output> <value>` | Sets one setting of the current profile |
+| `pt config url <url>` / `pt config web <url>` | Sets the API URL / the dashboard URL |
 
 ## Manage sandboxes
 
-See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Snapshots](snapshots.md), and [Networking](networking.md).
-
-### Create, inspect, and control
+See [Sandboxes](sandboxes.md).
 
 | Command | What it does |
-|---|---|
-| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [-v NAME:/mount] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). `-v` mounts a [volume](#manage-volumes). |
-| `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
-| `pt sandbox get <id>` | Show one sandbox. |
-| `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
-| `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
-| `pt sandbox metrics <id>` | Live CPU / memory / disk. |
-| `pt sandbox events <id> [--limit N] [--before id]` | What happened to the sandbox (failed starts, retries, disk pressure), newest first. |
-| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox, or grow a running sandbox's disk in place. |
-| `pt sandbox stop\|start\|pause\|resume <id>` | Lifecycle transitions. |
-| `pt sandbox archive <id>` | Archive a stopped sandbox to cold storage. `start` restores it. |
-| `pt sandbox rm <id>` | Delete (`delete` works too). |
+| --- | --- |
+| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization |
+| `pt sandbox list [--state s] [--parent id] [--roots] [--limit n]` | Lists sandboxes (default 50) |
+| `pt sandbox get <id\|name>` | Shows one sandbox |
+| `pt sandbox children <id>` | Lists the sandboxes created with this one as their parent |
+| `pt sandbox rename <id> <name>` | Renames a sandbox. `--clear` removes the name |
+| `pt sandbox wait <id> [--state s] [--timeout s]` | Waits for a state (default `running`, 120 s) |
+| `pt sandbox stop\|start\|pause\|resume <id> [--no-wait] [--timeout s]` | Changes the state and waits (default 120 s) |
+| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resizes a stopped sandbox, or grows the disk of a running one |
+| `pt sandbox archive <id>` | Archives a sandbox. `start` brings it back |
+| `pt sandbox rm <id>` | Deletes a sandbox |
+| `pt sandbox metrics <id>` | Shows live CPU, memory and disk |
+| `pt sandbox events <id> [--limit N] [--before id]` | Shows what happened to the sandbox, newest first (default 50, max 200) |
 
-### Run commands and move files
+`pt sandbox create` also takes `--pool`, `--pool-fallback`, `--residential-proxy` and `--residential-bypass`. See [Networking](networking.md).
 
-| Command | What it does |
-|---|---|
-| `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s). Prints output and exits with the command's exit code. To keep a process alive after `exec` returns, start it with `setsid`. |
-| `pt sandbox run-code <id> '<code>' [--lang python] [--file f]` | Run a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`. Reads `--file` or stdin when no code arg. Exits with the code's exit code. |
-| `pt sandbox ssh <id>` | Open an interactive shell in the sandbox (`shell` works too). A PTY over the API's auth channel — no port 22, no SSH keys, no network exposure. Ctrl-D or `exit` to leave. Pipe stdin to script it: `echo 'ls -la' \| pt sandbox ssh <id>`. |
-| `pt sandbox cp ./local <id>:/path` | Copy a file in. Copy out with `pt sandbox cp <id>:/path ./local`. |
-| `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem operations. `write` reads stdin (or `--from <file>`). `rm -r` recurses. |
-| `pt sandbox fs find <id> <glob> [--path p] [--max n]` | Find files by name glob. |
-| `pt sandbox fs grep <id> <pattern> [--path p] [--max n]` | Search file contents (`file:line:content` per match). |
-| `pt sandbox fs replace <id> <find> <replace> [--path p] [--glob g]` | Regex find/replace across files. |
-| `pt sandbox fs watch <id> [path] [--interval ms] [--max-seconds s]` | Stream file-change events (SSE). Ends after `--max-seconds` (default 300). |
-| `pt sandbox expose <id> <port>` | Expose a port and print its preview URL (signed unless exposed publicly). |
-| `pt sandbox expose <id> <port> --tcp [--proxy-protocol]` | Expose a raw TCP port (game server, database, SSH) and print its public `host:port`. Always public. `--proxy-protocol` sends the guest a PROXY v1 line with the client address. |
-| `pt sandbox unexpose <id> <port>` | Remove a port exposure. Kills every token minted for it. |
-| `pt sandbox revoke <id> <token> [--reason r]` | Revoke one preview token. The exposure stays up. |
-| `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Set the outbound network policy. `allow` blocks the listed CIDRs; `deny` allows only them. |
-| `pt sandbox egress-clear <id>` | Clear the egress policy — allow all outbound. |
-| `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
-
-### Snapshot and clone
+### Run commands in a sandbox
 
 | Command | What it does |
-|---|---|
-| `pt sandbox snapshot <id>` | Point-in-time disk snapshot of a running sandbox. |
-| `pt sandbox snapshots <id>` | List its snapshots. |
-| `pt sandbox snapshot-rm <id> <snap>` | Delete one snapshot. |
-| `pt sandbox restore <id> [--snapshot id] [--no-wait] [--timeout s]` | Roll a sandbox back to a snapshot (latest by default). Waits for `running`. |
-| `pt sandbox fork <id>` | Fork a running sandbox into a new one. |
-| `pt sandbox clone <id> [--snapshot id]` | New sandbox from the latest (or a given) snapshot. |
-| `pt sandbox backup <id>` | Back up a running sandbox's filesystem off-host. |
-| `pt sandbox restore-from-backup <id>` | Cold-boot the sandbox from its latest backup. |
+| --- | --- |
+| `pt sandbox exec <id> '<cmd>' [--timeout s]` | Runs a command and prints its output. The exit code is the command's. The default deadline is 30 s, and a timeout exits `124` |
+| `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
+| `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
+| `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
+| `pt shell [-v NAME[:/mount][:ro]] [-t template] [--keep]` | Opens a shell in a new sandbox, with volumes at `/mnt/NAME`. The sandbox is deleted on exit unless you pass `--keep` |
 
-## Build templates
+A process started by `exec` stops when the command returns. For a server or a long job, use [processes](processes.md) from an SDK.
 
-See [Templates](templates.md).
+### Move files in and out
 
 | Command | What it does |
-|---|---|
-| `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from an image. |
-| `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo's Dockerfile. Requires the **apps** feature for your org. |
-| `pt template list` / `get <id>` | List / show templates. |
-| `pt template update <id> [--version v] [--cpu N] [--ram MB] [--disk GB] [--entrypoint cmd]` | Update version or sandbox defaults. Rebuild to change the image. |
-| `pt template rm <id>` | Delete. |
+| --- | --- |
+| `pt sandbox cp ./local <id>:/path` | Copies a file into the sandbox. `pt sandbox cp <id>:/path ./local` copies it out |
+| `pt sandbox fs ls\|read\|stat\|mkdir <id> <path>` | Lists, prints, stats or creates a path |
+| `pt sandbox fs write <id> <path> [text] [--from file]` | Writes text, a local file or stdin |
+| `pt sandbox fs rm <id> <path> [-r]` | Deletes a path |
+| `pt sandbox fs find <id> <glob> [--path p] [--max n]` | Finds files by name. `--path` defaults to `/workspace` |
+| `pt sandbox fs grep <id> <pattern> [--path p] [--max n]` | Searches file contents. Prints `file:line:content` |
+| `pt sandbox fs replace <id> <find> <replace> [--path p] [--glob g]` | Replaces a regex across files |
+| `pt sandbox fs watch <id> [path] [--interval ms] [--max-seconds s]` | Streams file changes. It ends after `--max-seconds` (default 300) |
 
-Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults. `--size-mb` caps the rootfs. `--region` pins the build. `--wait` blocks until ready (`--timeout`, default 1800 s).
+See [Filesystem](filesystem.md).
+
+### Expose ports and control egress
+
+| Command | What it does |
+| --- | --- |
+| `pt sandbox expose <id> <port>` | Exposes a port and prints its URL. The URL carries a token |
+| `pt sandbox expose <id> <port> --tcp [--proxy-protocol] [--direct]` | Exposes a raw TCP port and prints `host:port`. A TCP port is always public |
+| `pt sandbox unexpose <id> <port>` | Removes the exposure. Every token for it stops working |
+| `pt sandbox revoke <id> <token> [--reason r]` | Revokes one token. The port stays exposed |
+| `pt sandbox open <id> [port]` | Opens a port URL in your browser, and exposes the port first |
+| `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Sets the outbound policy for CIDRs |
+| `pt sandbox egress-clear <id>` | Removes the outbound policy |
+| `pt sandbox network <id> [--allow-out …] [--deny-out …] [--no-internet] [--header host:Name:Value] [--show]` | Sets the outbound policy by address, domain and header |
+
+See [Networking](networking.md).
+
+### Snapshot and fork
+
+| Command | What it does |
+| --- | --- |
+| `pt sandbox snapshot <id>` | Snapshots the disk of a running sandbox |
+| `pt sandbox snapshots <id>` | Lists its snapshots |
+| `pt sandbox snapshot-rm <id> <snapshot>` | Deletes one snapshot |
+| `pt sandbox restore <id> [--snapshot id] [--no-wait] [--timeout s]` | Rolls the sandbox back to a snapshot (the latest by default) |
+| `pt sandbox fork <id> [--name n]` | Forks a running sandbox into a new one |
+| `pt sandbox clone <id> [--snapshot id]` | Creates a sandbox from a snapshot |
+| `pt sandbox backup <id>` | Backs up the filesystem off-host |
+| `pt sandbox restore-from-backup <id>` | Boots the sandbox from its latest backup |
+
+See [Snapshots](snapshots.md).
 
 ## Manage volumes
 
-`pt vol` (or `pt volume`) manages persistent, versioned disks. A `NAME:/path` operand is a path on a volume; anything else is local. See [Volumes](volumes.md).
+`pt vol` (or `pt volume`) manages volumes. An operand of the form `NAME:/path` is a path on a volume. Anything else is a local path.
 
 ```bash
-pt vol cp -r ./dataset data:/dataset          # upload a tree (creates `data` if missing)
-pt sandbox create -t pt-base -v data:/data -v models:/models:ro
-pt vol cp data:/out/report.pdf .              # download
-pt vol log data                               # history, newest first
+pt vol cp -r ./dataset data:/dataset         # upload a folder
+pt sandbox create -t pt-base -v data:/data
+pt vol cp data:/out/report.pdf .             # download a file
+pt vol log data                              # history, newest first
 ```
 
 | Command | What it does |
-|---|---|
-| `pt vol create <name>` | Create a volume. |
-| `pt vol list [--all] [--limit n]` | List volumes. `--all` includes temporary ones. |
-| `pt vol info <name>` | Show one volume and its live mounts. |
-| `pt vol mounts <name>` | List the volume's live mounts across every sandbox. |
-| `pt vol rename <name> <new>` | Rename. Mounts keep working. |
-| `pt vol delete <name> [--missing-ok]` | Delete a volume and its history. Refused while it is mounted. |
-| `pt vol limits` | Your organization's volume limits and usage. |
-| `pt vol ls <NAME:/dir> [-r] [--at ref]` | List a directory, at head or at a commit or tag. |
-| `pt vol cat <NAME:/file> [--at ref]` | Print a file. |
-| `pt vol cp <src> <dst> [-r] [--overwrite] [--at ref]` | Upload, download, or copy inside a volume. `-` is stdin or stdout. Uploads skip data the volume already holds. |
-| `pt vol mv <NAME:/a> <NAME:/b> [--overwrite]` | Move or rename inside one volume. |
-| `pt vol rm <NAME:/path> [-r]` | Remove a file, or a directory with `-r`. |
-| `pt vol log <name> [--limit n] [--before cursor]` | Commit history, newest first (default 20). |
-| `pt vol tag <name> [tag] [ref] [-d]` | Tag a commit (head by default). No tag lists tags; `-d` removes one. |
-| `pt vol restore <name> <ref>` | Make a commit or tag current again, as a new commit. |
-| `pt vol fork <name> <new> [--at ref]` | Create a new volume from a commit (head by default). |
-| `pt vol commit\|pull\|status <sbx_id>:/mount` | Commit a mount now, pull the latest version into it, or show its state. |
-| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path][:optional]` | Mount volumes at create. Repeatable. `:optional` sends `required: false`: the create never fails for that mount (see [Optional mounts](volumes.md#optional-mounts)). |
-| `pt shell -v NAME[:/mount][:ro]` | Open a shell in a throwaway sandbox with volumes mounted (at `/mnt/NAME` by default). On exit it commits every read/write mount and deletes the sandbox, unless `--keep`. |
+| --- | --- |
+| `pt vol create <name> [--mode drive\|git]` | Creates a volume |
+| `pt vol list [--all] [--limit n]` | Lists volumes. `--all` includes temporary ones |
+| `pt vol info <name>` / `pt vol mounts <name>` | Shows a volume / its live mounts |
+| `pt vol rename <old> <new>` | Renames a volume. Mounts keep working |
+| `pt vol mode <name> [drive\|git]` | Shows or changes the sync mode |
+| `pt vol delete <name>` | Deletes a volume and its history. Refused while it is mounted |
+| `pt vol limits` | Shows the volume limits and usage of your organization |
+| `pt vol ls <NAME:/dir> [-r] [--at ref]` | Lists a folder, at head or at a commit or tag |
+| `pt vol cat <NAME:/file> [--at ref]` / `pt vol stat <NAME:/path>` | Prints a file / shows one path |
+| `pt vol du <NAME:/folder>` | Shows the size of a folder |
+| `pt vol cp <src> <dst> [-r] [--overwrite] [--at ref]` | Uploads, downloads, or copies inside a volume. `-` is stdin or stdout |
+| `pt vol mv <NAME:/a> <NAME:/b> [--overwrite]` / `pt vol rm <NAME:/path> [-r]` | Moves / removes a path |
+| `pt vol log <name> [--limit n] [--before cursor]` | Shows the commit history (default 20) |
+| `pt vol diff <name> [from] [to] [--path p]` | Shows the files changed between two commits |
+| `pt vol tag <name> [tag] [ref] [-d]` | Tags a commit. Without a tag, it lists the tags |
+| `pt vol restore <name> <ref>` | Makes a commit or tag the head again, as a new commit |
+| `pt vol fork <name> <new> [--at ref]` | Creates a volume from a commit |
+| `pt vol attach <sandbox> NAME:/mount[:ro][:subdir=/path]` | Mounts a volume on a running sandbox |
+| `pt vol detach <sandbox>:/mount [--no-commit]` | Unmounts a volume. It commits first unless you pass `--no-commit` |
+| `pt vol commit\|pull\|status <sandbox>:/mount` | Commits a mount, pulls the latest head into it, or shows its state |
+| `pt vol publish <name> [--mount id]` / `pt vol wait <name> <commit>` | Commits every read-write mount / waits until the mounts show a commit |
 
-Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
+`pt sandbox create -v NAME:/mount[:ro][:subdir=/path]` mounts a volume at create. Repeat `-v` for more volumes. See [Volumes](volumes.md).
+
+## Build templates
+
+| Command | What it does |
+| --- | --- |
+| `pt template build <name> --image <ref> [--entrypoint cmd] [--wait]` | Builds a template from a container image |
+| `pt template list` / `pt template get <id\|name>` | Lists templates / shows one with its build logs |
+| `pt template update <id> [--version v] [--cpu N] [--ram MB] [--disk GB] [--entrypoint cmd]` | Changes the version or the sandbox defaults. Rebuild to change the image |
+| `pt template rm <id\|name>` | Deletes a template |
+
+`--cpu`, `--ram` and `--disk` on `build` set the sandbox defaults. `--size-mb` caps the root filesystem. `--region` pins the build to a region. `--wait` waits until the template is ready (`--timeout`, default 1800 s). See [Templates](templates.md).
 
 ## Manage browsers
 
-`pt browser` manages headless Chromium browsers. Create, resume, and `cdp-url` print the CDP URL, which is a credential. See [Browsers](browsers.md).
+`pt browser` manages browsers. `create`, `resume` and `cdp-url` print a CDP URL, which is a credential. See [Browsers](browsers.md).
 
 | Command | What it does |
-|---|---|
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…] [--metadata key=value]` | Create a browser and print its CDP URL. `--browser-profile` starts it with a saved profile's cookies and localStorage. `--metadata` tags it; repeat it for more tags. |
-| `pt browser list [--metadata key=value]` / `get <id>` | List browsers, only those tagged with every pair when `--metadata` is given / show one. |
-| `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
-| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
-| `pt browser create --cdp-access restricted` | Create a browser whose CDP clients can drive pages but cannot read its cookies. See [Restricted CDP](browsers.md#restricted-cdp). |
-| `pt browser rm <id>` | Delete the browser and its profile permanently. |
-| `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
-| `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manage saved profiles. `--sealed` makes a profile that no key can download. |
-| `pt browser profile seal <id>` | Seal a saved profile. Browsers still load it and save to it, and no key can download it again. Permanent. |
-| `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
-| `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
-| `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Sign every request the browser sends under the platform key / one of your signing keys. See [Web Bot Auth](browsers.md#web-bot-auth). |
-| `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Create a Web Bot Auth signing key: generated, or uploaded from a PEM or JWK file (`-` reads stdin). Never prints the private key. |
-| `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | List, show, rotate, or delete signing keys. |
-
-## Deploy apps
-
-`pt app` is feature-gated per org. Apps deploy an image behind a public URL — on-demand, with releases and rollback.
-
-| Command | What it does |
-|---|---|
-| `pt app create <slug> --image <ref> --port <n> [--health-path /] [--env K=V,…] [--cpu N] [--ram MB] [--region r]` | Create an app from an image. Git-source apps: `pt api POST /v1/apps`. |
-| `pt app deploy <id>` | Trigger a new deployment. |
-| `pt app deployments <id>` | Release history. |
-| `pt app rollback <id> [--release n]` | Roll back (default: the previous release). |
-| `pt app logs <id>` | Recent logs. |
-| `pt app open <id>` | Open the app URL in the browser. |
-| `pt app start\|stop\|restart <id>` | Lifecycle. |
-| `pt app list` / `get <id>` / `rm <id>` | List / show / delete. |
-
-## Manage keys and webhooks
-
-See [API keys](api-keys.md) and [Webhooks](webhooks.md).
-
-| Command | What it does |
-|---|---|
-| `pt key create --name <n> [--scope a,b] [--expires-in days]` | Mint an API key — the secret prints **once**. Default scope `*`. |
-| `pt key scopes` | Available scopes + presets. |
-| `pt key list` / `rm <id>` | List / revoke. |
-| `pt webhook create --url https://… [--events a,b]` | Add an endpoint — the signing secret prints **once**. Default events `*`. |
-| `pt webhook update <id> [--enable\|--disable] [--url u] [--events a,b]` | Pause/resume, or change the url or events. |
-| `pt webhook test <id>` | Send a test event. |
-| `pt webhook deliveries <id> [--status s]` | List delivery attempts. Filter by status (`failed`, `dead_letter`, …). |
-| `pt webhook retry <id> <deliveryId>` | Retry one failed or dead-letter delivery. |
-| `pt webhook list` / `rm <id>` | List / delete. |
+| --- | --- |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…] [--metadata key=value]` | Creates a browser and prints its CDP URL. `--idle-timeout 0` never pauses it. `--browser-profile` starts it from a saved profile. Repeat `--metadata` for more tags |
+| `pt browser create [--headful] [--cdp-access restricted] [--max-duration minutes] [--on-expire pause\|delete]` | `--headful` runs a real Chromium window. `--cdp-access restricted` keeps cookies out of reach of CDP clients ([Restricted CDP](browsers.md#restricted-cdp)). `--max-duration` caps the run time, then pauses or deletes |
+| `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
+| `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
+| `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
+| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
+| `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, or its CDP URL with `--cdp` |
+| `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
+| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
+| `pt browser rm <id>` | Deletes the browser and its profile |
+| `pt browser save-profile <id> <profile-id>` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values |
+| `pt browser profile create <name> [--sealed] [--metadata key=value]` / `list [--metadata key=value]` / `get <id>` / `rm <id>` | Manages saved profiles. `--sealed` makes a profile no key can download |
+| `pt browser profile seal <id>` | [Seals](browsers-profiles.md#seal-a-profile) a profile. Permanent |
+| `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
+| `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
+| `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
 
 ## Manage secrets
 
-`pt secret` stores an org credential a sandbox can spend but never holds. See [Secrets](secrets.md).
+`pt secret` stores an organization credential that a sandbox can spend but never reads. See [Secrets](secrets.md).
 
-**The value is never a command-line flag.** There is no `--value`. It is read from a hidden prompt when you have a terminal, and from stdin when you do not, so it never reaches your shell history, `ps`, or a CI log.
+The CLI never takes the value as a flag. It reads the value from a hidden prompt, or from stdin when there is no terminal.
 
 ```bash
 printf 'Bearer %s' "$SEARCH_API_KEY" | pt secret create search-api --allow api.example.com --header authorization
-pt sandbox create -t pt-base --secret search-api       # attach at create
-pt sandbox secrets $SBX                                # what does this box carry?
+pt sandbox create -t pt-base --secret search-api
 ```
 
-Store the finished header value, scheme prefix and all: the proxy writes it verbatim.
+| Command | What it does |
+| --- | --- |
+| `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Stores a secret. `--allow` takes exact hostnames. `--header` names the headers the value goes into |
+| `pt secret list [--limit n] [--cursor c]` | Lists secrets. No command prints a value |
+| `pt secret get <name\|id>` | Shows a secret and its live bindings |
+| `pt secret update <name\|id> [--name n] [--description d] [--allow …] [--header …] [--on-echo …]` | Changes the metadata or the routing. Each list replaces the stored one |
+| `pt secret rotate <name\|id>` | Stores a new value. Bound sandboxes keep their bindings |
+| `pt secret rm <name\|id>` | Revokes every binding and erases the value |
+| `pt secret bind <secret> --sandbox <id> [--alias name]` / `pt secret unbind <binding>` | Lets one sandbox spend a secret / revokes that |
+| `pt sandbox secrets <id>` | Shows the secrets a sandbox carries |
+
+A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
+
+## Manage keys, webhooks, billing and audit
 
 | Command | What it does |
-|---|---|
-| `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. `--allow` is exact hostnames (no wildcards); `--header` is the request headers the value is written into. |
-| `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
-| `pt secret get <name\|id>` | One secret and its live bindings. |
-| `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
-| `pt secret update <name\|id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or routing. Never the value: that is `rotate`. |
-| `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
-| `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
-| `pt secret unbind <bindingId>` | Revoke one binding. |
-| `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
-| `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
+| --- | --- |
+| `pt key create --name <n> [--scope a,b] [--expires-in days]` | Creates an API key and prints it once. The default scope is `*` |
+| `pt key list` / `pt key rm <id>` / `pt key scopes` | Lists keys / revokes one / lists the scopes |
+| `pt webhook create --url https://… [--events a,b]` | Adds an endpoint and prints its signing secret once |
+| `pt webhook update <id> [--enable\|--disable] [--url u] [--events a,b]` | Pauses, resumes or changes a webhook |
+| `pt webhook test <id>` / `pt webhook deliveries <id> [--status s]` / `pt webhook retry <id> <delivery>` | Sends a test event / lists deliveries / retries one |
+| `pt webhook list` / `pt webhook rm <id>` | Lists / deletes webhooks |
+| `pt billing account` / `usage` / `ledger [--limit n]` | Shows the account, the usage of this period, or the credit ledger |
+| `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
+| `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
+| `pt regions` | Lists the regions you can pass to `--region` |
 
-A secret name matches `^[a-z][a-z0-9_-]{0,63}$`: lowercase, starting with a letter, up to 64 characters. `create` needs `--allow` and `--header`, and `bind` needs `--sandbox` and `--alias`. The value comes from a hidden prompt or stdin, never a flag.
+See [API keys](api-keys.md), [Webhooks](webhooks.md), [Billing](billing.md) and [Audit log](audit.md).
 
-Editing `--allow`, `--header`, or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`. Each list you pass replaces the stored list.
+## Connect an AI agent
 
-## View billing and audit
-
-See [Billing](billing.md) and [Audit log](audit.md). Both read org-scoped data. Limits and the audit log are owner/admin only.
+`pt mcp` runs the Platinum MCP server and adds it to the config of a coding agent. See [MCP server & skill](agents.md).
 
 | Command | What it does |
-|---|---|
-| `pt billing account` | Show the org account — plan, credits, status. |
-| `pt billing usage` | Current billing-period usage. |
-| `pt billing ledger [--limit n]` | Credit ledger entries — top-ups and charges. |
-| `pt billing limits` | Show usage limits. |
-| `pt billing limits [--limit USD] [--alert USD]` | Set the monthly limit or alert threshold. Empty string clears one. |
-| `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | List audit-log events (owner/admin only). Filter by action prefix, actor, or status. |
-
-## Wire up an AI agent
-
-`pt mcp` runs a stdio MCP server and adds it to your coding agent's config. See [AI agents](agents.md) for the tool list and scoping.
-
-| Command | What it does |
-|---|---|
-| `pt mcp init <claude\|cursor\|windsurf>` | Merge the server into the agent's MCP config (backs up to `.bak`; writes no token). |
-| `pt mcp config [--with-token]` | Print the config snippet. `--with-token` embeds a plaintext key for clients that cannot read the keychain. |
-| `pt mcp start [--readonly] [--permissions <groups>] [--sandbox <id>]` | Run the server on stdio. Agents launch this; you rarely run it by hand. |
+| --- | --- |
+| `pt mcp init <claude\|cursor\|windsurf>` | Adds the server to the agent's MCP config. It writes no key |
+| `pt mcp config [--with-token]` | Prints the config entry. `--with-token` puts your key in it as plain text |
+| `pt mcp start [--permissions groups] [--readonly] [--sandbox id] [--confine-sandbox id]` | Runs the server on stdio. The agent starts this command |
 
 ## Call any endpoint
 
-`pt api` reaches the entire [REST API](/docs/api). Anything without a dedicated command is one request away.
+`pt api` sends an authenticated request to any route in the [API reference](/docs/api).
 
 ```bash
 pt api /v1/sandboxes
-pt api POST /v1/sandboxes -d '{"template":"pt-base","cpu":2}'
+pt api POST /v1/sandboxes -d '{"template":"pt-base"}'
 pt api /v1/sandboxes/<id>/metrics -o yaml
 ```
 
 | Command | What it does |
-|---|---|
-| `pt api [METHOD] <path> [-d json\|@file\|-] [--query "k=v&k2=v2"]` | Authenticated request to **any** endpoint. GET by default (POST when `-d` is given). |
-| `pt open` | Open the dashboard. |
-| `pt completion bash\|zsh\|fish` | Shell completion script (top-level commands). |
-| `pt update [--dry-run]` | Update the CLI to the latest version (`upgrade` works too). |
+| --- | --- |
+| `pt api [METHOD] <path> [-d json\|@file\|-] [--query "k=v&k2=v2"]` | Sends a request. The method is `GET`, or `POST` when you pass `-d` |
+| `pt open` | Opens the dashboard |
+| `pt completion bash\|zsh\|fish` | Prints a shell completion script |
+| `pt update [--dry-run]` | Updates the CLI (`upgrade` also works) |
 
-Full flags for any command: `pt <cmd> --help`.
+Run `pt <command> --help` for every flag of a command.
 
 ## Put it together
 
-**Create → run → serve.** `setsid` keeps the server alive after `exec` returns.
+Create a sandbox, run a command in it, and delete it.
 
 ```bash
 SBX=$(pt sandbox create -t pt-base -q)
-pt sandbox cp ./server.sh $SBX:/workspace/server.sh
-pt sandbox exec $SBX 'setsid sh /workspace/server.sh >/tmp/server.log 2>&1 </dev/null &'
-URL=$(pt sandbox expose $SBX 8080)
-curl "$URL"
+pt sandbox exec "$SBX" 'echo hello'      # hello
+pt sandbox rm "$SBX"
 ```
 
-**Custom template → sandbox.** Build once, create many.
+Build a template once, then create sandboxes from it.
 
 ```bash
 pt template build py312 --image python:3.12-slim --wait
 SBX=$(pt sandbox create -t py312 -q)
-pt sandbox exec $SBX 'python3 -V'
+pt sandbox exec "$SBX" 'python3 -V'
 ```
 
-**Scripting / CI.** Scoped API key via env, JSON output into `jq`.
+Read JSON output in a script.
 
 ```bash
 export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
-pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```

@@ -65,6 +65,7 @@ const create = defineCommand({
     'web-bot-auth-key': { type: 'string', description: 'Sign every request under one of your signing keys (its id)' },
     region: { type: 'string', description: 'Region' },
     'cdp-access': { type: 'string', description: 'restricted: CDP clients drive pages but cannot read cookies (default full)' },
+    'console-events': { type: 'boolean', description: 'CDP clients get the page\'s console calls and uncaught errors; pages can then tell a client is attached (default off)' },
     // Not --profile: that is the global flag naming the CLI config profile.
     'browser-profile': { type: 'string', description: 'Start with a saved profile (bpf_…)' },
     'max-duration': { type: 'string', description: 'Pause it once it has run this many minutes in one go (1-10080)' },
@@ -89,6 +90,7 @@ const create = defineCommand({
       if (args['cdp-access'] !== 'full' && args['cdp-access'] !== 'restricted') throw new CliError('--cdp-access must be full or restricted');
       body.cdp_access = args['cdp-access'];
     }
+    if (args['console-events']) body.console_events = true;
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });
@@ -149,6 +151,95 @@ const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a browser and its profile permanently.' },
   args: { ...GLOBAL_ARGS, id: ID },
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/browsers/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
+});
+
+// ── live links and the handoff: the browser's screen for someone without its CDP URL ──
+
+const oneOf = (flag: string, v: unknown, allowed: string[]) => {
+  if (v === undefined) return undefined;
+  if (!allowed.includes(String(v))) throw new CliError(`--${flag} must be ${allowed.join(' or ')}`);
+  return String(v);
+};
+/** In table mode, the page URL alone on stdout (or the CDP URL with --cdp), so it pipes; it is a credential. */
+function printLive(ctx: { output: string }, r: any, cdp: boolean): void {
+  if (ctx.output !== 'table') return render(r, ctx.output);
+  process.stdout.write(String(cdp ? r.cdp_url : r.url) + '\n');
+}
+const liveUrl = defineCommand({
+  meta: { name: 'live-url', description: 'A link to the browser\'s screen: view (watch) or control (watch and type). Prints the page to embed.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    mode: { type: 'string', description: 'view (default) or control' },
+    ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
+    cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    const mode = oneOf('mode', args.mode, ['view', 'control']);
+    if (mode) body.mode = mode;
+    if (args.ttl) body.ttl_seconds = Number(args.ttl);
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp);
+  }),
+});
+const revokeLiveUrl = defineCommand({
+  meta: { name: 'revoke-live-url', description: 'Cut off one live link: new connections are refused and open ones close.' },
+  args: { ...GLOBAL_ARGS, id: ID, link: { type: 'positional', required: true, description: 'Live link id (lvl_…)' } },
+  run: handler(async (ctx, args) => {
+    const link = resourceIdSegment(args.link, 'live link id');
+    await ctx.client.del(`/v1/browsers/${args.id}/live-url/${link}`);
+    note(ctx, paint.green('✓') + ` revoked ${link}`);
+  }),
+});
+const handoffStart = defineCommand({
+  meta: { name: 'start', description: 'Hand the browser to a person: prints their control link; the agent\'s input is refused until it ends.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    instructions: { type: 'string', description: 'What the person should do (shown on the page)' },
+    timeout: { type: 'string', description: 'Seconds until it ends by itself (30-3600, default 600)' },
+    block: { type: 'string', description: 'input (default): the agent loses input and navigation; all: every command' },
+    cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.instructions) body.instructions = args.instructions;
+    if (args.timeout) body.timeout_seconds = Number(args.timeout);
+    const block = oneOf('block', args.block, ['input', 'all']);
+    if (block) body.block = block;
+    printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/handoff`, body), !!args.cdp);
+  }),
+});
+const handoffStatus = defineCommand({
+  meta: { name: 'status', description: 'The active handoff, or the last one to end.' },
+  args: { ...GLOBAL_ARGS, id: ID },
+  run: handler(async (ctx, args) => {
+    const b = await ctx.client.get(`/v1/browsers/${args.id}`);
+    const r = { handoff: b.handoff ?? null };
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    const h = r.handoff;
+    process.stdout.write(h ? `${h.id}  ${h.status}  block=${h.block}  until ${h.ended_at ?? h.expires_at}\n` : 'no handoff\n');
+  }),
+});
+const handoffComplete = defineCommand({
+  meta: { name: 'complete', description: 'End the active handoff and let the agent go.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: ID,
+    failed: { type: 'boolean', description: 'The person could not do it (result failed)' },
+    note: { type: 'string', description: 'What happened (at most 500 characters)' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = { result: args.failed ? 'failed' : 'done' };
+    if (args.note) body.note = args.note;
+    const r = await ctx.client.post(`/v1/browsers/${args.id}/handoff/complete`, body);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    note(ctx, paint.green('✓') + ` ${r.handoff.id} ${r.handoff.status}`);
+  }),
+});
+const handoff = defineCommand({
+  meta: { name: 'handoff', description: 'Hand the browser to a person (2FA, a CAPTCHA) and back.' },
+  subCommands: { start: handoffStart, status: handoffStatus, complete: handoffComplete },
 });
 
 // ── saved profiles: a browser's cookies + localStorage (Playwright storageState) ──
@@ -333,3 +424,6 @@ export const browserCommand = defineCommand({
   meta: { name: 'browser', description: 'Manage browsers (headless Chromium driven over CDP).' },
   subCommands: { list, ls: list, create, get, pause, resume, 'cdp-url': cdpUrl, 'save-profile': saveProfile, profile, 'signing-key': signingKey, rm, delete: rm },
 });
+
+// Live links and the handoff (defined above, beside cdp-url).
+Object.assign(browserCommand.subCommands as Record<string, unknown>, { 'live-url': liveUrl, 'revoke-live-url': revokeLiveUrl, handoff });

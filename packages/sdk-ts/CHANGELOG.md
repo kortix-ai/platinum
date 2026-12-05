@@ -3,19 +3,68 @@
 ## Unreleased
 
 ### Added
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
+
+## 0.11.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.10.1 lacked everything below.
+
+### Added
+- `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
+  profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
+  `BrowserStatus` gains `unresponsive`.
+- `browsers.create({ fingerprint, proxy })`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or `false`
+  for none); `proxy` is your own (`{ server, username, password }`) or the managed residential one
+  (`{ type: 'managed', country }`). A browser carries `proxy` (exit IP, country, timezone, locale; never the credentials).
+  `web_bot_auth: true` signs every request under the platform key.
+- `browsers.limits()`: running browsers against what the organization's pool fits, the default idle timeout and the
+  longest `max_duration_minutes`. `browsers.get(id)` carries `usage`: running time, bytes and an estimated cost so far.
+- `client.volumes.create(name, { type: 'block' | 'sharedfs', source })`, `volume.type`, and a connected bucket per
+  volume: `connectSource`, `source`, `testSource`, `syncSource`, `sourceRuns`, `disconnectSource`
+  (`client.volumes.testSource(source)` checks one before a create).
+- Secrets placeholder mode: `client.secrets.create({ name, value, allow, mode: 'placeholder' })`; `env` on an attach entry
+  names the variable that holds the `pt_secret_…` placeholder.
+- `sandbox.createKey|listKeys|revokeKey`: an API key confined to the sandbox and its direct children, so each level of
+  an agent tree gets its own, narrower key.
+- `sandbox.runCode(code, { context, reset })` runs in a named Python interpreter that keeps its state between calls; the
+  result carries `results` and `exception`.
+- `exec`, `sh` and `runCode` take `resume: true`, which starts a stopped or archived sandbox first instead of a 409
+  `sandbox_not_running`.
+- `sandbox.stop({ memory: 'discard' })` stops without a memory image, so the next start cold-boots the kept disk. A
+  waited stop carries `memory_saved`.
+- `sandbox.getBlockedConnections()` lists the egress the sandbox's policy denied. An egress policy set on a stopped
+  sandbox answers `pending: true` and applies at its next start (`applied_at`).
+- `Template.stateful(when?, env?)` builds a stateful template from code.
+- `client.health.check()` reports the API's `version` and `commit`.
+- A Worker's Wrangler config may set `limits` (`cpu_ms` up to 300000, `subrequests` up to 10000000) and
+  `compatibility_flags`; the deploy writes them into the manifest and refuses values out of range.
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
+  starts, or when it never became ready).
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.
 - `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
   cookies, request bodies or files. The create's answer carries `cdp_access`.
+- `browsers.liveUrl(id, { mode })` mints a live link (`url` to show or embed, `cdp_url` for your own viewer) that only
+  watches (`view`) or also sends input (`control`); `browsers.revokeLiveUrl` cuts one off. `browsers.handoff.start|get|complete`
+  hands the browser to a person and holds the agent's input until it ends.
 - `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload, copy, move,
+  removal, new folder or restore was made for and why, as the request named them (null otherwise). The SDK's own file
+  and restore calls do not send them yet.
 - `browsers.create({ metadata })` and `browsers.profiles.create(name, { metadata })` tag a browser or a saved profile with
   string pairs that reads return; `browsers.list({ metadata })` and `browsers.profiles.list({ metadata })` keep the rows that
   carry every pair. A browser and a profile carry `metadata`.
 - `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
   sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
   `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
+- `browsers.create({ max_duration_minutes: 60, on_expire: 'delete' })` caps how long a browser runs in one go: at
+  `expires_at` the server pauses it, or deletes it with `on_expire: 'delete'`. A browser carries `max_duration_minutes`,
+  `on_expire` and `expires_at`.
 - `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
   `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
 

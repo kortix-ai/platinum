@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "managed-proxy-no-restart",
+  "pr": 3943,
+  "commit": "eedd9fd075e663d07b7f0ee53a6623c99a2dd47d",
+  "claim": "A managed-proxy browser with the fingerprint on and a named country starts with its proxy switches, seen in the running Chromium, and takes the restored path with no restart.",
+  "rollback": "Revert this commit on main. The previous recipe's templates are rebuilt by the keeper (#3940) or the next create, and managed creates restart Chromium again.",
+  "metrics": [
+    {
+      "name": "Chromium restarts per managed-proxy create (fingerprint on, country named)",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpx bun test src/api/browsers.int.test.ts, test 'a restored browser with a managed proxy is handed out without waiting for Chromium, after its exit check, with no restart' and 'a managed proxy is the sandbox residential proxy': guest sh calls matching chromium*; before with service/proxy/image.ts from gh/main 877a4cd4b (failed), after at this commit"
+    },
+    {
+      "name": "launch-file writes per managed-proxy create (fingerprint on, country named)",
+      "unit": "count",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same test files: guest writes to $L/flags; before with gh/main 877a4cd4b sources, after at this commit"
+    },
+    {
+      "name": "managed-proxy browser create wall time on Dev (US, US, DE), the middle one shown",
+      "unit": "ms",
+      "before": 6005,
+      "n": 3,
+      "where": "dev",
+      "source": "bench box: curl POST https://api-dev.platinum.dev/v1/browsers with proxy {type: managed} as the Dev org b, limits.org_overrides residentialProxy set for the run and unset after, flags.browsers_enabled opened and restored, gh/main 877a4cd4b: 37584, 6005, 4613 ms; no proxy 1236 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpx bun test src/api/browsers.int.test.ts (29 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts, proxy.ts and image.ts from gh/main 877a4cd4b: 26 pass, 3 fail; the restored managed create timed out waiting for Chromium (cdpUp false), and the two managed creates wrote a launch file."
+    },
+    {
+      "id": "apps/api/src/browsers/proxy.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/proxy.test.ts (19 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main 877a4cd4b sources: the launch-false, switch-check and fallback tests fail (applyProxy ignored launch false and wrote the flags; no switchesInForceCmd)."
+    },
+    {
+      "id": "verify/giga/checks_browser_proxy.py::browsers.proxy",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.proxy on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main a managed browser gets its switches from a launch file and a Chromium restart: the check's new assertions fail there (the launch file /var/lib/pt-browser-launch/flags exists, and the app log has a 'Chromium exited' line). The main-Chromium lookup uses checks_browsers._chromium_pid_cmd, polled for 10 s."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "877a4cd4b84a",
+      "result": "pass",
+      "detail": "Before side on Dev: managed creates work and take 4.6-37.6 s against 1.2 s without a proxy; the main-Chromium cmdline read used by the check finds the browser process in a Dev guest.",
+      "source": "bench box curl runs against https://api-dev.platinum.dev, 2026-12-03 14:5x UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "managed-proxy create wall time on a deployed build of this commit",
+      "why": "Needs this branch deployed with its rebuilt templates; the lane's browsers.proxy run times it (managed_proxy_create), and Dev after merge."
+    }
+  ]
+}

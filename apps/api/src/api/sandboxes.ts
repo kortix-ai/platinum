@@ -159,7 +159,7 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
-import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestSharesFromCaps, sharedfsServed } from '../vol/sharedfs';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
@@ -4004,6 +4004,16 @@ const memoryForkBusy = (c: any) => {
   return err(c, 409, 'memory_fork_in_progress',
     'a memory fork of this sandbox is still starting from its stop image; retry in a few seconds');
 };
+// A browser's memory is one running Chromium, its own random generators included: a memory image
+// restored into many guests resumes the same crypto.getRandomValues() and Math.random() in each
+// (browsers/image.ts CAPTURE_HOLD, which captures the browser template before Chromium starts for
+// exactly that reason). With flags.fork_stop_keeps_memory a browser's stop saves its memory, so a
+// memory fork of one would hand one Chromium's state to every fork. Refused for both sources.
+const browserMemoryForkRefusal = (c: any, sbx: any): Response | null =>
+  typeof (sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_id === 'string'
+    ? err(c, 409, 'memory_fork_unsupported',
+      "a browser's sandbox cannot be memory-forked: every fork would continue the same Chromium, with the same random state; create another browser instead")
+    : null;
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
@@ -4042,6 +4052,8 @@ async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser; // before the stop: a refused fork never pauses the browser
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4093,6 +4105,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser;
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -5322,10 +5336,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
           // A shared volume on a template whose guest agent predates shared
-          // volumes (its caps, as observed, lack the share cap): the guest
-          // answers every share mount 'unknown op'. Refused up front; an
-          // optional one is held failed and the create goes on.
-          if (preparedMounts.some((p) => p.sharedfs) && guestSharesFromCaps(tpl.guestCaps) === false) {
+          // volumes (its caps, as observed, lack the share cap) and cannot be
+          // moved onto the host's agent: the guest answers every share mount
+          // 'unknown op'. Refused up front; an optional one is held failed and
+          // the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && (await templateGuestShares(tpl.guestCaps)) === false) {
             if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
               return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
             }
@@ -7019,7 +7034,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const lines = Object.entries(body.envVars)
         .filter(([k]) => ENV_KEY_RE.test(k))
         .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
+      // Replaced atomically (the agent's replace_file: a temp file, then rename): the host wrote
+      // this file a moment ago and a restored browser's guest reads it now; a truncate-then-write
+      // gave that reader a torn file, and about 1 browser in 8 ran with no fingerprint (e2e
+      // 2026-12-03). A guest agent without replace_file gets the plain write, as before.
+      const envBytes = new TextEncoder().encode(lines);
+      await writeFileStream(sbxId, '/etc/pt-env', new Blob([envBytes]).stream(), envBytes.byteLength, 0o644, 120000, undefined, {}, { atomic: true })
+        .catch((e) => {
+          // Only an agent without replace_file gets the plain write; any other failure is reported, not redone.
+          if (!isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) throw e;   // as PUT /files does
+          return writeFile(sbxId, '/etc/pt-env', envBytes, 0o644);
+        })
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
         execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)

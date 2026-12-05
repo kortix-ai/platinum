@@ -386,9 +386,28 @@ func (d *dirHandle) Releasedir(ctx context.Context, flags uint32) {}
 
 // ---------------- xattrs ----------------
 
+// xattrCache: each inode's xattr list (nil: none), as getxattrs answered,
+// as a readdir-plus page said (none), or empty for an inode number this
+// mount just allocated (no op naming it has run yet). Served only while the
+// event stream is fresh; EvAttr (every xattr change) drops the entry, and a
+// fill that raced an applied event is not written (evGen, fillMu).
 type xattrCache struct {
 	mu sync.Mutex
 	m  map[uint64][]wire2.Xattr
+}
+
+func (x *xattrCache) put(xs []wire2.Xattr, inos ...uint64) {
+	if len(inos) == 0 {
+		return
+	}
+	x.mu.Lock()
+	if x.m == nil || len(x.m)+len(inos) > 100000 {
+		x.m = map[uint64][]wire2.Xattr{}
+	}
+	for _, ino := range inos {
+		x.m[ino] = xs
+	}
+	x.mu.Unlock()
 }
 
 func (x *xattrCache) drop(ino uint64) {
@@ -415,18 +434,7 @@ func (c *Client) xattrs(ino uint64) ([]wire2.Xattr, syscall.Errno) {
 	if errno != 0 {
 		return nil, errno
 	}
-	if !c.fillMu.TryRLock() {
-		return r.Xattrs, 0 // an event is being applied: not cached
-	}
-	defer c.fillMu.RUnlock()
-	if c.evGen.Load() == gen {
-		c.xc.mu.Lock()
-		if c.xc.m == nil || len(c.xc.m) > 100000 {
-			c.xc.m = map[uint64][]wire2.Xattr{}
-		}
-		c.xc.m[ino] = r.Xattrs
-		c.xc.mu.Unlock()
-	}
+	c.cacheRead(gen, func() { c.xc.put(r.Xattrs, ino) })
 	return r.Xattrs, 0
 }
 

@@ -1807,6 +1807,12 @@ export const volumeCommits = pgTable('volume_commits', {
   mergedFrom: jsonb('merged_from').$type<string[]>().notNull().default([]),
   authorKind: text('author_kind').notNull(), // sandbox|api_key|user|system
   authorId: text('author_id'),
+  // Who the authenticated author wrote this commit for, and why, as the
+  // caller sent them (vol/validate.ts parseOnBehalfOf, parseMessage). Added to
+  // author_kind/author_id, never in place of them. NULL: the caller said
+  // nothing (every commit before 0220, and every mount commit).
+  onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
+  message: text('message'),
   sandboxId: text('sandbox_id'),
   mountId: text('mount_id'),
   // Non-empty for a sub_path mount's side commit: its image is that
@@ -2229,6 +2235,10 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // The gateway's upload id for an upload plan: its block PUTs and commit go
   // to host_id, the gateway that holds the plan.
   uploadId: text('upload_id'),
+  // An upload plan's on_behalf_of and message, given when it was planned:
+  // its commit records them unless the commit call names its own.
+  onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
+  message: text('message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),

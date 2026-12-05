@@ -12,6 +12,7 @@ import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import { regionalCreate } from '../regionalCreate';
 import type { AuthCtx } from '../auth';
+import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -40,6 +41,9 @@ const CreateFields = z.object({
   profile_id: z.string().min(1).max(64).optional(),
   // "restricted": CDP clients can drive pages but not read cookies (browsers/guest/cdp-filter.cjs).
   cdp_access: z.enum(['full', 'restricted']).optional(),
+  // true: CDP clients get the page's console calls and uncaught errors, and pages can tell a
+  // client is attached (browsers/guest/cdp-proxy.cjs part 4). Off by default.
+  console_events: z.boolean().optional(),
   fingerprint: FingerprintBody.optional(),
   // Cost guardrail (browsers/limits.ts): paused, or deleted, once it has run this long in one go.
   max_duration_minutes: z.number().int().min(1).max(10080).optional(),
@@ -209,7 +213,11 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return withoutUsage(next);
   })
 
-  .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
+  // With the browser's handoff (browsers/live.ts): the active one, or the last to end.
+  .get('/:id', (c) => answer(c, async () => {
+    const v = await getBrowser(c.get('auth'), c.req.param('id'));
+    return { ...v, handoff: await handoffField(v) };
+  }))
 
   .post('/:id/pause', async (c) => {
     const id = c.req.param('id');

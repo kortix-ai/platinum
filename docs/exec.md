@@ -1,100 +1,197 @@
 ---
 icon: Code
-title: "Commands & code execution"
-sidebarTitle: "Commands & code"
-description: Run one-shot commands and code snippets inside a sandbox.
+title: "Commands & code"
+description: Run a command or a code snippet in a sandbox and get its output in one call.
 ---
 
-Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For anything that has to outlive the request, use [managed processes](processes.md). For an interactive shell that stays alive, use the [terminal](terminal.md).
+`exec` runs one command in a sandbox and returns its output and exit code. `run-code` does the same for a Python, Node or shell snippet.
+
+Both need a `running` sandbox, unless you ask the call to [start the sandbox first](#start-a-stopped-sandbox-with-the-call).
+
+## Quickstart
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const sbx = await client.sandboxes.create({ cpu: 1 }, { waitForRunning: true });
+
+const r = await sbx.exec(["python3", "-c", "print(2+2)"]);
+console.log(r.stdout); // "4\n"
+const c = await sbx.runCode("print(2+2)", { lang: "python" });
+console.log(c.exit_code); // 0
+
+await sbx.delete();
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+sbx = client.sandboxes.create(cpu=1, wait_for_running=True)
+
+r = sbx.exec(["python3", "-c", "print(2+2)"])
+print(r.stdout)  # "4\n"
+c = sbx.run_code("print(2+2)", lang="python")
+print(c.exit_code)  # 0
+
+sbx.delete()
+```
+
+The call waits for the command to finish, then returns `stdout`, `stderr` and `exit_code`.
+
+The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to that, and the response carries `timeout_ms_clamped: true`.
+
+## Pick the right call
+
+| | `exec` | `run-code` | [Managed process](processes.md) | [Terminal](terminal.md) |
+| --- | --- | --- | --- | --- |
+| Input | A command | A code snippet | A command | Keystrokes |
+| Returns | When the command exits | When the snippet exits | At once, with a handle | Never: a live stream |
+| Longest run | About 85 s | About 85 s | 24 h, or no limit | While the socket is open |
+| Output | In the response | In the response | Read or stream later | Raw bytes on the socket |
+
+Use `exec` for a short command. Use `run-code` for a snippet in one language. Use a managed process for a server, a build, or anything over 85 s. Use the terminal for an interactive shell.
 
 ## Run a command
 
-`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to what the request can still deliver, and the response then carries `timeout_ms` with the value applied and `timeout_ms_clamped: true`.
-
-For a server, build, watcher, or other task that should outlive the request, use
-a [managed process](processes.md) instead.
-
-An argv array runs with `execve`. A string runs with `sh -c`. `sh()` is shorthand for the string form. `check()` throws on a non-zero exit code.
+Run a command by passing an argv array or a shell string. An array runs directly, without a shell. A string runs with `sh -c`.
 
 ```ts
 const r = await sbx.exec(["python3", "-c", "print(2+2)"], { timeoutMs: 30_000 });
-r.check();
-const out = await sbx.sh("ls -la /tmp && date");
+r.check(); // throws when exit_code is not 0
+const out = await sbx.sh("cd /tmp && ls -la");
 ```
-
 ```python
 r = sbx.exec(["python3", "-c", "print(2+2)"], timeout_ms=30_000)
-r.check()
-out = sbx.sh("ls -la /tmp && date")
+r.check()  # raises when exit_code is not 0
+out = sbx.sh("cd /tmp && ls -la")
 ```
-
 ```bash
 pt sandbox exec $ID 'python3 -c "print(2+2)"'
+pt sandbox exec $ID -- ls -la /tmp
 ```
-
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
   -d '{"cmd": ["python3", "-c", "print(2+2)"], "timeout_ms": 30000}'
+# {"result":{"ok":true,"stdout":"4\n","exit_code":0}}
 ```
 
-The REST response wraps the result: `{ "result": { "ok": true, "stdout": "4\n", "exit_code": 0 } }`.
+`sh(script)` is the same as `exec(["sh", "-c", script])`. The CLI always runs its command through `sh -c`, and exits with the command's exit code.
 
-### No state between calls
+A non-zero exit code is a normal result: the call does not throw. Call `check()` to turn it into an error with code `exec_nonzero_exit`.
 
-Each call starts a new process. No state carries between calls. There is no per-call `cwd` or `env`. `env` values set at sandbox create ([Sandboxes](sandboxes.md)) apply to every call.
+Each call starts a new process in `/` as `root`. Nothing carries over between calls. The environment variables set on the sandbox apply to every call. A call has no `cwd` or `env` of its own, so put `cd` and variables in a shell string.
 
-For a working directory, use a shell string: `"cd /workspace && make"`.
+`exec` stops every process the command started when it returns. A job started with `cmd &` dies with the call. Start a [managed process](processes.md) for anything that must keep running.
 
-### Background processes
+### When the command times out
 
-`exec` is for one-shot commands, and a background job started with `cmd &` ends with the call. To keep a server, build, or watcher running,
-start a [managed process](processes.md) instead.
+The default deadline is 30 s, and one call waits about 85 s at most. A larger `timeout_ms` is lowered to what the call can deliver.
 
-To detach a job inside one `exec`, give it its own session and drop its output:
+At the deadline the command is stopped and the result has `timed_out: true`. The SDKs throw a `PlatinumError` with code `exec_failed`.
 
-```bash
-pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
-```
+### When the output is too large
 
-Redirect all three streams. The call does not wait on a detached job's open pipes, and drops anything the job writes to them after it returns. To keep the output, send it to a file: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Use this form for a server you expose behind a [preview URL](networking.md#use-preview-urls). A [managed process](processes.md) does the same with less to get right: it outlives the call, keeps its output to read later, and stops by handle.
+Output over 16 MiB fails the call, but the command has already run, so sending the call again runs it again. Redirect large output to a file, then [download it](filesystem.md#read-and-write).
 
-## Run code
+## Run a code snippet
 
-`POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.
-
-Each call starts a fresh interpreter, so nothing persists between calls. For variables that persist, see [Build a Python code interpreter](code-interpreter.md).
-
-The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty `stdout` and the reason in `stderr` and `error`, but the call itself succeeds, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call, for `exec` and `run-code` alike, with `413 output_too_large` and the limit in `max_bytes`. The command has already run, so sending the call again runs it again. Redirect large output to a file and [download it](filesystem.md).
+Run a snippet by passing the code and a `lang`. `lang` is `python`, `node`, `bash` or `sh`.
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });
+// { stdout: "4\n", stderr: "", exit_code: 0, duration_ms: 37, lang: "python" }
 ```
-
 ```python
 r = sbx.run_code("print(2+2)", lang="python")
+# stdout="4\n", exit_code=0, duration_ms=16, lang="python"
 ```
-
 ```bash
 pt sandbox run-code $ID 'print(2+2)' --lang python
+pt sandbox run-code $ID --file ./script.py
 ```
-
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
   -d '{"code": "print(2+2)", "lang": "python"}'
+# {"stdout":"4\n","stderr":"","exit_code":0,"duration_ms":41,"lang":"python"}
 ```
 
-The response is flat: `{ stdout, stderr, exit_code, duration_ms, lang }`.
+Without `lang`, the snippet runs in the `language` the sandbox was created with, and in Python when there is none.
 
-Output is text only (`stdout`/`stderr`). For plots, images, or other files, write them to disk. Then fetch them with the [filesystem API](filesystem.md).
+Each call starts a new interpreter, so variables do not carry over. The same deadline and output rules as `exec` apply.
 
-## See also
+### Keep state between calls
 
-- **[Managed processes](processes.md)** — start a process that outlives the call
-- **[Filesystem](filesystem.md)** — read, write, and search files; watch for changes
-- **[Terminal](terminal.md)** — interactive PTY over WebSocket
-- **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1
-- **[API reference](/docs/api)** — full request/response schemas
+Pass a `context` name to run Python in an interpreter that keeps its variables and imports. The published SDKs do not send `context` yet, so call the REST route.
+
+```ts
+// published SDK: no `context` option yet. Call POST /v1/sandboxes/:id/run-code with "context".
+```
+```python
+# published SDK: no `context` argument yet. Call POST /v1/sandboxes/:id/run-code with "context".
+```
+```bash
+pt api POST /v1/sandboxes/$ID/run-code -d '{"code": "x = 41", "context": "nb"}'
+pt api POST /v1/sandboxes/$ID/run-code -d '{"code": "x + 1", "context": "nb"}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"code": "x + 1", "context": "nb"}'
+# {"stdout":"","stderr":"","exit_code":0,"results":[{"type":"text/plain","data":"42"}],"exception":null,"context_started":false,…}
+```
+
+### When the interpreter is missing
+
+The call still succeeds with exit code `127`, `code: "interpreter_not_found"`, and the reason in `stderr`. Check `exit_code`, or install the interpreter in your [template](templates.md).
+
+```ts
+// { stdout: "", stderr: "node is not installed in this sandbox's template", exit_code: 127, lang: "node" }
+```
+
+## Start a stopped sandbox with the call
+
+Start a stopped or archived sandbox first by adding `?resume=true`. The published SDKs do not send it yet.
+
+```ts
+// published SDK: no `resume` option yet. Call POST /v1/sandboxes/:id/exec?resume=true.
+```
+```python
+# published SDK: no `resume` argument yet. Call POST /v1/sandboxes/:id/exec?resume=true.
+```
+```bash
+# no CLI flag: start the sandbox first
+pt sandbox start $ID && pt sandbox exec $ID 'echo resumed'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"cmd": "echo resumed"}'
+# {"result":{"ok":true,"stdout":"resumed\n","exit_code":0}}
+```
+
+`?resume=true` also works on `run-code`, the [managed process](processes.md) calls and the [file](filesystem.md) calls. The start counts against the call's 85 s. The key needs `sandboxes:write`.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| `timeout_ms` | Default 30000. Accepted 100 to 300000, applied up to about 85 s |
+| Output per call | 16 MiB of `stdout` and `stderr` together |
+| `run-code` code | 1 MiB |
+| Code sent to a `context` | 64 KiB |
+| Calls per sandbox | 50 per second, bursts of 100, shared with managed processes |
+
+## Errors
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `403` | `insufficient_scope` | `?resume=true` needs a key with `sandboxes:write`. |
+| `409` | `sandbox_not_running` | The sandbox is not `running`. Start it, or add `?resume=true`. |
+| `413` | `output_too_large` | `stdout` and `stderr` passed 16 MiB. The command has run. `max_bytes` holds the limit. |
+| `413` | `code_too_large` | The code sent to a `context` is over 64 KiB. |
+| `429` | `rate_limited` | Over 50 calls per second. Retry after `Retry-After`. |
+| `504` | `exec_timeout` | The sandbox did not answer in time. The command can still be running, so check before you send it again. |

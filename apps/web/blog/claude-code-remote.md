@@ -23,7 +23,7 @@ pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "/usr/sbin/sshd -D -e"}'
 pt sandbox expose $SBX 22 --tcp    # prints host:port
 ```
 
-Login is by key only. For the Anthropic key itself, attach it as a [secret](/docs/claude-code#store-the-api-key-outside-the-sandbox) so the sandbox never holds it.
+Login is by key only. For the Anthropic key itself, attach it as a [secret](/docs/secrets#attach-a-secret-to-a-sandbox) so the sandbox never holds it.
 
 ## Start Claude Code in tmux
 
@@ -58,7 +58,7 @@ A stopped sandbox bills disk only. When a start reports `restore: "disk_only"`, 
 
 ## When to use this instead of headless runs
 
-Use a remote session when you want to watch and steer Claude Code. For one task per sandbox with no terminal, run it headless as in [Run Claude Code in a cloud sandbox](/docs/claude-code).
+Use a remote session when you want to watch and steer Claude Code. For one task per sandbox with no terminal, run it headless as in [Background agents](/blog/background-agents-infrastructure).
 
 Related: [Run background agents in separate cloud VMs](/blog/background-agents-infrastructure), [Docker Sandboxes alternative: a sandbox with no session cap](/blog/docker-sandboxes-alternative), [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork).
 

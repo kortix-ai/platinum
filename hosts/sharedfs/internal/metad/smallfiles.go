@@ -13,7 +13,8 @@ import (
 // Small files (InlineKeep < size <= InlineMax) arrive as inline Data (one
 // round trip, unchanged client protocol) but are stored content-addressed:
 // the version becomes a normal one-chunk version whose chunk lives as an
-// immutable FDB row (prefix+"-blob", sha) -> codec-encoded bytes, written in
+// immutable FDB row (prefix+"-oblob", org)|sha -> codec-encoded bytes (the
+// volume's org; (prefix+"-blob")|sha for a volume with none), written in
 // the SAME transaction as the reference (blind set: same key, same value).
 // So identical small files are stored once, the bytes are not copied into
 // the inode, its history row and the event log, a crash can never leave a
@@ -37,7 +38,47 @@ func (s *Server) inlineKeep() int {
 	return s.cfg.InlineKeep
 }
 
+// blobKey: the legacy row of a small-file chunk, one per sha for the whole
+// cluster. Written only for volumes with no org; a volume with one wrote
+// its blobs here before blob rows were org-scoped, so its reads fall back
+// to it: in a transaction of the volume (whose inode names the chunk), or
+// over HTTP for a caller proven a member of the org (chunkAccess).
 func (s *Server) blobKey(sha []byte) []byte { return cat(pack(s.cfg.Prefix+"-blob"), sha) }
+
+// orgBlobKey: org's row of a small-file chunk. Rows are per org, so bytes
+// one org wrote are never served to another by digest; dedupe stays within
+// the org. "-oblob" ends in "-blob": the same shared keyspace (kv_pg.go
+// sharedKeyspace) and key tag.
+func (s *Server) orgBlobKey(org string, sha []byte) []byte {
+	return cat(pack(s.cfg.Prefix+"-oblob", org), sha)
+}
+
+// blobKeys: where a volume of org looks for a small-file chunk, in order;
+// the first is where it writes one.
+func (s *Server) blobKeys(org string, sha []byte) [][]byte {
+	if org == "" {
+		return [][]byte{s.blobKey(sha)}
+	}
+	return [][]byte{s.orgBlobKey(org, sha), s.blobKey(sha)}
+}
+
+// orgName: the volume's recorded org ("" for none). Read when the volume
+// is opened, so cached on every path that gets here.
+func (v *Volume) orgName() string {
+	o, _ := v.org()
+	return o
+}
+
+// blobSnap (inside a volume's txn): the stored bytes of small-file chunk
+// raw (snapshot reads), nil when absent.
+func (c *txc) blobSnap(raw []byte) []byte {
+	for _, k := range c.v.srv.blobKeys(c.v.orgName(), raw) {
+		if b := must(c.tx.SnapGet(k)); b != nil {
+			return b
+		}
+	}
+	return nil
+}
 
 // smallChunk stores data as a blob row in this txn if it qualifies and
 // returns its chunk name ("" = keep inline).
@@ -45,9 +86,13 @@ func (c *txc) smallChunk(data []byte) string {
 	if len(data) <= c.v.srv.inlineKeep() || len(data) > wire2.InlineMax {
 		return ""
 	}
+	org, err := c.v.org()
+	if err != nil {
+		return "" // the org is not known: keep it inline
+	}
 	sha := shaHex(data)
 	raw, _ := hex.DecodeString(sha)
-	c.tx.Set(c.v.srv.blobKey(raw), dedupe.EncodeFast(data))
+	c.tx.Set(c.v.srv.blobKeys(org, raw)[0], dedupe.EncodeFast(data))
 	smallStored.Add(1)
 	return sha
 }
@@ -62,13 +107,28 @@ func (c *txc) setSmall(in *wire2.Inode, sha string) {
 // before this also have the rows; they hold the same name).
 func c1Only(in *wire2.Inode) bool { return in != nil && in.NChunks == 1 && in.C1 != "" }
 
-// getBlob reads a small-file chunk's stored bytes from FDB.
-func (s *Server) getBlob(sha string) ([]byte, error) {
+// getBlob reads a small-file chunk's stored bytes for org: org's row, then
+// the legacy row only when legacy (the caller is entitled to org's bytes).
+func (s *Server) getBlob(org, sha string, legacy bool) ([]byte, error) {
 	raw, err := hex.DecodeString(sha)
 	if err != nil || len(raw) != 32 {
 		return nil, ErrNotFound
 	}
-	r, err := s.kv.Read(func(tx Tx) (any, error) { return tx.Get(s.blobKey(raw)).Get() })
+	ks := s.blobKeys(org, raw)
+	if !legacy {
+		ks = ks[:len(ks)-1]
+	}
+	if len(ks) == 0 {
+		return nil, ErrNotFound
+	}
+	r, err := s.kv.Read(func(tx Tx) (any, error) {
+		for _, k := range ks {
+			if b := must(tx.Get(k)); b != nil {
+				return b, nil
+			}
+		}
+		return nil, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -79,8 +139,8 @@ func (s *Server) getBlob(sha string) ([]byte, error) {
 	return b, nil
 }
 
-// getChunkAny: the local chunk store, the blob rows, then the remote tiers
-// (peer, S3). Stored form.
+// getChunkAny: the local chunk store, org's blob rows (getBlob), then the
+// remote tiers (peer, S3). Stored form.
 //
 // A small file's chunk is a blob row, never in the chunk store, so it used
 // to be looked for in S3 first: a miss there costs an S3 round trip
@@ -88,12 +148,12 @@ func (s *Server) getBlob(sha string) ([]byte, error) {
 // by chunk, one at a time. The blob row is one point read, so it goes
 // before the remote tiers; a large chunk missing locally pays that read on
 // its way to S3, a small part of the S3 GET it then makes.
-func (s *Server) getChunkAny(cs *ChunkStore, sha string, localOnly bool) ([]byte, error) {
+func (s *Server) getChunkAny(cs *ChunkStore, org, sha string, localOnly, legacy bool) ([]byte, error) {
 	b, err := cs.Get(sha)
 	if !errors.Is(err, ErrNotFound) {
 		return b, err
 	}
-	b, err = s.getBlob(sha)
+	b, err = s.getBlob(org, sha, legacy)
 	if err == nil || localOnly {
 		return b, err
 	}
@@ -114,7 +174,13 @@ func (c *txc) chunkRaw(sha string) ([]byte, error) {
 	b, err := cs.getAny(sha)
 	if errors.Is(err, ErrNotFound) {
 		raw, _ := hex.DecodeString(sha)
-		if b = must(c.tx.Get(c.v.srv.blobKey(raw))); b == nil {
+		b = nil
+		for _, k := range c.v.srv.blobKeys(c.v.orgName(), raw) {
+			if b = must(c.tx.Get(k)); b != nil {
+				break
+			}
+		}
+		if b == nil {
 			return nil, ErrNotFound
 		}
 	} else if err != nil {
@@ -123,9 +189,10 @@ func (c *txc) chunkRaw(sha string) ([]byte, error) {
 	return dedupe.Verify(sha, b)
 }
 
-// getChunkRaw: verified raw bytes from any tier of cs (outside a txn).
-func (s *Server) getChunkRaw(cs *ChunkStore, sha string) ([]byte, error) {
-	b, err := s.getChunkAny(cs, sha, false)
+// getChunkRaw: verified raw bytes from any tier of cs (outside a txn), for
+// a volume of org whose version names the chunk.
+func (s *Server) getChunkRaw(cs *ChunkStore, org, sha string) ([]byte, error) {
+	b, err := s.getChunkAny(cs, org, sha, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -161,18 +228,30 @@ func (c *txc) withSmallTx(in *wire2.Inode) *wire2.Inode {
 func (c *txc) attachSmallTx(ins []wire2.Inode) {
 	type pend struct {
 		i int
-		f Future
+		f []Future // one per blobKeys row, read in parallel
 	}
 	var ps []pend
+	org := c.v.orgName()
 	for i := range ins {
 		if smallEligible(&ins[i]) {
 			raw, _ := hex.DecodeString(ins[i].C1)
-			ps = append(ps, pend{i, c.tx.SnapGet(c.v.srv.blobKey(raw))})
+			ks := c.v.srv.blobKeys(org, raw)
+			p := pend{i: i, f: make([]Future, len(ks))}
+			for j, k := range ks {
+				p.f[j] = c.tx.SnapGet(k)
+			}
+			ps = append(ps, p)
 		}
 	}
 	for _, p := range ps {
-		b, err := p.f.Get()
-		if err != nil || b == nil {
+		var b []byte
+		for _, f := range p.f {
+			if v, err := f.Get(); err == nil && v != nil {
+				b = v
+				break
+			}
+		}
+		if b == nil {
 			continue
 		}
 		if raw, err := dedupe.Verify(ins[p.i].C1, b); err == nil && int64(len(raw)) == ins[p.i].Size {

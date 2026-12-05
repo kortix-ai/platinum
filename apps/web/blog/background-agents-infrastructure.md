@@ -12,7 +12,7 @@ Run parallel background agents in separate Platinum microVMs: give each Claude C
 
 Use one prepared template for the toolchain and one sandbox per task. Each [Platinum sandbox](/docs/sandboxes) is an isolated microVM. Separate workers can edit their own repositories without competing over the same checkout, build directory or listening port.
 
-An agent living inside a sandbox can create concurrent child sandboxes with a [sandbox-scoped key](/docs/dev-sandbox#give-the-agent-its-own-key). That key covers the parent and its children, not the rest of the organization. Children using the same key create siblings, not recursive descendants. Keep the work pool flat.
+An agent living inside a sandbox can create concurrent child sandboxes with a [sandbox-scoped key](/docs/api-keys#hand-a-child-sandbox-its-own-key). That key covers the parent and its children, not the rest of the organization. Children using the same key create siblings, not recursive descendants. Keep the work pool flat.
 
 ## Keep the request separate from the job
 
@@ -63,4 +63,4 @@ Check `memory_saved` on stop and `restore` on start. A successful stop can save 
 
 A [fork](/docs/snapshots#clone-or-fork-a-sandbox) leaves the parent running and reserves the parent's full CPU, RAM and disk for the new sandbox. Budget fan-out against capacity, not just task count. Detach mounted volumes before cloning or forking; their history is separate from the sandbox snapshot.
 
-Sources checked November 2026: [sandbox lifecycle](/docs/sandboxes), [worker setup](/docs/dev-sandbox), [managed processes](/docs/processes), [snapshots](/docs/snapshots), [Claude Code CLI](https://code.claude.com/docs/en/headless).
+Sources checked November 2026: [sandbox lifecycle](/docs/sandboxes), [sandbox keys](/docs/api-keys#scope-a-key-to-one-sandbox), [managed processes](/docs/processes), [snapshots](/docs/snapshots), [Claude Code CLI](https://code.claude.com/docs/en/headless).
