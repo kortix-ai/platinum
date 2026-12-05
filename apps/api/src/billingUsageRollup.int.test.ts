@@ -169,7 +169,7 @@ dbTest('sandboxes created counts sandbox rows made in the window, deleted ones i
   ORGS.push(o);
   const before = await countSandboxesCreated(o, NOW - HOUR_MS, db);
   expect(before).toBe(0);
-  const tpl = await makeTemplate(pg!, { orgId: o });
+  const tpl = await makeTemplate(pg!);
   const mk = async (created: Date, deleted: Date | null) => {
     const id = await makeSandbox(pg!, { orgId: o, templateId: tpl });
     await pg!`UPDATE sandboxes SET created_at = ${created}, deleted_at = ${deleted} WHERE id = ${id}`;
