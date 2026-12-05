@@ -76,7 +76,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
 
 The sandbox record names its `region`. A sandbox stays in its region for life: you cannot move it.
 
-A create that names a region also needs a template that is available there. See [Templates](templates.md).
+A create that names a region also needs a template that is available there. See [Templates](templates.md). Platinum copies its own browser images into every region by itself, so a [browser](browsers.md) can start in any region.
 
 ## Use one client for every region
 

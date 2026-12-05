@@ -150,6 +150,7 @@ class BrowserLiveUrl(BaseModel):
     mode: BrowserLiveMode
     url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
     cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
     expires_at: str
 
 
@@ -181,22 +182,159 @@ class Status(Enum):
     deleted = 'deleted'
 
 
+class Viewport(BaseModel):
+    """
+    The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.
+    """
+    width: int
+    height: int
+
+
+class Status1(Enum):
+    """
+    recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+    """
+    recording = 'recording'
+    ready = 'ready'
+
+
+class EndReason(Enum):
+    """
+    Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+    """
+    paused = 'paused'
+    deleted = 'deleted'
+    handoff = 'handoff'
+    limit = 'limit'
+    error = 'error'
+    NoneType_None = None
+
+
+class ContentType(Enum):
+    video_mp4 = 'video/mp4'
+
+
+class BrowserRecording(BaseModel):
+    """
+    One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete.
+    """
+    id: str = Field(..., description='brec_<ulid>')
+    browser_id: str
+    status: Status1 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
+    started_at: str = Field(..., description='When its first frame was taken.')
+    ended_at: str | None = Field(..., description='When its last frame was taken; null while recording.')
+    end_reason: EndReason | None = Field(..., description='Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.')
+    duration_ms: conint(ge=0) = Field(..., description='From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.')
+    size_bytes: conint(ge=0) = Field(..., description="The MP4's size.")
+    width: int | None = Field(..., description="The video's width in pixels: the tab's, scaled down to fit 1280x800.")
+    height: int | None
+    content_type: ContentType
+    expires_at: str | None = Field(..., description='When it is erased (its retention after it ended). null while recording.')
+
+
+class BrowserAttachedExtension(BaseModel):
+    id: str = Field(..., description='bex_… in your extension store.')
+    name: str
+    version: str
+    chrome_id: str = Field(..., description='The ID Chromium gives it: chrome-extension://<chrome_id>/.')
+
+
+class BrowserExtension(BaseModel):
+    id: str = Field(..., description='bex_<ulid>.')
+    name: str = Field(..., description="The upload's `name`, else the manifest's (localized from its default locale).")
+    version: str
+    description: str | None
+    chrome_id: str = Field(..., description="The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.")
+    permissions: list[str] = Field(..., description='API permissions it asks for, optional ones included.')
+    host_permissions: list[str] = Field(..., description='Host patterns it asks for, optional ones and content script matches included.')
+    allowed_permissions: list[str] = Field(..., description='The dangerous permissions the upload allowed by name (allow_permissions).')
+    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.')
+    size_bytes: int = Field(..., description="The upload's size.")
+    unpacked_bytes: int
+    files: int
+    sha256: str = Field(..., description='SHA-256 of the upload, hex.')
+    created_at: str
+
+
+class Solve(Enum):
+    """
+    auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+    """
+    auto = 'auto'
+    manual = 'manual'
+    off = 'off'
+
+
+class BrowserCaptcha(BaseModel):
+    """
+    CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.
+    """
+    solve: Solve = Field(..., description='auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.')
+    max_solves: int | None = Field(None, description="The most solves this browser may ask for in its life (the create's, or the platform default when lower).")
+    max_spend_usd: float | None = Field(None, description='The most this browser may spend on solves, USD.')
+    share_custom_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
+
+
 class Type(Enum):
+    recaptcha_v2 = 'recaptcha_v2'
+    recaptcha_v3 = 'recaptcha_v3'
+    turnstile = 'turnstile'
+    cloudflare_challenge = 'cloudflare_challenge'
+    aws_waf = 'aws_waf'
+    geetest = 'geetest'
+
+
+class Mode(Enum):
+    auto = 'auto'
+    manual = 'manual'
+
+
+class Status2(Enum):
+    pending = 'pending'
+    passed = 'passed'
+    solved = 'solved'
+    failed = 'failed'
+
+
+class Method(Enum):
+    waited = 'waited'
+    solver = 'solver'
+
+
+class BrowserCaptchaSolve(BaseModel):
+    """
+    One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).
+    """
+    id: str = Field(..., description='cap_<ulid>')
+    type: Type
+    host: str | None = Field(None, description="The page's host (never its path).")
+    mode: Mode | None = None
+    status: Status2
+    method: Method | None = None
+    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
+    via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
+    price_usd: float = Field(..., description='What this solve cost; 0 unless solved.')
+    latency_ms: int | None = None
+    created_at: str
+    settled_at: str | None = None
+
+
+class Type1(Enum):
     custom = 'custom'
     managed = 'managed'
 
 
 class BrowserProxyView(BaseModel):
-    type: Type
+    type: Type1
     server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
     authenticated: bool = Field(..., description='Whether a username was given.')
-    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.')
+    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer.')
     country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
     timezone: str | None = Field(..., description='IANA zone the browser runs in.')
     locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
 
 
-class Type1(Enum):
+class Type2(Enum):
     """
     Optional: a body with `server` is a custom proxy.
     """
@@ -205,35 +343,35 @@ class Type1(Enum):
 
 class BrowserProxy1(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
-    type: Type1 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
+    type: Type2 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
     server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
     username: constr(max_length=255) | None = None
     password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
     country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.')
 
 
-class Type2(Enum):
+class Type3(Enum):
     managed = 'managed'
 
 
 class BrowserProxy2(BaseModel):
     """
-    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
-    type: Type2
+    type: Type3
     country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='Exit country, e.g. US. Omitted: any.')
 
 
 class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
-    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null.')
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.')
 
 
 class BrowserCdpUrl(BaseModel):
@@ -249,20 +387,115 @@ class CdpAccess(Enum):
     restricted = 'restricted'
 
 
-class BrowserProfile(BaseModel):
+class Format(Enum):
     """
-    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
     """
-    id: str = Field(..., description='bpf_<ulid>')
+    state = 'state'
+    full = 'full'
+
+
+class BrowserProfileCostBreakdown(BaseModel):
+    """
+    The network part of the estimate, in US dollars at the list per-GiB prices.
+    """
+    egress: float
+    residential: float
+
+
+class BrowserProfileUsage(BaseModel):
+    """
+    What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it.
+    """
+    profile_id: str
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    browsers: int = Field(..., description="This region's browsers started from the profile, deleted ones included.")
+    egress_bytes: int = Field(..., description="Bytes those browsers sent out, the residential proxy's included.")
+    residential_bytes: int = Field(..., description="Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress.")
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserProfileCostBreakdown
+
+
+class Source(Enum):
+    capture = 'capture'
+    upload = 'upload'
+
+
+class BrowserProfileArchive(BaseModel):
+    """
+    One kept version of a full profile.
+    """
+    version: conint(ge=1)
+    bytes: int = Field(..., description='The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it.')
+    unpacked_bytes: int = Field(..., description='The tar stream it decompresses to.')
+    files: int
+    chromium_version: str = Field(..., description='The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer).')
+    sha256: str = Field(..., description='Of the tar.zst.')
+    source: Source
+    browser_id: str | None = Field(..., description='The browser a capture came from.')
+    saved_at: AwareDatetime
+
+
+class BrowserFile(BaseModel):
+    """
+    One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.
+    """
+    name: constr(max_length=255)
+    size: int = Field(..., description='Bytes.')
+    mime: str = Field(..., description="The type the name's extension says; application/octet-stream when none.")
+    created_at: AwareDatetime
+    sha256: constr(pattern=r'^[0-9a-f]{64}$') = Field(..., description='Of the bytes, hex.')
+
+
+class BrowserUpload(BrowserFile):
+    path: str = Field(..., description="Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input.")
+
+
+class RunningItem(BaseModel):
     name: str
-    cookie_count: int
-    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
-    state_bytes: int = Field(..., description='Size of the stored state JSON.')
-    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
-    created_at: str
-    updated_at: str
-    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
-    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    received_bytes: int
+    total_bytes: int = Field(..., description='0 when the site gave no length.')
+    started_at: AwareDatetime | None
+
+
+class BrowserDownloads(BaseModel):
+    """
+    What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.
+    """
+    downloads: list[BrowserFile]
+    running: list[RunningItem] = Field(..., description='Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.')
+    total_bytes: int
+    max_file_bytes: int = Field(..., description='A download over it is cancelled and not kept.')
+    max_total_bytes: int = Field(..., description='A download that would take the total over it, running ones counted, is cancelled and not kept.')
+    max_files: int = Field(..., description='Files kept in all; one more is cancelled and not kept.')
+    truncated: bool = Field(..., description='More than 1000 files: the newest 1000 are listed.')
+
+
+class BrowserUploads(BaseModel):
+    """
+    The files put into the browser for its pages to upload, newest first.
+    """
+    uploads: list[BrowserUpload]
+    total_bytes: int
+    max_file_bytes: int
+    max_total_bytes: int
+    truncated: bool
+
+
+class BrowserPlatform(Enum):
+    """
+    The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
+    """
+    linux = 'linux'
+    windows = 'windows'
+    mac = 'mac'
+
+
+class BrowserProfileMachine(BaseModel):
+    """
+    The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.
+    """
+    platform: BrowserPlatform
 
 
 class SameSite(Enum):
@@ -347,6 +580,78 @@ class BrowserSigningKey(BaseModel):
     replaced_by: str | None = Field(..., description='The key that rotated this one.')
     retires_at: AwareDatetime | None
     created_at: AwareDatetime
+
+
+class BrowserCredential(BaseModel):
+    """
+    A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled.
+    """
+    id: str = Field(..., description='bcr_<ulid>')
+    name: str = Field(..., description='Unique in the organization; credentials are named by it or by id.')
+    origins: list[str] = Field(..., description='The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.')
+    login_url: str | None = Field(..., description='Where a login starts when the call names no url; on one of the origins.')
+    has_totp: bool = Field(..., description='Whether it holds a TOTP secret, so a login answers a code step by itself.')
+    last_used_at: AwareDatetime | None
+    last_outcome: str | None = Field(..., description="The last login's status (BrowserLogin.status), or error:<code>.")
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class Algorithm(Enum):
+    SHA1 = 'SHA1'
+    SHA256 = 'SHA256'
+    SHA512 = 'SHA512'
+
+
+class BrowserCredentialTotp1(BaseModel):
+    """
+    A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    secret: constr(max_length=512)
+    digits: int | None = 6
+    period: int | None = 30
+    algorithm: Algorithm | None = 'SHA1'
+
+
+class BrowserCredentialTotp(RootModel[constr(max_length=2048) | BrowserCredentialTotp1]):
+    root: constr(max_length=2048) | BrowserCredentialTotp1 = Field(..., description='A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.')
+
+
+class BrowserLoginStatus(Enum):
+    """
+    logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.
+    """
+    logged_in = 'logged_in'
+    no_login_form = 'no_login_form'
+    login_failed = 'login_failed'
+    needs_code = 'needs_code'
+    other_origin = 'other_origin'
+    insecure = 'insecure'
+    unexpected_form = 'unexpected_form'
+    cross_origin_form = 'cross_origin_form'
+
+
+class Typed(BaseModel):
+    """
+    What was typed (never the values).
+    """
+    username: bool
+    password: bool
+    totp: bool
+
+
+class BrowserLogin(BaseModel):
+    status: BrowserLoginStatus
+    credential_id: str
+    credential: str = Field(..., description="The credential's name.")
+    origin: str | None = Field(..., description='The origin the login tab ended on.')
+    typed: Typed = Field(..., description='What was typed (never the values).')
+    steps: int = Field(..., description='Forms submitted (a username page, a password page and a code page are three).')
+    cookies: int = Field(..., description="Cookies copied into the browser's own context on logged_in.")
+    duration_ms: int
 
 
 class Object(Enum):
@@ -529,6 +834,44 @@ class InferenceError(BaseModel):
     error: Error
 
 
+class BrowserEventType(Enum):
+    """
+    Also the webhook event name (x-pt-event).
+    """
+    browser_created = 'browser.created'
+    browser_ready = 'browser.ready'
+    browser_failed = 'browser.failed'
+    browser_paused = 'browser.paused'
+    browser_resumed = 'browser.resumed'
+    browser_deleted = 'browser.deleted'
+
+
+class BrowserEvent(BaseModel):
+    """
+    One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.
+    """
+    id: str = Field(..., description='bev_… The same id in the list and in the webhook delivery: dedupe on it.')
+    type: BrowserEventType
+    browser_id: str
+    org_id: str
+    status: str = Field(..., description='The browser status when the event was recorded (a Browser `status` value).')
+    sandbox_id: str | None
+    region: str | None
+    seq: conint(ge=1) = Field(..., description='1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.')
+    occurred_at: AwareDatetime
+    reason: str | None = Field(None, description='Why the browser failed. browser.failed only.')
+
+
+class BrowserEventPage(BaseModel):
+    """
+    Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.
+    """
+    rows: list[BrowserEvent]
+    has_more: bool
+    next_cursor: str | None
+    retention_days: int = Field(..., description='Events older than this are not returned.')
+
+
 class StoredResourceKind(Enum):
     """
     What the volume meter bills.
@@ -562,6 +905,15 @@ class BillingEventResource(BaseModel):
     debited_micros: int = Field(..., description='The part of amount_micros taken from the balance. 0 while the org is not enforced.')
 
 
+class Browser1(BaseModel):
+    """
+    Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.
+    """
+    id: str
+    metadata: dict[str, str]
+    profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
+
+
 class BillingEvent(BaseModel):
     """
     One settled charge. Immutable: use `id` as the idempotency key.
@@ -576,6 +928,7 @@ class BillingEvent(BaseModel):
     amount_micros: int = Field(..., description='The metered charge in µ$.')
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
+    browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
 
 
 class BillingEventPage(BaseModel):
@@ -824,7 +1177,7 @@ class State(Enum):
     deleted = 'deleted'
 
 
-class Type3(Enum):
+class Type4(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
 
@@ -868,7 +1221,7 @@ class Kind(Enum):
     volume = 'volume'
 
 
-class Type4(Enum):
+class Type5(Enum):
     """
     How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
     """
@@ -1015,7 +1368,7 @@ class LegacyVolume(BaseModel):
     created_at: str | None
 
 
-class Type5(Enum):
+class Type6(Enum):
     file = 'file'
     dir = 'dir'
     symlink = 'symlink'
@@ -1023,13 +1376,13 @@ class Type5(Enum):
 
 
 class VolumeDiffSide(BaseModel):
-    type: Type5
+    type: Type6
     size: int
     mode: int = Field(..., description='Permission bits (mode & 07777).')
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status1(Enum):
+class Status3(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1037,17 +1390,17 @@ class Status1(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status1
+    status: Status3
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
-    type: Type5
+    type: Type6
     before: VolumeDiffSide | None
     after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
-    type: Type5
+    type: Type6
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
 
@@ -1330,7 +1683,7 @@ class Folder(BaseModel):
     mountable: bool | None
 
 
-class Type8(Enum):
+class Type9(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
     """
@@ -1354,7 +1707,7 @@ class VolumeFolderUsage(BaseModel):
     """
     path: str
     commit_id: str
-    type: Type8 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    type: Type9 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
     bytes: int = Field(..., description='A lower bound when complete is false.')
     files: int
     dirs: int
@@ -1368,7 +1721,7 @@ class State4(Enum):
     ready = 'ready'
 
 
-class Status2(Enum):
+class Status4(Enum):
     ready = 'ready'
 
 
@@ -1379,7 +1732,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State4
-    status: Status2
+    status: Status4
 
 
 class State5(Enum):
@@ -1388,7 +1741,7 @@ class State5(Enum):
     failed = 'failed'
 
 
-class Status3(Enum):
+class Status5(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -1401,11 +1754,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State5
-    status: Status3
+    status: Status5
     retry_after_ms: conint(ge=1)
 
 
-class Status4(Enum):
+class Status6(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -1414,7 +1767,7 @@ class Status4(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status4
+    status: Status6
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -1472,7 +1825,7 @@ class OnEcho(Enum):
     redact = 'redact'
 
 
-class Mode(Enum):
+class Mode1(Enum):
     """
     header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
     """
@@ -1488,7 +1841,7 @@ class Secret(BaseModel):
     allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
     headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
     on_echo: OnEcho
-    mode: Mode | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
+    mode: Mode1 | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
     created_at: str
     created_by: str | None = None
     last_used_at: str | None = None
@@ -1516,7 +1869,7 @@ class SecretAttach(RootModel[str | SecretAttach1]):
     root: str | SecretAttach1
 
 
-class Mode1(Enum):
+class Mode2(Enum):
     header = 'header'
     placeholder = 'placeholder'
 
@@ -1544,7 +1897,7 @@ class AttachedSecret(BaseModel):
     env_name: str = Field(..., description='Always equal to `alias`.')
     hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
     header: str | None = Field(None, description='Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.')
-    mode: Mode1 | None = None
+    mode: Mode2 | None = None
     env: str | None = Field(None, description='Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.')
     headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
@@ -1639,12 +1992,18 @@ class Browser(BaseModel):
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
     web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
     web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    captcha: BrowserCaptcha | None = None
+    solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
+    credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str
     updated_at: str
     started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
     metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
+    record: bool = Field(..., description='Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.')
+    viewport: Viewport | None = Field(..., description='The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.')
+    extensions: list[BrowserAttachedExtension] | None = Field(None, description='The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.')
 
 
 class BrowserWithCdpUrl(Browser):
@@ -1652,6 +2011,29 @@ class BrowserWithCdpUrl(Browser):
     cdp_url_expires_at: str
     cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
     console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    format: Format = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
+    archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.')
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    external_id: str | None = Field(..., description="Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it.")
+    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.')
+    created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
+    fingerprint: BrowserProfileMachine | None = Field(..., description='The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux.')
 
 
 class RootDisk(BaseModel):
@@ -1708,7 +2090,7 @@ class Volume(BaseModel):
     id: str = Field(..., description='vol_<ulid>')
     name: str
     kind: Kind
-    type: Type4 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
+    type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
@@ -1747,6 +2129,7 @@ class BrowserUsage(BaseModel):
     residential_bytes: int = Field(..., description='Bytes through the residential (managed) proxy, both directions. Billed on top of egress.')
     estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
     breakdown_usd: BrowserCostBreakdown
+    final: bool | None = Field(None, description="Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true.")
 
 
 class BrowserPoolUse(BaseModel):
@@ -1766,7 +2149,7 @@ class SandboxState(BaseModel):
     hostId: str | None = None
     expires_at: AwareDatetime | None = Field(None, description='Hard lifetime (ttl_seconds): deleted at this time; null = none.')
     state: State
-    type: Type3 | None = None
+    type: Type4 | None = None
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None
@@ -1801,13 +2184,14 @@ class SandboxState(BaseModel):
 
 class BrowserLimits(BaseModel):
     """
-    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
+    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
     """
     running: int = Field(..., description="Browsers whose sandbox runs now; the same count as the list's X-Total-Running header.")
-    max_running: int = Field(..., description='Browsers the pool fits with nothing else running.')
-    available: int = Field(..., description='Browsers that fit now, beside everything the organization runs (its sandboxes included).')
+    max_running: int = Field(..., description="Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them.")
+    available: int = Field(..., description="Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total.")
     browser_size: BrowserSize
     pool: BrowserPoolUse
     default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
+    default_platform: BrowserPlatform = Field(..., description="The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.")
     max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
     prices: BrowserPrices

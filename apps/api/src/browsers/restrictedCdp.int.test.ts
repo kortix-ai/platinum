@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_POLICY_FILE, restrictedPolicy } from './image';
+import { BROWSER_TEMPLATE, CAMO_ENV, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CONSOLE_EVENTS_ENV, CONSOLE_EVENTS_FILE, RESTRICTED_GENERATION, RESTRICTED_POLICY_FILE, RESTRICTED_STATE, restrictedPolicy } from './image';
 
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
 
@@ -25,6 +25,14 @@ let templateId = '';
 let proofExits: number[] = [0];
 let writeFails = false;
 let markFails = false;
+// What the guest's state check answers (image.ts RESTRICTED_STATE) and the generation it prints,
+// and what the upgrade under the guest lock answers (image.ts restrictedUpgradeCmd).
+let stateExit = 0;
+let stateGen = String(RESTRICTED_GENERATION);
+let upgradeExit = 0;
+let upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
+let upgradeThrows = false;
+let sweepExit = 0;
 // Every guest step, in order.
 const steps: { op: string; path?: string; mode?: number; body?: string }[] = [];
 
@@ -36,6 +44,8 @@ mock.module('../compat/core/dispatch', () => ({
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
       // The port is exposed by the create only when it asked (body.expose), as the sandbox layer does.
       const asked = Array.isArray(body.expose) && body.expose.some((x: any) => x.port === 3000);
+      // The env as the sandbox create keeps it (api/sandboxes.ts): what says the browser is restricted.
+      await pg`UPDATE sandboxes SET env_vars = ${pg.json(body.envVars ?? {})} WHERE id = ${id}`;
       await pg`UPDATE sandboxes SET exposed_ports = ${asked ? pg.json([3000]) : pg.json([])},
                  metadata = ${pg.json({ ...(service ?? {}), ...(asked ? { exposures: { 3000: { public: false, has_token: true, generation: 0 } } } : {}) })}
                WHERE id = ${id}`;
@@ -46,6 +56,16 @@ mock.module('../compat/core/dispatch', () => ({
       await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([3000])},
                  metadata = metadata || ${pg.json({ exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: {} };
+    }
+    if (method === 'POST' && path.endsWith('/resume')) {
+      steps.push({ op: 'resume' });
+      await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${path.split('/')[1]}`;
+      return { status: 200, body: { state: 'running' } };
+    }
+    if (method === 'DELETE' && path.endsWith('/expose/3000')) {
+      steps.push({ op: 'unexpose' });
+      await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([])}, metadata = metadata - 'exposures' WHERE id = ${path.split('/')[1]}`;
       return { status: 200, body: {} };
     }
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -62,6 +82,11 @@ mock.module('../invmAgent', () => ({
     if (cmd[0] === 'node' && cmd[3] === 'load') { steps.push({ op: 'profile-load' }); return { ok: true, exit_code: 0, stdout: '{"ok":true,"cookies":1,"origins":0}\n' }; }
     if (cmd[3] === 'restricted-cdp-probe') { steps.push({ op: 'proof' }); return { ok: true, exit_code: proofExits.length > 1 ? proofExits.shift()! : proofExits[0], stdout: '' }; }
     if (cmd[3] === 'restricted-policy') { steps.push({ op: 'policy', path: cmd[6], body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-state') { steps.push({ op: 'state' }); return { ok: true, exit_code: stateExit, stdout: `${stateGen}\n` }; }
+    if (cmd[3] === 'restricted-mark') { steps.push({ op: 'mark', body: cmd[5] }); return { ok: true, exit_code: 0, stdout: '' }; }
+    if (cmd[3] === 'restricted-sweep-restart') { steps.push({ op: 'kill-proxy' }); return { ok: true, exit_code: sweepExit, stdout: '' }; }
+    if (cmd[3] === 'restricted-upgrade' && upgradeThrows) { steps.push({ op: 'upgrade', path: cmd[8] }); throw new Error('exec timed out'); }
+    if (cmd[3] === 'restricted-upgrade') { steps.push({ op: 'upgrade', path: cmd[8] }); return { ok: true, exit_code: upgradeExit, stdout: upgradeExit ? '' : `${upgradeSays}\n` }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('kill -9') && cmd[2]?.includes('chromium*')) { steps.push({ op: 'restart' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes('/proc/net/tcp')) { steps.push({ op: 'proxy-listening' }); return { ok: true, exit_code: 0, stdout: '' }; }
     if (cmd[0] === 'sh' && cmd[2]?.includes(`: >${CONSOLE_EVENTS_FILE} && chmod 644 ${CONSOLE_EVENTS_FILE}`)) { steps.push({ op: 'console-events' }); return { ok: true, exit_code: markFails ? 1 : 0, stdout: '' }; }
@@ -75,7 +100,7 @@ mock.module('../invmAgent', () => ({
     steps.push({ op: path.startsWith(CDP_FILTER_FILE) ? 'write' : 'state-write', path, mode, body: new TextDecoder().decode(body) });
     if (writeFails) throw new Error('guest write refused');
   },
-  deletePath: async () => ({ ok: true }),
+  deletePath: async (_sandboxId: string, path: string) => { steps.push({ op: 'delete', path }); return { ok: true }; },
 }));
 const builds: string[] = [];
 mock.module('../api/templates', () => {
@@ -93,7 +118,7 @@ mock.module('../api/templates', () => {
 });
 
 const { browsersRoute, browsersGate } = await import('../api/browsers');
-const { K, loadConfig, setConfig } = await import('../config');
+const { K, cfgJson, loadConfig, setConfig } = await import('../config');
 
 let org = '';
 const call = async (method: string, path: string, body?: unknown) => {
@@ -126,7 +151,11 @@ afterAll(async () => {
   await pg.end();
 });
 
-const reset = () => { creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot'; };
+const reset = () => {
+  creates.length = 0; steps.length = 0; proofExits = [0]; writeFails = false; markFails = false; via = 'cold-boot';
+  stateExit = 0; stateGen = String(RESTRICTED_GENERATION); upgradeExit = 0; upgradeSays = `upgraded ${RESTRICTED_GENERATION}`;
+  upgradeThrows = false; sweepExit = 0;
+};
 
 dbTest('restricted: the filter goes in before Chromium is first asked, and is proven before a profile loads', async () => {
   reset();
@@ -144,7 +173,11 @@ dbTest('restricted: the filter goes in before Chromium is first asked, and is pr
   expect(creates[0].envVars[CDP_ACCESS_ENV]).toBe('restricted');
   // The CDP port is not exposed by the sandbox create; only once the filter is in and proven.
   expect(creates[0].expose).toBeUndefined();
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'state-write', 'profile-load', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'mark', 'state-write', 'profile-load', 'expose']);
+  // Recorded as this control plane's generation once proven, in the guest and on the browser.
+  expect(steps.find((s) => s.op === 'mark')!.body).toBe(String(RESTRICTED_GENERATION));
+  const [rec] = await pg`SELECT restricted_cdp_version, restricted_upgrade_failures FROM browsers WHERE id = ${r.body.id}`;
+  expect([rec.restricted_cdp_version, rec.restricted_upgrade_failures]).toEqual([RESTRICTED_GENERATION, 0]);
   const policy = steps.find((s) => s.op === 'policy')!;
   expect([policy.path, JSON.parse(policy.body!)]).toEqual([RESTRICTED_POLICY_FILE, restrictedPolicy(9222)]);
   const write = steps.find((s) => s.op === 'write')!;
@@ -213,7 +246,7 @@ dbTest('restricted: a proof that gets the cookies, or a write that fails, fails 
     reset();
     if (fail === 'proof') proofExits = [3]; else writeFails = true;
     const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-    expect(r.status).toBe(502);
+    expect(r.status).toBe(500);
     expect(r.body.code).toBe('browser_cdp_restrict_failed');
     const [row] = await pg`SELECT b.failed_at, b.last_error, s.state FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id
                            WHERE b.org_id = ${org} ORDER BY b.created_at DESC LIMIT 1`;
@@ -233,7 +266,7 @@ dbTest('restricted: a guest restored without the create\'s env ends with the pol
   proofExits = [4, 0];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
   expect(r.status).toBe(201);
-  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'expose']);
+  expect(steps.map((s) => s.op)).toEqual(['launch-dir', 'write', 'move', 'policy', 'cdp-probe', 'proof', 'restart', 'proof', 'mark', 'expose']);
 });
 
 dbTest('restricted: a policy still not in force after the restart fails the create, never hands it out filter-only', async () => {
@@ -241,7 +274,7 @@ dbTest('restricted: a policy still not in force after the restart fails the crea
   via = 'restore';
   proofExits = [4];
   const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_cdp_restrict_failed');
   expect(steps.filter((s) => s.op === 'restart')).toHaveLength(1);
   expect(steps.filter((s) => s.op === 'proof')).toHaveLength(2);
@@ -268,5 +301,242 @@ dbTest('restricted: while only the previous template is ready, the create waits 
     for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b}`;
     builds.length = 0;
     await pg`UPDATE templates SET name = ${BROWSER_TEMPLATE} WHERE id = ${templateId}`;
+  }
+});
+
+// ── an existing restricted browser kept current (service.ts keepRestrictedCurrent) ───────────
+
+/** A running restricted browser made by this control plane (recorded at this generation), the steps reset. */
+async function restrictedBrowser(): Promise<string> {
+  reset();
+  const r = await call('POST', '/v1/browsers', { cdp_access: 'restricted' });
+  expect(r.status).toBe(201);
+  steps.length = 0;
+  return r.body.id;
+}
+const record = async (id: string) => (await pg`SELECT restricted_cdp_version AS v, restricted_upgrade_failures AS f FROM browsers WHERE id = ${id}`)[0] as { v: number | null; f: number };
+/** The record, the failures counted and how long ago the last one was (null: none). */
+const setRecord = (id: string, v: number | null, f = 0, agoMs: number | null = f ? 0 : null) =>
+  pg`UPDATE browsers SET restricted_cdp_version = ${v}, restricted_upgrade_failures = ${f},
+       restricted_upgrade_failed_at = ${agoMs === null ? null : new Date(Date.now() - agoMs)} WHERE id = ${id}`;
+const exposed = async (id: string) => (await pg`SELECT s.exposed_ports FROM sandboxes s JOIN browsers b ON b.sandbox_id = s.id WHERE b.id = ${id}`)[0].exposed_ports;
+const setState = (id: string, state: string) => pg`UPDATE sandboxes SET state = ${state} WHERE id = (SELECT sandbox_id FROM browsers WHERE id = ${id})`;
+
+dbTest('restricted: a running guest an older control plane set up is upgraded under its lock before a CDP URL is handed out', async () => {
+  const id = await restrictedBrowser();
+  // Current: one look, nothing written.
+  let r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, steps.map((s) => s.op)]).toEqual([200, ['cdp-probe', 'state']]);
+  // Older (an upgrade path for either answer): the filter under a name of this upgrade's own, then
+  // one exec under the guest's lock; recorded.
+  for (const answer of [RESTRICTED_STATE.older, RESTRICTED_STATE.policyStale]) {
+    await setRecord(id, null);
+    steps.length = 0; stateExit = answer; stateGen = '0';
+    r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect([r.status, typeof r.body.cdp_url]).toEqual([200, 'string']);
+    expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state', 'write', 'upgrade']);
+    const tmp = steps.find((s) => s.op === 'write')!;
+    expect(tmp.path).toMatch(new RegExp(`^${CDP_FILTER_FILE.replace(/\./g, '\\.')}\\.[0-9A-Z]{26}\\.new$`));
+    expect([tmp.body, steps.find((s) => s.op === 'upgrade')!.path]).toEqual([CDP_FILTER_JS, tmp.path]);
+    expect(await record(id)).toEqual({ v: RESTRICTED_GENERATION, f: 0 });
+  }
+  // Another control plane, a newer one, got there first: under the lock the guest is current at its
+  // generation, recorded as that (never lowered).
+  await setRecord(id, null);
+  steps.length = 0; stateExit = RESTRICTED_STATE.older; upgradeSays = `current ${RESTRICTED_GENERATION + 1}`;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, { rotate: true });
+  expect([r.status, steps.map((s) => s.op)]).toEqual([200, ['state', 'write', 'upgrade', 'unexpose', 'expose']]);
+  expect(await record(id)).toEqual({ v: RESTRICTED_GENERATION + 1, f: 0 });
+  // A guest at a higher generation than this control plane's is current: nothing is done to it.
+  steps.length = 0; stateExit = RESTRICTED_STATE.current; stateGen = String(RESTRICTED_GENERATION + 1);
+  expect((await call('POST', `/v1/browsers/${id}/cdp-url`, {})).status).toBe(200);
+  expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state']);
+});
+
+dbTest('restricted: a failed upgrade revokes every URL, restarts the guest\'s CDP proxy and answers 503 to retry; three in a row answer 409, recreate', async () => {
+  const id = await restrictedBrowser();
+  await setRecord(id, null);
+  stateExit = RESTRICTED_STATE.older; stateGen = '0'; upgradeExit = 35;
+  for (const [n, status, code] of [[1, 503, 'browser_not_ready'], [2, 503, 'browser_not_ready'], [3, 409, 'browser_cdp_restrict_stale']] as const) {
+    steps.length = 0;
+    const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect([n, r.status, r.body.code, r.body.cdp_url]).toEqual([n, status, code, undefined]);
+    expect(r.body.error).toContain(status === 503 ? 'its proof exited 5' : 'Create a new browser');
+    // The proxy restarted too: no WebSocket stays open through the older filter (review of #4063).
+    expect(steps.map((s) => s.op)).toEqual(['cdp-probe', 'state', 'write', 'upgrade', 'unexpose', 'kill-proxy']);
+    expect([await record(id), await exposed(id)]).toEqual([{ v: null, f: n }, []]);
+  }
+  // Given up on: refused at once, the guest not asked again, its port kept unexposed.
+  steps.length = 0;
+  const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, r.body.code, steps.map((s) => s.op)]).toEqual([409, 'browser_cdp_restrict_stale', ['cdp-probe', 'unexpose']]);
+  // A guest that does not answer the check is not handed out either.
+  const other = await restrictedBrowser();
+  stateExit = 255;
+  expect((await call('POST', `/v1/browsers/${other}/cdp-url`, {})).body.code).toBe('browser_not_ready');
+  // One that recovers: recorded, the count cleared.
+  stateExit = RESTRICTED_STATE.older; upgradeExit = 0;
+  await setRecord(other, null, 2);
+  expect((await call('POST', `/v1/browsers/${other}/cdp-url`, {})).status).toBe(200);
+  expect(await record(other)).toEqual({ v: RESTRICTED_GENERATION, f: 0 });
+});
+
+dbTest('restricted: a paused browser recorded current gets its URL without a resume; one recorded stale is refused, its URLs revoked, until its resume upgrades it', async () => {
+  const id = await restrictedBrowser();
+  await setState(id, 'stopped');
+  // Current: minted as it is, nothing resumed (no compute billed for a URL nobody uses yet).
+  let r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, steps.map((s) => s.op)]).toEqual([200, []]);
+  // Stale: not resumed either; refused, and every URL revoked.
+  await setRecord(id, null);
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, r.body.code, steps.map((s) => s.op)]).toEqual([409, 'browser_not_running', ['unexpose']]);
+  expect(r.body.error).toContain('resume it');
+  // Its resume: URLs revoked before the box wakes, then the upgrade, then a URL.
+  steps.length = 0; stateExit = RESTRICTED_STATE.older; stateGen = '0';
+  r = await call('POST', `/v1/browsers/${id}/resume`);
+  expect([r.status, typeof r.body.cdp_url]).toEqual([200, 'string']);
+  expect(steps.map((s) => s.op)).toEqual(['unexpose', 'resume', 'cdp-probe', 'state', 'write', 'upgrade', 'expose']);
+  expect(await record(id)).toEqual({ v: RESTRICTED_GENERATION, f: 0 });
+  // Full access: neither a mint nor a resume asks the guest about restricted CDP.
+  reset();
+  const full = await call('POST', '/v1/browsers', {});
+  steps.length = 0;
+  expect((await call('POST', `/v1/browsers/${full.body.id}/cdp-url`, {})).status).toBe(200);
+  expect(steps.some((s) => ['state', 'upgrade', 'unexpose', 'resume'].includes(s.op))).toBe(false);
+});
+
+dbTest('restricted: the operator\'s revoke after a deploy: a dry run counts; acting unexposes every stale browser and restarts the running ones\' CDP proxy', async () => {
+  const { revokeStaleRestricted } = await import('./service');
+  const admin = { role: 'admin', orgId: org, apiKeyId: null } as any;
+  const [running, paused, current] = [await restrictedBrowser(), await restrictedBrowser(), await restrictedBrowser()];
+  reset();
+  const full = (await call('POST', '/v1/browsers', {})).body.id;
+  await setRecord(running, null); await setRecord(paused, 1); await setState(paused, 'stopped');
+  steps.length = 0;
+  // Only this test's org counts here; other tests' stale browsers may exist too.
+  const mine = async (dry: boolean) => {
+    const r = await revokeStaleRestricted(admin, dry);
+    return { ...r, failed: r.failed.filter((f) => [running, paused, current, full].some((b) => f.startsWith(b))) };
+  };
+  const dry = await mine(true);
+  expect(dry.dry_run).toBe(true);
+  expect(dry.stale).toBeGreaterThanOrEqual(2);
+  expect(steps).toEqual([]);
+  const done = await mine(false);
+  expect(done.failed).toEqual([]);
+  const ops = steps.map((s) => s.op);
+  expect(ops.filter((o) => o === 'unexpose').length).toBeGreaterThanOrEqual(2);
+  expect(ops.filter((o) => o === 'kill-proxy').length).toBeGreaterThanOrEqual(1);
+  expect([await exposed(running), await exposed(paused), await exposed(current), await exposed(full)]).toEqual([[], [], [3000], [3000]]);
+});
+
+dbTest('restricted: a lock wait or an exec that never answers is not counted; an hour after the last failure the count starts over', async () => {
+  const id = await restrictedBrowser();
+  await setRecord(id, null);
+  stateExit = RESTRICTED_STATE.older; stateGen = '0';
+  // Another upgrade held the guest too long (exit 20), three times: 503 each time, nothing counted.
+  upgradeExit = 20;
+  for (let i = 0; i < 3; i++) {
+    steps.length = 0;
+    const r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
+    expect(r.body.error).toContain('another upgrade held the guest too long');
+    // The proxy restart is asked for, and left to the upgrade that holds the guest (its own exit restarts it).
+    expect(steps.map((s) => s.op).slice(-2)).toEqual(['unexpose', 'kill-proxy']);
+  }
+  expect(await record(id)).toEqual({ v: null, f: 0 });
+  // The exec never answers: not counted either, and its temporary filter is removed.
+  upgradeExit = 0; upgradeThrows = true; steps.length = 0;
+  let r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
+  // Whatever the guest got to, the connections open through the older filter close: the proxy restarts.
+  expect(steps.map((s) => s.op).slice(-2)).toEqual(['unexpose', 'kill-proxy']);
+  const tmp = steps.find((s) => s.op === 'write')!.path;
+  expect(steps.filter((s) => s.op === 'delete').map((s) => s.path)).toEqual([tmp]);
+  expect(await record(id)).toEqual({ v: null, f: 0 });
+  // Three counted failures over an hour ago: tried again rather than refused, and counted from 1.
+  upgradeThrows = false; upgradeExit = 35;
+  await setRecord(id, null, 3, 2 * 3600_000);
+  steps.length = 0;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, steps.map((s) => s.op).includes('upgrade')]).toEqual([503, true]);
+  expect(await record(id)).toEqual({ v: null, f: 1 });
+  // Within the hour, three answer 409 at once.
+  await setRecord(id, null, 3, 60_000);
+  steps.length = 0;
+  r = await call('POST', `/v1/browsers/${id}/cdp-url`, {});
+  expect([r.status, r.body.code, steps.map((s) => s.op).includes('upgrade')]).toEqual([409, 'browser_cdp_restrict_stale', false]);
+});
+
+dbTest('restricted: a resume whose upgrade fails tells the caller the browser runs and to ask for a CDP URL, not to resume again', async () => {
+  const id = await restrictedBrowser();
+  await setRecord(id, null);
+  await setState(id, 'stopped');
+  stateExit = RESTRICTED_STATE.older; stateGen = '0'; upgradeExit = 35;
+  const r = await call('POST', `/v1/browsers/${id}/resume`);
+  expect([r.status, r.body.code]).toEqual([503, 'browser_not_ready']);
+  expect(r.body.error).toContain('the browser resumed and is running');
+  expect(r.body.error).toContain('POST /v1/browsers/{id}/cdp-url');
+  expect(r.body.error).toContain('do not resume it again');
+  // As told: the CDP URL, once the upgrade goes through.
+  upgradeExit = 0;
+  expect((await call('POST', `/v1/browsers/${id}/cdp-url`, {})).status).toBe(200);
+});
+
+dbTest('restricted: the operator\'s sweep leaves a guest an upgrade holds to that upgrade', async () => {
+  const { revokeStaleRestricted } = await import('./service');
+  const id = await restrictedBrowser();
+  await setRecord(id, null);
+  sweepExit = 75;
+  const r = await revokeStaleRestricted({ role: 'admin', orgId: org, apiKeyId: null } as any, false);
+  expect(r.failed.filter((f) => f.startsWith(id))).toEqual([]);
+  expect(r.proxies_upgrading).toBeGreaterThanOrEqual(1);
+  expect(await exposed(id)).toEqual([]);
+});
+
+// Camouflage wave 3 (browsers.camo_wave3, image.ts CAMO_ENV): off by default, so a create's env and
+// its drawn machine are what they were; the org's camoWave3 grant puts PT_BROWSER_CAMO=3 in the env
+// (every start and resume of the box keeps it) and draws the wave-3 machine.
+dbTest('camouflage wave 3: off by default; an org grant puts it in the create\'s env with the wave-3 draw', async () => {
+  const fpOf = (env: Record<string, string>) => JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString('utf8'));
+  reset();
+  expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+  expect(creates[0].envVars[CAMO_ENV]).toBeUndefined();
+  expect('jsHeapSizeLimit' in fpOf(creates[0].envVars)).toBe(false);
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  await setConfig(K.ORG_OVERRIDES, { ...before, [org]: { camoWave3: true } }, 'restrictedCdp.int.test');
+  await loadConfig();
+  try {
+    reset();
+    expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+    expect(creates[0].envVars[CAMO_ENV]).toBe('3');
+    const fp = fpOf(creates[0].envVars);
+    expect([fp.hardwareConcurrency, typeof fp.jsHeapSizeLimit, typeof fp.webgl.params]).toEqual([4, 'number', 'object']);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'restrictedCdp.int.test');
+    await loadConfig();
+  }
+});
+
+// Camouflage wave 4 (browsers.camo_wave4): off by default; the org's camoWave4 grant puts
+// PT_BROWSER_CAMO=4 in the env with wave 3's draw (wave 4 includes wave 3, whatever camoWave3 says);
+// camoWave4 false with camoWave3 true is wave 3.
+dbTest('camouflage wave 4: an org grant puts PT_BROWSER_CAMO=4 in the create\'s env with the wave-3 draw; false leaves wave 3 to its own grant', async () => {
+  const fpOf = (env: Record<string, string>) => JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString('utf8'));
+  const before = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+  try {
+    for (const [grant, want] of [[{ camoWave4: true }, '4'], [{ camoWave4: true, camoWave3: false }, '4'], [{ camoWave4: false, camoWave3: true }, '3'], [{ camoWave4: false }, undefined]] as const) {
+      await setConfig(K.ORG_OVERRIDES, { ...before, [org]: grant }, 'restrictedCdp.int.test');
+      await loadConfig();
+      reset();
+      expect((await call('POST', '/v1/browsers', {})).status).toBe(201);
+      expect([grant, creates[0].envVars[CAMO_ENV]]).toEqual([grant, want]);
+      const fp = fpOf(creates[0].envVars);
+      expect([grant, typeof fp.jsHeapSizeLimit]).toEqual([grant, want ? 'number' : 'undefined']);
+    }
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, before, 'restrictedCdp.int.test');
+    await loadConfig();
   }
 });

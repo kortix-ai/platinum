@@ -143,6 +143,8 @@ export function browserProfileOf(r: { orgId: string; metadata: unknown }): { org
 export const RESIDENTIAL_PROVIDER_KEY = 'residentialProvider';
 export const RESIDENTIAL_PROVIDER_MOVED_KEY = 'residentialProviderMovedAt';
 const SESSION_STATE_PREFIX = 'residential.session.';
+/** A profile's exit session in one country (browsers/exitSession.ts), pruned with the session records. */
+export const EXIT_SESSION_STATE_PREFIX = 'residential.exit.';
 /** The provider every sandbox that predates the provider list was on. */
 const LEGACY_PROVIDER = 'iproyal';
 /** A profile session's record is touched this often while in use, and pruned after RECORD_TTL_DAYS idle. */
@@ -154,6 +156,24 @@ export interface ResidentialSessionRecord {
   provider: string;
   /** Epoch ms of the session's last move from one provider to another; null = never moved. */
   movedAt: number | null;
+}
+
+// WHICH EXIT OF THE SESSION. A managed browser checks that its exit is in the
+// country it asked for, and asks for another exit when it is not
+// (browsers/exitSession.ts). The provider keeps one exit per session key, so
+// another exit is another key: sandboxes.metadata.residentialSession is the
+// session's number (residentialProxy.ts residentialSessionKey), absent or 0 for
+// the first. A platform key like residentialProvider: callers cannot set it, a
+// fork or clone does not carry it. A browser started from a profile is created
+// with the number the profile's last accepted exit had, so it keeps that exit.
+export const RESIDENTIAL_SESSION_KEY = 'residentialSession';
+/** The highest session number a row is read with; anything else reads as 0. */
+export const MAX_RESIDENTIAL_SESSION = 1_000_000;
+
+/** A sandbox row's session number (0: the session's first exit). */
+export function residentialSessionOf(r: { metadata: unknown }): number {
+  const v = (r.metadata as Record<string, unknown> | null | undefined)?.[RESIDENTIAL_SESSION_KEY];
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= MAX_RESIDENTIAL_SESSION ? v : 0;
 }
 
 /** The provider recorded on a sandbox row, or null. */
@@ -196,6 +216,124 @@ export interface ResidentialHealthView {
 type HealthArg = ResidentialHealthView | ((name: string) => boolean);
 const viewOf = (h: HealthArg): ResidentialHealthView => (typeof h === 'function' ? { healthy: h } : h);
 
+// THE EXIT RACE (browsers/exitRace.ts, flags.browser_exit_race). A managed-proxy
+// browser with no profile may be given the fastest of a few sessions instead of
+// its sandbox's own: the browsers service races them at the start of the create
+// and the sandbox records the winner, sandboxes.metadata.residentialExitKey, which
+// every grant of the sandbox then uses (residentialGrantKey). While the race runs
+// the sandbox carries residentialExitRaceUntil (epoch ms, set by the create on the
+// service channel), and a grant of it waits for the winner until then, at most
+// EXIT_RACE_GRANT_WAIT_MS, so the host never caches the sandbox's own session
+// first and moves its exit later. A grant that stops waiting closes the race
+// (closeExitRaces): a winner that comes after it is refused (recordExitRace), so
+// the exit a sandbox got is the one it keeps. Both are platform keys: callers
+// cannot set them, a fork or clone does not carry them (sandboxes.ts).
+export const RESIDENTIAL_EXIT_KEY = 'residentialExitKey';
+export const RESIDENTIAL_EXIT_RACE_KEY = 'residentialExitRaceUntil';
+const EXIT_KEY_SHAPE = /^[0-9a-f]{16}$/;
+/** The longest a grant waits for a race, whatever the race's own deadline says. */
+export const EXIT_RACE_GRANT_WAIT_MS = 4_500;
+const EXIT_RACE_POLL_MS = 40;
+
+/** The race winner recorded on a sandbox row, or null. Never for a browser from a saved
+ *  profile: the profile's session is its exit (residentialSessionKey). */
+export function residentialExitKeyOf(r: { orgId: string; metadata: unknown }): string | null {
+  const m = r.metadata as Record<string, unknown> | null | undefined;
+  const v = m?.[RESIDENTIAL_EXIT_KEY];
+  if (typeof v !== 'string' || !EXIT_KEY_SHAPE.test(v) || typeof m?.browser_id !== 'string') return null;
+  return browserProfileOf(r) ? null : v;
+}
+
+/** A race still open on the row: its deadline (epoch ms), or 0. */
+export function exitRaceOpenUntil(r: { orgId: string; metadata: unknown }): number {
+  const v = (r.metadata as Record<string, unknown> | null | undefined)?.[RESIDENTIAL_EXIT_RACE_KEY];
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) return 0;
+  return residentialExitKeyOf(r) || browserProfileOf(r) ? 0 : v;
+}
+
+/** The session key every grant of this sandbox uses: the race winner, else its own. */
+export function residentialGrantKey(r: { id: string; orgId: string; metadata: unknown }, country: string | null): string {
+  return residentialExitKeyOf(r) ?? residentialSessionKey(r.id, { country, profile: browserProfileOf(r), session: residentialSessionOf(r) });
+}
+
+/** The provider and proxy URLs a race asks through: the provider a NEW session of this org
+ *  gets now (as its first grant would choose it), one URL per candidate key. null when no
+ *  provider would grant one. */
+export function exitRaceCandidates(
+  orgId: string, country: string | null, keys: string[], health: HealthArg = residentialHealth,
+): { provider: string; candidates: Array<{ key: string; url: string }> } | null {
+  if (!residentialProxyEnabled() || !keys.length) return null;
+  const view = viewOf(health);
+  const d = chooseResidentialProvider({
+    order: configuredResidentialProviders(), current: null, movedAt: null,
+    preferred: residentialProviderOverride(orgId),
+    healthy: view.healthy, down: view.down, exhausted: view.exhausted,
+    failoverPastCap: residentialFailoverPastCap(),
+  });
+  if (!d || 'refused' in d) return null;
+  return { provider: d.provider, candidates: keys.map((key) => ({ key, url: residentialProviderUrl(d.provider, { key, country }) })) };
+}
+
+/**
+ * Records a race's outcome on its sandbox: the winner's key and provider (the provider every
+ * candidate was asked through, so the first grant keeps it), or with no winner only the race's
+ * end. Written only while the race is open and nothing has been recorded: a grant that stopped
+ * waiting closed it, and the sandbox keeps the session it was granted. True when written.
+ */
+export async function recordExitRace(sandboxId: string, won: { key: string; provider: string } | null): Promise<boolean> {
+  if (won && !EXIT_KEY_SHAPE.test(won.key)) return false;
+  const patch: Record<string, unknown> = won
+    ? { [RESIDENTIAL_EXIT_KEY]: won.key, [RESIDENTIAL_PROVIDER_KEY]: won.provider, [RESIDENTIAL_EXIT_RACE_KEY]: 0 }
+    : { [RESIDENTIAL_EXIT_RACE_KEY]: 0 };
+  try {
+    const rows = await db.execute(sql`
+      UPDATE sandboxes SET metadata = metadata || ${JSON.stringify(patch)}::jsonb
+       WHERE id = ${sandboxId}
+         AND jsonb_typeof(metadata->${RESIDENTIAL_EXIT_RACE_KEY}::text) = 'number'
+         AND (metadata->>${RESIDENTIAL_EXIT_RACE_KEY}::text)::numeric > 0
+         AND NOT (metadata ? ${RESIDENTIAL_EXIT_KEY}::text)
+      RETURNING id`);
+    return (rows as unknown as unknown[]).length > 0;
+  } catch (e) {
+    console.warn(`[exit-race] could not record the race of ${sandboxId}: ${(e as Error)?.message ?? e}`);
+    return false;
+  }
+}
+
+/** Closes the races still open on these sandboxes: no winner can be recorded after this. */
+async function closeExitRaces(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  await db.execute(sql`
+    UPDATE sandboxes SET metadata = metadata || ${JSON.stringify({ [RESIDENTIAL_EXIT_RACE_KEY]: 0 })}::jsonb
+     WHERE id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+       AND jsonb_typeof(metadata->${RESIDENTIAL_EXIT_RACE_KEY}::text) = 'number'
+       AND NOT (metadata ? ${RESIDENTIAL_EXIT_KEY}::text)`);
+}
+
+/**
+ * Waits for the races open on `rows` (exitRaceOpenUntil) to record a winner, until the latest
+ * deadline among them but at most EXIT_RACE_GRANT_WAIT_MS, then closes the ones still open.
+ * `reread` reads the given rows' current metadata. True when anything was open, so the caller
+ * reads its rows again. The seams are for tests.
+ */
+export async function settleExitRaces(
+  rows: Array<{ id: string; orgId: string; metadata: unknown }>,
+  reread: (ids: string[]) => Promise<Array<{ id: string; orgId: string; metadata: unknown }>>,
+  close: (ids: string[]) => Promise<void> = closeExitRaces,
+  now: () => number = Date.now,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<boolean> {
+  let open = rows.filter((r) => exitRaceOpenUntil(r) > 0);
+  if (!open.length) return false;
+  const until = Math.min(Math.max(...open.map(exitRaceOpenUntil)), now() + EXIT_RACE_GRANT_WAIT_MS);
+  while (open.length && now() < until) {
+    await sleep(EXIT_RACE_POLL_MS);
+    open = (await reread(open.map((r) => r.id))).filter((r) => exitRaceOpenUntil(r) > 0);
+  }
+  if (open.length) await close(open.map((r) => r.id));
+  return true;
+}
+
 export type ResidentialGrant =
   | { provider: string; url: string; moved: boolean }
   | { refused: ResidentialRefusalCode; provider: string };
@@ -228,7 +366,7 @@ export function residentialGrantFor(
   });
   if (!d) throw new ResidentialProxyUnavailable();
   if ('refused' in d) return d;
-  const key = residentialSessionKey(r.id, { country, profile: browserProfileOf(r) });
+  const key = residentialGrantKey(r, country);
   return { provider: d.provider, moved: d.moved, url: residentialProviderUrl(d.provider, { key, country }) };
 }
 
@@ -301,11 +439,13 @@ async function touchSessionRecord(key: string): Promise<void> {
   } catch { /* the next grant touches it again */ }
 }
 
-/** Drops profile-session records no grant has touched for RECORD_TTL_DAYS (region leader, billing.ts). */
+/** Drops profile-session records no grant has touched for RECORD_TTL_DAYS, and profiles' exit
+ *  sessions no browser has used for as long (region leader, billing.ts). */
 export async function pruneResidentialSessions(): Promise<void> {
   await db.execute(sql`
     DELETE FROM region_state
-     WHERE key LIKE ${SESSION_STATE_PREFIX + '%'} AND updated_at < now() - make_interval(days => ${RECORD_TTL_DAYS})`);
+     WHERE (key LIKE ${SESSION_STATE_PREFIX + '%'} OR key LIKE ${EXIT_SESSION_STATE_PREFIX + '%'})
+       AND updated_at < now() - make_interval(days => ${RECORD_TTL_DAYS})`);
 }
 
 /** Records the provider a sandbox's grant now comes from on its row; `movedAt`
@@ -357,16 +497,19 @@ export async function residentialGrants(
     console.warn(`[residential] host ${hostId}: ${sandboxIds.length} grant(s) refused: residential_proxy_budget_exhausted`);
     return [];
   }
-  const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
+  const read = (ids: string[]) => db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
-    .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));
+    .where(and(inArray(sandboxes.id, ids), eq(sandboxes.hostId, hostId)));
+  let rows = await read(sandboxIds);
+  // A browser whose exit race is still running gets the winner, never its own session first.
+  if (await settleExitRaces(rows, read)) rows = await read(sandboxIds);
   const items: Array<{ r: typeof rows[number]; country: string | null; key: string; stateKey: string | null }> = [];
   for (const r of rows) {
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
     const profile = browserProfileOf(r);
-    const key = residentialSessionKey(r.id, { country: res.country, profile });
+    const key = residentialGrantKey(r, res.country);
     items.push({ r, country: res.country, key, stateKey: profile ? SESSION_STATE_PREFIX + key : null });
   }
   if (!items.length) return [];

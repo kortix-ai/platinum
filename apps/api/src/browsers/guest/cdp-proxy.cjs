@@ -1,5 +1,5 @@
 // The CDP proxy on the browser's one exposed port (image.ts BROWSER_PORT), run by node from the
-// image as the browser user. Five jobs:
+// image as the browser user. Six jobs:
 //
 // 1. Clients. Chromium's DevTools server stays on 127.0.0.1 and accepts a WebSocket only at
 //    /devtools/browser/<id>, with a Host of an IP or localhost; a client's URL is the edge's host
@@ -21,13 +21,59 @@
 //    its own on the browser, auto-attached to every target with the target paused before its
 //    first script (waitForDebuggerOnStart). Each page, frame and worker gets the fingerprint's
 //    overrides and the init script (stealth.cjs) from that session before it runs, then is let go.
-//    A target waits for every session that asked to hold it, the client's too, so the order is
-//    always ours first, the page's script after, whatever the client is and whenever it attached.
+//    A hold is not always shared (CfT 159): a tab opened apart from its opener waits for every
+//    session that holds it, the client's too, but a window a page opens with its opener runs on
+//    the FIRST release of any of them, so there ours come first only when they reach it before a
+//    client's release does. A window a saved login's page opens (a page with an opener, in a
+//    private context: cdp-filter.cjs) is the login component's to let go (browsers/
+//    credentialGuest.ts), once it refuses its every request: this session detaches from it
+//    unprepared (it never gets a document) and without releasing it, as the filter does for a
+//    client.
 //    The session never enables the Runtime domain, so it adds nothing a page can see.
+//
+//    Two gaps in that hold, both seen on a loaded browser (CI 2026-12-04: a Windows fingerprint's
+//    page without navigator.share). Chromium lets a held target go as soon as it reads the release,
+//    while a command for the page's renderer may still be on its way: so the release is sent once
+//    everything before it is answered, and a client is let in once the pages already there are
+//    prepared. And a page created with a URL (Target.createTarget's url, in any browser context)
+//    starts its navigation before any session holds it: 21 such pages in 200 on two loaded cores
+//    ran their first document without the script. So a client's createTarget with a URL waits
+//    while the session pauses document requests at the browser (Fetch, request stage), and the
+//    page's request goes on once the page is prepared (a page's own frames go at once); the pause
+//    ends then, or after PREPARE_WAIT_MS twice over. The page keeps its one history entry.
+//
+//    A tab opened apart from its opener (window.open with noopener, a target=_blank link) has no
+//    renderer until its navigation runs, and the hold keeps that from running: waiting for its
+//    answers held each such tab the whole PREPARE_WAIT_MS. It is let go in the same batch, as
+//    before (what is sent reaches its renderer before its first document: 0 of 400 such first
+//    documents without the script on loaded cores, 0 of 40 with the script 300 ms late).
+//
+//    A new tab's first request (a page made with a URL, a tab apart) leaves before the override
+//    reaches it, with Chromium's own build's client hints: Linux, and no "Google Chrome" brand,
+//    under a Windows user agent. So such a tab's document requests are paused too (a tab apart's
+//    from its attach, before it is let go, until its first request, its first commit or after
+//    PREPARE_WAIT_MS twice), and that first request goes on with the fingerprint's hints, in the
+//    order Chrome sends its headers (admit, hinted): a tab apart's at once, as it has nothing to
+//    wait for. Any other request paused meanwhile goes on as it came: a client's own override of a
+//    tab's hints is the client's.
+//
+//    Every other first document is held by the target's own hold (a client's navigation,
+//    window.open with its opener, a new browser context), and a pause always on would send every
+//    page's every document request through this process, a loaded guest's slowest part. A wait
+//    that runs out (PREPARE_WAIT_MS) is logged ("warn:"). Not held: a page created with a URL
+//    through a browser with console_events, relayed byte for byte (part 4); a document with no
+//    request of its own (a data: URL, one a service worker answers).
 //
 //    A client upgrade waits (up to INJECTOR_WAIT_MS) for the session to be attached, so no target a
 //    client opens can start before it. Should the session be down, clients still get through
 //    (a browser without its fingerprint beats no browser), and it is opened again.
+//
+//    For a browser created with PT_BROWSER_HUMAN (HUMAN, image.ts HUMAN_ENV), the page Chromium starts
+//    with gets the keyboard focus (Page.bringToFront), once per Chromium. Chromium gives a start page on
+//    about:blank to its address bar, not to the page, and a client's Page.navigate does not move it:
+//    every page a client loaded there read document.hasFocus() false and got no focus event, headless
+//    and headful alike (Dev, 2026-12-05: 29 of 29 creates), where a person's page has the focus once
+//    they have typed its address. A tab a client opens has it already.
 //
 // 3. Restricted CDP (cdp-filter.cjs). A browser created with cdp_access "restricted" has the
 //    filter written beside its launch settings by the create (CDP_FILTER_FILE, root's in a
@@ -78,7 +124,9 @@
 //    messages and uncaught exceptions. Pages can then time
 //    the client's console use, as above; the init script's console guard (stealth.cjs) keeps the
 //    page's own Error.prepareStackTrace from running and console.table from costing more than a
-//    log, which is what it can do.
+//    log, which is what it can do. Nor is a page the client creates with a URL held for its init
+//    script (part 2): its first document may run before it. As in every browser, a document with no
+//    request of its own (a data: URL, one a service worker answers) is not held either.
 //
 // 5. A page, always. A browser with no page has nothing to show or drive: a client that closed the
 //    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
@@ -88,31 +136,152 @@
 //    fought. A page counts until Chromium destroys it: a crashed tab is still a tab. Clients and
 //    connections play no part, and the keeper never closes a page.
 //
+// 6. Downloads (browsers/files.ts serves them). A file a page downloads lands in DL: the
+//    injector session sets the default context's download behavior there, with events on, before
+//    any client is let through, so no client has to (a restricted client's own choice is pinned
+//    there too: cdp-filter.cjs). A client may still point its own context elsewhere (Playwright's
+//    connectOverCDP sends a directory of its own machine and asks for GUID names), and every
+//    session with events on hears of every download, so a finished one that is not in
+//    DL under a name of its own is copied (or, from DL, renamed) there under
+//    the name the site suggested, made one the API lists (dlName). Kept: at most DL_FILE_MAX bytes a
+//    file, DL_TOTAL_MAX and DL_FILES_MAX in all, every running download counted: one that would
+//    pass a cap is cancelled (in whichever context) and not kept when it finishes. A name already
+//    taken gets " (1)", " (2)", ... before its extension. A download without progress for DL_STALL_MS
+//    is cancelled and counts no more. The running ones are written to DL_RUNNING for the API to list
+//    and cancel. Chromium resets the default context's behavior when a client that set one
+//    disconnects, so the session sets it again once the last client has closed (never while another
+//    is connected, whose own choice it would replace; meanwhile the managed policy keeps Chromium's
+//    own folder DL). This runs with fingerprint: false too (the session then attaches to nothing).
+// 7. A mouse's pressure, for a browser created with PT_BROWSER_HUMAN (HUMAN). A page reads PointerEvent.pressure 0.5 while a real mouse holds a button
+//    down (the Pointer Events default for hardware without pressure) and 0 otherwise. Chromium
+//    takes a CDP mouse event's pressure from its force, which a client almost never sends (neither
+//    Playwright's nor Puppeteer's mouse does) and which defaults to 0: every click a client made
+//    read pressure 0 on pointerdown, where the same click through the display read 0.5 (Dev,
+//    2026-12-05, the headful display's own input against CDP's). So a client's
+//    Input.dispatchMouseEvent with no force and a mouse pointer (the default) goes on with force
+//    0.5: a press and a drag read 0.5, and with no button held Chromium still reads 0, as a mouse
+//    does. A force the client sent, a pen's or a touch's event go on as sent. A browser created with
+//    console_events is relayed as it was before part 4, byte for byte, so its clients' events too.
+//
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
 // for Chromium up to UPGRADE_WAIT_MS before it answers 503.
+//
+// A live image (browsers/liveImage.ts, image.ts LIVE_SH) holds this proxy and its Chromium already
+// running: both start in the template's builder, whose env names the image's class
+// (PT_BROWSER_LIVE_CLASS), and a create resumes them. Until the supervisor releases the browser
+// (LIVE_RELEASED, once the create's whole env is in) the session holds every target only to let it
+// go, with no fingerprint, and only clients from inside the guest get through (the builder's watch).
+// The supervisor then says whether this Chromium serves the browser (LIVE_MODE "live") or is being
+// replaced by one started with the browser's own switches ("restart"). Live, the session applies
+// what the launch switches would have (liveApply): the fingerprint's screen and window, a first
+// tab made after the restore (every page of the image is closed), and a check, in that tab, that
+// Chromium follows the timezone the supervisor set (/etc/localtime). Clients wait until it is done;
+// a tab that reads another zone closes Chromium, which the supervisor starts again with TZ set.
+// The exit hold (browsers.answer_at_restore, browsers/service.ts): a create with a managed proxy
+// may answer before its exit check. It then puts EXIT_HOLD_FILE in place before it answers, and
+// every upgrade waits (before any of the waits above) until the file is gone: the check passed.
+// A failed check writes EXIT_REFUSED_FILE (its error code) instead: every held and later upgrade
+// answers 502 naming it. Still held after EXIT_HOLD_WAIT_MS (under the edge's 35 s idle limit):
+// 504. So no client reaches a browser whose exit is unchecked, or one about to be deleted.
 
 'use strict';
-const http = require('http'), net = require('net'), path = require('path');
+const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
 const INJECTOR_WAIT_MS = 5000;
+/** The longest a target is held for the injector session to prepare it, its document request too (part 2). */
+const PREPARE_WAIT_MS = 2000;
+// One try of the session, from asking Chromium for its version to the session attached. A try that
+// takes longer is dropped and made again: a request or a handshake caught by a Chromium killed as it
+// started (a restart the create asks for) can hang with no error and no close, and a session that
+// never attaches holds every client (Dev, 2026-12-03: 4 of 30 restarted guests, old supervisor and
+// new, never let a client through in 30 s). Under INJECTOR_WAIT_MS, so it is back before a client
+// that waits that long goes through without the fingerprint.
+const INJECTOR_TRY_MS = 3000;
 /** The create's console_events (browsers/service.ts): part 4 is off. The create puts it in the env
  *  (image.ts CONSOLE_EVENTS_ENV) and writes it as a file beside the launch settings
  *  (CONSOLE_EVENTS_FILE), read at each client and each target: a guest restored from the template's
  *  image may start this proxy before the host wrote the create's env (image.ts CAPTURE_HOLD). */
 const CONSOLE_EVENTS_FILE = process.env.PT_CONSOLE_EVENTS_FILE || '/var/lib/pt-browser-launch/console-events';
-const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || require('fs').existsSync(CONSOLE_EVENTS_FILE);
+const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || require('fs').existsSync(CONSOLE_EVENTS_FILE)
+  || (LIVE && liveOpts().PT_BROWSER_CONSOLE_EVENTS === '1');
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+const EXIT_HOLD_FILE = process.env.PT_EXIT_HOLD_FILE || '/var/lib/pt-browser-launch/exit-hold';
+const EXIT_REFUSED_FILE = process.env.PT_EXIT_REFUSED_FILE || '/var/lib/pt-browser-launch/exit-refused';
+const EXIT_HOLD_WAIT_MS = Number(process.env.PT_EXIT_HOLD_WAIT_MS || 30000);
+const EXIT_HOLD_POLL_MS = 20;
+/** The refused exit check's code (a-z, 0-9, _), or null while there is none. */
+const exitRefused = () => {
+  try { return require('fs').readFileSync(EXIT_REFUSED_FILE, 'utf8').replace(/[^a-z0-9_]/g, '').slice(0, 64) || 'browser_init_failed'; }
+  catch { return null; }
+};
 const KEEP_PAGE_MS = 1000;
+/** The longest the page keeper waits between tries of its session (part 5). */
+const KEEP_RETRY_MAX_MS = 1000;
+/** Browsers that read like a person's (image.ts HUMAN_ENV, config.ts browserHumanLikeEnabled): part 2's
+ *  start-page focus and 6. In the env the capture hold exports before this proxy starts. */
+const HUMAN = process.env.PT_BROWSER_HUMAN === '1';
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
+
+/** A live image (above). The run directory is root's: the supervisor writes the release there. */
+const LIVE = !!process.env.PT_BROWSER_LIVE_CLASS;
+const RUN_DIR = process.env.PT_RUN_DIR || '/run/pt-browser';
+const LIVE_RELEASED = `${RUN_DIR}/released`;
+const LIVE_MODE = `${RUN_DIR}/live-mode`;
+/** The create's options as the supervisor wrote them at the release (PT_BROWSER_CDP_ACCESS,
+ *  PT_BROWSER_CONSOLE_EVENTS lines): a live proxy's own env is the builder's, which has none. */
+const LIVE_OPTS = `${RUN_DIR}/live-opts`;
+/** The pids of the image's renderers and network service the supervisor killed at the release. */
+const LIVE_KILLED = `${RUN_DIR}/live-killed`;
+/** The longest liveApply waits for Chromium to stop listing them before it makes the first tab. */
+const LIVE_DEATHS_MS = 3000;
+/** Made by the supervisor for this proxy (the browser user's, in the root-owned run directory):
+ *  LIVE_APPLIED says the identity went on. A proxy started again after that (the watch's restart, a
+ *  crash) must never apply it again: that closes every page, the client's included. */
+const LIVE_APPLIED = `${RUN_DIR}/live/applied`;
+/** The window a new page of the builder's Chromium gets (its --window-size: the class's
+ *  PT_BROWSER_WINDOW). A page whose window has it is given the fingerprint's instead (prepare). */
+const BUILDER_WINDOW = String(process.env.PT_BROWSER_WINDOW || '').split(',').map(Number);
+/** How often a held live session looks for the release. */
+const LIVE_POLL_MS = 5;
+/** The longest liveApply waits for its first tab to answer the zone read (a few ms when it does). */
+const LIVE_READ_MS = 3000;
+const released = () => !LIVE || require('fs').existsSync(LIVE_RELEASED);
+const liveMode = () => { try { return require('fs').readFileSync(LIVE_MODE, 'utf8').trim(); } catch { return ''; } };
+let opts = null;
+function liveOpts() {
+  if (opts) return opts;
+  let t = '';
+  try { t = require('fs').readFileSync(LIVE_OPTS, 'utf8'); } catch { /* none written */ }
+  const o = Object.fromEntries(t.split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  if (released()) opts = o;
+  return o;
+}
+/** The live identity went on (or this proxy has none to apply): once per image, across restarts. */
+let liveDone = !LIVE || require('fs').existsSync(LIVE_APPLIED);
+const markApplied = () => {
+  liveDone = true;
+  try { require('fs').writeFileSync(LIVE_APPLIED, ''); } catch (e) { log('live image: the applied mark was not written:', e.message); }
+};
+/** The browser target of the image's own Chromium, seen before the release: one the supervisor is
+ *  replacing ("restart") never takes clients. */
+let imageBrowser = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** n bytes from the kernel's pool, which the host reseeds at every restore. */
+function urandom(n) {
+  const fs = require('fs'), b = Buffer.alloc(n), fd = fs.openSync('/dev/urandom', 'r');
+  try { for (let o = 0; o < n;) o += fs.readSync(fd, b, o, n - o, null); } finally { fs.closeSync(fd); }
+  return b;
+}
 
 const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
 const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
 // The browser target's path, as Chromium names it on /json/version; null while it does not answer.
+// An answer cut off by a Chromium that went away (no 'end', and no error on the request) is no answer.
 const browserVersion = () => new Promise((resolve) => {
   const g = http.get({ host: '127.0.0.1', port: CHROMIUM_PORT, path: '/json/version', timeout: 5000 }, (r) => {
     let b = ''; r.setEncoding('utf8'); r.on('data', (d) => { b += d; });
@@ -123,6 +292,7 @@ const browserVersion = () => new Promise((resolve) => {
         resolve(m ? { path: m[1], product: String(v.Browser || '') } : null);
       } catch { resolve(null); }
     });
+    r.on('close', () => resolve(null)); r.on('error', () => resolve(null));
   });
   g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
 });
@@ -145,6 +315,95 @@ const loadFp = () => {
   return process.env.PT_BROWSER_FP ? decode(process.env.PT_BROWSER_FP, 'PT_BROWSER_FP') : null;
 };
 let fp = loadFp();
+
+// ── downloads (part 6 above) ────────────────────────────────────────────────
+
+/** Empty: no downloads session (a test's stand-in Chromium that speaks no CDP). */
+const DL = process.env.PT_CDP_DOWNLOAD_DIR ?? '/var/lib/platinum-browser/downloads';
+/** Bytes a file, bytes in all, files in all, and how long a download may go without progress
+ *  (browsers/files.ts DOWNLOAD_FILE_MAX, ...; a test sets smaller ones). */
+const [DL_FILE_MAX, DL_TOTAL_MAX, DL_FILES_MAX, DL_STALL_MS] = (process.env.PT_CDP_DOWNLOAD_CAPS || '268435456,1073741824,1000,180000').split(',').map(Number);
+/** Chromium's own folder, where a download goes once a client's behavior was reset (outside the guest the
+ *  managed policy points it at DL too). A download that lands there is moved, never copied. */
+const DL_HOME = path.join(process.env.HOME || '/', 'Downloads');
+/** The running downloads, for the API to list and cancel (browsers/files.ts): beside DL, not in it. */
+const DL_RUNNING = path.join(path.dirname(DL), '.pt-running.json');
+/** A name the API lists and deletes (browsers/files.ts fileName). */
+const dlOk = (n) => /^[^/.\x00-\x1f\x7f][^/\x00-\x1f\x7f]*$/.test(n) && Buffer.byteLength(n) <= 255 && !n.endsWith('.crdownload');
+/** The site's name as one dlOk takes, with room for " (999)": its last part, no control character or
+ *  leading dot, a partial's ending renamed, the stem cut to fit. */
+function dlName(s) {
+  const n = path.basename(String(s || '')).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '').replace(/\.crdownload$/, '.download');
+  const e = path.extname(n).slice(0, 20);
+  let b = Array.from(n.slice(0, n.length - path.extname(n).length));
+  while (Buffer.byteLength(b.join('') + e) > 248) b.pop();
+  return b.length ? b.join('') + e : 'download' + e;
+}
+/** guid -> { name, got: bytes received, total, t0: begun, at: last progress, cut }: every download Chromium has not finished. */
+const dls = new Map();
+/** The injector session's send, once it is open. */
+let dlSend = null;
+/** The listable files ([name, size]) as last read, and the folder's mtime then: read again only when it changed. */
+let dlSeen = { m: -1n, files: [] };
+/** Bytes and count of the files the API lists; a running download's (its GUID name, or `skip`) is counted as running. */
+function dlKept(skip) {
+  let m = -2n, bytes = 0, n = 0;
+  try { m = fs.statSync(DL, { bigint: true }).mtimeNs; } catch { /* none yet */ }
+  if (m !== dlSeen.m) {
+    const files = [];
+    try { for (const f of fs.readdirSync(DL)) if (dlOk(f)) try { const st = fs.lstatSync(path.join(DL, f)); if (st.isFile()) files.push([f, st.size]); } catch { /* gone */ } } catch { /* none yet */ }
+    dlSeen = { m, files };
+  }
+  for (const [f, size] of dlSeen.files) if (f !== skip && !dls.has(f)) { bytes += size; n++; }
+  return { bytes, n };
+}
+/** Cancel in every context: a download of a context a client made is cancelled only with its id. */
+const dlCancel = (guid) => dlSend && dlSend('Target.getBrowserContexts').then((r) => {
+  for (const c of [0, ...((r && r.browserContextIds) || [])]) dlSend('Browser.cancelDownload', c ? { guid, browserContextId: c } : { guid });
+});
+/** The running downloads as the API shows them, written whole (a reader never sees half). */
+function dlShow() {
+  try {
+    fs.writeFileSync(DL_RUNNING + '~', JSON.stringify([...dls].filter(([, x]) => !x.cut).map(([guid, x]) => ({ guid, name: x.name, received_bytes: x.got, total_bytes: x.total, started_at: new Date(x.t0).toISOString() }))));
+    fs.renameSync(DL_RUNNING + '~', DL_RUNNING);
+  } catch { /* no folder yet */ }
+}
+// A download without progress for DL_STALL_MS (a server that stopped sending) is cancelled and counts no more.
+setInterval(() => {
+  for (const [guid, x] of dls) if (Date.now() - x.at > DL_STALL_MS) { log(`download "${x.name}" made no progress in ${DL_STALL_MS} ms: cancelled`); dlCancel(guid); dls.delete(guid); dlShow(); }
+}, Math.min(30000, DL_STALL_MS / 4)).unref();
+function onDownload(method, p) {
+  if (method === 'Browser.downloadWillBegin') return void (dls.set(p.guid, { name: dlName(p.suggestedFilename), got: 0, total: 0, t0: Date.now(), at: Date.now() }), dlShow());
+  const d = dls.get(p.guid), f = p.filePath, here = !!f && path.dirname(f) === DL, mine = here || (!!f && path.dirname(f) === DL_HOME);
+  if (!d) return;
+  if ((p.receivedBytes || 0) > d.got) d.at = Date.now();
+  d.got = p.receivedBytes || 0;
+  d.total = p.totalBytes || 0;
+  // Every download still running counts (one already cancelled no more), so parallel ones cannot pass the total
+  // together; one that finished before its cancel landed is judged again, as it is.
+  const k = dlKept(here ? path.basename(f) : '');
+  let active = 0, n = 0;
+  for (const x of dls.values()) if (!x.cut || x === d) { active += x.got; n++; }
+  const over = d.got > DL_FILE_MAX || k.bytes + active > DL_TOTAL_MAX || k.n + n > DL_FILES_MAX;
+  if (p.state === 'inProgress') {
+    if (over && !d.cut) { d.cut = 1; dlCancel(p.guid); }
+    return dlShow();
+  }
+  dls.delete(p.guid);
+  dlShow();
+  if (p.state !== 'completed' || !f || (here && !over && dlOk(path.basename(f)) && path.basename(f) !== p.guid)) return;
+  // Over a cap: not kept. Else under a temporary name first (a dot name is never listed), then the first free name.
+  const tmp = path.join(DL, '.pt-' + p.guid), ext = path.extname(d.name), base = d.name.slice(0, d.name.length - ext.length);
+  try {
+    if (over) throw Error(`over the cap (${d.got} bytes; ${k.n} files, ${k.bytes} bytes kept)`);
+    if (mine) fs.renameSync(f, tmp); else fs.copyFileSync(f, tmp, fs.constants.COPYFILE_EXCL);
+    for (let i = 0; ; i++) {
+      try { fs.linkSync(tmp, path.join(DL, i ? `${base} (${i})${ext}` : d.name)); break; } catch (e) { if (e.code !== 'EEXIST' || i > 999) throw e; }
+    }
+  } catch (e) { log(`download "${d.name}" not kept:`, e.message); if (mine) fs.rm(f, () => {}); }
+  fs.rm(tmp, () => {});
+  dlSeen.m = -1n;
+}
 
 // Beside this file, found from the path node was given (the guest ships this file minified, and
 // a minified module has no directory name of its own).
@@ -185,15 +444,118 @@ function matchVersion(f, product) {
 // ── the injector session ────────────────────────────────────────────────────
 
 // `ok` says whether the session is attached now; an upgrade polls it, so a session opened again
-// (a new `ready`) while the upgrade waits still lets it through.
-const injector = { ws: null, ready: null, ok: false };
+// (a new `ready`) while the upgrade waits still lets it through. `targets`: by target id, whether
+// the session has attached it (`seen`) and prepared it (`done`), and a promise that settles then.
+// `call` sends the session a command; `held` counts the pages being created with a URL whose
+// documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
+// Fetch.enable on its way or answered.
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null };
+/** The Chromium (its browser target's path) whose start page has had the focus: a session opened
+ *  again on the same Chromium leaves its pages as they are. */
+let focusedOn = null;
 let markReady = () => {};
 const resetReady = () => { injector.ok = false; injector.ready = new Promise((r) => { markReady = () => { injector.ok = true; r(); }; }); };
 resetReady();
+const preparation = (id) => {
+  let t = injector.targets.get(id);
+  if (!t) { t = { seen: false, done: false }; t.p = new Promise((r) => { t.end = () => { t.done = true; r(); }; }); injector.targets.set(id, t); }
+  return t;
+};
+/** Settles once the session has prepared the target, or after PREPARE_WAIT_MS. */
+function prepared(id) {
+  const t = preparation(id);
+  if (t.done) return Promise.resolve();
+  return Promise.race([t.p, sleep(PREPARE_WAIT_MS)]).then(() => {
+    if (!t.done) log(`warn: target ${id} was not prepared in ${PREPARE_WAIT_MS} ms; its document goes on`);
+    // One the session never saw (it was down, or the target is gone) is not kept.
+    if (!t.seen && injector.targets.get(id) === t) injector.targets.delete(id);
+  });
+}
+/** A request's client hints as the fingerprint's (part 2), the rest of it as it came; null when
+ *  it carries none to change. Chromium sends its own build's on a new tab's first request, which
+ *  leaves before the session's override reaches the tab: Linux, and no "Google Chrome" brand. */
+const sfString = (v) => `"${String(v).replace(/[\\"]/g, '\\$&')}"`;
+const sfBool = (v) => (v ? '?1' : '?0');
+const sfBrands = (l) => l.map((b) => `${sfString(b.brand)};v=${sfString(b.version)}`).join(', ');
+const HINTS = {
+  'sec-ch-ua': (m) => sfBrands(m.brands),
+  'sec-ch-ua-mobile': (m) => sfBool(m.mobile),
+  'sec-ch-ua-platform': (m) => sfString(m.platform),
+  'sec-ch-ua-platform-version': (m) => sfString(m.platformVersion),
+  'sec-ch-ua-arch': (m) => sfString(m.architecture),
+  'sec-ch-ua-bitness': (m) => sfString(m.bitness),
+  'sec-ch-ua-model': (m) => sfString(m.model),
+  'sec-ch-ua-full-version': (m) => sfString(m.fullVersion),
+  'sec-ch-ua-full-version-list': (m) => sfBrands(m.fullVersionList),
+  'sec-ch-ua-wow64': (m) => sfBool(m.wow64),
+  'sec-ch-ua-form-factors': (m) => m.formFactors.map(sfString).join(', '),
+};
+// The order Chrome 159 sends a new tab's navigation headers in (those a paused request carries;
+// the network stack adds the rest around them, and puts Referer in its own place wherever it is
+// given), on the wire, HTTP/1.1 and HTTP/2, a form posted into a new tab too (Upgrade-Insecure-
+// Requests, User-Agent, Origin, Content-Type, Accept, as a plain Chromium sends it). Fetch.
+// requestPaused gives them sorted by name and Fetch.continueRequest sends them in the order it is
+// given: a request sent as it came would reach the site in an order no Chrome sends. One with a
+// header this does not rank goes in the order it came, only its hints' values replaced.
+const CHROME_ORDER = ['device-memory', 'sec-ch-device-memory', 'dpr', 'sec-ch-dpr', 'viewport-width', 'sec-ch-viewport-width',
+  'sec-ch-viewport-height', 'rtt', 'downlink', 'ect', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-full-version', 'sec-ch-ua-arch',
+  'sec-ch-ua-platform', 'sec-ch-ua-platform-version', 'sec-ch-ua-model', 'sec-ch-ua-bitness', 'sec-ch-ua-wow64',
+  'sec-ch-ua-full-version-list', 'sec-ch-ua-form-factors', 'sec-ch-prefers-color-scheme', 'sec-ch-prefers-reduced-motion',
+  'sec-ch-prefers-reduced-transparency', 'upgrade-insecure-requests', 'user-agent', 'origin', 'content-type', 'accept', 'referer'];
+const rank = (name) => CHROME_ORDER.indexOf(name.toLowerCase());
+function hinted(headers, m) {
+  let changed = false;
+  const out = Object.entries(headers || {}).map(([name, value]) => {
+    const h = m && HINTS[name.toLowerCase()];
+    const v = h ? h(m) : value;
+    if (v !== value) changed = true;
+    return { name, value: v };
+  });
+  if (!changed) return null;
+  return out.every((h) => rank(h.name) >= 0) ? out.sort((a, b) => rank(a.name) - rank(b.name)) : out;
+}
+/** The pages a client created with a URL whose first request is still to come (part 2, the
+ *  relay's createTarget answer): only that request, and a tab apart's first, is hinted. */
+const fresh = new Set();
+/** A page a client is creating with a URL: the session pauses every document request at the
+ *  browser (admit) until `end` is called, or after PREPARE_WAIT_MS twice over. `on` settles once
+ *  they are paused. Null with no session. */
+function holdDocuments() {
+  const call = injector.ok && injector.call;
+  if (!call) return null;
+  injector.held++;
+  if (!injector.fetching) injector.fetching = call('Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Request' }] });
+  let over = false;
+  const end = () => {
+    if (over || injector.call !== call) return;
+    over = true;
+    injector.held--;
+    unpause();
+  };
+  setTimeout(end, 2 * PREPARE_WAIT_MS);
+  return { on: injector.fetching, end };
+}
+/** Document requests stop being paused once no page is being created and none is left paused
+ *  (one Fetch.disable lets go of every paused request, its page prepared or not). */
+function unpause() {
+  if (injector.held || injector.admitting || !injector.fetching) return;
+  injector.fetching = null;
+  injector.call('Fetch.disable');
+}
+
+/** A window a saved login's page opens: a page with an opener, in a browser context the login
+ *  component named private (cdp-filter.cjs header). Only a restricted browser has such contexts
+ *  (the component runs only beside the filter), so the filter says which are. */
+function loginWindow({ type, openerId, browserContextId }) {
+  if (type !== 'page' || !openerId) return false;
+  const f = cdpFilter();
+  return !!(f && f.privateContext && f.privateContext(browserContextId));
+}
 
 function startInjector() {
-  fp = loadFp();
-  if (!fp) { markReady(); return; }
+  fp = released() ? loadFp() : null;
+  dls.clear();
+  if (!fp && !DL && !LIVE) { markReady(); return; }
   let id = 0;
   const pending = new Map();
   const send = (ws, method, params, sessionId) => new Promise((resolve) => {
@@ -202,38 +564,210 @@ function startInjector() {
     pending.set(i, resolve);
     ws.send(JSON.stringify({ id: i, method, params: params || {}, ...(sessionId ? { sessionId } : {}) }));
   });
-  const retry = (ms = 1000) => { injector.ws = null; resetReady(); setTimeout(startInjector, ms); };
+  // Whatever ends this try starts the next one, once: Chromium not answering yet, the session
+  // closing, or no session attached within INJECTOR_TRY_MS. Nothing of it is kept: a document
+  // pause it had on ended with it (part 2).
+  let over = false, sock = null, meta = null;
+  const retry = (ms = LIVE ? CHROMIUM_POLL_MS : 1000) => {
+    if (over) return;
+    over = true; clearTimeout(guard);
+    if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
+    for (const r of pending.values()) r(null);
+    pending.clear();
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null });
+    injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
+  };
+  const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
 
   (async () => {
     const v = await browserVersion();
+    if (over) return;
     if (!v) return retry(CHROMIUM_POLL_MS);
-    const f = matchVersion(fp, v.product);
-    const ws = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
-    ws.onerror = () => {};
-    ws.onclose = () => { for (const r of pending.values()) r(null); pending.clear(); log('the injector session closed; opening it again'); retry(); };
+    // Null until a live image is released: its targets go on with nothing of a browser's own.
+    let f = fp && matchVersion(fp, v.product);
+    meta = f ? f.uaMetadata : null;
+    const ws = sock = new WebSocket(`ws://127.0.0.1:${CHROMIUM_PORT}${v.path}`);
+    // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
+    // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
+    // it, so that try waited out the whole INJECTOR_TRY_MS; it is made again at the poll's pace.
+    ws.onerror = () => retry(CHROMIUM_POLL_MS);
+    // A session that was attached closes when Chromium goes away (a restart the create asked for
+    // starts the next one at once): look for it again at the poll's pace, as on a first start. One
+    // that opened and never attached (Chromium refused the attach) waits a second before it tries again.
+    ws.onclose = () => { log('the injector session closed; opening it again'); retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000); };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
-      if (msg.method === 'Target.attachedToTarget') prepare(ws, f, msg.params);
+      if (msg.method === 'Fetch.requestPaused') { admit(ws, msg.params); return; }
+      if (msg.method === 'Target.attachedToTarget') {
+        if (!f && !LIVE) return;
+        const p = msg.params, id = p.targetInfo.targetId, t = preparation(id);
+        t.seen = true;
+        t.type = p.targetInfo.type;
+        // A window a saved login's page opens: the login component's alone to let go (part 2).
+        if (loginWindow(p.targetInfo)) { send(ws, 'Target.detachFromTarget', { sessionId: p.sessionId }, msg.sessionId).then(t.end, t.end); return; }
+        // A tab opened apart from its opener (window.open with noopener, a target=_blank link): it
+        // has no renderer until its navigation runs, and the hold keeps that from running, so
+        // nothing for its renderer is answered while it is held (2 s, PREPARE_WAIT_MS, each). It
+        // goes at once (what is sent reaches its renderer before its first document), and its
+        // first request is paused for its client hints.
+        const apart = !!(f && p.waitingForDebugger && t.type === 'page' && p.targetInfo.openerId && p.targetInfo.canAccessOpener === false);
+        const h = apart && holdDocuments();
+        if (h) { firsts.set(id, h.end); setTimeout(() => expire(id), 2 * PREPARE_WAIT_MS); }
+        (h ? h.on : Promise.resolve()).then(() => prepare(ws, f, p, msg.sessionId, v.path, apart)).then(t.end, t.end);
+        return;
+      }
+      if (msg.method === 'Target.detachedFromTarget') {
+        for (const [t, ses] of pageSessions) if (ses === msg.params.sessionId) pageSessions.delete(t);
+        if (msg.params.targetId) { injector.targets.delete(msg.params.targetId); fresh.delete(msg.params.targetId); expire(msg.params.targetId); }
+      } else if (msg.method === 'Page.frameNavigated' && msg.params && msg.params.frame && !msg.params.frame.parentId && msg.params.frame.url !== 'about:blank') {
+        // A tab apart whose first document came with no request (data:, a service worker's).
+        expire(msg.params.frame.id);
+      }
+      if (DL && !msg.sessionId && /^Browser\.download/.test(msg.method)) onDownload(msg.method, msg.params || {});
+      if (solver && solver.event) solver.event(msg);
     };
     ws.onopen = async () => {
+      if (over) return;
       injector.ws = ws;
-      const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-      if (!r) { ws.close(); return; }
+      // Before the fingerprint's attach, so no client is let through before either is in place.
+      if (DL) {
+        try { fs.mkdirSync(DL, { recursive: true }); } catch (e) { log('downloads:', e.message); }
+        // Chromium puts the default context back to its own behavior when ANY client that set one
+        // disconnects (every Playwright connectOverCDP, a restricted client's pinned call): set again then.
+        injector.dl = () => send(ws, 'Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: DL, eventsEnabled: true });
+        dlSend = (m, p) => send(ws, m, p);
+        if (!await injector.dl()) log('downloads: Chromium refused the download directory');
+        if (over) return;
+      }
+      if (f || LIVE) {
+        const r = await send(ws, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+        if (over) return;
+        if (!r) { ws.close(); return; }
+      }
+      clearTimeout(guard);
+      // Documents are held for a page only while this session prepares pages (a fingerprint): a
+      // session open for downloads alone, or a live image's before its release, prepares none, and
+      // a held document would only wait out PREPARE_WAIT_MS (part 2, holdDocuments).
+      if (f) injector.call = (method, params) => send(ws, method, params);
+      // The targets there already (the start page) are prepared before any client is let in.
+      await Promise.race([Promise.all([...injector.targets.values()].map((t) => t.p)), sleep(INJECTOR_WAIT_MS)]);
+      if (over) return;
+      if (LIVE && !released()) {
+        // A live image's builder, or a copy of it until its supervisor releases it.
+        imageBrowser = v.path;
+        log(`injector attached (${v.product}); live image held until its release`);
+        while (!released()) { await sleep(LIVE_POLL_MS); if (ws.readyState !== 1) return; }
+      }
+      if (LIVE && !f) {
+        fp = loadFp();
+        if (fp) { f = matchVersion(fp, v.product); meta = f.uaMetadata; scripts = scriptsFor(fp); injector.call = (method, params) => send(ws, method, params); }
+        else log('live image released with no fingerprint');
+      }
+      if (LIVE && !liveDone) {
+        const mode = liveMode();
+        // Being replaced by a Chromium with the browser's own switches: this one takes no client.
+        if (mode !== 'live') { if (v.path === imageBrowser) { log(`live image: ${mode || 'no mode'}; waiting for the new Chromium`); return; } markApplied(); }
+        else {
+          if (f && !await liveApply(f)) return;
+          markApplied();
+        }
+      }
       log(`injector attached (${v.product})`);
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
 
+  // The tabs opened apart from their openers whose first request is still to come: its pause's end.
+  // An entry ends with that request, the tab's first commit, the tab, or after PREPARE_WAIT_MS twice.
+  const firsts = new Map();
+  const expire = (id) => { const end = firsts.get(id); if (end) { firsts.delete(id); end(); } };
   // With and without the console guard (only for a browser created with console_events).
-  const scripts = [false, true].map((guard) => ({ page: scriptFor(fp, false, guard), worker: scriptFor(fp, true, guard) }));
+  const scriptsFor = (x) => [false, true].map((guard) => ({ page: scriptFor(x, false, guard), worker: scriptFor(x, true, guard) }));
+  let scripts = fp ? scriptsFor(fp) : null;
+  /** The injector's session on each page it prepared, by target: liveApply reads its first tab there. */
+  const pageSessions = new Map();
+
+  /**
+   * A live image's identity, on the Chromium it resumed (the header above): what the launch
+   * switches would have set. The screen and its work area (Emulation.updateScreen: screen.*,
+   * avail*, the device-width media query), then the first tab, made now so its renderer starts
+   * after the supervisor killed the image's and pointed /etc/localtime at the browser's zone;
+   * every page of the image is closed. The window gets the fingerprint's size and place
+   * (Browser.setWindowBounds, a real resize). Last, the tab must read the browser's zone; when
+   * it does not, Chromium is closed and the supervisor starts it again with TZ set. False then,
+   * or when no tab could be made (the same restart).
+   */
+  async function liveApply(x) {
+    const t0 = Date.now(), ws = injector.ws, q = (method, params, sessionId) => send(ws, method, params, sessionId);
+    const restart = async (why) => { log(`live image: ${why}; restarting Chromium`); await q('Browser.close'); ws.close(); return false; };
+    // Each step that fails is a restart: a browser never goes out with the image's screen or window.
+    const si = await q('Emulation.getScreenInfos');
+    const s = si && si.screenInfos && si.screenInfos[0];
+    if (!s) return restart('no screen info');
+    if (s.width !== x.screen.width || s.height !== x.screen.height || s.availTop !== x.workArea.top
+      || s.availHeight !== x.screen.height - x.workArea.top - x.workArea.bottom) {
+      const u = await q('Emulation.updateScreen', { screenId: s.id, width: x.screen.width, height: x.screen.height,
+        workAreaInsets: { top: x.workArea.top, bottom: x.workArea.bottom } });
+      if (!u) return restart('the screen could not be set');
+    }
+    // The first tab only once Chromium has seen the killed renderers go (image.ts KILL_RESEEDED):
+    // made before, it can land in the dead spare renderer and never load.
+    let killed = [];
+    try { killed = require('fs').readFileSync(LIVE_KILLED, 'utf8').split('\n').map(Number).filter(Boolean); } catch { /* none */ }
+    for (const end = Date.now() + LIVE_DEATHS_MS; killed.length;) {
+      const pi = await q('SystemInfo.getProcessInfo');
+      const left = pi ? (pi.processInfo || []).filter((p) => killed.includes(p.id)).length : 0;
+      if (!left) break;
+      if (Date.now() >= end) { log(`live image: Chromium still lists ${left} of the processes killed at the restore after ${LIVE_DEATHS_MS} ms; making the first tab`); break; }
+      await sleep(CHROMIUM_POLL_MS);
+    }
+    const before = ((await q('Target.getTargets'))?.targetInfos || []).filter((t) => t.type === 'page');
+    const tab = await q('Target.createTarget', { url: 'about:blank' });
+    if (!tab || !tab.targetId) return restart('no first tab');
+    for (const p of before) q('Target.closeTarget', { targetId: p.targetId });
+    // prepare sized the tab's window before it ran; it is set here only when it was not (sized
+    // again to the same bounds, the tab stopped answering 1 time in 7, CfT 159 locally).
+    const win = await q('Browser.getWindowForTarget', { targetId: tab.targetId });
+    const wb = win && win.bounds, want = { left: 0, top: x.workArea.top, width: x.window.width, height: x.window.height };
+    const sized = wb && wb.left === want.left && wb.top === want.top && wb.width === want.width && wb.height === want.height;
+    const bounds = sized || (win && await q('Browser.setWindowBounds', { windowId: win.windowId, bounds: want }));
+    if (!bounds) return restart('the window could not be sized');
+    // Read in the tab through the session the injector already holds on it (auto-attached, prepared
+    // and released): a second session attached for the read hung it 1 time in 5 under load (CfT 159
+    // locally). Bounded: a tab that does not answer is a restart, never a client held for good.
+    const ses = pageSessions.get(tab.targetId);
+    const zone = ses && await Promise.race([q('Runtime.evaluate', { returnByValue: true, expression: `(() => { const w = ${JSON.stringify(x.timezone)}; let c = w;
+      try { c = new Intl.DateTimeFormat('en-US', { timeZone: w }).resolvedOptions().timeZone; } catch {}
+      return [Intl.DateTimeFormat().resolvedOptions().timeZone, c]; })()` }, ses), sleep(LIVE_READ_MS).then(() => null)]);
+    if (!zone) return restart(`the first tab did not answer the zone read in ${LIVE_READ_MS} ms`);
+    const got = zone && zone.result && zone.result.value;
+    if (!Array.isArray(got) || got[0] !== got[1]) return restart(`the first tab reads the zone ${JSON.stringify(got && got[0])}, not ${JSON.stringify(x.timezone)}`);
+    log(`live image: identity applied in ${Date.now() - t0} ms (zone ${got[0]}, screen ${x.screen.width}x${x.screen.height}, window ${x.window.width}x${x.window.height})`);
+    return true;
+  }
 
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
-  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
+  function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }, parent, browser, apart) {
     const q = (method, params) => send(ws, method, params, s);
+    if (t.type === 'page') pageSessions.set(t.targetId, s);
+    // A live image before its release: nothing of a browser's own yet.
+    if (!f) { if (waitingForDebugger) q('Runtime.runIfWaitingForDebugger').catch(() => {}); return Promise.resolve(); }
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [], { page: pageScript, worker: workerScript } = scripts[consoleEvents() ? 1 : 0];
+    // A live image's Chromium gives every new window its builder's size (its --window-size): a new
+    // tab in a new window, a new browser context's page, the page the keeper reopens, a popup
+    // opened with no size. Such a window gets the fingerprint's size and place before its page
+    // runs, as a Chromium started with the browser's own --window-size would have made it. A
+    // window of any other size (a popup that asked for one, one the client set) is left alone.
+    const resize = LIVE && t.type === 'page' ? (async () => {
+      const w = await send(ws, 'Browser.getWindowForTarget', { targetId: t.targetId });
+      const b = w && w.bounds;
+      if (!b || b.width !== BUILDER_WINDOW[0] || b.height !== BUILDER_WINDOW[1]) return;
+      if (b.width === f.window.width && b.height === f.window.height && b.left === 0 && b.top === f.workArea.top) return;
+      await send(ws, 'Browser.setWindowBounds', { windowId: w.windowId, bounds: { left: 0, top: f.workArea.top, width: f.window.width, height: f.window.height } });
+    })() : null;
     if (t.type === 'page' || t.type === 'iframe') {
       all.push(
         q('Emulation.setUserAgentOverride', ua),
@@ -245,6 +779,8 @@ function startInjector() {
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
+      // The start page: there before this session (not held for it), the first page of a new Chromium.
+      if (HUMAN && t.type === 'page' && !waitingForDebugger && focusedOn !== browser) { focusedOn = browser; all.push(q('Page.bringToFront')); }
     } else if (t.type === 'worker' || t.type === 'shared_worker' || t.type === 'service_worker') {
       all.push(
         q('Network.setUserAgentOverride', ua),
@@ -256,20 +792,85 @@ function startInjector() {
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
     }
-    if (waitingForDebugger) all.push(q('Runtime.runIfWaitingForDebugger'));
-    Promise.all(all).catch(() => {});
+    if (t.type === 'iframe') captchaSolver()?.watch({ send: (m, p, x) => send(ws, m, p, x), page: parent, frame: s, target: t, log }).catch(() => {});
+    // Chromium lets a held target go as soon as it reads the release, with a command for its
+    // renderer still on its way: so the release goes once everything before it is answered (or
+    // after PREPARE_WAIT_MS: a target is never held for good), a live image's window sized first.
+    // A tab apart goes at once (above).
+    const release = () => (resize ? resize.then(() => q('Runtime.runIfWaitingForDebugger')) : q('Runtime.runIfWaitingForDebugger'));
+    if (waitingForDebugger && apart) all.push(release());
+    else if (resize) all.push(resize);
+    let answered = false;
+    const done = Promise.race([Promise.all(all).catch(() => {}).then(() => { answered = true; }), sleep(PREPARE_WAIT_MS)]).then(() => {
+      // A tab apart has no renderer to answer until its first answer comes: no news then.
+      if (!answered && !apart) log(`warn: ${t.type} ${t.targetId} not prepared in ${PREPARE_WAIT_MS} ms; let go without all its answers`);
+    });
+    return waitingForDebugger && !apart ? done.then(() => q('Runtime.runIfWaitingForDebugger')) : done;
+  }
+
+  /** A document request paused at the browser (holdDocuments): it goes on once its page is
+   *  prepared, or after PREPARE_WAIT_MS. A frame the session has not attached is a page whose
+   *  attach is on its way (Chromium tells the session of a page made with a URL after its request
+   *  starts) or a page's own frame, which goes at once. A tab apart from its opener goes at once:
+   *  it is prepared only once this has gone. Only a new tab's own first request (a tab apart's, or
+   *  a page made with a URL: one paused before its page was attached, or the one the relay saw
+   *  created) gets the fingerprint's client hints; any other goes on as it came, a client's own
+   *  override of them kept. */
+  async function admit(ws, { requestId, frameId, request }) {
+    injector.admitting++;
+    const first = firsts.get(frameId);
+    if (first) firsts.delete(frameId);
+    const t = injector.targets.get(frameId), unseen = !t || !t.seen;
+    const page = first ? true : !unseen ? t.type === 'page'
+      : (await send(ws, 'Target.getTargetInfo', { targetId: frameId }))?.targetInfo?.type === 'page';
+    if (page && !first) await prepared(frameId);
+    const own = page && (first || unseen || fresh.has(frameId));
+    if (own) fresh.delete(frameId);
+    const headers = own && hinted(request && request.headers, meta);
+    send(ws, 'Fetch.continueRequest', headers ? { requestId, headers } : { requestId });
+    if (first) first();
+    if (injector.ws !== ws) return;
+    injector.admitting--;
+    unpause();
   }
 }
 
+// solve_captchas (guest/captcha-solver.cjs): the create writes the solver beside the launch
+// settings, and every out-of-process frame is offered to it, and every event of the injector's
+// session passed on (it counts the navigations of the frame it works on). Without the file, nothing. It is
+// looked for each second through the proxy's first 15 minutes too, so it loads within a second of
+// the create writing it, and the create proves it from the log line (image.ts
+// captchaSolverInstallCmd); one that does not load says so there, and the create fails.
+const SOLVER_FILE = process.env.PT_CAPTCHA_SOLVER_FILE || '/var/lib/pt-browser-launch/captcha-solver.cjs';
+let solver;
+function captchaSolver() {
+  if (!solver && require('fs').existsSync(SOLVER_FILE)) {
+    try { solver = require(SOLVER_FILE); log('the CAPTCHA solver is loaded'); } catch (e) { log('the CAPTCHA solver does not load:', e.message); solver = { watch: async () => {} }; }
+  }
+  return solver;
+}
+const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
+
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 
-// The page targets discovery has reported and Chromium has not destroyed.
-const keeper = { pages: new Set(), timer: 0, opening: false };
+// The page targets discovery has reported and Chromium has not destroyed; `fails`, the session's
+// tries that failed in a row.
+const keeper = { pages: new Set(), timer: 0, opening: false, fails: 0 };
 
 function startKeeper() {
   const pages = keeper.pages;
-  let ws = null;
-  const retry = (ms) => { ws = null; pages.clear(); clearTimeout(keeper.timer); setTimeout(startKeeper, ms || 1000); };
+  let ws = null, over = false;
+  // Whatever ends this session starts the next one, once: no Chromium yet, the session closing, or
+  // a handshake that fails. Node 22 fires only `error` for a refused or broken handshake (no
+  // `close`), so a keeper that waited for `close` never came back, and the browser kept no page
+  // from then on. A socket that fails can fire both; only the first starts a try. Tries that fail
+  // in a row wait CHROMIUM_POLL_MS, then twice as long each time, up to KEEP_RETRY_MAX_MS; a
+  // session whose discovery is answered starts the count again.
+  const retry = (ms) => {
+    if (over) return;
+    over = true; ws = null; pages.clear(); clearTimeout(keeper.timer);
+    setTimeout(startKeeper, ms ?? Math.min(KEEP_RETRY_MAX_MS, CHROMIUM_POLL_MS * 2 ** keeper.fails++));
+  };
   (async () => {
     const path = await browserPath();
     if (!path) return retry(CHROMIUM_POLL_MS);
@@ -286,15 +887,18 @@ function startKeeper() {
     const check = () => {
       clearTimeout(keeper.timer);
       keeper.timer = !pages.size && setTimeout(async () => {
-        if (pages.size || keeper.opening || ws !== sock) return;
+        // A live image holds no page until its release; its first tab is the injector's (liveApply),
+        // and the image's Chromium that the supervisor is replacing gets none.
+        if (pages.size || keeper.opening || ws !== sock || !released() || (LIVE && path === imageBrowser && liveMode() !== 'live')) return;
         keeper.opening = true;
         await call('Target.createTarget', { url: 'about:blank' });
         keeper.opening = false;
         log('no page: opened one');
       }, KEEP_PAGE_MS);
     };
-    sock.onerror = () => {};
-    sock.onclose = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    const end = () => { for (const r of pending.values()) r(); pending.clear(); if (ws === sock) retry(); };
+    sock.onerror = end;
+    sock.onclose = end;
     sock.onmessage = (m) => {
       const msg = JSON.parse(m.data), p = msg.params || {}, t = p.targetInfo || {};
       if (msg.id) { const r = pending.get(msg.id); pending.delete(msg.id); return r?.(msg.result); }
@@ -305,7 +909,7 @@ function startKeeper() {
     };
     sock.onopen = async () => {
       // A session closed before discovery answered is retried by its close, not used.
-      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) check();
+      if (await call('Target.setDiscoverTargets', { discover: true }) && ws === sock) { keeper.fails = 0; check(); }
       else sock.close();
     };
   })().catch(() => retry());
@@ -315,6 +919,30 @@ function startKeeper() {
 
 /** The targets whose Runtime.enable the proxy answers. */
 const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
+/**
+ * Camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4): a client library's own names out of
+ * the code it has a page run, where a page reads them in a stack. Playwright evaluates through a
+ * class it names UtilityScript, so an error made under a page.evaluate (a getter the page hooked,
+ * a native that throws) has a frame "at UtilityScript.evaluate"; Puppeteer gives every script it
+ * runs a //# sourceURL=pptr:... (older ones __puppeteer_evaluation_script__, and Playwright's
+ * __playwright_evaluation_script__). rebrowser's bot detector names the library from either
+ * (sourceUrlLeak, and its native-tampering check's automationFrameIn). So the class gets a name
+ * of this proxy's (random per proxy: no constant for a page to look for) and those script URLs
+ * go: such a frame then reads "<anonymous>", as one a DevTools console evaluates does. Only in
+ * the code a client sends to run (Runtime.evaluate, callFunctionOn, compileScript and
+ * Page.addScriptToEvaluateOnNewDocument); every name is changed the same way in every message,
+ * so the code runs as sent. Off (wave 3, none): every message as it came.
+ */
+const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
+const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
+const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
+const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
+/** The message with the client's names out (CLIENT_NAMES), or null when it has none. */
+function clientNames(text) {
+  if (!CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
+  return text.replace(/\bUtilityScript\b/g, CLASS_NAME)
+    .replace(/\/\/[#@] sourceURL=(?:pptr:[^"\\\s]*|__puppeteer_evaluation_script__|__playwright_evaluation_script__)/g, '');
+}
 /** The world a frame's document is read through while the client has named none of its own. */
 const WORLD = '__pt_world__';
 /** Ids of the proxy's own commands on a client's connection: far above any client's count, and
@@ -327,6 +955,8 @@ const FIRST_ID = 2e9, LAST_ID = 2 ** 31 - 1;
 const MAX_MESSAGE = 256 * 1024 * 1024;
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
+/** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
+const MOUSE_FORCE = 0.5;
 /** What Playwright's setContent logs, from its utility world, right after document.open(), and
  *  waits for as a console message before it waits for the load (its frames.ts setContent). */
 const SET_CONTENT = /"(--playwright--set--content--[\w-]{1,128}--)"/;
@@ -397,6 +1027,40 @@ const stubFor = (name, secret) => `(() => { const g = globalThis, n = ${JSON.str
 /** Called on the stand-in, once the binding has replaced it: each kept call, through the binding. */
 const FLUSH = 'function (k, n) { const q = this(k); if (Array.isArray(q)) for (const p of q) globalThis[n](p); }';
 
+/** Agent-client compatibility (image.ts AGENT_COMPAT_ENV, the org's flags.browser_agent_compat): input
+ *  focus and upload paths, below.
+ *
+ *  Input focus. A tab that is not in
+ *  front draws no frames, so Chromium holds a mouse move for it until its 5 s fallback and a
+ *  screenshot waits for a frame. agent-browser drives the tab it attached to without bringing it to
+ *  the front (Playwright turns on focus emulation for every page it drives; agent-browser only for
+ *  `tab keep live`), so once another tab was in front, each of its clicks took 5 s (Dev 2026-12-05:
+ *  5018-5034 ms per Input.dispatchMouseEvent, the same against a local Chrome). With this on, the
+ *  first input, screenshot or screencast a client sends on a page's session goes after
+ *  Emulation.setFocusEmulationEnabled on that same session: the page draws and has the focus while
+ *  that client is attached, as a tab does once a person switches to it, and Chromium ends it with
+ *  the session. Once per session, so a client's own later setFocusEmulationEnabled stands. */
+const AGENT_COMPAT = process.env.PT_BROWSER_AGENT_COMPAT === '1';
+/** Upload paths. DOM.setFileInputFiles names files on the browser's own machine. A client on another
+ *  machine (agent-browser `upload`, Playwright's setInputFiles over connectOverCDP) sends its own local
+ *  path, which does not exist here, and Chromium then sets a file of 0 bytes under that name without
+ *  an error (Dev 2026-12-05: `upload #f ./up.txt` answered Done and the page read up.txt, 0 bytes).
+ *  With this on, a call that names a path that is not a readable file here is answered with an error
+ *  that says where to put the file (the sandbox files API), and never reaches Chromium. */
+const UPLOAD_HELP = "is not a file on the browser's machine. A Platinum browser runs on its own machine: write the file there first "
+  + '(PUT /v1/sandboxes/{sandbox_id}/files?path=<the same path>), then pass that path';
+/** The first path of a DOM.setFileInputFiles call that is not a readable regular file here, or null. */
+function missingUpload(files) {
+  if (!Array.isArray(files)) return null;
+  const fs = require('fs');
+  for (const f of files) {
+    if (typeof f !== 'string') return String(f);
+    try { const st = fs.statSync(f); if (!st.isFile()) return f; fs.accessSync(f, fs.constants.R_OK); } catch { return f; }
+  }
+  return null;
+}
+const NEEDS_FRONT = /"method"\s*:\s*"(Input\.(dispatch(Mouse|Key|Touch|Drag)Event|insertText|imeSetComposition|synthesize\w+Gesture|emulateTouchFromMouseEvent)|Page\.(captureScreenshot|startScreencast))"/;
+
 /** Relays one client connection (c, the client's side; u, Chromium's socket with the upgrade
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
@@ -406,7 +1070,9 @@ function hide(c, u, first) {
   const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
   const key = (sessionId, id) => `${sessionId || ''} ${id}`;
   // What a binding's stand-in (stubFor) answers with its queue: no page knows it.
-  const secret = require('crypto').randomBytes(16).toString('hex');
+  // From the kernel, never node's own generator: in a live image this process was started in the
+  // builder, so its generator's state is every clone's (image.ts LIVE_SH).
+  const secret = urandom(16).toString('hex');
   // Backpressure: a destination that buffers pauses its source until it drains.
   const write = (to, from, ...bufs) => {
     let ok = true;
@@ -414,6 +1080,16 @@ function hide(c, u, first) {
     if (!ok && !from.isPaused()) { from.pause(); to.once('drain', () => from.resume()); }
   };
   const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); write(c, u, frameHead(1, b.length), b); };
+  // A page created with a URL navigates as Chromium makes it, before any session holds it (part 2):
+  // the client's Target.createTarget, and all it sends after, waits until the injector pauses
+  // document requests; `creating`, by the command's id, ends that pause once the page is prepared.
+  let gates = 0, gated = [];
+  const creating = new Map();
+  const up = (...bufs) => (gates ? void gated.push(bufs) : write(u, c, ...bufs));
+  const gate = (p) => {
+    gates++;
+    p.then(() => { if (--gates) return; const q = gated; gated = []; for (const b of q) write(u, c, ...b); });
+  };
   const emit = (sessionId, method, params) => toClient({ method, params, sessionId });
   /** One command of the proxy's own in a client's session: its result, or null. */
   const call = (sessionId, method, params) => new Promise((resolve) => {
@@ -490,15 +1166,51 @@ function hide(c, u, first) {
     toClient({ id, result: {}, sessionId });
   }
 
-  const fromClient = frames(true, (p, raw, op) => {
-    if (!p) return write(u, c, raw);
-    const text = p.toString();
+  /** Input focus (AGENT_COMPAT above): a page's session is put in front of its first command that
+   *  needs it, before that command, once. The answer is the proxy's own and reaches no client. */
+  const fronted = new Set();
+  const front = (text) => {
+    if (!NEEDS_FRONT.test(text)) return;
+    const sid = /"sessionId"\s*:\s*"([^"]+)"/.exec(text)?.[1];
+    if (!sid || fronted.has(sid) || sessions.get(sid)?.type !== 'page') return;
     let m = null;
-    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument))"/.test(text)
-      || text.includes('--playwright--set--content--')) {
+    try { m = JSON.parse(text); } catch { return; }
+    if (m.sessionId !== sid || !NEEDS_FRONT.test(`"method":"${m.method}"`)) return;
+    fronted.add(sid);
+    call(sid, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  };
+
+  const fromClient = frames(true, (p, raw, op) => {
+    if (!p) return up(raw);
+    const text = p.toString();
+    if (AGENT_COMPAT) {
+      front(text);
+      if (text.includes('"DOM.setFileInputFiles"')) {
+        let u2 = null;
+        try { u2 = JSON.parse(text); } catch { /* Chromium answers it */ }
+        const missing = u2 && u2.method === 'DOM.setFileInputFiles' && missingUpload((u2.params || {}).files);
+        if (missing) {
+          return toClient({ id: u2.id, error: { code: -32000, message: `DOM.setFileInputFiles: ${JSON.stringify(missing).slice(0, 300)} ${UPLOAD_HELP}` },
+            ...(u2.sessionId ? { sessionId: u2.sessionId } : {}) });
+        }
+      }
+    }
+    let m = null;
+    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
+      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
+    // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
+    if (HUMAN && m && m.method === 'Input.dispatchMouseEvent' && m.params && m.params.force === undefined && (m.params.pointerType ?? 'mouse') === 'mouse') {
+      m.params.force = MOUSE_FORCE;
+      p = Buffer.from(JSON.stringify(m));
+    }
     const s = m && sessions.get(m.sessionId), q = (m && m.params) || {};
+    if (m && m.method === 'Target.createTarget' && typeof q.url === 'string' && !/^(about:blank)?$/.test(q.url)) {
+      const h = holdDocuments();
+      // Never held for good: a session that does not answer lets the command go as it would.
+      if (h) { creating.set(m.id, { sessionId: m.sessionId, end: h.end }); gate(Promise.race([h.on, sleep(PREPARE_WAIT_MS)])); }
+    }
     if (s) {
       if (m.method === 'Runtime.enable') return enable(m.sessionId, s, m.id).catch(close);
       if (m.method === 'Runtime.disable') { s.on = false; s.contexts.clear(); s.bindings.clear(); return toClient({ id: m.id, result: {}, sessionId: m.sessionId }); }
@@ -528,7 +1240,8 @@ function hide(c, u, first) {
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
-    write(u, c, frameHead(op, p.length, true), p);
+    if (op === 1 && camoWave4()) { const renamed = clientNames(text); if (renamed !== null) p = Buffer.from(renamed); }
+    up(frameHead(op, p.length, true), p);
   }, MAX_MESSAGE);
 
   const fromChromium = frames(false, (p, raw, op) => {
@@ -536,8 +1249,19 @@ function hide(c, u, first) {
     if (!p) return write(c, u, raw);
     const h = /^\{"(?:id":(\d+)|method":"(Target\.attachedToTarget|Target\.detachedFromTarget|Page\.frameNavigated|Page\.frameDetached)")/.exec(p.toString('latin1', 0, 64));
     const id = h && Number(h[1]);
-    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id))) return pass();
+    if (!h || (h[1] && id < FIRST_ID && !worlds.has(id) && !creating.has(id))) return pass();
     const m = JSON.parse(p.toString()), q = m.params || {}, s = sessions.get(m.sessionId);
+    const made = h[1] && creating.get(id);
+    if (made && made.sessionId === m.sessionId) {
+      creating.delete(id);
+      const page = m.result && m.result.targetId;
+      if (page) {
+        fresh.add(page);
+        setTimeout(() => fresh.delete(page), 2 * PREPARE_WAIT_MS);
+        prepared(page).then(made.end);
+      } else made.end();
+      return pass();
+    }
     if (h[1] && mine.has(key(m.sessionId, id))) { mine.get(key(m.sessionId, id))(m.result || null); return mine.delete(key(m.sessionId, id)); }
     if (h[1] && !worlds.has(id)) return pass();
     if (worlds.has(id)) {
@@ -598,25 +1322,48 @@ function cdpFilter() {
     catch (e) { log('restricted CDP: the filter does not load:', e.message); }
     return false;
   }
-  return process.env.PT_BROWSER_CDP_ACCESS === 'restricted' ? false : null;
+  return process.env.PT_BROWSER_CDP_ACCESS === 'restricted' || (LIVE && liveOpts().PT_BROWSER_CDP_ACCESS === 'restricted') ? false : null;
 }
 
 const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+/** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
+let clients = 0;
+/** A refusal that names why: the code as a header and as the body. */
+const refuseWith = (s, status, code) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nX-PT-Browser-Error: ' + code
+  + '\r\nContent-Type: text/plain\r\nContent-Length: ' + Buffer.byteLength(code) + '\r\n\r\n' + code);
 const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
 srv.on('upgrade', async (q, c, head) => {
   c.on('error', () => {});
   if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
   if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (const end = Date.now() + INJECTOR_WAIT_MS; !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+  for (const end = Date.now() + EXIT_HOLD_WAIT_MS; fs.existsSync(EXIT_HOLD_FILE) && !exitRefused() && Date.now() < end && !c.destroyed;) await sleep(EXIT_HOLD_POLL_MS);
+  const refused = exitRefused();
+  if (refused) return refuseWith(c, '502 Bad Gateway', refused);
+  if (fs.existsSync(EXIT_HOLD_FILE)) return refuseWith(c, '504 Gateway Timeout', 'browser_not_ready');
+  // A live image before its release lets a client from inside the guest through at once (the
+  // builder's watch: it must never count a miss there). Every other client is held until the
+  // identity is applied, up to UPGRADE_WAIT_MS from its arrival: the session is marked ready only
+  // after the release (the create's whole env, the guest's clock, the zone, the kills) and the
+  // identity, so a client that connects the moment its create answers (the CP answers once this
+  // proxy listens, which a live image's has since the bake) waits for both, and a Chromium the
+  // supervisor restarts (about 2 s) too. Its options and filter are read once it is let in.
+  const builderWatch = LIVE && local(c) && !released();
+  if (!builderWatch) {
+    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+    // A live browser whose identity is still not on never fails open: the image's identity is not
+    // the browser's (a regular one lets a client through without its fingerprint, as before).
+    if (LIVE && !injector.ok) return refuse(c, '503 Service Unavailable');
+  }
   let path = await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
     await sleep(CHROMIUM_POLL_MS);
     path = await browserPath();
   }
   if (!path) return refuse(c, '503 Service Unavailable');
-  // Asked last, so a filter the create wrote while this upgrade waited is the one it gets.
-  const f = cdpFilter(), events = consoleEvents();
+  // Asked last, so a filter the create wrote while this upgrade waited is the one it gets. The
+  // builder's watch (a live image before its release) goes through unfiltered: nothing is a
+  // browser's yet.
+  const f = builderWatch ? null : cdpFilter(), events = builderWatch ? false : consoleEvents();
   if (f === false) return refuse(c, '503 Service Unavailable');
   let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:' + CHROMIUM_PORT + '\r\n';
   for (let i = 0; i < q.rawHeaders.length; i += 2) {
@@ -624,7 +1371,14 @@ srv.on('upgrade', async (q, c, head) => {
     if (keep.has(h) && !(h === 'sec-websocket-extensions' && (f || !events))) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
   }
   const u = net.connect(CHROMIUM_PORT, '127.0.0.1');
-  const end = () => { u.destroy(); c.destroy(); };
+  let gone = 0;
+  clients++;
+  const end = () => {
+    u.destroy(); c.destroy();
+    // Once Chromium has dropped the client's session (and with it any download behavior it set), and
+    // no client is left whose own behavior this would replace.
+    if (!gone++) { clients--; for (const ms of [200, 1500]) setTimeout(() => !clients && injector.dl && injector.dl(), ms); }
+  };
   u.on('error', end); u.on('close', end); c.on('close', end);
   u.on('connect', () => {
     u.setNoDelay(true); c.setNoDelay(true);

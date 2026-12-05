@@ -15,6 +15,10 @@
 // as a CDP URL does), on rotate (POST /cdp-url {rotate}: the generation moves), when revoked
 // (token_revocations, by link), and, for a handoff's link, when the handoff ends.
 //
+// A headful browser's link also opens its display stream (rfbScope.ts): the same token on the same
+// host, path SCREEN_PATH (`screen_url`). The relay takes it as it takes the CDP link, and filters
+// RFB to the link's mode instead of CDP. A browser's CDP URL never opens it through a control plane.
+//
 // The handoff: a person takes the browser for a while. POST /handoff mints a control link bound
 // to it, and until it ends (complete, or its timeout) the connections made with the browser's CDP
 // URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
@@ -32,14 +36,19 @@ import { ulid } from 'ulid';
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { tokenRevocations } from '../db/schema';
+import { sandboxes, templates, tokenRevocations } from '../db/schema';
 import { browsers } from './schema';
 import { orgScope } from '../api/_helpers';
 import { previewTokenSecret } from '../hmac';
 import { publicAppOrigin } from '../publicUrl';
 import { auditRaw } from '../audit';
+import { browserDisplayStreamEnabled } from '../config';
 import type { AuthCtx } from '../auth';
-import { BrowserError, cdpUrl } from './service';
+import { BrowserError, cdpUrl, resumeBrowser } from './service';
+import { execInvm } from '../invmAgent';
+import { captchaHoldClearCmd, captchaHoldCmd, kindOfTemplate, SCREEN_PATH } from './image';
+import { holdRecorder, releaseRecorder } from './recordingCollect';
+import { HANDOFF_HOLD_MARGIN_MS } from './recordingGuest';
 import { LIVE_MODES, type HandoffBlock, type LiveMode } from './liveScope';
 
 export const LIVE_TTL_DEFAULT_S = 3600;
@@ -107,7 +116,10 @@ export const revocationKey = (browserId: string, linkId: string) => `live:${brow
 
 // ── links ───────────────────────────────────────────────────────────────────
 
-export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; expires_at: string };
+/** `screen_url`: a headful browser's display stream for the same link (rfbScope.ts); null for a
+ *  headless browser, whose view is the CDP screencast, for a drive link (screenFor), and while
+ *  flags.browser_display_stream is off for the org. */
+export type LiveUrl = { id: string; mode: LiveMode; url: string; cdp_url: string; screen_url: string | null; expires_at: string };
 
 /** The page that shows a link (apps/web app/live): the CDP URL rides in the fragment, which no
  *  server sees, so the token is never in an access log or a Referer. */
@@ -119,6 +131,29 @@ export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserR
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
   if (!row || !row.sandboxId) throw new BrowserError(404, 'not_found', 'browser not found');
   return row;
+}
+
+/**
+ * Whether a link of this mode gets the display stream. A drive link does not: it can send a tab to a
+ * private address (a public page redirects there), and its CDP view then shows that tab nothing
+ * (liveScope.ts driveTarget); the display shows whatever tab is in front, so it would show it. A view
+ * or control link cannot move a tab, and its CDP view shows any page (liveTarget), as the display does.
+ * The dashboard pairs a view link with its drive link for the screen. Decided 2026-12-05 (#4018).
+ */
+export const screenFor = (mode: LiveMode) => mode !== 'drive';
+
+/** Whether a browser's sandbox runs a headful template, whose display a live link can stream. */
+export async function isHeadful(sandboxId: string): Promise<boolean> {
+  const [r] = await db.select({ name: templates.name }).from(sandboxes)
+    .leftJoin(templates, eq(templates.id, sandboxes.templateId)).where(eq(sandboxes.id, sandboxId)).limit(1);
+  return kindOfTemplate(r?.name) === 'headful';
+}
+
+/** The display stream's URL for a link's CDP URL: the same host and token, SCREEN_PATH. */
+export function screenUrlOf(cdp: string): string {
+  const u = new URL(cdp);
+  u.pathname = SCREEN_PATH;
+  return u.toString();
 }
 
 /** The generation a preview token was minted at (its payload's `g`): this control plane minted it. */
@@ -144,7 +179,10 @@ export async function createLiveUrl(
   const x = handoff ? handoff.expiresAt : Math.floor(Date.now() / 1000) + ttlS;
   host.searchParams.set('t', mintLiveToken({ s: row.sandboxId!, b: row.id, o: row.orgId, m: mode, k: linkId, g, x, ...(handoff ? { h: handoff.id } : {}) }));
   const cdp = host.toString();
-  return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, expires_at: new Date(x * 1000).toISOString() };
+  // Behind flags.browser_display_stream (per org: browserDisplayStream). A drive link has none: its scope keeps
+  // its tabs off private addresses (liveScope.ts driveTarget), and the display would show them (screenFor).
+  const screen = screenFor(mode) && browserDisplayStreamEnabled(row.orgId) && await isHeadful(row.sandboxId!) ? screenUrlOf(cdp) : null;
+  return { id: linkId, mode, url: livePageUrl(cdp), cdp_url: cdp, screen_url: screen, expires_at: new Date(x * 1000).toISOString() };
 }
 
 /**
@@ -167,6 +205,8 @@ export type HandoffStatus = 'active' | 'done' | 'failed' | 'timeout';
 export type HandoffRecord = {
   id: string; browser_id: string; org_id: string; sandbox_id: string; status: HandoffStatus; block: HandoffBlock;
   instructions: string | null; link_id: string; started_at: string; expires_at: string; ended_at: string | null; note: string | null;
+  /** The browser has solve_captchas: its solver is held for the handoff (captchaHold). */
+  captcha_hold?: boolean;
   /** When control links take input at the latest: HANDOFF_SETTLE_MS after written_at. Until
    *  openHandoffInput sets it, the handoff's expiry: input waits. */
   input_at?: string;
@@ -178,7 +218,7 @@ export type HandoffRecord = {
   previous?: { id: string; status: HandoffStatus; note: string | null; ended_at: string | null };
 };
 /** What a read shows: no link id, no org. */
-export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id'>;
+export type HandoffView = Omit<HandoffRecord, 'browser_id' | 'org_id' | 'sandbox_id' | 'link_id' | 'captcha_hold'>;
 export const handoffView = (r: HandoffRecord): HandoffView => ({
   id: r.id, status: r.status, block: r.block, instructions: r.instructions,
   started_at: r.started_at, expires_at: r.expires_at, ended_at: r.ended_at, note: r.note,
@@ -204,11 +244,38 @@ export function onHandoffChange(h: { started: typeof onStarted; ended: typeof on
   onStarted = h.started; onEnded = h.ended; onRevoked = h.revoked;
 }
 
+/**
+ * A solve_captchas browser's solver makes no try while a person has the browser: its guest gets the
+ * handoff's end and id in image.ts CAPTCHA_HOLD_FILE at the start (`untilMs`), and loses the file at
+ * the end (`untilMs` null) if it still names that handoff, so a late clear of an earlier one leaves
+ * a newer hold. Whether the guest did it: a start that cannot hold the solver fails (startHandoff).
+ * Past the handoff's end the file holds nothing, so a timeout needs no write.
+ */
+async function captchaHold(sandboxId: string, handoffId: string, untilMs: number | null): Promise<boolean> {
+  const what = untilMs === null ? 'cleared' : 'written';
+  try {
+    const r = await execInvm(sandboxId, untilMs === null ? captchaHoldClearCmd(handoffId) : captchaHoldCmd(untilMs, handoffId), 10_000);
+    if ((r?.exit_code ?? 1) === 0) return true;
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what} (exit ${r?.exit_code ?? 'none'})`);
+  } catch (e) {
+    console.warn(`[browsers] ${sandboxId}: the CAPTCHA solver's hold was not ${what}: ${(e as Error).message}`);
+  }
+  return false;
+}
+
 export const rowsOf = (r: unknown) => (Array.isArray(r) ? r : ((r as { rows?: unknown[] })?.rows ?? [])) as any[];
 export const asRecord = (v: unknown): HandoffRecord | null => {
   const o = typeof v === 'string' ? JSON.parse(v) : v;
   return o && typeof o === 'object' && typeof (o as HandoffRecord).id === 'string' ? (o as HandoffRecord) : null;
 };
+
+/** After a handoff ends: a block "all" hold on a recorded browser's recorder is released (best
+ *  effort; the hold runs out at the handoff's timeout by itself). */
+async function releaseRecording(r: HandoffRecord): Promise<void> {
+  if (r.block !== 'all') return;
+  const [b] = await db.select({ record: browsers.record }).from(browsers).where(eq(browsers.id, r.browser_id)).limit(1);
+  if (b?.record) await releaseRecorder(r.sandbox_id, r.id);
+}
 
 /** Keys as one parameter (a JSON array), however many: one statement for any number of handoffs. */
 export const keysIn = (keys: string[]) => sql`(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))`;
@@ -230,6 +297,8 @@ export async function expireHandoffs(sandboxIds: string[], client: { execute(q: 
       actorType: 'system', status: 'ok', metadata: { handoff_id: e.id, status: 'timeout' },
     });
     onEnded?.(e);
+    if (e.captcha_hold) void captchaHold(e.sandbox_id, e.id, null);
+    void releaseRecording(e).catch(() => {});
   }
   return ended;
 }
@@ -317,6 +386,11 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   const row = await getBrowserRow(auth, id);
   const sid = row.sandboxId!;
   await expireHandoff(sid);
+  // A paused browser's guest cannot take the solver's hold, and the person's connection would wake it
+  // with none: it is resumed first (waits until Chromium answers). Any other state is left as it is.
+  if (row.solveCaptchas) {
+    try { await resumeBrowser(auth, id); } catch (e) { if (!(e instanceof BrowserError && e.code === 'browser_not_paused')) throw e; }
+  }
   const hid = `hnd_${ulid()}`;
   const started = new Date();
   const expiresAt = Math.floor(started.getTime() / 1000) + input.timeout_seconds;
@@ -328,10 +402,31 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
     started_at: started.toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(), ended_at: null, note: null,
     // Not yet: until the row says when (openHandoffInput), its control links' input waits for the whole handoff.
     input_at: new Date(expiresAt * 1000).toISOString(),
+    ...(row.solveCaptchas ? { captcha_hold: true } : {}),
   };
   if (!(await insertHandoff(rec))) {
     const cur = await readHandoff(sid, row.id);
     throw new BrowserError(409, 'handoff_active', `a handoff is already active on this browser${cur ? ` (${cur.id}, until ${cur.expires_at})` : ''}; complete it first`);
+  }
+  // Before the person's input opens (openHandoffInput, below): the solver holds off from here. A guest
+  // that cannot take the hold fails the start (the handoff ends as failed, so its link opens nothing)
+  // rather than give the person a browser whose solver may click under their hands.
+  if (rec.captcha_hold && !(await captchaHold(sid, hid, expiresAt * 1000))) {
+    await endHandoff(sid, hid, 'failed', 'the browser\'s CAPTCHA solver could not be held for the handoff', { auth, via: 'api' });
+    throw new BrowserError(503, 'browser_not_ready', 'the browser could not hold its CAPTCHA solver for the handoff; retry shortly', 5);
+  }
+  // block "all" is for what the agent must not see, so a recording must not see it either: the
+  // recorder ends its recording and records nothing until the handoff ends (recordings.ts). The
+  // link is answered only once it has acknowledged, so nothing the person does is recorded. A
+  // recorder that does not acknowledge fails the handoff rather than record it.
+  if (input.block === 'all' && row.record) {
+    // Its own file, naming no boot: it holds across a pause or a restart of the recorder, until the
+    // handoff's end and a margin (recordingGuest.ts HANDOFF_HOLD_MARGIN_MS).
+    try { await holdRecorder(sid, { until: expiresAt * 1000 + HANDOFF_HOLD_MARGIN_MS, reason: 'handoff', nonce: hid }); }
+    catch (e) {
+      await endHandoff(sid, hid, 'failed', 'the session recording could not be paused', { auth, via: 'api' }).catch(() => null);
+      throw new BrowserError(502, 'browser_recording_hold_failed', `the handoff was not started: the browser's session recording could not be paused (${(e as Error).message})`);
+    }
   }
   // If input_at cannot be written the handoff ends: until it is, its input waits for good.
   let opened: { input_at: string; written_at: string } | null = null;
@@ -371,6 +466,8 @@ export async function endHandoff(
     metadata: { handoff_id: ended.id, status: result, via: actor.via },
   });
   onEnded?.(ended);
+  if (ended.captcha_hold) void captchaHold(ended.sandbox_id, ended.id, null);
+  void releaseRecording(ended).catch(() => {});
   return ended;
 }
 

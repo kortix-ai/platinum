@@ -1,0 +1,276 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "template-hot-pages",
+  "pr": 3999,
+  "commit": "3eb728fac6ed",
+  "claim": "A browser template restore replays the wake-up pages its first restore on the host recorded: a 20,000-page wake set faults in 219 -> 75 ms (local CH model).",
+  "metrics": [
+    {
+      "name": "restore start to last touch of a 20,000-page wake set, 2 GiB image, 2 guest threads, no work between touches, p50",
+      "unit": "ms",
+      "before": 218.7,
+      "after": 75.2,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "gcc -O2 -pthread -o /tmp/ub infra/ch/bench/uffd_restore_bench.c && head -c 2147483648 /dev/urandom > /tmp/memory-ranges && cat /tmp/memory-ranges >/dev/null && /tmp/ub /tmp/memory-ranges 2048 20000 0 90 10 warm 2 (PTXP box, 16 vCPU, kernel 6.8.0-88; a userfaultfd model of CH 0007/0008/0010/0012: one fault-handler thread, replay then 512 KiB sweep, 16,384-page head on 4 threads; A = no list, B = the list the first restore recorded; interleaved pairs, p50)"
+    },
+    {
+      "name": "demand faults served while a 20,000-page wake set is touched, same runs, p50",
+      "unit": "count",
+      "before": 18284,
+      "after": 3577,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "gcc -O2 -pthread -o /tmp/ub infra/ch/bench/uffd_restore_bench.c && head -c 2147483648 /dev/urandom > /tmp/memory-ranges && cat /tmp/memory-ranges >/dev/null && /tmp/ub /tmp/memory-ranges 2048 20000 0 90 10 warm 2 (PTXP box, 16 vCPU, kernel 6.8.0-88; a userfaultfd model of CH 0007/0008/0010/0012: one fault-handler thread, replay then 512 KiB sweep, 16,384-page head on 4 threads; A = no list, B = the list the first restore recorded; interleaved pairs, p50)"
+    },
+    {
+      "name": "restore start to the last touch of a 20,000-page wake set with 20 us of guest work per touch, p50",
+      "unit": "ms",
+      "before": 403.9,
+      "after": 271.2,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "gcc -O2 -pthread -o /tmp/ub infra/ch/bench/uffd_restore_bench.c && head -c 2147483648 /dev/urandom > /tmp/memory-ranges && cat /tmp/memory-ranges >/dev/null && /tmp/ub /tmp/memory-ranges 2048 20000 20000 90 10 warm 2 (PTXP box, 16 vCPU, kernel 6.8.0-88; a userfaultfd model of CH 0007/0008/0010/0012: one fault-handler thread, replay then 512 KiB sweep, 16,384-page head on 4 threads; A = no list, B = the list the first restore recorded; interleaved pairs, p50)"
+    },
+    {
+      "name": "restore start to the last touch of a 50,000-page wake set, no guest work between touches, p50",
+      "unit": "ms",
+      "before": 484.5,
+      "after": 197.7,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "gcc -O2 -pthread -o /tmp/ub infra/ch/bench/uffd_restore_bench.c && head -c 2147483648 /dev/urandom > /tmp/memory-ranges && cat /tmp/memory-ranges >/dev/null && /tmp/ub /tmp/memory-ranges 2048 50000 0 90 10 warm 2 (PTXP box, 16 vCPU, kernel 6.8.0-88; a userfaultfd model of CH 0007/0008/0010/0012: one fault-handler thread, replay then 512 KiB sweep, 16,384-page head on 4 threads; A = no list, B = the list the first restore recorded; interleaved pairs, p50)"
+    },
+    {
+      "name": "restore start to the last touch of a 20,000-page wake set when the restore touches 70% of the recorded pages, p50",
+      "unit": "ms",
+      "before": 220.7,
+      "after": 109.3,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "gcc -O2 -pthread -o /tmp/ub infra/ch/bench/uffd_restore_bench.c && head -c 2147483648 /dev/urandom > /tmp/memory-ranges && cat /tmp/memory-ranges >/dev/null && /tmp/ub /tmp/memory-ranges 2048 20000 0 70 10 warm 2 (PTXP box, 16 vCPU, kernel 6.8.0-88; a userfaultfd model of CH 0007/0008/0010/0012: one fault-handler thread, replay then 512 KiB sweep, 16,384-page head on 4 threads; A = no list, B = the list the first restore recorded; interleaved pairs, p50)"
+    },
+    {
+      "name": "managed-proxy (US) browser create to first Browser.getVersion answer, one create at a time, p50",
+      "unit": "ms",
+      "before": 4634,
+      "n_before": 7,
+      "where_before": "dev",
+      "source": "browser_first_cdp.ts proxy 8 against https://api-dev.platinum.dev (Dev on 70d96e72c629), 2026-12-03 21:10 UTC: POST /v1/browsers {proxy:{type:managed,country:US}}, then Browser.getVersion on cdp_url, then DELETE; 7 of 8 answered (one edge 504 at 90 s)"
+    },
+    {
+      "name": "bare browser create to first Browser.getVersion answer, one create at a time, p50 (secondary)",
+      "unit": "ms",
+      "before": 2830,
+      "n_before": 6,
+      "where_before": "dev",
+      "source": "browser_first_cdp.ts bare 6 against https://api-dev.platinum.dev (Dev on 70d96e72c629), 2026-12-03 21:27 UTC"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestTemplateHotRecordsOnceThenEveryRestoreReplaysInFirstTouchOrder",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateHotRecordsOnceThenEveryRestoreReplaysInFirstTouchOrder -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With templateHotPrepareTemplate returning before any list work (gh/main: a template restore never records or replays), the test failed: first restore of an image: none(main), want record."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestRestoreCloneHandsCHTheTemplateListBeforeTheSpawn",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRestoreCloneHandsCHTheTemplateListBeforeTheSpawn -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the templateHotPrepare call removed from restoreCloneFrom (gh/main), the guard failed: restoreCloneFrom: hook -1, symlinks 4416, CH start 6638."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestTemplateHotRebakeInvalidatesTheList",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'TestTemplateHotRebakeInvalidatesTheList|TestTemplateHotIdentityFollowsTheMemoryImage' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the identity hashing the template's name instead of meta.json and the image files, both failed: a re-bake must change the image's identity; a rewritten memory-ranges must change the identity."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestTemplateHotRecordFinishedAfterARebakeIsDiscarded",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateHotRecordFinishedAfterARebakeIsDiscarded -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With keep() skipping its identity check, the test failed: a list from the old image was kept in the re-baked template."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestTemplateHotRecordingBounds",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateHotRecordingBounds -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the prefault-done check: a partial list was kept. Without the attempt bound: third restore: record, want none(attempts spent)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestTemplateHotLeavesOtherRestoresAlone",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateHotLeavesOtherRestoresAlone -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the cold-image gate: cold image: record, want none(image cold). With a torn list handed to CH as is: torn list: replay pages=0, want record."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_test.go::TestCHBinaryHasRereadsASwappedBinary",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestCHBinaryHasRereadsASwappedBinary -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the probe cached per path and marker (as the sync.OnceValue probes in pause.go), the test failed: a swapped-in CH with 0012 was not read again."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_linux_test.go::TestTemplateImageResidentReadsThePageCache",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestTemplateImageResidentReadsThePageCache -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/ch/patches/0012-vmm-record-wake-up-pages-for-the-host.patch::hot_record_is_written_once_and_only_when_the_host_asks",
+      "kind": "unit",
+      "command": "build-patched-ch.sh's checkout of kortix-ai/cloud-hypervisor ae713bde with infra/ch/patches applied in order, then cargo test --locked --release -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (18/18; 21/21 with the 0011 draft #2407 applied first)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With write_hot_record writing through record.as_mut() instead of taking the file, the test panicked at its assertion that the record is written once."
+    },
+    {
+      "id": "verify/giga/test_browsers_wake_list.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_wake_list -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/ch-patches.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/ch-patches.test.sh && bash infra/test/ch-supply-pins.test.sh && bash infra/test/deploy-ch.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotDeleteBeforeThePrefaultWithdrawsTheRecordingAndRefunds",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotDeleteBeforeThePrefaultWithdrawsTheRecordingAndRefunds -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With templateHotBeforeKill doing nothing (53d57bf56bdb): delete 1: the record request survived the kill gate. With the refund taken out: delete 1: attempts 1 after the refund, want 0."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotDeleteAfterThePrefaultKeepsTheRecordBeforeTheJailGoes",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotDeleteAfterThePrefaultKeepsTheRecordBeforeTheJailGoes -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With templateHotBeforeKill doing nothing (53d57bf56bdb): the record was lost with the jail (the template dir held no list after the teardown)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestKillGateSettlesATemplateRecordingBeforeItPauses",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestKillGateSettlesATemplateRecordingBeforeItPauses -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the templateHotBeforeKill call taken out of awaitUFFDPrefaultBeforeKill: the record request was still there when the gate paused the vCPUs."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotSampleOnlyWhenARecordingCouldStart",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotSampleOnlyWhenARecordingCouldStart -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the residency sample before the in-flight and attempts checks: restore during a recording: none(recording) after 2 samples, want no sample."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotRecordIsReadWithoutTrustingTheJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotRecordIsReadWithoutTrustingTheJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the record read by os.ReadFile: a list was kept from a symlinked record and from a symlinked snap dir."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotKeepLeavesANewerImagesListAlone",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotKeepLeavesANewerImagesListAlone -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the stale sweep ignoring the meta.json date: a newer image's list was deleted."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotClearsAReusedJail",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotClearsAReusedJail -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the reused-jail cleanup: memory-hot from an earlier restore is still in the reused jail."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_linux_test.go::TestTemplateHotRecordFIFOIsRefused",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotRecordFIFOIsRefused -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_hot_teardown_test.go::TestTemplateHotFailedCopyLeavesNothing",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./cmd/host-agent -run TestTemplateHotFailedCopyLeavesNothing -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_wake_list.py::browsers.restore_wake_list",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check browsers.restore_wake_list (targets.json: dev = https://api-dev.platinum.dev with key_file, allow light+heavy)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "39a044332fe8",
+      "result": "pass",
+      "detail": "browsers.restore_wake_list on Dev (fleet on 70d96e72c629, without this change), run 20261203T214004-35568c: three managed-proxy (US) creates of one template in a row, 4666 / 4121 / 4725 ms, first CDP answer 159 / 136 / 147 ms after each. An earlier run failed at create 2 on an edge 504; that browser read 'Chromium did not answer on its CDP endpoint in time' (the proxy restart #3943 removes).",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.restore_wake_list --out giga-dev-wake.jsonl, 2026-12-03 21:40 UTC"
+    },
+    {
+      "kind": "bench",
+      "commit": "3eb728fac6ed",
+      "result": "pass",
+      "detail": "uffd_restore_bench from this commit, 6 configs, 10 interleaved A/B pairs each, warm image: replay cut the time to touch the wake set 59.4->17.8 ms (5k pages), 218.7->75.2 (20k), 484.5->197.7 (50k), 403.9->271.2 (20k, 20 us work per touch), 887.6->696.4 (50k, 20 us), 220.7->109.3 (20k, 70% overlap).",
+      "source": "bash run-evidence.sh: gcc -O2 -pthread -o ub infra/ch/bench/uffd_restore_bench.c, then for each config (wake pages, think ns, overlap %) in (20000,0,90) (5000,0,90) (50000,0,90) (20000,20000,90) (50000,20000,90) (20000,0,70): ub memory-ranges 2048 WAKE THINK OVERLAP 10 warm 2 on a 2 GiB random image read into the page cache first, 2026-12-03 22:02 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browser create and first CDP answer on Dev with the change",
+      "why": "Needs CH rebuilt with 0012 (deploy-hosts ch=patched) and the host agent rolled; unmerged code never runs on Dev hosts. The same managed-proxy script and browsers.restore_wake_list give the after numbers once both are on a host."
+    },
+    {
+      "what": "demand faults of a real browser restore (ch.log served=) and its wake-set size",
+      "why": "This box has no Dev host SSH key, so the host's ch.log and [perf] lines could not be read; the wake-set sizes above are modeled, from 5,000 to 50,000 pages."
+    },
+    {
+      "what": "the pre-prod gate run on this head",
+      "why": "The lane runs it after ready-for-test; its result is added here when it lands."
+    }
+  ],
+  "rollback": "PT_TEMPLATE_HOT=0 in host.env and an agent restart turn record and replay off; deploy-ch prev returns the CH binary without 0012; or revert. After a bad CH roll: rm snapshot-templates/*/memory-hot.*.attempts lets each image record again.",
+  "links": [
+    "infra/ch/patches/0012-vmm-record-wake-up-pages-for-the-host.patch",
+    "hosts/host-agent/cmd/host-agent/template_hot.go",
+    "infra/ch/bench/uffd_restore_bench.c",
+    "verify/giga/checks_browsers_wake_list.py"
+  ]
+}

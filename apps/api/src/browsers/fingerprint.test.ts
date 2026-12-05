@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import {
-  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, effectiveTypeOf, fingerprintEnv, fingerprintFor, siteFigures,
+  CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, countryZones, effectiveTypeOf, fingerprintEnv, fingerprintFor, heapLimitFor, siteFigures,
+  HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, withViewport,
 } from './fingerprint';
+import { GL } from './webglProfile';
 
 test('the same seed draws the same machine; another seed, another one', () => {
   expect(fingerprintFor('bpf_1', { country: 'DE' })).toEqual(fingerprintFor('bpf_1', { country: 'DE' }));
@@ -158,6 +160,52 @@ test('every generated country draws a zone in that country and leads with its ma
   }
 });
 
+test('a viewport sizes the window around it, on a screen that holds the window in its work area', () => {
+  for (const platform of PLATFORMS) for (let i = 0; i < 40; i++) {
+    const fp = fingerprintFor(`brw_vp_${i}`, { platform });
+    for (const vp of [{ width: 1280, height: 720 }, { width: 500, height: 300 }, { width: 1920, height: 1080 }, { width: 1366, height: 768 }]) {
+      const v = withViewport(fp, vp);
+      expect(v.window).toEqual({ width: vp.width, height: vp.height + HEADLESS_FRAME_HEIGHT });
+      expect(v.screen.width).toBeGreaterThanOrEqual(v.window.width);
+      expect(v.screen.height - v.workArea.top - v.workArea.bottom).toBeGreaterThanOrEqual(v.window.height);
+      // Only the screen and window move: the rest of the machine is the one drawn.
+      const { screen, window, ...rest } = v;
+      const { screen: s0, window: w0, ...rest0 } = fp;
+      expect(rest).toEqual(rest0);
+      // The drawn screen stays whenever it fits.
+      if (fp.screen.width >= v.window.width && fp.screen.height - fp.workArea.top - fp.workArea.bottom >= v.window.height) expect(screen).toEqual(fp.screen);
+    }
+  }
+  // A Linux 1366x768 draw asked for 1280x720 moves to the smallest common screen that holds 1280x863: 1600x900.
+  const small = { ...fingerprintFor('brw_vp_x', { platform: 'linux' }), screen: { width: 1366, height: 768 } };
+  expect(withViewport(small, { width: 1280, height: 720 }).screen).toEqual({ width: 1600, height: 900 });
+  // Nothing common is tall enough for 1920x1080 plus the frame on a Mac with its menu bar: a screen made to fit.
+  const mac = withViewport(fingerprintFor('brw_vp_y', { platform: 'mac' }), { width: 1920, height: 1080 });
+  expect(mac.screen).toEqual({ width: 2560, height: 1440 });
+  const env = fingerprintEnv(withViewport(small, { width: 1280, height: 720 }));
+  expect(env.PT_BROWSER_WINDOW).toBe(`1280,${720 + HEADLESS_FRAME_HEIGHT}`);
+  expect(env.PT_BROWSER_SCREEN).toBe('{0,0 1600x900 workAreaTop=32 workAreaBottom=0}');
+  expect(viewportEnv({ width: 800, height: 600 })).toEqual({ PT_BROWSER_SCREEN: `{0,0 800x${600 + HEADLESS_FRAME_HEIGHT} workAreaTop=0 workAreaBottom=0}`, PT_BROWSER_WINDOW: `800,${600 + HEADLESS_FRAME_HEIGHT}` });
+});
+
+test('a viewport outside what headless Chromium draws is refused, and said why', () => {
+  const L = VIEWPORT_LIMITS;
+  expect(viewportError({ width: L.minWidth, height: L.minHeight })).toBeNull();
+  expect(viewportError({ width: L.maxWidth, height: L.maxHeight })).toBeNull();
+  expect(viewportError({ width: 390, height: 844 })).toContain('viewport.width');
+  expect(viewportError({ width: 1280, height: 4000 })).toContain('viewport.height');
+  expect(viewportError({ width: 1280.5, height: 720 })).toContain('integer');
+});
+
+test('countryZones: the zones a country is drawn from; one zone settles every fingerprint of it', () => {
+  expect(countryZones('de')).toEqual(['Europe/Berlin']);
+  expect(countryZones('US')).toEqual(['America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles']);
+  expect(countryZones('XX')).toEqual([]);
+  // A browser behind a proxy of a one-zone country needs no redraw at the exit (browsers/service.ts):
+  // every seed draws that zone.
+  for (const seed of ['brw_a', 'brw_b', 'bpf_c']) expect(fingerprintFor(seed, { country: 'FR' }).timezone).toBe('Europe/Paris');
+});
+
 test("navigator.connection: Chromium's effective type for the RTT, and its figures per site, the profile's own", () => {
   // net/nqe's thresholds: 272 ms and up is 3g, 1420 2g, 2010 slow-2g.
   expect([100, 271, 272, 1419, 1420, 2009, 2010].map(effectiveTypeOf)).toEqual(['4g', '4g', '3g', '3g', '2g', '2g', 'slow-2g']);
@@ -175,4 +223,75 @@ test("navigator.connection: Chromium's effective type for the RTT, and its figur
   expect(['p1', 'p2', 'p3'].map((p) => { const { rtt, downlink } = fingerprintFor(p).network; return [rtt, downlink]; }))
     .toEqual([[50, 10], [75, 10], [50, 3.4]]);
   expect(fingerprintFor('p2', { platform: 'windows' }).network).toMatchObject({ rtt: 50, downlink: 5.65 });
+});
+
+// ── camouflage wave 3 (browsers.camo_wave3) ─────────────────────────────────
+
+// With it on, the cores moved on purpose (4 on Windows and Linux, what the guest's 2 vCPUs can
+// show; 8 on Apple silicon), four GPU rows were replaced in place (same index, same weight: a
+// profile that drew one draws its replacement), and the heap limit and the WebGL profile are new.
+// Read back through that, every other field is the draw the 33 countries pinned above.
+const REPLACED_GPUS: Record<string, string> = {
+  'ANGLE (Intel, Intel(R) HD Graphics 620 (0x00005916) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F99) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (AMD, AMD Radeon(TM) Vega 3 Graphics (0x000015DD) Direct3D11 vs_5_0 ps_5_0, D3D11)': 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  'ANGLE (Intel, Mesa Intel(R) HD Graphics 620 (KBL GT2), OpenGL 4.6)': 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)',
+};
+const sansWave3 = (f: ReturnType<typeof fingerprintFor>) => {
+  const { jsHeapSizeLimit: _, ...rest } = f;
+  return { ...pinned(rest as typeof f), hardwareConcurrency: undefined, webgl: { vendor: f.webgl.vendor, renderer: REPLACED_GPUS[f.webgl.renderer] ?? f.webgl.renderer } };
+};
+const digestOf = (country: string, map: (f: ReturnType<typeof fingerprintFor>) => unknown, camo: boolean) =>
+  createHash('sha256').update(JSON.stringify(PIN_SEEDS.flatMap((s) =>
+    PLATFORMS.map((platform) => map(fingerprintFor(s, country ? { country, platform } : { platform }, '155.0.8059.84', camo)))))).digest('hex').slice(0, 16);
+
+test('wave 3 moves only the cores and the replaced GPU rows, and adds the heap limit and the WebGL profile', () => {
+  for (const c of Object.keys(PINNED)) expect([c, digestOf(c, sansWave3, true)]).toEqual([c, digestOf(c, sansWave3, false)]);
+  // Off, nothing of wave 3 is drawn at all.
+  for (const platform of PLATFORMS) {
+    const f = fingerprintFor('w3-off', { platform });
+    expect('jsHeapSizeLimit' in f).toBe(false);
+    expect(Object.keys(f.webgl)).toEqual(['vendor', 'renderer']);
+  }
+});
+
+/** Chrome's navigator.deviceMemory for a memory in MiB (approximated_device_memory.cc, Chrome 155):
+ *  the nearer power of two, from 2 to 32 GB on a desktop. */
+const deviceMemoryOf = (mib: number) => {
+  let lower = mib, power = 0;
+  while (lower > 1) { lower >>= 1; power++; }
+  const lo = lower << power, hi = (lower + 1) << power;
+  return Math.min(Math.max((mib - lo <= hi - mib ? lo : hi) / 1024, 2), 32);
+};
+
+test("V8's heap limit for a machine's memory is what Chrome 155 reports", () => {
+  // Measured: Chrome for Testing 155.0.8059.84 on a 33288936 kB machine, and the Dev guest.
+  expect(heapLimitFor(33288936 * 1024)).toBe(4395630592);
+  expect(heapLimitFor(1878 * 2 ** 20)).toBe(1034944512);
+  // From 8 GiB of memory on, the old generation is at its 4 GiB cap.
+  expect(heapLimitFor(16 * 2 ** 30)).toBe(4395630592);
+});
+
+test('wave 3: cores, memory, heap and GPU are one machine, and one a page timing the guest\'s 2 vCPUs can believe', () => {
+  const renderers = new Set<string>();
+  for (let i = 0; i < 300; i++) for (const platform of PLATFORMS) {
+    const f = fingerprintFor(`hw_${i}`, { platform }, undefined, true);
+    // 4 threads on Windows and Linux (a 2-core, 4-thread laptop CPU); every Apple M1 to M3 has 8.
+    expect(f.hardwareConcurrency).toBe(platform === 'mac' ? 8 : 4);
+    // The heap limit is V8's for a memory Chrome rounds to deviceMemory, and below it (creepjs
+    // flags a heap limit larger than deviceMemory).
+    const mib = [...Array(470).keys()].map((k) => 3500 + 10 * k).find((m) => heapLimitFor(m * 2 ** 20) === f.jsHeapSizeLimit);
+    expect(mib).toBeDefined();
+    expect(deviceMemoryOf(mib!)).toBe(f.deviceMemory);
+    expect(f.jsHeapSizeLimit! / 2 ** 30).toBeLessThan(f.deviceMemory);
+    renderers.add(`${platform}|${f.webgl.renderer}`);
+    // Every drawn GPU has Chrome's WebGL profile for it.
+    expect(f.webgl.params?.[GL.MAX_TEXTURE_SIZE]).toBe(16384);
+    expect(f.webgl.ieee).toBe(true);
+  }
+  // No GPU that ships only with a CPU of more threads, and on Linux none that Chrome 155 gives a
+  // WebGPU adapter (Intel Gen12+, NVIDIA): the guest has none.
+  expect([...renderers].filter((r) => /Iris\(R\) Xe|TGL|0x00001638|0x00001F99/.test(r))).toEqual([]);
+  expect([...renderers].filter((r) => r.startsWith('linux|') && /TGL|DG2|NVIDIA/.test(r))).toEqual([]);
+  expect(renderers.size).toBe(10);
 });

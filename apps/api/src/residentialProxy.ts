@@ -38,6 +38,9 @@ interface ResidentialOptions {
    *  sandbox's org (residentialGrants.ts browserProfileOf). null or absent: the
    *  sandbox is its own session. */
   profile?: { orgId: string; profileId: string } | null;
+  /** Which of the session's exits (residentialGrants.ts residentialSessionOf): 0 or
+   *  absent is the session's first; each rotation is a new session, so a new exit. */
+  session?: number;
 }
 
 /** What a provider is given, in no provider's syntax. */
@@ -78,12 +81,30 @@ export interface ResidentialProvider {
  * Anything else (a browser without a profile, a plain sandbox) is keyed by its
  * sandbox, exactly as before: the same input, so a running sandbox keeps its
  * session across this change.
+ *
+ * `session` above 0 is a rotated session: the managed browser's exit check found
+ * the exit outside the country asked for (browsers/proxy.ts applyProxy), and a
+ * new key asks the provider for another exit. 0 adds nothing to the seed, so
+ * every session that was never rotated keeps its key.
  */
 export function residentialSessionKey(sandboxId: string, opts: ResidentialOptions): string {
+  const n = opts.session && Number.isSafeInteger(opts.session) && opts.session > 0 ? opts.session : 0;
   const seed = opts.profile
-    ? `pt-resi-profile:${JSON.stringify([opts.profile.orgId, opts.profile.profileId, opts.country ?? ''])}`
-    : `pt-resi:${sandboxId}`;
+    ? `pt-resi-profile:${JSON.stringify([opts.profile.orgId, opts.profile.profileId, opts.country ?? '', ...(n ? [n] : [])])}`
+    : `pt-resi:${sandboxId}${n ? `#${n}` : ''}`;
   return createHash('sha256').update(seed).digest('hex').slice(0, 16);
+}
+
+/**
+ * One candidate session of a browser's exit race (browsers/exitRace.ts): the `index`-th of
+ * the sessions raced for browser `browserId`, in the same 16-hex shape as
+ * residentialSessionKey, so each provider takes it as it takes any session. Seeded by the
+ * browser, which exists before its sandbox does: the race starts before the sandbox create.
+ * The winner is recorded on the sandbox (residentialGrants.ts RESIDENTIAL_EXIT_KEY) and
+ * replaces the sandbox's own key in every grant of it.
+ */
+export function exitRaceSessionKey(browserId: string, index: number): string {
+  return createHash('sha256').update(`pt-resi-race:${browserId}#${index}`).digest('hex').slice(0, 16);
 }
 
 /** IPRoyal's form of the session key: its first 8 characters, the session every
