@@ -1703,7 +1703,7 @@ async function claimFromPool(
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: 'full' as const, console_events: false };
+    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false };
     // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
     if (gone?.aborted) throw new Error(ABANDONED);
     return { status: 201, body };
@@ -1738,7 +1738,9 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   const auth = poolAuth(orgId);
   const out = await createBrowser(auth, {
     headful: b.kind === 'headful', idle_timeout_minutes: 0,
-    ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}), pool: b,
+    ...(b.country ? { proxy: { type: 'managed', country: b.country } as ProxyRequest } : {}),
+    // Restricted: the create's own restricted path writes the filter and proves it (restrictCdp).
+    ...(b.restricted ? { cdp_access: 'restricted' as const } : {}), pool: b,
   }, null);
   const id = String(out.body.id), sid = String(out.body.sandbox_id);
   try {

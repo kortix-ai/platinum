@@ -30,22 +30,25 @@ import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
   browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled,
 } from '../config';
-import type { BrowserKind } from './image';
+import { RESTRICTED_GENERATION, type BrowserKind } from './image';
 import type { Metadata } from './metadata';
 
-/** One pool of an org: the browser's kind and network (no proxy, or the managed proxy in a country). */
-export type PoolBucket = { kind: BrowserKind; country: string | null };
+/** One pool of an org: the browser's kind, its network (no proxy, or the managed proxy in a country),
+ *  and its CDP access (restricted: the filter written and proven at the fill, as a cold create does). */
+export type PoolBucket = { kind: BrowserKind; country: string | null; restricted?: boolean };
 
-export const bucketName = (b: PoolBucket): string => (b.country ? `${b.kind}:${b.country}` : b.kind);
+export const bucketName = (b: PoolBucket): string => `${b.kind}${b.country ? `:${b.country}` : ''}${b.restricted ? ':restricted' : ''}`;
+const sameBucket = (a: PoolBucket, b: PoolBucket) => a.kind === b.kind && a.country === b.country && !!a.restricted === !!b.restricted;
 
-/** browsers.warm_pool_buckets, parsed: `headless`, `headful`, each optionally `:CC`. Unknown entries are dropped. */
+/** browsers.warm_pool_buckets, parsed: `headless` or `headful`, then optionally `:CC` (the managed proxy
+ *  in that country), then optionally `:restricted` (cdp_access "restricted"). Unknown entries are dropped. */
 export function parseBuckets(spec: string): PoolBucket[] {
   const out: PoolBucket[] = [];
   for (const raw of spec.split(',')) {
-    const m = /^(headless|headful)(?::([A-Z]{2}))?$/.exec(raw.trim());
+    const m = /^(headless|headful)(?::([A-Z]{2}))?(:restricted)?$/.exec(raw.trim());
     if (!m) continue;
-    const b = { kind: m[1] as BrowserKind, country: m[2] ?? null };
-    if (!out.some((x) => x.kind === b.kind && x.country === b.country)) out.push(b);
+    const b: PoolBucket = { kind: m[1] as BrowserKind, country: m[2] ?? null, ...(m[3] ? { restricted: true } : {}) };
+    if (!out.some((x) => sameBucket(x, b))) out.push(b);
   }
   return out;
 }
@@ -59,10 +62,10 @@ export const poolTtlMs = (): number => { try { return Math.max(2, cfgNumber(K.BR
 /**
  * What a create may ask for and still be served from the pool: what the claim sets (the row's name and
  * metadata, the sandbox's idle timeout and run time), and the bucket itself (headful, the managed
- * proxy's country, this region). Anything else a create carries changes the browser itself (a profile,
- * a fingerprint, a viewport, a start page, extensions, credentials, request signing, CAPTCHA solving or
- * mode auto, a recording, restricted CDP, console events, a custom or targeted proxy), so it takes the
- * regular path. A field a later change adds is not in this list, so it takes the regular path too.
+ * proxy's country, restricted CDP, this region). Anything else a create carries changes the browser
+ * itself (a profile, a fingerprint, a viewport, a start page, extensions, credentials, request signing,
+ * CAPTCHA solving or mode auto, a recording, console events, a custom or targeted proxy), so it takes
+ * the regular path. A field a later change adds is not in this list, so it takes the regular path too.
  */
 const CLAIMABLE_FIELDS = new Set(['name', 'idle_timeout_minutes', 'region', 'max_duration_minutes', 'on_expire', 'headful', 'metadata', 'proxy', 'cdp_access']);
 
@@ -74,7 +77,7 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
     if (v === undefined || v === null || v === false || (Array.isArray(v) && v.length === 0)) continue;
     if (!CLAIMABLE_FIELDS.has(k)) return null;
   }
-  if (input.cdp_access !== undefined && input.cdp_access !== 'full') return null;
+  if (input.cdp_access !== undefined && input.cdp_access !== 'full' && input.cdp_access !== 'restricted') return null;
   let country: string | null = null;
   if (input.proxy !== undefined && input.proxy !== null) {
     const p = input.proxy as Record<string, unknown>;
@@ -83,8 +86,8 @@ export function poolBucketOf(input: Record<string, unknown>, buckets: PoolBucket
     if (Object.entries(p).some(([k, v]) => k !== 'type' && k !== 'country' && v !== undefined)) return null;
     country = p.country.toUpperCase();
   }
-  const b: PoolBucket = { kind: input.headful ? 'headful' : 'headless', country };
-  return buckets.some((x) => x.kind === b.kind && x.country === b.country) ? b : null;
+  const b: PoolBucket = { kind: input.headful ? 'headful' : 'headless', country, ...(input.cdp_access === 'restricted' ? { restricted: true } : {}) };
+  return buckets.some((x) => sameBucket(x, b)) ? b : null;
 }
 
 /**
@@ -100,6 +103,9 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     b: bucketName(b), t: templateId, r: region ?? '',
     camo: browserCamoWave(orgId), human: browserHumanLikeEnabled(orgId), act: browserActionSpeedEnabled(orgId),
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
+    // A restricted one was proven at this control plane's filter generation: a release that moves it
+    // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
+    ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
   };
   return `${bucketName(b)}/${createHash('sha256').update(JSON.stringify(cls)).digest('hex').slice(0, 16)}`;
 }

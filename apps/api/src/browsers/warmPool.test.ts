@@ -48,6 +48,29 @@ describe('which creates a pool serves', () => {
   });
 });
 
+describe('restricted buckets', () => {
+  const R = parseBuckets('headless,headless:US:restricted,headful:restricted');
+  test('parsed and named with :restricted after the country', () => {
+    expect(R.map(bucketName)).toEqual(['headless', 'headless:US:restricted', 'headful:restricted']);
+    expect(parseBuckets('headless:restricted:US')).toEqual([]);
+  });
+  test('a restricted create is served only by a restricted bucket of its kind and network, a full one never by one', () => {
+    expect(poolBucketOf({ cdp_access: 'restricted', proxy: { type: 'managed', country: 'US' } }, R)).toEqual({ kind: 'headless', country: 'US', restricted: true });
+    expect(poolBucketOf({ cdp_access: 'restricted', headful: true }, R)).toEqual({ kind: 'headful', country: null, restricted: true });
+    expect(poolBucketOf({ cdp_access: 'restricted' }, R)).toBeNull();
+    expect(poolBucketOf({ proxy: { type: 'managed', country: 'US' } }, R)).toBeNull();
+    expect(poolBucketOf({ headful: true }, R)).toBeNull();
+    expect(poolBucketOf({}, R)).toEqual({ kind: 'headless', country: null });
+    // Restricted with anything else a pooled browser lacks: the regular path.
+    expect(poolBucketOf({ cdp_access: 'restricted', headful: true, credentialIds: ['crd_1'] }, R)).toBeNull();
+  });
+  test('a restricted bucket has its own key', () => {
+    expect(poolClass('org_a', { kind: 'headless', country: 'US', restricted: true }, 'tpl_1', 'eu-west'))
+      .not.toBe(poolClass('org_a', { kind: 'headless', country: 'US' }, 'tpl_1', 'eu-west'));
+    expect(bucketOfKey(poolClass('org_a', { kind: 'headless', country: 'US', restricted: true }, 'tpl_1', 'eu-west'))).toBe('headless:US:restricted');
+  });
+});
+
 describe('the key', () => {
   test('the bucket first, then a hash of the template, the region and the org\'s settings', () => {
     const b = { kind: 'headless' as const, country: 'US' };

@@ -10,6 +10,8 @@ its managed exit checked, Chromium answering. A plain create of the org then cla
   warm_pool_claim_commit (to a first navigation committed);
 - isolation: until the claim, the org's own sandbox list did not show that sandbox, though it ran;
 - never reused: two claims are two different sandboxes, and the first is gone once deleted;
+- restricted: a cdp_access "restricted" create is served from the restricted bucket, answers
+  cdp_access "restricted", and its CDP refuses the cookie jar (Storage.getCookies), as a cold one's;
 - camouflage: the two claimed browsers carry different fingerprints (their guests' PT_BROWSER_ env
   differs), with the same fingerprint keys as a cold create's of the same kind; a claimed managed
   browser's page timezone is the one its exit check found (proxy.timezone).
@@ -25,7 +27,7 @@ from core import Fail, Skip, check
 from checks_browsers import _Cdp, _operator_key, _resolves, browsers_on, failure_metric
 
 SIZE_KEY, BUCKETS_KEY = "browsers.warm_pool_size", "browsers.warm_pool_buckets"
-BUCKETS = "headless,headless:US"
+BUCKETS = "headless,headless:US,headless:restricted"
 WAIT_S = 240
 _ENV = "grep -E '^PT_BROWSER_' /etc/pt-env | LC_ALL=C sort"
 # Seed-free lines: the same for every browser of a kind and place (the rest is drawn from the seed).
@@ -211,6 +213,18 @@ def browsers_warm_pool(ctx):
             gone = _sandbox(ctx, a["sandbox_id"]) if ctx.req("GET", f"/v1/sandboxes/{a['sandbox_id']}")[0] == 200 else {"state": "deleted"}
             if gone.get("state") not in ("deleted", "stopping") and not gone.get("deletedAt"):
                 raise Fail(f"a deleted claimed browser's sandbox is {gone.get('state')}")
+
+            r, rms, _ = _claim(ctx, {"cdp_access": "restricted"}, "giga-warm-pool-restricted", made)
+            ctx.time("warm_pool_claim_create_restricted", rms)
+            if r.get("cdp_access") != "restricted":
+                raise Fail(f"a restricted claim answered cdp_access={r.get('cdp_access')!r}")
+            cdp = _Cdp(r["cdp_url"])
+            try:
+                ans = cdp.call("Storage.getCookies", error=True)
+            finally:
+                cdp.close()
+            if not (isinstance(ans, dict) and ans.get("error")):
+                raise Fail(f"a claimed restricted browser answered Storage.getCookies: {str(ans)[:160]}")
 
             m, mms, _ = _claim(ctx, {"proxy": {"type": "managed", "country": "US"}}, "giga-warm-pool-us", made)
             if m is None:
