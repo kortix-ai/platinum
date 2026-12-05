@@ -651,6 +651,9 @@ const HeartbeatBody = z.object({
   volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
   volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
+  // The agent honours sandbox.stop keepForkMemory (host stop_discard_memory.go). Sent on every
+  // beat, so absent = an older agent; verify/giga browsers.pause_keeps_tabs reads it.
+  forkKeepMemoryV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
@@ -2041,7 +2044,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2083,6 +2086,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
+      // Able to go down like volPrewarmV: an agent rolled back past keepForkMemory omits it.
+      if (body.forkKeepMemoryV !== undefined) md.forkKeepMemoryV = body.forkKeepMemoryV;
+      else if (body.volV !== undefined) delete md.forkKeepMemoryV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       // Absent (an older agent) leaves the last value alone; null clears it.

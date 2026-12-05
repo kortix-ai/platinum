@@ -597,8 +597,8 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o := putOpts{If: r.URL.Query().Get("if"), Mkdirs: qBool(r, "mkdirs"), Size: r.ContentLength}
-	if o.If != "" && o.If != "absent" && !validFp(o.If) {
-		fail(w, aerr(400, "bad_request", `if must be "absent" or a fingerprint`))
+	if o.If != "" && o.If != "absent" && o.If != "*" && !validFp(o.If) {
+		fail(w, aerr(400, "bad_request", `if must be "absent", "*" (exists) or a fingerprint`))
 		return
 	}
 	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {

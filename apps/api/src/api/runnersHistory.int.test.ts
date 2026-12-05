@@ -197,6 +197,9 @@ dbTest('runner VMs and spawn failures: each org reads its own', async () => {
   const theirs = await get('/v1/runners/vms', other);
   // Live ones first, newest first, then finished.
   expect(theirs.body.vms.map((v: any) => `${v.runner_name}:${v.state}`)).toEqual(['rb9:idle', 'rb3:busy']);
+  // Each machine carries the job it ran, read from its own org (both orgs have a job 3).
+  expect(mine.body.vms[0].job).toMatchObject({ name: 'build', branch: 'feature/x' });
+  expect(theirs.body.vms.map((v: any) => v.job?.name ?? null)).toEqual([null, 'b3']);
   expect((await get('/v1/runners/spawn-failures')).body.failures.map((f: any) => `${f.id}:${f.job_id}`)).toEqual(['rsf_hist_a:4']);
   expect((await get('/v1/runners/spawn-failures', other)).body.failures.map((f: any) => f.id)).toEqual(['rsf_hist_b']);
 });

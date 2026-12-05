@@ -8,6 +8,8 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { db } from '../db/client';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { K, __setConfigValueForTest } from '../config';
+import { ulid } from 'ulid';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -139,6 +141,62 @@ dbTest("the stop command carries the sandbox's runtime — a host whose memory o
   expect(payload).toMatchObject({ sandboxId: cell, runtime: 'cell' });
   await pg!`DELETE FROM host_commands WHERE sandbox_id = ${cell}`;   // this test's own rows, before the shared afterAll
   await pg!`DELETE FROM sandboxes WHERE id = ${cell}`;
+});
+
+/** A running sandbox; `browser` tags it as the browsers service does (metadata browser_id). */
+async function runningBox(browser: boolean): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'running' });
+  sandboxIds.push(id);
+  if (browser) await pg!`UPDATE sandboxes SET metadata = ${pg!.json({ browser_id: `brw_${ulid()}` })} WHERE id = ${id}`;
+  return id;
+}
+
+const stopPayloads = async (ids: string[]): Promise<Record<string, any>> => {
+  const rows = await pg!`SELECT sandbox_id, payload FROM host_commands WHERE op='sandbox.stop' AND sandbox_id IN ${pg!(ids)}`;
+  return Object.fromEntries(rows.map((r) => [r.sandbox_id, typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload]));
+};
+
+dbTest('a browser keeps its memory only when asked or when the flag says so, and never with discard or a hung guest', async () => {
+  const keep = await runningBox(true);
+  const both = await runningBox(true);
+  const hung = await runningBox(true);
+  const plain = await runningBox(true);
+  const notBrowser = await runningBox(false);
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: keep, hostId, hints: { keepForkMemory: true } })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: both, hostId, hints: { keepForkMemory: true, discardMemory: true } })).toBeTruthy();
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: hung, hostId, hints: { keepForkMemory: true, guestHung: true } })).toBeTruthy();
+  // flags.fork_stop_keeps_memory is off by default: a plain stop asks nothing.
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+  // Asked, but not a browser: other warm forks (Kortix pool forks) keep disk-only stops for now.
+  expect(await claimAndEnqueueSandboxStop(db, { sandboxId: notBrowser, hostId, hints: { keepForkMemory: true } })).toBeTruthy();
+  const byId = await stopPayloads([keep, both, hung, plain, notBrowser]);
+  expect(byId[keep]).toMatchObject({ sandboxId: keep, keepForkMemory: true });
+  expect(byId[both]).toMatchObject({ discardMemory: true });
+  expect(byId[both]).not.toHaveProperty('keepForkMemory');
+  expect(byId[hung]).not.toHaveProperty('keepForkMemory');
+  expect(byId[plain]).not.toHaveProperty('keepForkMemory');
+  expect(byId[notBrowser]).toMatchObject({ sandboxId: notBrowser });
+  expect(byId[notBrowser]).not.toHaveProperty('keepForkMemory');
+});
+
+dbTest('with flags.fork_stop_keeps_memory on, a browser\'s stop carries keepForkMemory and a plain sandbox\'s does not', async () => {
+  __setConfigValueForTest(K.FORK_STOP_KEEPS_MEMORY, true);
+  try {
+    const browser = await runningBox(true);
+    const plain = await runningBox(false);
+    const discard = await runningBox(true);
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: browser, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: plain, hostId })).toBeTruthy();
+    expect(await claimAndEnqueueSandboxStop(db, { sandboxId: discard, hostId, hints: { discardMemory: true } })).toBeTruthy();
+    const byId = await stopPayloads([browser, plain, discard]);
+    expect(byId[browser]).toMatchObject({ sandboxId: browser, keepForkMemory: true });
+    expect(byId[plain]).toMatchObject({ sandboxId: plain });
+    expect(byId[plain]).not.toHaveProperty('keepForkMemory');
+    expect(byId[discard]).toMatchObject({ discardMemory: true });
+    expect(byId[discard]).not.toHaveProperty('keepForkMemory');
+  } finally {
+    __setConfigValueForTest(K.FORK_STOP_KEEPS_MEMORY, undefined);
+  }
 });
 
 dbTest('a stop asked to discard memory tells the host so; a plain stop does not', async () => {

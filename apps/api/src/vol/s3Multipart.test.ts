@@ -77,3 +77,28 @@ test('a staged part is counted as it streams: past its cap the write fails and n
   expect(ok.size).toBe(5000);
   expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
 });
+
+test('a completion reads the bytes of the part revision whose ETag it selected', async () => {
+  const id = idAt(Date.now(), 9);
+  const bytes = (s: string) => new Response(s).body!;
+  const text = async (s: ReadableStream<Uint8Array>) => new TextDecoder().decode(new Uint8Array(await new Response(s).arrayBuffer()));
+  const a = await mp.putPart('org_a', 'vol_a', id, 1, bytes('AAAA'), 100);
+  // A replacement whose sidecar write fails: the part is still A, and A's bytes are A's.
+  const write = store.write.bind(store);
+  store.write = async (k: string, d: string | Response) => {
+    if (k.endsWith('.json')) throw new Error('store unavailable');
+    return write(k, d);
+  };
+  await expect(mp.putPart('org_a', 'vol_a', id, 1, bytes('BBBB'), 100)).rejects.toThrow();
+  store.write = write;
+  const [p] = await mp.partInfos('org_a', 'vol_a', id);
+  expect(p!.etag).toBe(a.etag);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, p!))).toBe('AAAA');
+  // A replacement that lands while a completion holds A's sidecar: never C's bytes under A's ETag.
+  await mp.putPart('org_a', 'vol_a', id, 1, bytes('CCCC'), 100);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, p!))).not.toBe('CCCC');
+  const [q] = await mp.partInfos('org_a', 'vol_a', id);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, q!))).toBe('CCCC');
+  // No revision is left behind but the current one.
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
+});

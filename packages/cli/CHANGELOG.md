@@ -3,6 +3,32 @@
 ## Unreleased
 
 ### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
+
+## 0.9.0
+
+The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.2 lacked everything below.
+
+### Added
+- `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and
+  `pt browser create --browser-profile bpf_…`: saved cookies and localStorage that a new browser starts with.
+- `pt browser live-url <id>` (`--mode view|control`, `--ttl`, `--cdp`) prints a link to the browser's screen;
+  `pt browser revoke-live-url` cuts one off. `pt browser handoff start|status|complete` hands the browser to a person
+  (2FA, a CAPTCHA) and holds the agent's input until it ends.
+- `pt browser create --headful`, `--cdp-access restricted` (CDP clients drive pages but cannot read cookies),
+  `--max-duration <minutes>` and `--on-expire pause|delete`.
+- `pt browser get` shows the browser's usage and estimated cost so far; `pt browser list` says when it is not showing
+  every browser.
+- `pt mcp start` serves the browser tools: an agent creates a Platinum browser and drives it (navigate, read, click,
+  type, screenshot, tabs) without CDP code, and `browser_captcha_detect` names a CAPTCHA on a tab. The opt-in `solve`
+  permission group adds `browser_captcha_solve` (Turnstile and the Cloudflare challenge page).
+- `pt vol create --type sharedfs|block`, and `--bucket` to start a volume from a bucket. `pt vol source
+  connect|sync|runs|disconnect` manage a volume's connected bucket.
+- `pt secret create --mode placeholder`: the sandbox env holds a `pt_secret_…` placeholder that the egress proxy swaps
+  for the value. `pt sandbox create --secret name=ENV_VAR` attaches one under that variable.
+- `pt sandbox network <id> --blocked` prints the connections the sandbox's policy blocked.
+- `pt runner ssh <job>` opens a shell in the VM running a GitHub Actions job.
 - `pt browser signing-key create|list|get|rotate|rm` manage your organization's own Web Bot Auth keys: generated, or
   uploaded with `--private-key-file` (a PEM or JWK file, or `-` for stdin), never printed. `pt browser create --web-bot-auth`
   signs every request under the platform key, `--web-bot-auth-key <id>` under one of your keys.
