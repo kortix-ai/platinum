@@ -20,7 +20,7 @@
 // GitHub copy is judged by its job's conclusion, event and branch; a named
 // cache's by its owner's finish call.
 
-import { and, asc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes, volumes } from '../db/schema';
@@ -29,6 +29,7 @@ import {
   API_CACHE_REPO, CLEAN_STOP, LEASE_STALE_MS, cleanStopRefusal, deleteDisk, drainDiscards, leaseVolumeName, promote, setLease, type StickyVolumes,
 } from './sticky';
 import { stickyVolumes } from './stickyVolumes';
+import { VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits } from '../config';
 
 /** A cache tag: what the API names a cache by. */
 export const CACHE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -39,14 +40,33 @@ export const MAX_OPEN_API_COPIES = 64;
 /** How often the leader settles the copies of runner VMs that are gone. */
 export const API_CACHE_SWEEP_MS = 15_000;
 /** Copies settled per pass, and orgs whose discards are drained per pass. */
-const SETTLE_BATCH = 500;
-const DRAIN_ORGS = 50;
+export const SETTLE_BATCH = 500;
+export const DRAIN_ORGS = 50;
 
 export class CacheError extends Error {
   constructor(readonly status: 400 | 404 | 409 | 429 | 503, readonly code: string, message: string) { super(message); }
 }
 
 export type CacheRequest = { tag: string; path: string; size_gb?: number };
+
+/**
+ * The size (GiB) a copy asked for with size_gb is made at: the smallest volume
+ * size class that holds it (config.ts VOL_SIZE_CLASSES_GIB), never past what a
+ * volume grows to (VOL_GROW_MAX_GIB) or the org's per-volume limit
+ * (volLimits volMaxGiB). Undefined without size_gb: the volume layer's own
+ * size for a new volume or a fork. A volume cannot grow while it is mounted,
+ * so this is all the room a runner's first session on the copy gets.
+ */
+export function cacheSizeGiB(orgId: string, sizeGb: number | undefined): number | undefined {
+  if (sizeGb === undefined) return undefined;
+  const ceiling = Math.min(volLimits(orgId).volMaxGiB, VOL_GROW_MAX_GIB);
+  const cls = VOL_SIZE_CLASSES_GIB.find((c) => c >= sizeGb && c <= VOL_GROW_MAX_GIB);
+  if (cls === undefined || cls > ceiling) {
+    throw new CacheError(400, 'cache_size_over_limit',
+      `a cache of ${sizeGb} GiB is over this organization's volume size limit (${ceiling} GiB)`);
+  }
+  return cls;
+}
 export type CacheCopy = {
   leaseId: string; tag: string; path: string;
   /** The copy this VM mounts. */
@@ -76,6 +96,8 @@ async function cacheDisk(orgId: string, tag: string) {
  */
 export async function leaseCaches(orgId: string, reqs: CacheRequest[], group: string, vols: StickyVolumes = stickyVolumes): Promise<CacheCopy[]> {
   if (!reqs.length) return [];
+  // Sizes first: a size the org may not have refuses the set before any copy is made.
+  const sizes = reqs.map((r) => cacheSizeGiB(orgId, r.size_gb));
   const [{ open }] = await db.select({ open: sql<number>`count(*)::int` }).from(runnerStickyLeases).where(and(
     eq(runnerStickyLeases.orgId, orgId), eq(runnerStickyLeases.repo, API_CACHE_REPO), inArray(runnerStickyLeases.state, ['forking', 'leased'])));
   if (Number(open) + reqs.length > MAX_OPEN_API_COPIES) {
@@ -85,7 +107,7 @@ export async function leaseCaches(orgId: string, reqs: CacheRequest[], group: st
   const made: CacheCopy[] = [];
   let current: string | null = null;
   try {
-    for (const r of reqs) {
+    for (const [i, r] of reqs.entries()) {
       const disk = await cacheDisk(orgId, r.tag);
       current = `rsl_${ulid()}`;
       await db.insert(runnerStickyLeases).values({
@@ -93,7 +115,7 @@ export async function leaseCaches(orgId: string, reqs: CacheRequest[], group: st
         runnerName: group, state: 'forking', mountPath: r.path,
       });
       const name = leaseVolumeName(current);
-      const vol = disk.volumeId ? await vols.fork(orgId, disk.volumeId, name) : await vols.create(orgId, name);
+      const vol = disk.volumeId ? await vols.fork(orgId, disk.volumeId, name, sizes[i]) : await vols.create(orgId, name, sizes[i]);
       if (!await setLease(current, orgId, { volumeId: vol.id, state: 'leased' }, ['forking'])) throw new Error('the copy was given up while it was being made');
       made.push({ leaseId: current, tag: r.tag, path: r.path, forkVolumeId: vol.id, cacheVolumeId: disk.volumeId });
       current = null;
@@ -182,13 +204,26 @@ export function copyRefusal(l: { conclusion: string | null; finishedAt: Date | n
 
 export type SettlePass = { promoted: number; discarded: number; skipped?: true };
 let inFlight = false;
+/**
+ * Where the last pass stopped, so the next one goes on from there: copies a
+ * pass leaves as they are (a mount still saving, a settle that failed) and
+ * orgs whose drain keeps failing never hold the head of every batch.
+ */
+let settleAfter: { updatedAt: Date; id: string } | null = null;
+let drainAfter: string | null = null;
+/** Tests: start the next pass from the beginning. */
+export const resetSettleCursor = () => { settleAfter = null; drainAfter = null; };
 
 /**
  * One pass over every org's named-cache copies: give up copies whose fork never
  * finished or whose VM was never made, judge each copy whose VM is deleted and
- * whose mount has saved, and delete what is discarding. Each step is safe to repeat.
+ * whose mount has saved, and delete what is discarding. Each step is safe to
+ * repeat. Only copies whose VM is gone are read (a live VM's are not judged),
+ * so long-lived runners never fill a batch; the batch and the drained orgs
+ * each go on from where the last pass stopped, and start over once a pass
+ * reaches the end.
  */
-export async function settleCaches(vols: StickyVolumes = stickyVolumes, at = Date.now()): Promise<SettlePass> {
+export async function settleCaches(vols: StickyVolumes = stickyVolumes, at = Date.now(), batch = SETTLE_BATCH, drainOrgs = DRAIN_ORGS): Promise<SettlePass> {
   if (inFlight) return { promoted: 0, discarded: 0, skipped: true };
   inFlight = true;
   try {
@@ -199,15 +234,20 @@ export async function settleCaches(vols: StickyVolumes = stickyVolumes, at = Dat
     await db.update(runnerStickyLeases).set({ state: 'discarding', reason: 'no runner VM was created with this copy', updatedAt: new Date() })
       .where(and(eq(runnerStickyLeases.repo, API_CACHE_REPO), eq(runnerStickyLeases.state, 'leased'), isNull(runnerStickyLeases.sandboxId), lt(runnerStickyLeases.createdAt, stale)));
 
-    const open = await db.select({ lease: runnerStickyLeases, sbxState: sandboxes.state, sbxDeletedAt: sandboxes.deletedAt, sbxId: sandboxes.id })
-      .from(runnerStickyLeases)
-      .leftJoin(sandboxes, and(eq(sandboxes.id, runnerStickyLeases.sandboxId), eq(sandboxes.orgId, runnerStickyLeases.orgId)))
-      .where(and(eq(runnerStickyLeases.repo, API_CACHE_REPO), eq(runnerStickyLeases.state, 'leased'), sql`${runnerStickyLeases.sandboxId} IS NOT NULL`))
-      .orderBy(asc(runnerStickyLeases.updatedAt)).limit(SETTLE_BATCH);
-    for (const { lease, sbxState, sbxDeletedAt, sbxId } of open) {
+    const after = settleAfter;
+    const gone = await db.select({ lease: runnerStickyLeases }).from(runnerStickyLeases)
+      .where(and(
+        eq(runnerStickyLeases.repo, API_CACHE_REPO), eq(runnerStickyLeases.state, 'leased'), sql`${runnerStickyLeases.sandboxId} IS NOT NULL`,
+        // Its VM is gone: no row (reads as gone), deleted, or tombstoned. A live VM keeps its copy.
+        sql`NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = ${runnerStickyLeases.sandboxId} AND s.org_id = ${runnerStickyLeases.orgId}
+                          AND s.deleted_at IS NULL AND s.state <> 'deleted')`,
+        after ? or(gt(runnerStickyLeases.updatedAt, after.updatedAt), and(eq(runnerStickyLeases.updatedAt, after.updatedAt), gt(runnerStickyLeases.id, after.id))) : undefined,
+      ))
+      .orderBy(asc(runnerStickyLeases.updatedAt), asc(runnerStickyLeases.id)).limit(batch);
+    const last = gone[gone.length - 1]?.lease;
+    settleAfter = gone.length < batch || !last ? null : { updatedAt: last.updatedAt, id: last.id };
+    for (const { lease } of gone) {
       try {
-        // A row that is missing reads as gone; one that lives keeps its copy.
-        if (sbxId && !sbxDeletedAt && sbxState !== 'deleted') continue;
         // Its VM is deleted; the mount may still be saving its last writes.
         if (lease.volumeId && await vols.mounted(lease.orgId, lease.volumeId)) continue;
         let why = copyRefusal(lease);
@@ -220,8 +260,11 @@ export async function settleCaches(vols: StickyVolumes = stickyVolumes, at = Dat
       }
     }
 
+    const from = drainAfter;
     const orgs = await db.selectDistinct({ orgId: runnerStickyLeases.orgId }).from(runnerStickyLeases)
-      .where(and(eq(runnerStickyLeases.repo, API_CACHE_REPO), eq(runnerStickyLeases.state, 'discarding'))).limit(DRAIN_ORGS);
+      .where(and(eq(runnerStickyLeases.repo, API_CACHE_REPO), eq(runnerStickyLeases.state, 'discarding'), from ? gt(runnerStickyLeases.orgId, from) : undefined))
+      .orderBy(asc(runnerStickyLeases.orgId)).limit(drainOrgs);
+    drainAfter = orgs.length < drainOrgs ? null : orgs[orgs.length - 1]!.orgId;
     for (const { orgId } of orgs) {
       try { discarded += await drainDiscards(orgId, vols); }
       catch (e: any) { console.warn(`[runners] cache copies of ${orgId}: drain failed: ${e?.message ?? e}`); }

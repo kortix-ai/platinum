@@ -11,8 +11,6 @@
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
-- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
-  --console-events` turns them on.
 
 ### Fixed
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
@@ -20,9 +18,11 @@
 
 ## 0.9.0
 
-The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.2 lacked everything below.
+The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.
 
 ### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
 - `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and
   `pt browser create --browser-profile bpf_…`: saved cookies and localStorage that a new browser starts with.
 - `pt browser live-url <id>` (`--mode view|control`, `--ttl`, `--cdp`) prints a link to the browser's screen;

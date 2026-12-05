@@ -161,3 +161,172 @@ dbTest('end to end: an expired sandbox is deleted through DELETE /v1/sandboxes/:
   // The audit row is written through the buffered writer: present once flushed, never required here.
   expect(a === undefined || a.action === 'sandbox.expired_delete').toBe(true);
 });
+
+// ── review findings (#4024): each test below failed on the code it fixes ────
+
+dbTest('PATCH is atomic: a rename refused 409 leaves expires_at where it was', async () => {
+  const taken = `ttl-taken-${Date.now()}`;
+  expect((await create({ name: taken })).status).toBe(201);
+  const { id } = await (await create({ ttl_seconds: 1200 })).json() as any;
+  const [before] = await pg`SELECT expires_at FROM sandboxes WHERE id=${id}`;
+  const r = await call('PATCH', `/${id}`, { name: taken, ttl_seconds: 60 });
+  expect(r.status).toBe(409);
+  expect((await r.json() as any).code).toBe('name_taken');
+  const [after] = await pg`SELECT expires_at FROM sandboxes WHERE id=${id}`;
+  expect(new Date(after!.expires_at).getTime()).toBe(new Date(before!.expires_at).getTime());
+  // The same PATCH with a free name applies both.
+  const ok = await call('PATCH', `/${id}`, { name: `${taken}-free`, ttl_seconds: 60 });
+  expect(ok.status).toBe(200);
+  const b = await ok.json() as any;
+  expect(b.name).toBe(`${taken}-free`);
+  expect(near(b.expires_at, 60_000)).toBe(true);
+  const [row] = await pg`SELECT name, expires_at FROM sandboxes WHERE id=${id}`;
+  expect(row!.name).toBe(`${taken}-free`);
+  expect(new Date(row!.expires_at).toISOString()).toBe(b.expires_at);
+});
+
+dbTest('the sweep does not delete a sandbox whose lifetime was extended after it was selected', async () => {
+  const { id } = await (await create({ ttl_seconds: 60 })).json() as any;
+  await pg`UPDATE sandboxes SET state = 'running', expires_at = now() - interval '1 second' WHERE id = ${id}`;
+  // Every other expired row in this database is refused untouched; ours is
+  // extended through the real PATCH between the sweep's read and its delete.
+  __ttlTest.deleter = async (auth, sid, observed) => {
+    if (sid !== id) return { status: 409, body: { code: 'test_skip' } };
+    const p = await call('PATCH', `/${sid}`, { ttl_seconds: 3600 });
+    expect(p.status).toBe(200);
+    return realDeleter(auth, sid, observed);
+  };
+  let pass;
+  try {
+    pass = await reapExpiredSandboxes();
+  } finally {
+    __ttlTest.deleter = realDeleter;
+  }
+  const [row] = await pg`SELECT deleted_at, expires_at > now() AS live FROM sandboxes WHERE id=${id}`;
+  expect(row!.deleted_at).toBeNull();
+  expect(row!.live).toBe(true);
+  expect(pass.deleted).not.toContain(id);
+  expect(pass.refused.find((x) => x.id === id)?.code).toBe('sandbox_expiry_changed');
+});
+
+dbTest('an extension racing the sweep\'s delete: either the delete wins and the PATCH is a 404, or the PATCH wins and nothing is deleted', async () => {
+  for (let i = 0; i < 6; i++) {
+    const { id } = await (await create({ ttl_seconds: 60 })).json() as any;
+    await pg`UPDATE sandboxes SET state = 'running', expires_at = now() - interval '1 second' WHERE id = ${id}`;
+    const [{ exact }] = await pg`SELECT expires_at::text AS exact FROM sandboxes WHERE id = ${id}` as any;
+    const auth = { orgId: org, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] } as any;
+    const [del, patch] = await Promise.all([realDeleter(auth, id, exact), call('PATCH', `/${id}`, { ttl_seconds: 3600 })]);
+    const [row] = await pg`SELECT deleted_at, expires_at > now() AS live FROM sandboxes WHERE id = ${id}`;
+    if (del.status < 300) {
+      expect(patch.status).toBe(404);
+      expect(row!.deleted_at).not.toBeNull();
+    } else {
+      expect(del.status).toBe(409);
+      expect(del.body?.code).toBe('sandbox_expiry_changed');
+      expect(patch.status).toBe(200);
+      expect(row!.deleted_at).toBeNull();
+      expect(row!.live).toBe(true);
+    }
+  }
+});
+
+// The ordering the race test above rarely reaches: the extension's UPDATE holds
+// the row (uncommitted) while the sweep's delete runs, then commits. The delete
+// must wait for it and see the new expires_at. Read without the row lock, the
+// delete would admit on the old committed value and tombstone after the commit.
+dbTest('a delete that meets an uncommitted extension waits for it and deletes nothing', async () => {
+  const { id } = await (await create({ ttl_seconds: 60 })).json() as any;
+  await pg`UPDATE sandboxes SET state = 'running', expires_at = now() - interval '1 second' WHERE id = ${id}`;
+  const [{ exact }] = await pg`SELECT expires_at::text AS exact FROM sandboxes WHERE id = ${id}` as any;
+  const auth = { orgId: org, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] } as any;
+  const reserved = await pg.reserve();
+  let del: Promise<{ status: number; body: any }> | undefined;
+  try {
+    await reserved`BEGIN`;
+    await reserved`UPDATE sandboxes SET expires_at = now() + interval '1 hour' WHERE id = ${id}`;
+    del = realDeleter(auth, id, exact);
+    // Long enough for the delete to reach the row and block on it.
+    await Bun.sleep(750);
+    await reserved`COMMIT`;
+  } catch (e) {
+    await reserved`ROLLBACK`.catch(() => {});
+    throw e;
+  } finally {
+    reserved.release();
+  }
+  const res = await del!;
+  expect(res.status, JSON.stringify(res.body)).toBe(409);
+  expect(res.body?.code).toBe('sandbox_expiry_changed');
+  const [row] = await pg`SELECT deleted_at, expires_at > now() AS live FROM sandboxes WHERE id = ${id}`;
+  expect(row!.deleted_at).toBeNull();
+  expect(row!.live).toBe(true);
+});
+
+dbTest('PATCH ttl_seconds on a deleted sandbox is a 404 and writes nothing', async () => {
+  const { id } = await (await create({ ttl_seconds: 600 })).json() as any;
+  const [before] = await pg`SELECT expires_at FROM sandboxes WHERE id=${id}`;
+  expect((await call('DELETE', `/${id}`)).status).toBeLessThan(300);
+  expect((await call('PATCH', `/${id}`, { ttl_seconds: 3600 })).status).toBe(404);
+  const [after] = await pg`SELECT expires_at FROM sandboxes WHERE id=${id}`;
+  expect(new Date(after!.expires_at).getTime()).toBe(new Date(before!.expires_at).getTime());
+});
+
+dbTest('a replay answers the lifetime as it is now, after a PATCH moved it', async () => {
+  const key = `ttl_key_patch_${Date.now()}`;
+  const name = `ttl-idem-patch-${Date.now()}`;
+  const first = await (await create({ ttl_seconds: 300, name }, { 'Idempotency-Key': key })).json() as any;
+  const moved = await (await call('PATCH', `/${first.id}`, { ttl_seconds: 7200 })).json() as any;
+  const again = await (await create({ ttl_seconds: 300, name }, { 'Idempotency-Key': key })).json() as any;
+  expect(again.replayed).toBe(true);
+  expect(again.expires_at).toBe(moved.expires_at);
+});
+
+dbTest('a create with ttl_seconds inserts the sandbox with its expires_at, in the create transaction', async () => {
+  const probe = `ttl_probe_${process.pid}`;
+  await pg.unsafe(`CREATE TABLE ${probe} (id text, expires_at timestamptz)`);
+  await pg.unsafe(`CREATE FUNCTION ${probe}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO ${probe} VALUES (NEW.id, NEW.expires_at); RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${probe}_trg AFTER INSERT ON sandboxes FOR EACH ROW EXECUTE FUNCTION ${probe}_fn()`);
+  try {
+    const r = await create({ ttl_seconds: 900 });
+    expect(r.status, await r.clone().text()).toBe(201);
+    const b = await r.json() as any;
+    const [born] = await pg.unsafe(`SELECT expires_at FROM ${probe} WHERE id = $1`, [b.id]);
+    // The row was born with its lifetime: no later statement had to add it.
+    expect(born?.expires_at ?? null).not.toBeNull();
+    expect(new Date(born!.expires_at).toISOString()).toBe(b.expires_at);
+    expect(near(b.expires_at, 900_000)).toBe(true);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER IF EXISTS ${probe}_trg ON sandboxes`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS ${probe}_fn()`);
+    await pg.unsafe(`DROP TABLE IF EXISTS ${probe}`);
+  }
+});
+
+dbTest('refused deletes do not starve the sweep: every expired sandbox is tried within one cycle of passes', async () => {
+  // Three that are refused every time, older than anything else in the database.
+  const stuck = await Promise.all([0, 1, 2].map(() => makeSandbox(pg, { orgId: org, templateId: template, hostId: host })));
+  await pg`UPDATE sandboxes SET expires_at = now() - interval '3650 days' WHERE id IN ${pg(stuck)}`;
+  const fresh = await makeSandbox(pg, { orgId: org, templateId: template, hostId: host });
+  await pg`UPDATE sandboxes SET expires_at = now() - interval '1 second' WHERE id = ${fresh}`;
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM sandboxes
+    WHERE expires_at IS NOT NULL AND deleted_at IS NULL AND expires_at <= now() AND state <> 'deleted'` as any;
+  const asked = new Map<string, number>();
+  __ttlTest.deleter = async (_auth, sid) => {
+    asked.set(sid, (asked.get(sid) ?? 0) + 1);
+    return sid === fresh ? { status: 200, body: { id: sid } } : { status: 409, body: { code: 'test_refused' } };
+  };
+  const batch = 2;
+  const cycle = Math.ceil(n / batch);
+  try {
+    // One cycle (ceil(n / batch) passes) visits every expired row.
+    for (let i = 0; i < cycle; i++) await reapExpiredSandboxes(batch);
+    expect(asked.get(fresh) ?? 0).toBeGreaterThanOrEqual(1);
+    for (const s of stuck) expect(asked.get(s) ?? 0).toBeGreaterThanOrEqual(1);
+    // The rotation wraps: a second cycle retries every refused one.
+    for (let i = 0; i < cycle; i++) await reapExpiredSandboxes(batch);
+    for (const s of stuck) expect(asked.get(s) ?? 0).toBeGreaterThanOrEqual(2);
+  } finally {
+    __ttlTest.deleter = realDeleter;
+  }
+});

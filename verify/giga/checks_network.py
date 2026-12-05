@@ -3,6 +3,7 @@ previews need their token, unexpose closes the URL (verify/e2e-deep.sh K 41;
 feature-matrix expose; incident-reliability public preview; client-surface signed preview)."""
 from __future__ import annotations
 
+import os
 import time
 
 import gutil as g
@@ -114,3 +115,58 @@ def expose_burst_leaves_stop(ctx):
     if code not in (200, 202):
         raise Fail(f"stop -> {code}: {str(b)[:160]}")
     ctx.wait_state(sid, {"stopped"}, timeout=180)
+
+
+# Bulk download sources for the fair-share check, first that answers wins (GIGA_NET_FAIR_URLS overrides).
+FAIR_URLS = [u for u in os.environ.get("GIGA_NET_FAIR_URLS",
+                                       "http://ping.online.net/1000Mo.dat,"
+                                       "https://proof.ovh.net/files/1Gb.dat,"
+                                       "https://speed.cloudflare.com/__down?bytes=1000000000").split(",") if u]
+FAIR_SECS = 15
+
+
+def _timed_download(ctx, sid, url):
+    """Download url for FAIR_SECS seconds at most; returns Mb/s (0.0 when nothing arrived)."""
+    out, _, _ = ctx.exec(sid, f"command -v curl >/dev/null || {{ echo NOTOOL; exit 0; }}; "
+                              f"curl -s -o /dev/null --max-time {FAIR_SECS} -w '%{{size_download}} %{{time_total}}' '{url}'; true",
+                         check_rc=False, timeout_ms=(FAIR_SECS + 30) * 1000)
+    if "NOTOOL" in out:
+        raise Skip("no curl in the guest")
+    try:
+        size, secs = out.split()[-2:]
+        return round(float(size) * 8 / 1e6 / max(float(secs), 0.001), 1)
+    except ValueError:
+        return 0.0
+
+
+@check("network.fair_share_concurrent_downloads", "network", kind="correctness", cost="heavy", needs=("fleet",))
+def fair_share_concurrent_downloads(ctx):
+    """Guests downloading at once each get a fair share of the network, and a guest alone is never
+    worse off than one sharing. With PT_NET_FAIR_LINK_MBPS set on the host (vm_fairshare.go) each
+    TAP is attached to the host's tc classes before it joins the bridge and a failed attach fails
+    the boot, so this also proves the boots went through; unset, each guest keeps its own CH bucket.
+    Either way: three boxes boot, all three download, Jain's index of their rates is at least 0.8,
+    no guest gets under a third of the fastest, and one guest alone gets at least 0.8x the mean."""
+    sids = [ctx.create()[0] for _ in range(3)]
+    url, solo = None, 0.0
+    for u in FAIR_URLS:
+        solo = _timed_download(ctx, sids[0], u)
+        if solo > 0:
+            url = u
+            break
+    if url is None:
+        raise Skip(f"no bulk download source answered from the guest: {FAIR_URLS}")
+    rates = g.parallel(3, lambda i: _timed_download(ctx, sids[i], url))
+    jain = sum(rates) ** 2 / (len(rates) * sum(r * r for r in rates)) if any(rates) else 0.0
+    mean = sum(rates) / len(rates)
+    ctx.metric("fair_source", url.split("/")[2])
+    ctx.metric("fair_solo_mbps", solo)
+    ctx.metric("fair_concurrent_mbps", rates)
+    ctx.metric("fair_concurrent_total_mbps", round(sum(rates), 1))
+    ctx.metric("fair_jain", round(jain, 3))
+    if min(rates) <= 0:
+        raise Fail(f"a guest downloaded nothing while the others shared the link: {rates} Mb/s")
+    if jain < 0.8 or min(rates) < max(rates) / 3:
+        raise Fail(f"guests downloading at once did not share fairly: {rates} Mb/s, Jain {jain:.3f}")
+    if solo < 0.8 * mean:
+        raise Fail(f"a guest alone got {solo} Mb/s, under 0.8x the {mean:.1f} Mb/s mean of three sharing")

@@ -32,6 +32,8 @@ export type MockOptions = {
   /** Emit an `end` frame (the 30-minute cap) before the first exit. */
   endBeforeExit?: boolean;
   oidc?: { token: string; key: string; ttlMs?: number } | null;
+  /** Answer every OIDC exchange with this status (an API that is down). */
+  exchangeStatus?: number;
   apiKey?: string;
   finishStatus?: number;
   apiUrlInResponse?: string;
@@ -80,6 +82,7 @@ export class MockApi {
     const p = u.pathname;
 
     if (req.method === 'POST' && p === '/v1/auth/oidc/exchange') {
+      if (this.opts.exchangeStatus) return json({ error: 'unavailable' }, this.opts.exchangeStatus);
       if (!this.opts.oidc || body?.token !== this.opts.oidc.token) return json({ error: 'no trust matches this token', code: 'oidc_no_trust' }, 403);
       this.exchanges++;
       return json({ api_key: this.opts.oidc.key, expires_at: new Date(Date.now() + (this.opts.oidc.ttlMs ?? 3600e3)).toISOString(), org_id: 'org_test', scopes: ['sandboxes:*'] });

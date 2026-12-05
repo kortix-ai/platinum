@@ -15,6 +15,15 @@
   `org_id` picks the organization when the token matches trusts of more than one.
 - `sandboxes.create(ttl_seconds=)` and `sandboxes.update(id, ttl_seconds=)`: a hard lifetime, after which the sandbox is
   deleted.
+
+## 0.9.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.
+The async client (`platinum.aio`) has each of these too.
+
+### Added
+- `volumes.open(name, type=...)` opens or creates a volume of the given type (`"sharedfs"` or `"block"`), sent as `create`
+  sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`. The async client takes it too.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
@@ -23,13 +32,6 @@
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
-
-## 0.9.0
-
-The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.0 lacked everything below.
-The async client (`platinum.aio`) has each of these too.
-
-### Added
 - `browsers.create(fingerprint=..., proxy=...)`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or
   `False` for none); `proxy` is your own (`{"server": ..., "username": ..., "password": ...}`) or the managed residential
   one (`{"type": "managed", "country": "US"}`). A browser carries `proxy` (exit IP, country, timezone, locale; never the

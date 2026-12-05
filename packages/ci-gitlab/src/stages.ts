@@ -1,15 +1,17 @@
 // The four custom-executor stages.
 //
 //   config   prints the executor's JSON config (builds/cache dirs, driver).
-//   prepare  authenticates (OIDC exchange or a key), creates the job's runner
+//   prepare  authenticates (the job's OIDC token, or else the executor's key;
+//            never the key after a token was refused), works out the job's
+//            caches from what is verified about it, creates the job's runner
 //            VM, waits for it to run, and readies it (dirs, gitlab-runner
 //            helper, dockerd).
 //   run      uploads one GitLab-generated script and runs it as a managed
 //            process, streaming its output; called once per sub-stage
 //            (get_sources, step_script, after_script, upload_artifacts_*, ...).
-//   cleanup  finishes the VM: caches are promoted when the job succeeded
-//            (and the promote policy allows it), discarded otherwise; the VM
-//            is deleted either way.
+//   cleanup  finishes the VM: caches are promoted when the job succeeded and
+//            the promote policy allows it (by default: only a ref verified as
+//            protected), discarded otherwise; the VM is deleted either way.
 //
 // Exit codes follow gitlab-runner's contract: BUILD_FAILURE_EXIT_CODE when the
 // job's own script failed, SYSTEM_FAILURE_EXIT_CODE when the executor could
@@ -17,7 +19,7 @@
 
 import { readFileSync } from 'node:fs';
 import { ApiError, PlatinumApi, TransportError, pinnableOrigin, type FetchFn } from './api.ts';
-import { ConfigError, loadSettings, shapeFor, type Env, type Settings } from './settings.ts';
+import { ConfigError, jobIdentity, loadSettings, resolveCaches, shapeFor, type CacheSpec, type Env, type JobIdentity, type Settings } from './settings.ts';
 import { newState, readState, removeState, updateState, writeState, type JobState } from './state.ts';
 
 export const DRIVER_VERSION = '0.1.0';
@@ -55,8 +57,8 @@ function isRetryable(e: unknown): boolean {
   return e instanceof TransportError || (e instanceof ApiError && RETRYABLE_STATUS.has(e.status));
 }
 
-/** Runs `fn` until it succeeds, a non-retryable error, or the deadline. */
-async function withRetry<T>(ctx: Ctx, what: string, deadline: number, fn: () => Promise<T>): Promise<T> {
+/** Runs `fn` until it succeeds, a non-retryable error, the deadline, or `maxAttempts`. */
+async function withRetry<T>(ctx: Ctx, what: string, deadline: number, fn: () => Promise<T>, maxAttempts = Infinity): Promise<T> {
   const sleep = ctx.sleep ?? defaultSleep;
   let attempt = 0;
   for (;;) {
@@ -66,7 +68,7 @@ async function withRetry<T>(ctx: Ctx, what: string, deadline: number, fn: () => 
       if (!isRetryable(e)) throw e;
       const hinted = e instanceof ApiError ? e.retryAfterMs : null;
       const wait = Math.min(hinted ?? Math.min(1000 * 2 ** attempt, 15_000), 30_000);
-      if (Date.now() + wait >= deadline) throw e;
+      if (Date.now() + wait >= deadline || attempt + 1 >= maxAttempts) throw e;
       attempt++;
       if (attempt === 1 || attempt % 5 === 0) log(ctx, `${what}: ${(e as Error).message}; retrying`);
       await sleep(wait);
@@ -105,10 +107,18 @@ function baseApi(ctx: Ctx, s: Settings): PlatinumApi {
   return new PlatinumApi(s.apiUrl, null, ctx.fetch);
 }
 
-/** The API handle a later stage uses: the sandbox's own origin, the job's key. */
+/**
+ * The API handle a later stage uses: the sandbox's own origin, and the
+ * credential prepare authenticated the job with. A job that came in with its
+ * OIDC token never gets the executor's key, even when its minted key is gone.
+ */
 function apiFor(ctx: Ctx, s: Settings, st: JobState): PlatinumApi {
-  const token = st.minted_key ?? s.apiKey;
-  if (!token) throw new SystemFailure('no credentials for this job (the OIDC-minted key is gone and PLATINUM_API_KEY is not set)');
+  const token = st.auth === 'oidc' ? st.minted_key : s.apiKey;
+  if (!token) {
+    throw new SystemFailure(st.auth === 'oidc'
+      ? "the job's OIDC-minted key is gone; a job that authenticated with OIDC is never run with PLATINUM_API_KEY"
+      : 'no credentials for this job: PLATINUM_API_KEY is not set');
+  }
   const api = baseApi(ctx, s).withToken(token);
   return st.api_url ? api.withBase(st.api_url) : api;
 }
@@ -121,7 +131,7 @@ function apiFor(ctx: Ctx, s: Settings, st: JobState): PlatinumApi {
  */
 async function jobApi(ctx: Ctx, s: Settings, st: JobState): Promise<PlatinumApi> {
   const exp = st.minted_key_expires_at ? Date.parse(st.minted_key_expires_at) : NaN;
-  if (st.minted_key && s.idToken && Number.isFinite(exp) && exp - Date.now() < 120_000) {
+  if (st.auth === 'oidc' && st.minted_key && s.idToken && Number.isFinite(exp) && exp - Date.now() < 120_000) {
     try {
       const r = await baseApi(ctx, s).oidcExchange(s.idToken);
       if (r?.api_key) {
@@ -134,25 +144,49 @@ async function jobApi(ctx: Ctx, s: Settings, st: JobState): Promise<PlatinumApi>
   return apiFor(ctx, s, st);
 }
 
-async function authenticate(ctx: Ctx, s: Settings, deadline: number): Promise<{ token: string; minted: boolean; expiresAt: string | null }> {
+const EXCHANGE_ATTEMPTS = 5;
+
+/**
+ * A job that brings an OIDC token is authenticated by that token alone: a
+ * refused exchange fails the job, and a failing one fails it as a system
+ * failure, never falling back to PLATINUM_API_KEY. Falling back would let any
+ * project on this runner get past a trust's subject_pattern by sending a token
+ * the trust refuses. A job without a token uses the key, when there is one:
+ * to require OIDC of every job, configure no key.
+ */
+async function authenticate(ctx: Ctx, s: Settings, deadline: number): Promise<{ token: string; identity: JobIdentity; expiresAt: string | null }> {
   if (s.idToken) {
+    let r: Awaited<ReturnType<PlatinumApi['oidcExchange']>>;
     try {
-      const r = await withRetry(ctx, 'OIDC exchange', Math.min(deadline, Date.now() + 60_000),
-        () => baseApi(ctx, s).oidcExchange(s.idToken!));
-      if (!r?.api_key) throw new ApiError(502, null, 'OIDC exchange returned no api_key');
-      log(ctx, `authenticated with the job's OIDC token (${s.idTokenSource}) as org ${r.org_id}; key expires ${r.expires_at}`);
-      return { token: r.api_key, minted: true, expiresAt: r.expires_at ?? null };
+      r = await withRetry(ctx, 'OIDC exchange', Math.min(deadline, Date.now() + 60_000),
+        () => baseApi(ctx, s).oidcExchange(s.idToken!), EXCHANGE_ATTEMPTS);
     } catch (e) {
-      if (!s.apiKey) throw new SystemFailure(`OIDC exchange failed and no PLATINUM_API_KEY is configured: ${(e as Error).message}`);
-      log(ctx, `OIDC exchange failed (${(e as Error).message}); falling back to PLATINUM_API_KEY`);
+      const why = (e as Error).message;
+      if (e instanceof ApiError && !RETRYABLE_STATUS.has(e.status) && e.status >= 400 && e.status < 500) {
+        throw new BuildFailure(`the API refused this job's OIDC token (${s.idTokenSource}): ${why}. ` +
+          `A job that brings a token runs only with it, never with PLATINUM_API_KEY: check the trust's issuer, audience and subject_pattern`);
+      }
+      throw new SystemFailure(`the OIDC exchange failed: ${why} (a job that brings a token never falls back to PLATINUM_API_KEY)`);
     }
+    if (!r?.api_key) throw new SystemFailure('the OIDC exchange returned no api_key');
+    log(ctx, `authenticated with the job's OIDC token (${s.idTokenSource}) as org ${r.org_id}; key expires ${r.expires_at}`);
+    return { token: r.api_key, identity: jobIdentity(s, s.idToken), expiresAt: r.expires_at ?? null };
   }
-  return { token: s.apiKey!, minted: false, expiresAt: null };
+  if (!s.apiKey) throw new SystemFailure('no credentials: the job has no OIDC token and PLATINUM_API_KEY is not set');
+  return { token: s.apiKey, identity: jobIdentity(s, null), expiresAt: null };
+}
+
+function describeIdentity(id: JobIdentity): string {
+  const who = id.auth === 'oidc' ? `project ${id.projectSlug ?? '?'} (id ${id.projectId ?? '?'}, from its OIDC token)` : "the executor's key (project not verified)";
+  const ref = id.protectedBy === 'token' ? "protected (the token's ref_protected claim)"
+    : id.protectedBy === 'runner' ? 'protected (PLATINUM_PROTECTED_RUNNER)'
+    : 'not verified as protected';
+  return `job identity: ${who}; ref ${ref}`;
 }
 
 // ── prepare ────────────────────────────────────────────────────────────
 
-export function createBody(s: Settings): Record<string, unknown> {
+export function createBody(s: Settings, caches: CacheSpec[]): Record<string, unknown> {
   const name = `gitlab-job-${s.jobId}`.slice(0, 63);
   const placement = {
     ...(s.region ? { region: s.region } : {}),
@@ -171,7 +205,7 @@ export function createBody(s: Settings): Record<string, unknown> {
       size: s.size,
       image: s.image,
       ttl_seconds: s.ttlSeconds,
-      ...(s.caches.length ? { caches: s.caches } : {}),
+      ...(caches.length ? { caches } : {}),
     },
     ...placement,
   };
@@ -225,24 +259,31 @@ export async function prepareStage(ctx: Ctx): Promise<number> {
   }
 
   const auth = await authenticate(ctx, s, deadline);
+  const id = auth.identity;
+  log(ctx, describeIdentity(id));
+  const caches = s.template ? [] : resolveCaches(s, id);
+  if (!caches.length && !id.refProtected && s.unprotectedCaches === 'none' && s.operatorCaches) {
+    log(ctx, 'no caches: the ref is not verified as protected and PLATINUM_CACHE_UNPROTECTED=none');
+  }
   const st: JobState = {
-    ...newState(s.jobKey),
-    minted_key: auth.minted ? auth.token : null,
+    ...newState(s.jobKey, id.auth),
+    minted_key: id.auth === 'oidc' ? auth.token : null,
     minted_key_expires_at: auth.expiresAt,
-    caches: s.caches.map(({ tag, path }) => ({ tag, path })),
+    ref_protected: id.refProtected,
+    caches: caches.map(({ tag, path }) => ({ tag, path })),
   };
   writeState(s.stateDir, st);
 
   const api = baseApi(ctx, s).withToken(auth.token);
   log(ctx, `creating a ${s.size} ${s.image} runner VM for job ${s.jobId}` +
-    (s.caches.length ? ` with caches ${s.caches.map((c) => `${c.tag}:${c.path}`).join(', ')}` : '') + ` (ttl ${s.ttlSeconds}s)`);
+    (caches.length ? ` with caches ${caches.map((c) => `${c.tag}:${c.path}`).join(', ')}` : '') + ` (ttl ${s.ttlSeconds}s)`);
   const t0 = Date.now();
   let created;
   try {
     // The idempotency key makes a retried create (a reset connection, a 503
     // while the org is at its runner cap) return the same VM, never a second.
     const idem = `gitlab-${s.jobKey}-${Date.parse(st.created_at)}`.slice(0, 255);
-    created = await withRetry(ctx, 'create', deadline, () => api.createRunner(createBody(s), idem));
+    created = await withRetry(ctx, 'create', deadline, () => api.createRunner(createBody(s, caches), idem));
   } catch (e) {
     if (e instanceof ApiError && (e.status === 400 || e.status === 422)) throw new BuildFailure(`the API refused this job's runner: ${e.message}`);
     throw new SystemFailure(`could not create a runner VM: ${(e as Error).message}`);
@@ -417,11 +458,23 @@ export async function runStage(ctx: Ctx, scriptPath: string, stage: string): Pro
 
 // ── cleanup ────────────────────────────────────────────────────────────
 
+/**
+ * Whether this job's cache copies become the next version. `protected` (the
+ * default) needs a ref verified as protected (JobIdentity), never the job's
+ * own CI_COMMIT_REF_PROTECTED; `always` is the operator's explicit say.
+ */
 export function shouldPromote(s: Settings, st: JobState): boolean {
   if (st.failed || !st.step_ran) return false;
   if (s.promote === 'never') return false;
-  if (s.promote === 'protected') return s.refProtected;
+  if (s.promote === 'protected') return st.ref_protected;
   return true;
+}
+
+function discardReason(s: Settings, st: JobState): string {
+  if (st.failed) return 'job failed';
+  if (!st.step_ran) return 'the job script never ran';
+  if (s.promote === 'protected') return 'the ref is not verified as protected; PLATINUM_CACHE_PROMOTE=protected';
+  return `PLATINUM_CACHE_PROMOTE=${s.promote}`;
 }
 
 export async function cleanupStage(ctx: Ctx): Promise<number> {
@@ -446,7 +499,7 @@ export async function cleanupStage(ctx: Ctx): Promise<number> {
         })) as { deleted?: boolean } | null;
         const verdict = !st.caches.length ? ''
           : success ? `; caches ${st.caches.map((c) => c.tag).join(', ')} promoted`
-          : `; cache changes discarded (${st.failed ? 'job failed' : !st.step_ran ? 'the job script never ran' : `PLATINUM_CACHE_PROMOTE=${s.promote}`})`;
+          : `; cache changes discarded (${discardReason(s, st)})`;
         log(ctx, `runner VM ${st.sandbox_id} finished (success: ${success})${verdict}`);
         if (r?.deleted !== false) return 0;
         log(ctx, `warning: finish did not delete runner VM ${st.sandbox_id}; deleting it`);

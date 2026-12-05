@@ -62,7 +62,13 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, '
       + 'the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, '
       + 'disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
-      + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply (live runners: 429 runner_limit).',
+      + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply, counted across every region it may use '
+      + '(live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, '
+      + 'retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room '
+      + 'left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds '
+      + 'after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry '
+      + 'with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at '
+      + 'a cap while its first try committed.',
     properties: {
       size: { type: 'string', enum: ['2vcpu', '4vcpu', '8vcpu', '16vcpu', '32vcpu'], description: '4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan\'s) is refused.' },
       image: { type: 'string', enum: ['ubuntu-2404', 'ubuntu-2204'], default: 'ubuntu-2404' },
@@ -78,7 +84,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       tag: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$', description: 'The cache, per organization. Made on first use (empty).' },
       path: { type: 'string', description: 'Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).' },
-      size_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'Accepted; the cache volume grows on demand within the organization\'s volume limits.' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'The room this VM\'s copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization\'s per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs.' },
     },
   },
   RunnerCache: {
@@ -118,6 +124,31 @@ export const COMPONENTS: Record<string, JSON> = {
       error: { type: 'string' }, code: { type: 'string', description: 'delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.' },
     },
     required: ['id', 'success', 'deleted', 'caches'],
+  },
+  RunnerLive: {
+    type: 'object',
+    description: 'The organization\'s live runner VMs and its runner limits. This region\'s by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.',
+    properties: {
+      region: { type: ['string', 'null'], description: 'The region that answered.' },
+      api_runners: { type: 'integer', description: 'Live runner VMs made through POST /v1/sandboxes with `runner`.' },
+      runners: { type: 'integer', description: 'Those plus the organization\'s live GitHub runner VMs.' },
+      limits: ref('RunnerLimits'),
+      regions: ref('RunnerLiveRegions'),
+    },
+    required: ['region', 'api_runners', 'runners', 'limits'],
+  },
+  RunnerLimits: {
+    type: 'object',
+    properties: {
+      api_runners: { type: 'integer', description: 'The most API runner VMs live at once (429 runner_limit_reached past it).' },
+      api_runner_vcpus: { type: 'integer', description: 'The most vCPUs one API runner VM may have (403 runner_size_over_cap).' },
+      runners: { type: 'integer', description: 'The most runner VMs of every kind live at once (429 runner_limit).' },
+    },
+    required: ['api_runners', 'api_runner_vcpus', 'runners'],
+  },
+  RunnerLiveRegions: {
+    type: 'object', description: 'With ?regions=all: the regions that did not answer (their runners are not in the counts).',
+    properties: { unavailable: { type: 'array', items: { type: 'string' } } }, required: ['unavailable'],
   },
   RunnerCacheEntry: {
     type: 'object',
@@ -2082,7 +2113,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
       max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
-      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten).' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged.' },
     },
   },
   'POST /v1/sandboxes/{id}/runner/finish': {
@@ -2363,6 +2394,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/workers/{name}/storage-credentials': { '201': ref('WorkerStorageCredentials') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'POST /v1/sandboxes/{id}/runner/finish': { '200': ref('RunnerFinished'), '502': ref('RunnerFinished') },
+  'GET /v1/runners/live': { '200': ref('RunnerLive') },
   'GET /v1/runners/caches': { '200': { type: 'object', properties: { caches: { type: 'array', items: ref('RunnerCacheEntry') } }, required: ['caches'] } },
   'DELETE /v1/runners/caches/{tag}': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, tag: { type: 'string' } }, required: ['ok', 'tag'] } },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
@@ -2867,6 +2899,9 @@ const ATTRIBUTION_QUERY: JSON[] = [
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/runners/live': [
+    q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
+  ],
   'GET /v1/browsers': [
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
     q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
@@ -2963,7 +2998,8 @@ COMPONENTS.OidcTrust = {
     id: { type: 'string' }, name: { type: ['string', 'null'] }, issuer: { type: 'string' }, audience: { type: 'string' },
     subject_pattern: { type: 'string' }, claims: { type: 'object', additionalProperties: { type: 'string' } },
     scopes: { type: 'array', items: { type: 'string' } }, ttl_seconds: { type: 'integer' },
-    created_by: { type: ['string', 'null'] }, created_at: { type: 'string', format: 'date-time' },
+    created_by: { type: ['string', 'null'], description: 'What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.' },
+    created_at: { type: 'string', format: 'date-time' },
     last_used_at: { type: ['string', 'null'], format: 'date-time' },
   },
   required: ['id', 'issuer', 'audience', 'subject_pattern', 'claims', 'scopes', 'ttl_seconds', 'created_at'],
@@ -2993,7 +3029,7 @@ RESPONSES['GET /v1/auth/oidc/trusts'] = {
 };
 RESPONSES['GET /v1/auth/oidc/trusts/{id}'] = { '200': ref('OidcTrust') };
 RESPONSES['DELETE /v1/auth/oidc/trusts/{id}'] = {
-  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer' } }, required: ['ok', 'keys_revoked'] },
+  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer', description: 'Live keys revoked: those the trust minted that had not expired, and the keys minted from them.' } }, required: ['ok', 'keys_revoked'] },
 };
 RESPONSES['POST /v1/auth/oidc/exchange'] = {
   '200': {

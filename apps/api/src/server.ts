@@ -90,7 +90,7 @@ import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
-import { runnerCachesRoute } from './api/runnerCaches';
+import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
 import { startCacheSweep as startRunnerCacheSweep } from './runners/apiCaches';
 import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
@@ -116,7 +116,6 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
-import { startChunkCatalogCopy } from './vol/chunkCatalogCopy';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
@@ -2257,6 +2256,8 @@ app.route('/v1/browsers', browserLiveRoute);
 // is configured.
 // Named runner caches (runners/apiCaches.ts): ahead of /v1/runners, whose routes need the GitHub App.
 app.route('/v1/runners/caches', runnerCachesRoute);
+// The org's live runner counts (api/runnerCaches.ts): also what another region's runner create asks.
+app.route('/v1/runners/live', runnerLiveRoute);
 app.route('/v1/runners', runnersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
@@ -3698,8 +3699,6 @@ startResidentialHealthProbe();
 startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
-// The legacy chunk catalog's sample, copied into the refs table (vol/chunkCatalogCopy.ts).
-startChunkCatalogCopy(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
