@@ -308,6 +308,42 @@ code 124 and the output so far. Tool failures go back to the model as
 runs ADK's own `Execute`, `ReadFile`, `EditFile` and `WriteFile` in a sandbox.
 `import platinum` does not import `google.adk`.
 
+## browser-use
+
+`platinum.browser_use` runs a browser-use agent (`browser-use` 1.0.9, Python
+3.11+) on a Platinum browser. `PlatinumBrowser` creates the browser, mints a CDP
+URL that lives `ttl_seconds` (default 3600), waits until that URL answers
+(browser-use's daemon tries to connect once, with a 10 s handshake) and returns
+a `browser_use.Browser` on it:
+
+```bash
+pip install 'platinum-sdk[browser-use]'
+```
+
+```python
+from browser_use import Agent
+from platinum.browser_use import PlatinumBrowser
+
+async with PlatinumBrowser(headful=True) as browser:   # PT_TOKEN / PT_API_URL
+    await Agent("Find the opening hours of the Louvre.", llm="anthropic:claude-sonnet-5-5", browser=browser).run()
+```
+
+browser-use never ends a browser it reached by `cdp_url`. On exit, also when
+the agent raised or the task was cancelled, the adapter deletes the browser
+(`on_exit="delete"`, the default) or rotates its CDP URL and pauses it
+(`on_exit="pause"`). `save_profile=True` saves it into `profile_id` first, only
+when the block ended without an exception. A failed or cancelled start deletes
+the browser, a create that timed out included (found by its
+`platinum_browser_use` metadata tag), and the server ends it after
+`max_duration_minutes` (default `ttl_seconds` plus 10 minutes, `on_expire` as
+`on_exit`) whatever happens to your process. It takes the browser create options
+(`profile_id`, `headful`, `proxy`, `fingerprint`, `region`,
+`idle_timeout_minutes`, `cdp_access`, `web_bot_auth`, `name`); with
+`profile_id` set, `cdp_access` defaults to `"restricted"`. It prints the
+dashboard link to stderr and never the CDP URL. browser-use pins
+`pydantic-ai-slim==2.66.0`, so the extra cannot share an environment with the
+`pydantic-ai` extra. `import platinum` does not import `browser_use`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -338,8 +374,9 @@ behavior. The live e2e is opt-in:
 `tests/test_openai_agents.py` runs only when `openai-agents` is installed
 (`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
 `tests/test_deepagents.py` likewise needs the `deepagents` extra,
-`tests/test_pydantic_ai.py` the `pydantic-ai` extra, and `tests/test_adk.py`
-the `adk` extra.
+`tests/test_pydantic_ai.py` the `pydantic-ai` extra, `tests/test_adk.py`
+the `adk` extra, and `tests/test_browser_use.py` the `browser-use` extra, in an
+environment of its own.
 
 ## Examples
 

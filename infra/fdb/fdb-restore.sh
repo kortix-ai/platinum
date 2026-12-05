@@ -6,6 +6,7 @@
 #   infra/fdb/fdb-restore.sh --dest-cluster-file /etc/foundationdb/fdb.cluster \
 #       [--timestamp 2026/11/29.10:00:00+0000 --target-unix 1795946400 | --version V] \
 #       [--max-canary-age 900] [--expect-min-inodes N] [--sharedfs-bin /usr/local/bin/pt-sharedfs]
+#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only]
 #
 # Steps, each of which stops the restore when it fails:
 #   1. the destination answers, has backup agents (fdb-backup.sh setup on its
@@ -27,7 +28,17 @@
 #        the restore point (now for the latest; --target-unix for --timestamp);
 #      - `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume's
 #        retained history in the restored store (every inode and chunk list
-#        decodes) and reports at least --expect-min-inodes inodes.
+#        decodes) and reports at least --expect-min-inodes inodes;
+#      - `pt-sharedfs metad-reach -all -verify` proves the chunks that history
+#        names can still be read from the bucket: every one's recipe and packs
+#        (or loose object, or small-file blob) are there, trash included, and
+#        --verify-read of them are read whole and hashed. The backup keeps
+#        restore points longer than the object sweep keeps an unreferenced
+#        chunk, so an old restore point can name chunks that are gone: only
+#        this step says the restore is readable. It reads the bucket settings
+#        (-s3-*, -vol-root, -prefix in METAD_ARGS) and S3_ACCESS_KEY /
+#        S3_SECRET_KEY from --metad-env, metad's env file. --metadata-only
+#        skips it, and the restore is then reported as metadata verified only.
 # metad is not started here: a restored store serves only after the operator
 # decides (runbook), with /etc/platinum/sharedfs-metad-fdb.copied.
 set -euo pipefail
@@ -42,6 +53,7 @@ ADVANCE=100000000
 MAX_AHEAD=600000000
 
 DEST="" TS="" TARGET_UNIX="" VER="" MAX_AGE=900 MIN_INODES=0 SFS=/usr/local/bin/pt-sharedfs
+METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest-cluster-file) DEST=$2; shift 2 ;;
@@ -51,6 +63,9 @@ while [ $# -gt 0 ]; do
     --max-canary-age) MAX_AGE=$2; shift 2 ;;
     --expect-min-inodes) MIN_INODES=$2; shift 2 ;;
     --sharedfs-bin) SFS=$2; shift 2 ;;
+    --metad-env) METAD_ENV=$2; shift 2 ;;
+    --verify-read) VERIFY_READ=$2; shift 2 ;;
+    --metadata-only) METADATA_ONLY=1; shift ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
 done
@@ -58,6 +73,23 @@ done
 [ -z "$TS" ] || [ -z "$VER" ] || fdb_die "--timestamp or --version, not both"
 [ -z "$VER" ] || [[ "$VER" =~ ^[0-9]+$ ]] || fdb_die "--version must be a number"
 [ -f "$CREDS" ] || fdb_die "$CREDS is missing: run fdb-backup.sh setup on this box"
+[[ "$VERIFY_READ" =~ ^[0-9]+$ ]] || fdb_die "--verify-read must be a number"
+# The bucket settings of the chunk check, before anything is restored.
+VERIFY_ARGS=()
+if [ "$METADATA_ONLY" = 0 ]; then
+  [ -f "$METAD_ENV" ] || fdb_die "--metad-env $METAD_ENV is missing: the chunk check needs metad's bucket settings (or --metadata-only, which does not prove the restore readable)"
+  margs=$(sed -n 's/^METAD_ARGS=//p' "$METAD_ENV" | tail -1); margs=${margs#\"}; margs=${margs%\"}
+  want=""
+  for tok in $margs; do
+    if [ -n "$want" ]; then VERIFY_ARGS+=("$want" "$tok"); want=""; continue; fi
+    case "$tok" in
+      -s3-endpoint=*|-s3-region=*|-s3-bucket=*|-s3-prefix=*|-vol-root=*|-prefix=*) VERIFY_ARGS+=("${tok%%=*}" "${tok#*=}") ;;
+      -s3-endpoint|-s3-region|-s3-bucket|-s3-prefix|-vol-root|-prefix) want=$tok ;;
+    esac
+  done
+  printf '%s\n' ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"} | grep -qx -- -s3-bucket || fdb_die "$METAD_ENV names no -s3-bucket in METAD_ARGS: the chunk check has no bucket to read"
+  if ! grep -q '^S3_ACCESS_KEY=.' "$METAD_ENV" || ! grep -q '^S3_SECRET_KEY=.' "$METAD_ENV"; then fdb_die "$METAD_ENV has no S3_ACCESS_KEY / S3_SECRET_KEY"; fi
+fi
 fdb_s3_tls
 URL=$(bash "$HERE/fdb-backup.sh" url) || fdb_die "could not read the backup URL (fdb-backup.sh url)"
 
@@ -129,5 +161,17 @@ else
   fdb_log "FAIL metad-reach could not walk the restored store: $(printf '%s\n' "$reach" | tail -3 | tr '\n' ' ')"; fail=1
 fi
 
+if [ "$METADATA_ONLY" = 1 ]; then
+  fdb_log "SKIP chunks: --metadata-only; the metadata verified, its chunks were not checked (the restore is not proven readable)"
+elif out=$(
+    # the keys go to the check's environment only, never its arguments
+    S3_ACCESS_KEY=$(sed -n 's/^S3_ACCESS_KEY=//p' "$METAD_ENV" | tail -1) S3_SECRET_KEY=$(sed -n 's/^S3_SECRET_KEY=//p' "$METAD_ENV" | tail -1) \
+      "$SFS" metad-reach -kv fdb -cluster "$DEST" -all -verify -verify-read "$VERIFY_READ" "${VERIFY_ARGS[@]}" 2>&1); then
+  fdb_log "OK   every chunk the restored history names can be read: $(printf '%s\n' "$out" | grep 'reach verify:' | tail -1)"
+else
+  fdb_log "FAIL chunks the restored history names cannot be read (the sweep removed them after this restore point, or the bucket did not answer): $(printf '%s\n' "$out" | tail -4 | tr '\n' ' ')"; fail=1
+fi
+
 [ "$fail" = 0 ] || fdb_die "the restore did not verify"
-fdb_log "restored to version $V and verified"
+if [ "$METADATA_ONLY" = 1 ]; then fdb_log "restored to version $V; metadata verified only (chunks not checked)"
+else fdb_log "restored to version $V and verified"; fi

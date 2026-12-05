@@ -1060,6 +1060,10 @@ func main() {
 	if err := ensureL2Isolation(); err != nil {
 		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
 	}
+	// Fair guest network sharing (vm_fairshare.go, PT_NET_FAIR_LINK_MBPS; off
+	// by default): host qdiscs, then every recovered guest's TAP. AFTER
+	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
+	fairShareStartup()
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
@@ -4756,11 +4760,15 @@ func handle(ctx context.Context, c hostCommand) {
 			// DiscardMemory: the caller asked for a stop without memory
 			// (stop_discard_memory.go). The next start cold-boots the kept disk.
 			DiscardMemory bool `json:"discardMemory,omitempty"`
+			// KeepForkMemory: a warm fork stops with a memory image too
+			// (stop_discard_memory.go). An older control plane never sends it.
+			KeepForkMemory bool `json:"keepForkMemory,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
 		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		noteStopDiscardMemory(p.SandboxID, p.DiscardMemory)
+		noteStopKeepForkMemory(p.SandboxID, p.KeepForkMemory && !p.DiscardMemory)
 		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
 		// snapshot; a credential still armed at that point is a credential the
 		// host is holding while the bytes that reference it are being persisted,
@@ -4776,6 +4784,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// The hints were for this stop only, whichever path it took.
 		noteStopGuestHung(p.SandboxID, false)
 		noteStopDiscardMemory(p.SandboxID, false)
+		noteStopKeepForkMemory(p.SandboxID, false)
 		if err := stopErr; err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
@@ -5836,6 +5845,10 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// did not, and nothing made the next cold-boot path remember either.
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	clearUFFDSessionMarker(jailDir)
+	// A warm fork's snap/ goes with them (stop_discard_memory.go): this guest
+	// never ran from it, and snap/ without a restore marker must only ever mean
+	// an unmarked clone, whose stop stays disk-only.
+	retireForkRestoreDir(jailDir)
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place

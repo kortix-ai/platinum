@@ -127,3 +127,13 @@ dbTest('a beat keeps keys other writers set, and stores templatePresence only wh
   expect(row.metadata.templatePresence.templates).toEqual(next.templates);
   expect(row.metadata.cordonReason).toBe('it');
 });
+
+dbTest('forkKeepMemoryV is stored from the beat, and an agent rolled back past it retracts it', async () => {
+  expect((await beat({ cpuUsedPct: 5, volV: 1, forkKeepMemoryV: 1 })).status).toBe(200);
+  let [row] = await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`;
+  expect(row.metadata.forkKeepMemoryV).toBe(1);
+  // An agent that sends volV but not forkKeepMemoryV predates keepForkMemory.
+  expect((await beat({ cpuUsedPct: 5, volV: 1 })).status).toBe(200);
+  [row] = await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`;
+  expect(row.metadata).not.toHaveProperty('forkKeepMemoryV');
+});

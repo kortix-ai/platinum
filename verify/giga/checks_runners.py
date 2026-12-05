@@ -411,6 +411,63 @@ def runners_image_wiring(ctx):
     ctx.metric("runner_flavor", flavor)
 
 
+# The image's baked action archives (recipe.ts ACTION_ARCHIVES, bake-actions.sh): how many, and the
+# ones that are not one gzip tar with one top-level directory (the runner refuses those).
+ARCHIVE_DIR = "/opt/ci/action-archives"
+ARCHIVE_PROBE = (
+    "n=0; bad=; for f in " + ARCHIVE_DIR + "/*/*.tar.gz; do [ -f \"$f\" ] || continue; n=$((n+1)); "
+    "t=$(tar -tzf \"$f\" 2>/dev/null | cut -d/ -f1 | sort -u | wc -l); [ \"$t\" -eq 1 ] || bad=\"$bad ${f##*/}\"; done; "
+    "echo \"archives=$n bad=[$bad]\""
+)
+# actions/checkout v4 at the commit recipe.ts ACTION_SEEDS pins (the one this repository's workflows pin).
+CHECKOUT_V4 = ARCHIVE_DIR + "/actions_checkout/11d5960a326750d5838078e36cf38b85af677262.tar.gz"
+# run-job.sh's runner cache probe, alone, as root, against a port nothing listens on (refused).
+REFUSED_PROBE = (
+    "f=\"$(sed -n '/^CI_CACHE_URL=$/,/^}$/p' /opt/ci/run-job.sh)\"; cd \"$(mktemp -d)\" && "
+    "t0=$(date +%s%N); CI_RUNNER_CACHE_URL=http://127.0.0.1:1/ bash -c \"$f\"'\nci_runner_cache' 2>&1; "
+    "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\""
+)
+
+
+@check("runners.action_archives_baked", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_action_archives_baked(ctx):
+    """The runner image bakes the common actions' archives (bake-actions.sh, recipe.ts ACTION_SEEDS) into
+    /opt/ci/action-archives and points the runner's ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE there, so "Set up
+    job" copies them instead of downloading each from codeload. Every stored archive is one gzip tar with
+    one top-level directory, and actions/checkout v4 at its pinned commit is among them. In the same image
+    run-job.sh's runner cache probe takes a refused port as an answer at once (no retries). An image built
+    before the bake says so and is not checked. Never registers with GitHub."""
+    name = _runner_template(ctx)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    _, rc, _ = ctx.exec(sid, "test -x /opt/ci/bake-actions.sh", check_rc=False)
+    if rc != 0:
+        ctx.note(f"{name} predates the baked action archives (no /opt/ci/bake-actions.sh): nothing to check")
+        ctx.metric("runner_action_archives", False)
+        return
+    _, rc, _ = ctx.exec(sid, f"grep -qx 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE={ARCHIVE_DIR}' /opt/ci/runner-base.env", check_rc=False)
+    if rc != 0:
+        raise Fail(f"{name}: runner-base.env does not point ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE at {ARCHIVE_DIR}")
+    out, _, _ = ctx.exec(sid, ARCHIVE_PROBE, timeout_ms=60000)
+    m = re.search(r"archives=(\d+) bad=\[(.*)\]", out)
+    if not m:
+        raise Fail(f"{name}: the archive probe said {out[-200:]!r}")
+    if int(m.group(1)) == 0:
+        raise Fail(f"{name}: no action archives in {ARCHIVE_DIR}: every seed was skipped at build time")
+    if m.group(2).strip():
+        raise Fail(f"{name}: archives the runner would refuse (not one top-level directory):{m.group(2)}")
+    _, rc, _ = ctx.exec(sid, f"test -s {CHECKOUT_V4}", check_rc=False)
+    if rc != 0:
+        raise Fail(f"{name}: actions/checkout v4 at its pinned commit is not baked ({CHECKOUT_V4})")
+    out, _, _ = ctx.exec(sid, REFUSED_PROBE, timeout_ms=30000)
+    p = re.search(r"ms=(\d+)", out)
+    if "no runner cache at" not in out or not p:
+        raise Fail(f"{name}: the runner cache probe against a refused port said {out[-300:]!r}")
+    if int(p.group(1)) > 500:
+        raise Fail(f"{name}: a refused runner cache port still cost {p.group(1)} ms (retries)")
+    ctx.metric("runner_action_archives", int(m.group(1)))
+    ctx.metric("runner_cache_refused_probe_ms", int(p.group(1)))
+
+
 @check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")
 def runners_cache_binding_confined(ctx):
     """The host-side runner cache asks the control plane which runner VM is at a guest

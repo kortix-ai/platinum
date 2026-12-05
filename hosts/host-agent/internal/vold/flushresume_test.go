@@ -5,6 +5,7 @@ package vold
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sync/atomic"
@@ -386,5 +387,97 @@ func TestFlushRecoveredIdleMountKeepsItsFlushes(t *testing.T) {
 	l2.mu.Unlock()
 	if got := rebuilt(t, m2, l2, EmptyImage(size), 0, false); !bytes.Equal(got, deviceImage(t, m2)) {
 		t.Fatal("the store's copy does not rebuild the device")
+	}
+}
+
+// A copy that fails past the record's pin (the store down, not the L2
+// object lost) keeps the record, and the next pass stores it.
+func TestFlushKeepRetriesPastThePin(t *testing.T) {
+	slowKeep(t)
+	m, _, st := newDurMount(t, 8*BlockSize, DurabilityPeer)
+	ctx, org := context.Background(), m.org()
+	writeBlock(t, m, 0, 'q')
+	if err := m.durableFlush(ctx, DurabilityPeer); err != nil {
+		t.Fatal(err)
+	}
+	f := m.fdur.Load()
+	records := func() int {
+		f.keepMu.Lock()
+		defer f.keepMu.Unlock()
+		return len(f.keep)
+	}
+	f.keepMu.Lock()
+	for _, r := range f.keep {
+		r.at = time.Now().Add(-fastAckPinFor - time.Minute)
+	}
+	f.keepMu.Unlock()
+	st.fail.Store(true)
+	m.keepFlushes(f)
+	if n := records(); n != 1 {
+		t.Fatalf("%d records after a failed copy past the pin, want 1 kept for retry", n)
+	}
+	st.fail.Store(false)
+	m.keepFlushes(f)
+	if n := records(); n != 0 {
+		t.Fatalf("%d records left once the store is back", n)
+	}
+	if _, err := st.Get(ctx, org, headOf(t, m).Head); err != nil {
+		t.Fatalf("the head manifest is not in the store: %v", err)
+	}
+}
+
+// A recall that cannot read a manifest of the chain for a while goes on
+// from it once it can: every manifest above the newest commit is recorded.
+func TestFlushRecallRetriesAnUnreadableManifest(t *testing.T) {
+	slowKeep(t)
+	old := flushRecallRetry
+	flushRecallRetry = 10 * time.Millisecond
+	t.Cleanup(func() { flushRecallRetry = old })
+	m, l2, _ := newDurMount(t, 8*BlockSize, DurabilityPeer)
+	ctx, org := context.Background(), m.org()
+	for i := int64(0); i < 3; i++ {
+		writeBlock(t, m, i, byte('r'+i))
+		if err := m.durableFlush(ctx, DurabilityPeer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the middle manifest is unreadable (in neither the L2 nor the store)
+	raw, err := l2.get(org, headOf(t, m).Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top FlushManifest
+	if err := json.Unmarshal(raw, &top); err != nil || top.Prev == "" {
+		t.Fatalf("head manifest: %v (prev %q)", err, top.Prev)
+	}
+	key := regionalcache.VolKey(org, top.Prev)
+	l2.mu.Lock()
+	mid := l2.m[key]
+	delete(l2.m, key)
+	l2.mu.Unlock()
+
+	m2 := takeOver(m)
+	m2.resumeFlushChainSoon()
+	records := func() int {
+		f := m2.fdur.Load()
+		f.keepMu.Lock()
+		defer f.keepMu.Unlock()
+		return len(f.keep)
+	}
+	deadline := time.Now().Add(time.Minute)
+	for records() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d records before the unreadable manifest, want 1", records())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	l2.mu.Lock()
+	l2.m[key] = mid
+	l2.mu.Unlock()
+	for records() != 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d records once the manifest is readable again, want 3", records())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

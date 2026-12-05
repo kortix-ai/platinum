@@ -120,6 +120,20 @@ describe('run-job.actions.sh: action archives', () => {
     expect(readFileSync(join(root, 'var/log/ci-actions.log'), 'utf8')).toContain('action cache: no manifest');
   });
 
+  test("the image's baked archives are in the directory from the start; the cache's land beside them", async () => {
+    const cache = fakeCache();
+    const root = vmRoot();
+    mkdirSync(join(root, 'opt/ci/action-archives/oven-sh_setup-bun'), { recursive: true });
+    writeFileSync(join(root, `opt/ci/action-archives/oven-sh_setup-bun/${SHA3}.tar.gz`), GOOD);
+    await source(root, { CI_ACTION_CACHE: '1', CI_CACHE_URL: cache.url });
+    const dir = join(root, 'var/lib/ci/actions');
+    expect(readFileSync(join(dir, `oven-sh_setup-bun/${SHA3}.tar.gz`))).toEqual(GOOD);
+    expect(await until(() => existsSync(join(root, 'var/lib/ci/actions.done')))).toBe(true);
+    expect(readFileSync(join(dir, `actions_checkout/${SHA1}.tar.gz`))).toEqual(GOOD);
+    // The image's copy is untouched.
+    expect(readFileSync(join(root, `opt/ci/action-archives/oven-sh_setup-bun/${SHA3}.tar.gz`))).toEqual(GOOD);
+  });
+
   test('off, or no runner cache: nothing changes', async () => {
     for (const env of [{ CI_CACHE_URL: 'http://127.0.0.1:9/' }, { CI_ACTION_CACHE: '1' }] as Record<string, string>[]) {
       const root = vmRoot();
