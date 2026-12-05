@@ -35,7 +35,14 @@ type Vars = { auth: AuthCtx };
  * request's env: an HTTP request's env is the Bun server.
  */
 export type ServiceMetadata = { browser_id: string; browser_profile_id?: string };
-type Env = { Bindings: { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata }; Variables: Vars };
+/**
+ * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
+ * sandbox's expires_at is still this value (ISO text, full precision) and past.
+ * Only this dispatcher can put it in a request's env, like ServiceMetadata.
+ */
+export type DeleteIfExpiresAt = string;
+type Bindings = { __auth: AuthCtx; __serviceMetadata?: ServiceMetadata; __deleteIfExpiresAt?: DeleteIfExpiresAt };
+type Env = { Bindings: Bindings; Variables: Vars };
 
 const dispatcher = new Hono<Env>();
 
@@ -166,6 +173,7 @@ export async function internalRequest<T = unknown>(
   body?: unknown,
   query?: Record<string, string | number | undefined>,
   service?: ServiceMetadata,
+  extra?: { deleteIfExpiresAt?: DeleteIfExpiresAt },
 ): Promise<InternalResponse<T>> {
   const qs = query
     ? '?' + Object.entries(query)
@@ -178,7 +186,11 @@ export async function internalRequest<T = unknown>(
     init.body = JSON.stringify(body);
     init.headers = { 'content-type': 'application/json' };
   }
-  const res = await dispatcher.request(path + qs, init, { __auth: auth, ...(service ? { __serviceMetadata: service } : {}) });
+  const res = await dispatcher.request(path + qs, init, {
+    __auth: auth,
+    ...(service ? { __serviceMetadata: service } : {}),
+    ...(extra?.deleteIfExpiresAt ? { __deleteIfExpiresAt: extra.deleteIfExpiresAt } : {}),
+  });
   const text = await res.text();
   let parsed: unknown = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }

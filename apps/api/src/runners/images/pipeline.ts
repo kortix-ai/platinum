@@ -268,7 +268,7 @@ export function platinumBackend(): ImageBackend {
       const t0 = Date.now();
       const made = await call('POST', '/', {
         template: templateId, cpu: size.vcpu, ram_mb: size.ramMb, disk_gb: size.diskGb + (o.extraDiskGb ?? 0),
-        metadata: { runner_image_smoke: image }, auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
+        metadata: { runner_image_smoke: image }, auto_stop_minutes: 0, auto_archive_days: 0, ttl_seconds: 3600,
         backup_interval_min: 0, auto_resume: false,
         ...(pool ? { pool, pool_fallback: 'any' } : {}),
       });

@@ -9,7 +9,7 @@ import { join } from 'node:path';
 // ~1,800 lines; pin the wiring.
 
 const SBX = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
-const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
+const handler = SBX.slice(SBX.indexOf("\n  .post('/', "), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(

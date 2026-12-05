@@ -782,6 +782,7 @@ export const COMPONENTS: Record<string, JSON> = {
       orgId: { type: 'string' },
       templateId: { type: 'string' },
       hostId: { type: ['string', 'null'] },
+      expires_at: { type: ['string', 'null'], format: 'date-time', description: 'Hard lifetime (ttl_seconds): deleted at this time; null = none.' },
       state: {
         type: 'string',
         // sandboxState.ts: what a row can hold, plus three values kept for
@@ -887,6 +888,7 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
+      expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds: the sandbox is deleted at this time.' },
       exposed: { type: 'array', items: ref('ExposedPort') },
       volume_mounts: { type: 'array', items: ref('VolumeMount') },
       mounts_unavailable: { type: 'boolean', description: 'Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.' },
@@ -1614,6 +1616,7 @@ const CreateRequest: JSON = {
     auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
     max_cost_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000000, description: "Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend." },
     backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
+    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
       type: 'array', maxItems: 8,
@@ -2021,6 +2024,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
       max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged.' },
     },
   },
   'PATCH /v1/sandboxes/{id}/env': {
