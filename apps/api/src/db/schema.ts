@@ -1853,7 +1853,7 @@ export const volumeCommits = pgTable('volume_commits', {
   // expired_at and purged_at: every read of the version answers 410
   // version_redacted, its files are deleted, and the row stays as the
   // tombstone the history lists (the purged-commit reaper skips it). NULL for
-  // every row before 0222.
+  // every row before 0223.
   redactedAt: timestamp('redacted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
@@ -2289,6 +2289,12 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // its commit records them unless the commit call names its own.
   onBehalfOf: jsonb('on_behalf_of').$type<{ kind: string; id: string; label: string }>(),
   message: text('message'),
+  // An upload plan's base_id check (vol/files.ts commitUpload): 'bound', the
+  // plan named base_id and its commit lands only on that commit, on the head;
+  // 'head_moved', it was released because the head was not its base, and
+  // every later commit call answers 409 head_moved. NULL: no base_id, and
+  // every intent before 0221.
+  baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),

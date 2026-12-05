@@ -10,6 +10,10 @@
   `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
   down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
   `max_without_max_stored_bytes`) is that budget.
+- `files.upload(fill, { base_id })` lands the upload only with that commit as its parent, on the volume's head: another
+  write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
+  not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
+  upload of one plan (10,000 files).
 - `volume.redact(commits, { reason, dryRun?, confirmDataLoss? })` removes, for good, the content block volume versions added
   or changed; every other version reads as before. `dryRun: true` returns the plan and changes nothing. A kept version that
   still serves the content is a 409 `content_still_live` naming it and the path. A named version that changed only content

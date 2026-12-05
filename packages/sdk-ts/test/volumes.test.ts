@@ -163,6 +163,54 @@ test('remove() sends removes in the plan of one commit; an API that does not cou
   expect('removes' in gw.plan).toBe(false);
 });
 
+// base_id rides on the plan and the commit of an upload. An API that does
+// not echo it did not check it: that plan is cancelled, never committed. A
+// 409 head_moved commit released the upload: no cancel follows it.
+test('base_id goes on the plan and the commit; a plan answer without its echo is refused and cancelled; head_moved is raised', async () => {
+  const run = async (mode: 'echo' | 'no-echo' | 'head-moved') => {
+    const calls: string[] = [];
+    let plan: any;
+    let commit: any;
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const p = new URL(String(url)).pathname;
+      calls.push(`${init?.method ?? 'GET'} ${p}`);
+      if (p.endsWith('/files/upload') && init?.method === 'POST') {
+        plan = JSON.parse(init.body);
+        return json(200, { upload_id: 'vu_1', missing: [], ...(mode !== 'no-echo' && plan.base_id ? { base_id: plan.base_id } : {}) });
+      }
+      if (p.endsWith('/commit')) {
+        commit = JSON.parse(init.body);
+        if (mode === 'head-moved') return json(409, { code: 'head_moved', error: 'the volume head moved', head_commit_id: 'vc_9', upload_released: true });
+        return json(200, { commit_id: 'vc_2', outcome: 'fast', head_commit_id: 'vc_2', overwritten: [], skipped: [], files: 1 });
+      }
+      if (init?.method === 'DELETE') return json(200, { upload_id: 'vu_1', cancelled: true, staged_bytes: 0 });
+      return json(200, VOL);
+    }) as typeof fetch });
+    const vol = await dn.volumes.get('data');
+    const r = await vol.files.upload((up) => { up.file(fill(4, 'k'), '/k.txt'); }, { overwrite: true, base_id: 'vc_1' }).catch((e) => e);
+    return { r, calls, plan, commit };
+  };
+  const ok = await run('echo');
+  expect(ok.plan.base_id).toBe('vc_1');
+  expect(ok.commit).toEqual({ base_id: 'vc_1' });
+  expect(ok.r.commit_id).toBe('vc_2');
+  const old = await run('no-echo');
+  expect(old.r).toBeInstanceOf(ConflictError);
+  expect(old.r.code).toBe('base_id_unsupported');
+  expect(old.calls).toContain(`DELETE /v1/volumes/${VOL.id}/files/upload/vu_1`);
+  expect(old.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(0);
+  const moved = await run('head-moved');
+  expect(moved.r).toBeInstanceOf(ConflictError);
+  expect(moved.r.code).toBe('head_moved');
+  expect(moved.calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(0);
+  expect(moved.calls.filter((c) => c.endsWith('/commit'))).toHaveLength(1);
+  // Without base_id neither call carries one.
+  const gw = gateway();
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
+  await (await dn.volumes.get('data')).files.upload((up) => { up.file(fill(2, 'x'), '/x'); });
+  expect('base_id' in gw.plan).toBe(false);
+});
+
 test('a directory upload never follows a symlink out of the tree', async () => {
   const gw = gateway();
   const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
