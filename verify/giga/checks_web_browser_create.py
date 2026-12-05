@@ -1,11 +1,12 @@
-"""The New browser panel, as a browser downloads it (apps/web/app/dashboard/BrowsersTab.tsx NewBrowserPanel).
+"""The New browser launch screen, as a browser downloads it (apps/web/app/dashboard/NewBrowserPanel.tsx).
 
-The Browsers tab's "New browser" opens a side panel with every option POST /v1/browsers takes: name, saved
-profile, display, network (direct, the managed residential proxy, your own proxy), identity (fingerprint),
-region, idle timeout and request signing. It used to open a modal with a name and a profile only. The panel's
-section names, and the request fields its body builder (app/dashboard/browser-create.ts) sets, survive
-minification as literals in the /dashboard JavaScript. This check reads the served /dashboard the way a browser
-does: it answers 200, its scripts carry every marker, and none carries the old modal's hint. A rollback fails it.
+The Browsers tab's "New browser" opens a launch screen in two columns (#4016): what the browser is on the left
+(Location on a globe, profile, timeout, switches, your own proxy, Advanced), code to connect to it on the right,
+and "Launch & open" under the run's cost. It replaced a side panel that listed every option (#3907), which had
+replaced a modal with a name and a profile only. The screen's control names, and the request fields its body
+builder (app/dashboard/browser-create.ts) sets, survive minification as literals in the /dashboard JavaScript.
+This check reads the served /dashboard the way a browser does: it answers 200, its scripts carry every marker,
+and none carries the old modal's hint. A rollback fails it.
 
 Origins as in checks_web_cm: the target's public web, or this checkout's web app served locally on a target with
 no public web (the lane). Read-only, anonymous, safe on prod.
@@ -19,13 +20,15 @@ import checks_web_balance_art as art
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-# What only the panel ships: three section and control names, the copy action, and the POST /v1/browsers fields
-# the old modal never set (it sent name and profile_id only).
+# What only the launch screen ships: its launch button and three of its control names (none was in #3907's
+# panel), and the POST /v1/browsers fields the old modal never set (it sent name and profile_id only);
+# max_duration_minutes is in every body the screen builds.
 MARKERS = (
-    "Identity (fingerprint)",
-    "Request signing",
-    "Your own proxy",
-    "Copy as cURL",
+    "Launch & open",
+    "Use my own proxy",
+    "When the timeout ends",
+    "Search countries",
+    "max_duration_minutes",
     "idle_timeout_minutes",
     "web_bot_auth",
     "headful",
@@ -35,13 +38,13 @@ OLD_MODAL = "Starting a browser can take up to a minute and a half."
 
 
 def missing_markers(js: str) -> list[str]:
-    """The markers the scripts do not carry; [] = the panel is there."""
+    """The markers the scripts do not carry; [] = the launch screen is there."""
     return [m for m in MARKERS if m not in js]
 
 
 @check("web.browser_create_panel", "web", kind="correctness", cost="light")
 def web_browser_create_panel(ctx):
-    """/dashboard answers 200 and ships the New browser panel with every POST /v1/browsers option."""
+    """/dashboard answers 200 and ships the New browser launch screen."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
         with web._local_origin(ctx.note) as local:
@@ -79,4 +82,4 @@ def _assert_panel(ctx, origin: str):
     if OLD_MODAL in text:
         problems.append("the name-only New browser modal is still shipped")
     if problems:
-        raise Fail("; ".join(problems) + " (NewBrowserPanel in app/dashboard/BrowsersTab.tsx)")
+        raise Fail("; ".join(problems) + " (app/dashboard/NewBrowserPanel.tsx)")
