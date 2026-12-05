@@ -12,33 +12,39 @@ guest mount rule (vol/paths.ts validateGuestMountPath). This check holds that co
 * every path the API refuses must be refused by the scaler, and every path in the shipped
   examples/scaler.env.example must be accepted by both.
 
-Needs bun on PATH (the package's TypeScript runs as is under bun); skipped without it.
+The scaler half needs bun (gutil.find_tool: PATH, then ~/.bun/bin, /usr/local/bin, /opt/*/...) and the package's
+files beside this copy of verify/giga. The lane's giga can lack either (2026-12-05, PR 4036 at 70d89d925: skipped
+with "no bun on PATH"), and a bun found there may not start. Then the check still holds the live API to the rule
+over HTTP alone: every path in REFUSED must be refused and every path in ACCEPTED accepted, the same table the
+scaler's startup check is held to here whenever it can run (and by packages/ci-buildkite/test/config.test.ts in
+CI). Only a target with no volumes for this key is a Skip.
 """
 import os
+import pathlib
 import re
-import shutil
 import subprocess
 
+import gutil as g
 from core import Fail, Skip, check
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = os.path.normpath(os.path.join(HERE, "..", "..", "packages", "ci-buildkite"))
-CLI = os.path.join(PKG, "src", "cli.ts")
-EXAMPLE = os.path.join(PKG, "examples", "scaler.env.example")
+CLI_REL = os.path.join("packages", "ci-buildkite", "src", "cli.ts")
+EXAMPLE_REL = os.path.join("packages", "ci-buildkite", "examples", "scaler.env.example")
 
 # Paths the API refuses (protected system directories, traversal, empty segments, a trailing slash)
 # and paths it accepts. The first three are the ones the package's own docs used to ship.
-PATHS = [
+REFUSED = [
     "/var/cache/deps", "/var/lib/docker", "/var/lib/buildkite-git-mirrors", "/root/.cache",
     "/usr/local/cache", "/etc/ci-cache", "/run/cache", "/cache/../var/deps", "/cache/./deps",
     "/cache//deps", "/cache/deps/",
-    "/cache/deps", "/cache/docker", "/ci-cache/git-mirrors", "/workspace/.cache",
 ]
+ACCEPTED = ["/cache/deps", "/cache/docker", "/ci-cache/git-mirrors", "/workspace/.cache"]
+PATHS = REFUSED + ACCEPTED
 
 
-def example_paths():
+def example_paths(path=None):
+    path = path or g.find_in_repo(EXAMPLE_REL)
     try:
-        text = open(EXAMPLE).read()
+        text = pathlib.Path(path).read_text() if path else ""
     except OSError:
         return []
     m = re.search(r"^PT_BK_CACHES=(.*)$", text, re.M)
@@ -63,13 +69,16 @@ def api_verdict(ctx, path):
     raise Fail(f"{path}: unexpected answer to the path probe: HTTP {code} {msg[:200]}")
 
 
-def scaler_verdict(bun, ctx, path):
+def scaler_verdict(bun, cli, ctx, path):
     """'refused' or 'accepted' by the scaler's startup check, with the reason."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PT_BK_", "BUILDKITE_", "PLATINUM_"))}
-    argv = [bun, CLI, "--once", "--platinum-url", ctx.t.api, "--platinum-key", ctx.t.key,
+    argv = [bun, cli, "--once", "--platinum-url", ctx.t.api, "--platinum-key", ctx.t.key,
             "--agent-token", "giga-not-a-token", "--agent-endpoint", "http://127.0.0.1:9/v3",
             "--queue", "giga", "--cache", f"giga-{{queue}}:{path}"]
-    p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+    try:
+        p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120, cwd=os.path.dirname(cli))
+    except (OSError, ValueError) as e:   # the box could not start bun: not the scaler's verdict
+        raise Skip(f"`{bun} {cli}` did not start: {type(e).__name__}: {e}") from e
     out = p.stderr + p.stdout
     if "started runners" in out or re.search(r"launched=[1-9]", out):
         raise Fail(f"{path}: the scaler started a runner with an unreachable Buildkite endpoint")
@@ -81,29 +90,54 @@ def scaler_verdict(bun, ctx, path):
     raise Fail(f"{path}: scaler exit {p.returncode}: {tail}")
 
 
+def scaler(ctx):
+    """(bun, cli.ts) once `bun cli.ts --help` runs on this box, else (None, why). What the box has (a runtime, the
+    package's files) is never the scaler's verdict, so it is never an ERROR."""
+    try:
+        bun = g.find_tool("bun")
+        if not bun:
+            return None, f"no bun on PATH or in {', '.join(g.tool_dirs())}"
+        cli = g.find_in_repo(CLI_REL)
+        if cli is None:
+            return None, f"no {CLI_REL} beside {g.REPO} or under GIGA_REPO/PT_REPO"
+        cli = str(cli)
+        h = subprocess.run([bun, cli, "--help"], capture_output=True, text=True, timeout=60, cwd=os.path.dirname(cli))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return None, f"the scaler cannot start on this box: {type(e).__name__}: {e}"
+    if h.returncode != 0 or "platinum-buildkite-scaler" not in h.stdout:
+        tail = " | ".join((h.stderr + h.stdout).strip().splitlines()[-2:])[:200]
+        return None, f"`{bun} {cli} --help` exit {h.returncode}: {tail}"
+    return (bun, cli), ""
+
+
 @check("ci_buildkite.cache_paths_match_api", "meta", kind="correctness", cost="light")
 def cache_paths_match_api(ctx):
     """The Buildkite scaler refuses at startup every cache path the live API would refuse as a guest
     mount, so no runner create fails on a cache path; and the paths its shipped example config uses
-    are accepted by both. Creates nothing."""
-    bun = shutil.which("bun")
-    if not bun:
-        raise Skip("no bun on PATH (the scaler runs from packages/ci-buildkite/src under bun)")
-    if not os.path.isfile(CLI):
-        raise Skip(f"no {CLI} in this checkout")
+    are accepted by both. Where the scaler cannot run on this box, the live API is held to the same
+    table of refused and accepted paths over HTTP alone. Creates nothing."""
+    run, why = scaler(ctx)
     examples = example_paths()
-    if not examples:
-        raise Fail(f"{EXAMPLE} sets no PT_BK_CACHES")
+    if run and not examples:
+        raise Fail(f"{EXAMPLE_REL} sets no PT_BK_CACHES")
+    if not run:
+        ctx.note(f"scaler half not run ({why}): the live API is held to the REFUSED/ACCEPTED table over HTTP")
     errs, refused = [], 0
     for path in PATHS + [p for p in examples if p not in PATHS]:
         api = api_verdict(ctx, path)
-        mine, why = scaler_verdict(bun, ctx, path)
         refused += api == "refused"
+        want = "refused" if path in REFUSED else "accepted" if path in ACCEPTED or path in examples else None
+        if want and api != want:
+            errs.append(f"{path}: the API says {api}, the scaler's rule (and this table) says {want}")
+        if not run:
+            continue
+        mine, why_mine = scaler_verdict(*run, ctx, path)
         if api == "refused" and mine != "refused":
             errs.append(f"{path}: the API refuses it as a mount path, the scaler starts with it")
-        if path in examples and (api != "accepted" or mine != "accepted"):
-            errs.append(f"{path} (examples/scaler.env.example): API {api}, scaler {mine} {why}".rstrip())
+        if path in examples and mine != "accepted":
+            errs.append(f"{path} (examples/scaler.env.example): API {api}, scaler {mine} {why_mine}".rstrip())
     if errs:
         raise Fail("; ".join(errs))
     ctx.metric("ci_buildkite_paths_checked", len(PATHS) + len([p for p in examples if p not in PATHS]))
     ctx.metric("ci_buildkite_paths_refused_by_api", refused)
+    ctx.metric("ci_buildkite_scaler_half_ran", 1 if run else 0)

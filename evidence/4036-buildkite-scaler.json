@@ -46,7 +46,7 @@
     {
       "id": "verify/giga/checks_ci_buildkite.py::ci_buildkite.cache_paths_match_api",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api (rig control plane, dev org key, bun 1.4.5 on PATH)",
+      "command": "cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api (rig control plane, dev org key, bun 1.4.5 on PATH; without bun or packages/ci-buildkite on the giga box (lane, 70d89d925) it holds only the live API to the 11-refused/4-accepted table over HTTP, metric ci_buildkite_scaler_half_ran 0: that half does not fail without this change)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With src/ and examples from 610cf29f8 the scaler started with all 11 paths the API refused (/var, /root, /usr, /etc, /run, traversal, empty segment, trailing slash) and the example's 2 /var paths; FAIL, rig run 20261204T235531-bfb302"
