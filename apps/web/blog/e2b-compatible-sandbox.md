@@ -27,7 +27,7 @@ The [compatibility matrix](/docs/sdk/e2b) distinguishes supported calls from par
 | Pause state | Filesystem and memory by default | Maps to Platinum stop, which can retain memory and processes; check `memory_saved` |
 | Compute per hour | $0.0504/vCPU + $0.0162/GiB RAM | $0.0324/vCPU + $0.0108/GiB RAM |
 
-Sources checked December 2026: E2B [pricing](https://e2b.dev/pricing), [lifecycle](https://e2b.dev/docs/sandbox), [persistence](https://e2b.dev/docs/sandbox/persistence), [templates](https://docs.e2b.dev/template/quickstart) and [deployment models](https://docs.e2b.dev/byoc); Platinum [billing](/docs/billing), [SDK compatibility](/docs/sdk/e2b) and [stop behavior](/docs/sandboxes#what-a-stop-saved).
+Sources checked December 2026: E2B [pricing](https://e2b.dev/pricing), [lifecycle](https://e2b.dev/docs/sandbox), [persistence](https://e2b.dev/docs/sandbox/persistence), [templates](https://docs.e2b.dev/template/quickstart) and [deployment models](https://docs.e2b.dev/byoc); Platinum [billing](/docs/billing), [SDK compatibility](/docs/sdk/e2b) and [stop behavior](/docs/sandboxes-lifecycle#check-what-a-stop-kept).
 
 ## Run the stock Python SDK
 
