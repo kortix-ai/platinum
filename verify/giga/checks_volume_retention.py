@@ -1,4 +1,4 @@
-"""A block volume's own history retention (docs/volumes.md, "Keep every version"): a create takes
+"""A block volume's own history retention (docs/volumes-history.md, "Keep every version"): a create takes
 {"mode": "never_expire"} (optionally with max_stored_bytes) or {"mode": "window", "days", "keep_last"},
 every read returns it, the stored-bytes limit of a never_expire volume is its own budget, an open by
 name never changes it (409 retention_mismatch), PATCH changes it, and a bad value or a shared volume

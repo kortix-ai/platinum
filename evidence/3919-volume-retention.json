@@ -111,6 +111,13 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with this round's test file on afe757b6d4 (the previous head): 33 pass, 1 fail: QuotaExceededError.maxWithoutMaxStoredBytes was undefined for a body with max_without_max_stored_bytes 400 GiB"
+    },
+    {
+      "id": "verify/giga/checks_volume_retention.py::volume.retention.setting",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on the isolated load lane. Not run when this entry was committed: no environment was called from the developer machine. python3 -c 'import giga; giga.load_checks()' in verify/giga registers it (472 checks)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
