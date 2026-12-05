@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+- `sbx.files.write()` writes a file of any size. A body over 64 MiB (`FILE_WRITE_PART_BYTES`) failed on the hosted API
+  with an HTML 413 from the edge, which refuses a request over 100 MB, and a body over a control plane's own per-write
+  limit failed with a JSON 413. Such a body now goes up in parts, up to four at a time, to hidden siblings of the path,
+  and one exec joins them: in place for a plain write (the file keeps its inode and mode), or into a temp file that is
+  flushed and renamed for `atomic: true`. The parts are removed on failure.
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
