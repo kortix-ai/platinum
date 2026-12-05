@@ -28,9 +28,12 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
-import { RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { BROWSER_SANDBOX, RESTRICTED_GENERATION, type BrowserKind } from './image';
+import { creditGateBlockReason } from '../billingGate';
+import { orgPoolViolation } from '../orgPool';
+import { residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import type { Metadata } from './metadata';
 
 /** One pool of an org: the browser's kind, its network (no proxy, or the managed proxy in a country),
@@ -106,6 +109,9 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     // A restricted one was proven at this control plane's filter generation: a release that moves it
     // (restrictedGate.ts) makes every pooled restricted browser another key's, retired, never claimed.
     ...(b.restricted ? { rg: RESTRICTED_GENERATION } : {}),
+    // The release: what the create path applies at a create (the fingerprint's drawing, the launch
+    // switches, the filter's text) is the release's, so a deploy retires what the previous one filled.
+    rel: process.env.PT_SOURCE_VERSION ?? '',
   };
   return `${bucketName(b)}/${createHash('sha256').update(JSON.stringify(cls)).digest('hex').slice(0, 16)}`;
 }
@@ -121,6 +127,26 @@ export type ClaimFields = {
   /** The create request's start: the row's created_at, as a regular create's. */
   createdAt: Date;
 };
+
+/**
+ * Whether the org may have a browser of this bucket now, by the same checks a cold create meets at its
+ * sandbox create (api/sandboxes.ts): the prepaid credit gate (and a deleted or suspended org), the
+ * region, the residential proxy for a managed bucket (on for the deployment, paid for by the org, under
+ * the deployment's budget), and room in the org's resource pool for one more browser (a pooled browser
+ * does not count against it until its claim). False: no claim (the create takes the regular path,
+ * which refuses with its own code), no fill, and the keeper retires that bucket's pooled browsers.
+ */
+export async function poolAdmits(orgId: string, b: PoolBucket, region: string | null, isAdmin = false): Promise<boolean> {
+  if (region && !orgMayUseRegion(orgId, region)) return false;
+  if (b.country && !residentialProxyEnabled()) return false;
+  const [gate, paid, budget, room] = await Promise.all([
+    isAdmin ? null : creditGateBlockReason(orgId),
+    b.country ? residentialProxyPaidFor(orgId) : true,
+    b.country ? residentialBudgetRefusal() : null,
+    orgPoolViolation(db, orgId, BROWSER_SANDBOX.cpu, BROWSER_SANDBOX.ram_mb, BROWSER_SANDBOX.disk_gb),
+  ]);
+  return !gate && paid && !budget && !room;
+}
 
 /**
  * Takes the oldest ready browser of the org's pool `key` for a caller, in one transaction: the row
@@ -150,9 +176,11 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
       UPDATE ${sandboxes} SET metadata = (metadata - 'pool') || ${JSON.stringify(f.sandboxMetadata)}::jsonb,
              auto_stop_minutes = ${f.idleTimeoutMinutes}::int, created_by = ${f.createdBy}::text, last_activity_at = ${now.toISOString()}::timestamptz
        WHERE id = ${row.sandboxId} AND org_id = ${orgId} AND metadata->>'pool' = 'true'
+         AND deleted_at IS NULL AND state = 'running'
       RETURNING id`) as unknown as Array<{ id: string }>;
-    // The row picked above checked the same mark under the same lock order; a sandbox that lost it
-    // meanwhile is not handed out (the transaction is rolled back, the row stays pooled).
+    // The row picked above checked the same under the same lock order; a sandbox that lost the mark, or
+    // was deleted or stopped meanwhile, is not handed out (rolled back, the row stays pooled, and the
+    // create takes the regular path).
     if (!moved.length) throw new PoolClaimRace();
     await tx.execute(sql`
       UPDATE sandbox_billing_watermark SET billed_through = ${now.toISOString()}::timestamptz,
@@ -164,7 +192,7 @@ export async function claimPooled(orgId: string, key: string, f: ClaimFields): P
 class PoolClaimRace extends Error {}
 
 /** A pooled row as the keeper sees it. */
-export type PooledRow = { id: string; orgId: string; key: string; readyAt: Date | null; answered: boolean; createdAt: Date; sandboxRunning: boolean };
+export type PooledRow = { id: string; orgId: string; key: string; readyAt: Date | null; answered: boolean; createdAt: Date; sandboxRunning: boolean; failed?: boolean };
 
 /** Every pooled browser of this region (the table is regional), undeleted. */
 export async function pooledRows(): Promise<PooledRow[]> {
@@ -173,9 +201,9 @@ export async function pooledRows(): Promise<PooledRow[]> {
     createdAt: browsers.createdAt, state: sandboxes.state, sbxDeleted: sandboxes.deletedAt, failedAt: browsers.failedAt,
   }).from(browsers).leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
     .where(and(isNotNull(browsers.poolKey), isNull(browsers.deletedAt))).orderBy(asc(browsers.createdAt));
-  return rows.filter((r) => !r.failedAt).map((r) => ({
+  return rows.map((r) => ({
     id: r.id, orgId: r.orgId, key: r.key!, readyAt: r.readyAt, answered: !!r.answeredAt, createdAt: r.createdAt,
-    sandboxRunning: r.state === 'running' && !r.sbxDeleted,
+    sandboxRunning: r.state === 'running' && !r.sbxDeleted, ...(r.failedAt ? { failed: true } : {}),
   }));
 }
 
@@ -186,6 +214,8 @@ export async function pooledRows(): Promise<PooledRow[]> {
  * is the fill's own, and the stale-start sweep's if it never finishes.
  */
 export function retireReason(r: PooledRow, current: Map<string, Map<string, string | null>>, now: number, ttlMs: number): string | null {
+  // A fill the stale-start sweep failed: its row would stay pooled, hidden, for good.
+  if (r.failed) return 'its fill failed';
   const keys = current.get(r.orgId);
   if (!keys) return 'the org has no warm pool';
   if (!keys.has(bucketOfKey(r.key))) return 'its bucket is no longer pooled';
@@ -203,7 +233,7 @@ export function fillsNeeded(current: Map<string, Map<string, string | null>>, ro
   for (const [orgId, keys] of current) {
     for (const [bucket, key] of keys) {
       if (!key) continue;
-      const have = rows.filter((r) => r.orgId === orgId && r.key === key).length;
+      const have = rows.filter((r) => r.orgId === orgId && r.key === key && !r.failed).length;
       const n = size - Math.max(have, inflight.get(`${orgId} ${key}`) ?? 0);
       if (n > 0) out.push({ orgId, key, bucket, n });
     }
@@ -228,12 +258,13 @@ let kicked = false;
 
 type KeeperDeps = {
   keyFor: (orgId: string, b: PoolBucket) => Promise<string | null>;
+  admits: (orgId: string, b: PoolBucket) => Promise<boolean>;
   fill: (orgId: string, b: PoolBucket) => Promise<string>;
   retire: (orgId: string, id: string, why: string) => Promise<boolean>;
 };
 async function serviceDeps(): Promise<KeeperDeps> {
   const s = await import('./service');
-  return { keyFor: s.poolKeyFor, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
+  return { keyFor: s.poolKeyFor, admits: s.poolBucketAdmits, fill: s.fillPoolBrowser, retire: s.retirePoolBrowser };
 }
 
 /** One pass: retire what must go, start the fills each granted org's pools need. The fills run on. */
@@ -245,7 +276,12 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   // An org with Browsers off (flags.browsers_enabled, its override) gets no pool: its pooled ones are retired.
   for (const orgId of size > 0 ? browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false)) : []) {
     const keys = new Map<string, string | null>();
-    for (const b of buckets) keys.set(bucketName(b), await d.keyFor(orgId, b).catch(() => null));
+    // A bucket the org may not have now (poolAdmits: credit, region, residential, room) is left out:
+    // its pooled browsers are retired and none is filled. One bucket's answer never stops another's.
+    for (const b of buckets) {
+      if (!await d.admits(orgId, b).catch(() => false)) continue;
+      keys.set(bucketName(b), await d.keyFor(orgId, b).catch(() => null));
+    }
     current.set(orgId, keys);
   }
   const rows = await pooledRows();
@@ -260,7 +296,9 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   let total = [...inflight.values()].reduce((a, b) => a + b, 0);
   for (const need of fillsNeeded(current, kept, size, inflight)) {
     const b = buckets.find((x) => bucketName(x) === need.bucket)!;
-    const bo = backoff.get(need.orgId);
+    // Backed off per bucket: a failing one (its residential exits down) does not hold the others up.
+    const boKey = `${need.orgId} ${need.bucket}`;
+    const bo = backoff.get(boKey);
     if (bo && bo.until > now) continue;
     const orgInflight = [...inflight.entries()].filter(([k]) => k.startsWith(`${need.orgId} `)).reduce((a, [, n]) => a + n, 0);
     const n = Math.min(need.n, FILLS_PER_ORG - orgInflight, FILLS_MAX - total);
@@ -269,11 +307,11 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
       inflight.set(k, (inflight.get(k) ?? 0) + 1);
       total++; started++;
       void d.fill(need.orgId, b).then(
-        () => { backoff.delete(need.orgId); },
+        () => { backoff.delete(boKey); },
         (e) => {
-          const prev = backoff.get(need.orgId)?.ms ?? 0;
+          const prev = backoff.get(boKey)?.ms ?? 0;
           const ms = Math.min(BACKOFF_MAX_MS, prev ? prev * 2 : BACKOFF_MS);
-          backoff.set(need.orgId, { until: Date.now() + ms, ms });
+          backoff.set(boKey, { until: Date.now() + ms, ms });
           console.warn(`[browsers] warm pool: a fill for ${need.orgId} ${need.bucket} failed (next in ${Math.round(ms / 1000)} s): ${(e as Error).message}`);
         },
       ).finally(() => {

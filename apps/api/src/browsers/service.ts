@@ -16,7 +16,7 @@ import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
-import { mintExposedPortUrl } from '../api/sandboxes';
+import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { openStartUrl, startUrlProblem } from './startUrl';
@@ -69,7 +69,7 @@ import type { RecorderSettings } from './recordingGuest';
 import type { ProfileStep } from './profiles';
 import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
-import { claimPooled, kickWarmPool, poolBucketOf, poolClass, type PoolBucket } from './warmPool';
+import { claimPooled, kickWarmPool, poolAdmits, poolBucketOf, poolClass, type PoolBucket } from './warmPool';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -908,10 +908,11 @@ export async function createBrowser(
   // org's settings as they are now (the key). None ready, or any other create: the path below, as before.
   // A fill (input.pool) makes one for the pool with the same key.
   const bucket = input.pool ?? (browserWarmPoolEnabled(auth.orgId) ? poolBucketOf(input) : null);
-  const poolKey = bucket && template.name === BROWSER_KINDS[kind].template
-    ? poolClass(auth.orgId, bucket, template.id, landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION))
-    : null;
-  if (poolKey && !input.pool) {
+  const landing = landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION);
+  const poolKey = bucket && template.name === BROWSER_KINDS[kind].template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
+  // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
+  // the create takes the regular path, which answers with its own code (402, 403, 429...).
+  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin')) {
     const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal);
     if (claimed) return claimed;
   }
@@ -1428,7 +1429,8 @@ async function initializeSteps(
       // A restricted browser's CDP port is exposed only once its filter is in and proven (the
       // mint at the end exposes it): a guest restored without the create's env serves full CDP
       // until the filter is written, and no URL can reach it before then.
-      expose: restricted ? undefined : [{ port: BROWSER_PORT, public: false }],
+      // Nor is a warm-pool fill's (warmPool.ts): its first URL is its claim's, so nothing reaches it before.
+      expose: restricted || input.pool ? undefined : [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
       // The maximum run time rides on the sandbox (limits.ts LIFETIME_KEY).
@@ -1503,7 +1505,7 @@ async function initializeSteps(
     // still waits for Chromium first.
     const sid = sandboxId;
     // Extensions restart Chromium on them (extensionsGuest.ts), so such a create waits for it too.
-    const restorable = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && exposed
+    const restorable = res.status === 201 && res.body?.via === 'restore' && res.body?.state === 'running' && (exposed || !!input.pool)
       && (!input.prepare || input.prepare.early === true) && (!proxy || quickProxy) && !restricted && !input.extensions?.length;
     // browsers.answer_at_restore: a restored managed create answers once its CDP proxy listens, as
     // one with no proxy does, and its exit check finishes after the answer (finishAfterAnswer). The
@@ -1535,7 +1537,7 @@ async function initializeSteps(
       if (answerEarly) { answerEarly = false; holdLeft = await dropExitHold(sid).then(() => false, () => true); }
       await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
         if (holdLeft) { await retried(() => dropExitHold(sid)); holdLeft = false; }
-        if (!exposed && !restricted) {
+        if (!exposed && !restricted && !input.pool) {
           const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
           if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
         }
@@ -1645,6 +1647,8 @@ async function initializeSteps(
   // Answered before the exit check, the browser reads `starting` until the hold is released (or
   // `running`, when the check was already done).
   if (v.status !== 'running' && !(answerEarly && v.status === 'starting')) throw notHandedOut(id, `browser is ${v.status}`);
+  // A warm-pool fill is handed to nobody: no URL is minted (its claim mints the first one).
+  if (input.pool) return v;
   try {
     const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events };
     // The last look before it is handed out: a client gone by now never gets it either.
@@ -1697,6 +1701,8 @@ async function claimFromPool(
   if (!got) return null;
   kickWarmPool();
   const { id, sandboxId } = got;
+  // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
+  invalidateSbx(sandboxId);
   await recordBrowserEvent(id, 'browser.created', 'starting');
   await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
@@ -1720,6 +1726,13 @@ async function claimFromPool(
  *  admission and quota included, exactly as a create of the org's would. */
 const poolAuth = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner' });
 
+/** Whether the org may have a pooled browser of the bucket now, in the region its fills land in
+ *  (warmPool.ts poolAdmits): the keeper's check, the same as a claim's. */
+export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
+  const t = await currentTemplate(b.kind);
+  return poolAdmits(orgId, b, landingRegionFor(normalizeToPublicRegion(t?.region ?? null), PT_REGION));
+}
+
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
  *  current template is not ready (no fill then: a pooled browser is always on the current recipe). */
 export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string | null> {
@@ -1730,9 +1743,9 @@ export async function poolKeyFor(orgId: string, b: PoolBucket): Promise<string |
 
 /**
  * Makes one pooled browser of the bucket for the org: the regular create (createBrowser with `pool`),
- * then its CDP port unexposed (that kills the URL the create minted, which never left this process:
- * nothing reaches the browser before its claim), then Chromium asked until it answers. Only then is it
- * claimable (chromium_answered_at). Anything failing on the way retires it.
+ * which never exposes its CDP port nor mints a URL (nothing reaches the browser before its claim), then
+ * Chromium asked until it answers. Only then is it claimable (chromium_answered_at). Anything failing
+ * on the way retires it.
  */
 export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<string> {
   const auth = poolAuth(orgId);
@@ -1744,8 +1757,6 @@ export async function fillPoolBrowser(orgId: string, b: PoolBucket): Promise<str
   }, null);
   const id = String(out.body.id), sid = String(out.body.sandbox_id);
   try {
-    const del = await sbxCall(auth, 'DELETE', `/${sid}/expose/${BROWSER_PORT}`);
-    if (del.status >= 400 && del.status !== 404) throw passthrough(del);
     await waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS);
     const now = new Date();
     await db.update(browsers).set({ chromiumAnsweredAt: now, updatedAt: now })

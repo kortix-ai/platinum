@@ -109,6 +109,11 @@ describe('the keeper', () => {
     expect(retireReason(row({ sandboxRunning: false }), cur, now, ttl)).toBe('its sandbox is not running');
     expect(retireReason(row({ readyAt: null, sandboxRunning: false }), cur, now + ttl * 5, ttl)).toBeNull();
   });
+  test('retires a fill the stale-start sweep failed, and never counts it as filling', () => {
+    const cur = current({ org_a: { headless: 'headless/aaaa' } });
+    expect(retireReason(row({ failed: true, readyAt: null }), cur, now, ttl)).toBe('its fill failed');
+    expect(fillsNeeded(cur, [row({ failed: true, readyAt: null })], 1, new Map())).toEqual([{ orgId: 'org_a', key: 'headless/aaaa', bucket: 'headless', n: 1 }]);
+  });
   test('fills each current pool up to its size, counting ready and filling rows and fills in flight', () => {
     const cur = current({ org_a: { headless: 'headless/aaaa', 'headless:US': 'headless:US/dddd', headful: null } });
     const rows = [row({}), row({ id: 'brw_2', readyAt: null })];

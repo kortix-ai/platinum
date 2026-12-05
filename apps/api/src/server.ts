@@ -494,6 +494,8 @@ const SOURCE_VERSION = (() => {
   return 'boot:' + new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
 })();
 console.log(`[control-plane] source-version = ${SOURCE_VERSION}`);
+// The browser warm pool keys its pooled browsers on the release (browsers/warmPool.ts poolClass).
+process.env.PT_SOURCE_VERSION ??= SOURCE_VERSION;
 
 // Error tracking. Uses SOURCE_VERSION as the release so an error spike ties
 // back to the deploy that caused it. No-op until PT_SENTRY_DSN is set.

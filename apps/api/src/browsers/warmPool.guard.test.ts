@@ -13,6 +13,7 @@ const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 /** Org reads of the create path that do not change what a pooled browser is, and why. */
 const NOT_IN_KEY: Record<string, string> = {
   browserWarmPoolEnabled: 'the grant itself: whether a create may claim at all',
+  poolAdmits: 'admission (credit, region, residential, room), as the sandbox create\'s: whether a create may claim, not what the browser is',
   browserAnswerAtRestoreOn: 'when the create answers, not what the browser is; a fill never answers early',
   liveTemplateFor: 'a fill never takes a live image',
   startExitRace: 'how the exit is found; a pooled browser\'s exit is checked at the fill either way',

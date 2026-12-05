@@ -105,10 +105,18 @@
     {
       "id": "apps/api/src/browsers/warmPool.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool_121742_1796502385 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.int.test.ts (6 pass, 0 fail)",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.int.test.ts (8 pass, 0 fail)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With listBrowsers' pool_key filter and the claim's watermark move removed: 4 of 6 fail; the org's list contained the pooled brw_pool row before its claim, and the claimed sandbox's billed_through stayed an hour back (1796499722225 against a claim at 1796503321229)."
+      "without_change": "Without listBrowsers' pool_key filter and the claim's watermark move: the org's list showed the pooled row, and billed_through stayed an hour back. Without the pool predicate in orgPoolUsage and the meter's pool skip: 2 of 8 fail (pooled sandbox counted; 50,000 pooled bytes billed)."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.route.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.route.int.test.ts (4 pass, 0 fail): POST /v1/browsers served from the pool, 402 at zero balance from the regular path, a stopped pooled sandbox falls back, the keeper drains at size 0",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the claim's admission (poolAdmits) taken out, the same run: 1 of 4 fails; an org at zero balance with billing enforced was handed the pooled browser (201) instead of the regular path's 402."
     },
     {
       "id": "apps/api/src/browsers/warmPool.guard.test.ts",
@@ -137,6 +145,13 @@
       "id": "verify/giga/test_browsers_warm_pool.py",
       "kind": "unit",
       "command": "cd verify/giga && python3 -m unittest test_browsers_warm_pool: 3 tests OK",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.sealedBrowser.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool2_906952_1796508423 mise exec bun@1.4.2 -- bun test src/api/sandboxes.sealedBrowser.int.test.ts (9 pass, 0 fail): a pooled sandbox's exec, files, expose and fork answer 404 until claimed",
       "result": "pass",
       "fails_without_change": false
     }

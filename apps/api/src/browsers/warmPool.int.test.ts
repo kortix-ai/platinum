@@ -8,7 +8,10 @@
 // Run: DATABASE_URL=<migrated db> bun test src/browsers/warmPool.int.test.ts
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { ingestNetUsage } from '../egressMetering';
+import { orgPoolUsage } from '../orgPool';
+import { db } from '../db/client';
 import { claimPooled, pooledRows } from './warmPool';
 import { getBrowser, listBrowsers, retirePoolBrowser } from './service';
 import { runningBrowsers } from './limits';
@@ -157,5 +160,42 @@ describe('the keeper\'s view', () => {
     await retirePoolBrowser(orgA, p.id, 'test').catch(() => false);
     expect((await pooledRows()).some((r) => r.id === p.id)).toBe(false);
     expect(await claimPooled(orgA, KEY, fields())).toBeNull();
+  });
+});
+
+describe('a pooled browser is not the org\'s spend or capacity until its claim', () => {
+  dbTest('it holds none of the org\'s resource pool (orgPoolUsage and the create\'s admission function); claimed, it does', async () => {
+    const org = await makeOrg(pg);
+    try {
+      const before = await orgPoolUsage(db, org);
+      const p = await pooled({ org });
+      expect(await orgPoolUsage(db, org)).toEqual(before);
+      const [chk] = await pg`SELECT used FROM sandbox_spawn_check_pool(${org}, 1000, 1, 1, 1, 1, 100000, 100000)`;
+      // used is only reported on a refusal: ask for more than any pool so it refuses on cpu.
+      const [full] = await pg`SELECT resource, used FROM sandbox_spawn_check_pool(${org}, 1000, 1000000, 1, 1, 10, 100000, 100000)`;
+      expect([chk.used, full.resource, Number(full.used)]).toEqual([null, 'cpu', before.cpu]);
+      expect((await claimPooled(org, KEY, fields()))?.id).toBe(p.id);
+      expect((await orgPoolUsage(db, org)).cpu).toBe(before.cpu + 1);
+    } finally {
+      await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+      await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+      await cleanupOrg(pg, org);
+    }
+  });
+
+  dbTest('bytes its host reports while it is pooled are never billed; after the claim they are', async () => {
+    const host = await makeHost(pg);
+    const p = await pooled();
+    await pg`UPDATE sandboxes SET host_id = ${host} WHERE id = ${p.sandboxId}`;
+    const hourly = async () => Number((await pg`SELECT COALESCE(sum(bytes), 0) AS b FROM sandbox_egress_hourly WHERE sandbox_id = ${p.sandboxId}`)[0].b);
+    await ingestNetUsage(host, [{ sandboxId: p.sandboxId, epoch: 'e1', egressBytes: 50_000 }]);
+    expect(await hourly()).toBe(0);
+    expect((await claimPooled(orgA, KEY, fields()))?.id).toBe(p.id);
+    await ingestNetUsage(host, [{ sandboxId: p.sandboxId, epoch: 'e1', egressBytes: 80_000 }]);
+    // Only what grew after the claim.
+    expect(await hourly()).toBe(30_000);
+    await pg`DELETE FROM sandbox_egress_hourly WHERE sandbox_id = ${p.sandboxId}`;
+    await pg`DELETE FROM sandbox_egress_cursor WHERE sandbox_id = ${p.sandboxId}`;
   });
 });

@@ -4280,9 +4280,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
   // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
   .use('/:id/*', async (c, next) => {
-    const what = sealedRouteFor(c.req.method, gatePathOf(c));
+    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c)) ? 'exposing a port' : null);
     if (!what) return next();
     const { sbx, id } = await loadSbxCached(c);
+    // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
+    // claims it: nothing reaches its guest, and nothing is exposed, before. The browsers service's own
+    // guest steps go to the guest agent directly, and the claim's expose comes after the mark is gone.
+    if (sbx && (sbx.metadata as Record<string, unknown> | null)?.pool === true && (sbx.metadata as Record<string, unknown>)?.browser_id) {
+      await discardUnreadBody(c.req.raw);
+      return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
+    if (sealedRouteFor(c.req.method, gatePathOf(c)) === null) return next();
     if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
     const refusal = sealedRefusal(what);
     await discardUnreadBody(c.req.raw);
@@ -13161,13 +13169,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
       }
       await audited;
-      import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
+      // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
+      // its retirement tells the org nothing, as its create did not.
+      const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;
+      if (!pooled) import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
       // Its snapshots end with it (the host removes them; the meter stops at
       // deleted_at): snapshot.removed, reason sandbox_deleted, for each. Reads
       // them only when the org listens for it (snapshotWebhooks.ts).
-      import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
+      if (!pooled) import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
         fireSandboxSnapshotsRemoved(sbx.orgId, id)).catch(() => {});
       return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
     } finally {
