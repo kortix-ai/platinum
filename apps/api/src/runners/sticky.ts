@@ -94,10 +94,10 @@ export type LeaseState = 'forking' | 'leased' | 'current' | 'discarding' | 'disc
 
 /** The volume calls a sticky disk needs, each scoped to one org. runners/stickyVolumes.ts is the real one. */
 export interface StickyVolumes {
-  /** A new empty volume named `name`. */
-  create(orgId: string, name: string): Promise<{ id: string }>;
-  /** A new volume named `name` from the head of `sourceId`, which must be the org's. */
-  fork(orgId: string, sourceId: string, name: string): Promise<{ id: string }>;
+  /** A new empty volume named `name`, made at `sizeGiB` (a size class) when given, else the volume layer's size for a new volume. */
+  create(orgId: string, name: string, sizeGiB?: number): Promise<{ id: string }>;
+  /** A new volume named `name` from the head of `sourceId`, which must be the org's; grown to at least `sizeGiB` when given. */
+  fork(orgId: string, sourceId: string, name: string, sizeGiB?: number): Promise<{ id: string }>;
   /** Delete the org's volume (by id or name): 'gone' once it is (or never was), 'busy' while a mount still holds it. */
   remove(orgId: string, idOrName: string): Promise<'gone' | 'busy'>;
   /** Whether a mount still holds the org's volume (its VM's last writes not saved yet). */

@@ -733,7 +733,6 @@ dbTest('a conversion running on a host may use the chunk catalog while the volum
     await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
     expect((await hostClaimChunks(conv, body(5))).status).toBe(403);
   } finally {
-    await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
     await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
     await pg`DELETE FROM host_commands WHERE host_id = ${conv}`;
     await pg`DELETE FROM hosts WHERE id = ${conv}`;

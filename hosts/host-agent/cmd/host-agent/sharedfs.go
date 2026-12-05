@@ -56,8 +56,10 @@ import (
 const sharedfsKind = "sharedfs"
 
 // sharedfsV is what the heartbeat advertises when this host serves shared
-// volumes.
-const sharedfsV = 1
+// volumes. 2: a guest whose agent predates shared volumes is moved onto this
+// host's agent before its share mounts (vol_share.go volShareGuestMount),
+// so the control plane may give such a guest a shared volume.
+const sharedfsV = 2
 
 var (
 	sharedfsMetad   = strings.TrimSpace(os.Getenv("PT_SHAREDFS_METAD"))

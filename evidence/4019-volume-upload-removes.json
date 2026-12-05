@@ -1,0 +1,195 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-upload-removes",
+  "pr": 4019,
+  "commit": "713c6c1128ddd776f0008fb3f6b2023b90f62853",
+  "claim": "One block-volume upload removes paths and writes files as one commit: removes reach the gateway 0 -> 1 of 1, and two concurrent commit calls of one upload build 2 -> 1 commits.",
+  "metrics": [
+    {
+      "name": "upload plans with removes whose removes reach the gateway",
+      "unit": "plans",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, stand-in TLS gateway), test 'one upload removes a.txt, writes b.txt and edits c.txt as one commit'. before = files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: the plan answered 200 and the gateway plan body had no removes (a.txt would stay); after = 4417e91ef710, again on 713c6c1128dd: the gateway got removes ['/a.txt'] and the one new commit reads no a.txt"
+    },
+    {
+      "name": "commits built by two concurrent commit calls of one upload (gateway)",
+      "unit": "builds",
+      "before": 2,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "go test -count=1 -run 'TestTwoCommitCallsOfOneUploadBuildOnce$' ./internal/volgw/ in a golang:1.26 container with e2fsprogs and pt-volfs, 3 runs each. before = internal/volgw of 43b44c9db070 with the test copied in: 3 of 3 runs 'both commit calls built the commit' with 2 different image hashes; after = 4417e91ef710 and 713c6c1128dd: 3 of 3 pass, one build, the second call 404 not_found with committed"
+    },
+    {
+      "name": "commits of a plan removing /cfg, /cfg.bak and /cfg/x.yaml (all at the base) that land",
+      "unit": "commits",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "go test -count=1 -run 'TestUploadNestedRemoveWithASiblingSortedBetween$' ./internal/volgw/ (golang:1.26 container, pt-volfs). before = 5d08dbfb7d76 (mutation N1 restores its root selection): 404 path_not_found for /cfg/x.yaml with uploadReleased; after = 4417e91ef710 and 713c6c1128dd: the commit lands and cfg, cfg/x.yaml and cfg.bak are gone"
+    },
+    {
+      "name": "commits recorded when a second commit call's answer says committed and released",
+      "unit": "commits",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts -t 'committed and released at once' (stand-in gateway answers the second call 404 with committed and uploadReleased). before = 5d08dbfb7d76 order (mutation N2b): both calls 404, the first call's commit refused; after = 4417e91ef710 and 713c6c1128dd: both 200, 1 new commit, intent done"
+    },
+    {
+      "name": "freed bytes a plan counts for removing a 1 GiB sparse file that holds no block",
+      "unit": "bytes",
+      "before": 1073741824,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "go test -count=1 -run 'TestUploadPlanSparseRemoveCountsOnlyItsBlocks$' ./internal/volgw/ (golang:1.26 container, pt-volfs, a 64 MiB volume). before = eaab725d6b30 (the review's reproduction on a copy of that tree) and mutation R1a (count the file's size): removedBytes 1073741824; after = 713c6c1128dd: removedBytes 0, and 1048576 for a 1 GiB file that holds 256 blocks of 4 KiB"
+    },
+    {
+      "name": "plans a 64 MiB volume cannot hold that the plan's size check admits",
+      "unit": "plans",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the review's reproduction (kept out of the tree) on a copy of each tree: the volume holds 37777408 bytes, the plan removes a 1 GiB sparse file and writes 36 MiB. before = eaab725d6b30: the check's sum 37748736 <= 67108864 admits it, and the commit after the blocks were sent answered 403 quota_exceeded; after = 713c6c1128dd: removedBytes 0, the sum 75526144 > 67108864 refuses it before a block is sent"
+    },
+    {
+      "name": "index pages a walk of folder d reads when 403 sibling pages sort between d and d/",
+      "unit": "pages",
+      "before": 408,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "go test -count=1 -v -run 'TestWalkSkipsPagesOfSiblings$' ./internal/volimg/ (golang:1.26 container), an index of 411 pages. before = the walk and the delete read-ahead before this round (mutations R3a, R3b restore them): Walk(d) 408 pages read, 403 of them siblings; delBelow(d) 408 and 403. after = 713c6c1128dd: Walk(d) 6 pages read, 1 of them a sibling; delBelow(d) 6 and 1"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/uploadRemoves.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/uploadRemoves.int.test.ts (Postgres 16, bun run db:migrate, openssl 3 on PATH): 14 pass, 0 fail, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with files.ts, commits.ts and source/volumeSide.ts of 43b44c9db070: 1 pass, 7 fail of the first 8. Fix-round mutations N2b, N4b, N4c, N5a, N5c, N6, N8: 404, 403, 409 or 503 where 200 is due, 200 where 403 is due, no answer after 10 s on the fake clock. Round 2, R4a and R4b: a refusal after a bounded count says 'frees 10', not 'frees at least 10'"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/upload_removes_test.go",
+      "kind": "integration",
+      "command": "go test -count=1 -run 'TestUpload|TestTwoCommitCalls|TestFreedBytes' ./internal/volgw/ (golang:1.26 container, pt-volfs, mke2fs): ok, 21 tests pass, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 43b44c9db070 TestTwoCommitCallsOfOneUploadBuildOnce fails 3 of 3 (2 builds); fix-round mutations N1, N2a, N3, N4a, N5b, N7a, N7b each fail a test. Round 2: R1a sparse file removedBytes 1073741824, want 0; R1b 8192, want 6; R1c a block counted twice, 16384, want 8192; R2 a file with 2 links, 8192, want 4096; R4c, R4d, R4e partial false, want true"
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/walk_siblings_test.go",
+      "kind": "unit",
+      "command": "go test -count=1 -run 'TestWalkVisitsTheSameRowsPastSiblings$|TestWalkSkipsPagesOfSiblings$' ./internal/volimg/ (golang:1.26 container): ok, 2 tests pass, 3 runs. Walk callers on the same tree: volimg TestWalk, TestBuildDelta, TestFullDiff, TestFullRescan, TestRescan, TestIndexWalks: 29 pass; volgw merge and sub-image tests: 16 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "R3a (the walk before this round): Walk(d) read 408 pages, 403 of them siblings, want at most 6 and 1; R3b (the read-ahead before): delBelow(d) 408 and 403; R3c (the seek skips dir's own row): Walk(d) = [d/x d/y d/y/z], want [d d/x d/y d/y/z]; R3d (no stop after the descendants): 8 pages. The rows test also passes on the walk before this round: it guards that no caller gets other rows"
+    },
+    {
+      "id": "apps/api/src/vol/commitAttribution.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.test.ts: 8 pass, 0 fail, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with validate.ts of 43b44c9db070: 7 pass, 1 fail: an unassigned code point (U+0378, U+FFFE) alone was refused as blank"
+    },
+    {
+      "id": "apps/api/src/vol/commitAttribution.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/commitAttribution.int.test.ts: 17 pass, 0 fail, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with openapi/registry.ts of 43b44c9db070: 16 pass, 1 fail: the new-folder answer did not declare oneOf of the block commit result and SharedfsFileWrite"
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts: 33 pass, 0 fail, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with src/volumes.ts of 43b44c9db070: 32 pass, 1 fail: the uploader has no remove()"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_volumes.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_volumes.py: 35 passed, 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with platinum/_volumes.py of 43b44c9db070: 1 failed, 34 passed: test_remove_sends_removes_in_the_plan_of_one_commit (the uploader has no remove)"
+    },
+    {
+      "id": "verify/giga/checks_volume_upload_removes.py::volume.upload.removes_one_commit",
+      "kind": "giga",
+      "command": "Benchmaxxer / dynamic on the isolated load lane. Not run when this file was committed: no environment was called from the developer machine. python3 -c 'import giga; giga.load_checks()' registers it (464 checks)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "43b44c9db0709ceed5824c3c1cb7d5b3ad3d966f",
+      "result": "pass",
+      "detail": "OpenAPI codegen run 47217928485 and SDK CI run 47217928508 on 43b44c9db070, the base this branch is cut from: both success. This head regenerates OpenAPI, sdk-ts and sdk-py locally with no drift; emit-openapi --check: up to date",
+      "source": "gh run list --repo kortix-ai/platinum --commit 43b44c9db0709ceed5824c3c1cb7d5b3ad3d966f --json databaseId,name,conclusion"
+    },
+    {
+      "kind": "ci",
+      "commit": "eaab725d6b30cab24d35300b3e46031f900b5608",
+      "result": "pass",
+      "detail": "images run 47247713471 and PR dynamic test controller run 47247710516 on eaab725d6b30, the previous head of this PR: both success",
+      "source": "gh run list --repo kortix-ai/platinum --commit eaab725d6b30cab24d35300b3e46031f900b5608 --json databaseId,name,conclusion"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the load lane (Benchmaxxer / dynamic) for this head",
+      "why": "not run when this file was committed; the Tests gate refuses the merge until it passes"
+    },
+    {
+      "what": "CI runs on this head",
+      "why": "this file ships in the same push as the change, so no run of this head existed when it was written. On the previous head eaab725d6b30 the Tests gate ran no lane: a draft without the ready-for-test label (run 47247713444)"
+    },
+    {
+      "what": "an older gateway against the new control plane on a real host",
+      "why": "covered by the stand-in gateway that answers without removes (409 removes_unsupported, plan cancelled); no deployed environment was called"
+    },
+    {
+      "what": "the whole internal/volgw package in one go test run",
+      "why": "in the local 8 GB Docker VM the package run is killed by memory at TestSubImageReadAhead (round 1, on 4417e91ef710); that test passes alone, and the package passed with it skipped: 99 pass, 2 skip. Round 2 ran the 21 upload tests and the 16 merge and sub-image tests"
+    },
+    {
+      "what": "the race of a second commit call between the first call's build and its mark",
+      "why": "no test reaches that exact interleaving on a real build; the gateway test sets the committed flag by hand (as the review's reproduction did), and the control-plane test drives the answer with both flags"
+    },
+    {
+      "what": "a removed file with unwritten extents (space from fallocate)",
+      "why": "the test image builder writes every extent it maps. pt-volfs leaves unwritten extents out of the index rows, so the count adds 0 for them: the floor holds, and no test builds one"
+    },
+    {
+      "what": "an image written around its filesystem (an extent over blocks its bitmap holds free)",
+      "why": "outside the floor: the count includes those blocks, and they are free before the remove. The commit's own block allocation still refuses a plan whose blocks do not fit (403 quota_exceeded). No test builds such an image"
+    },
+    {
+      "what": "the row bound on a volume of 100,001 real files in a committed test",
+      "why": "building that volume takes 131 s. The committed test reads synthetic index-only bases; one uncommitted run on a real volume answered removedBytesPartial true"
+    }
+  ],
+  "rollback": "git revert of this PR. No migration. A plan without removes behaves as before; a client that sends removes to the reverted API gets its plan cancelled by the SDK (no removes count in the answer).",
+  "links": [
+    "docs/volumes.md",
+    "verify/giga/checks_volume_upload_removes.py",
+    "apps/api/src/vol/uploadRemoves.int.test.ts",
+    "hosts/host-agent/internal/volgw/upload_removes_test.go",
+    "hosts/host-agent/internal/volimg/walk_siblings_test.go"
+  ]
+}

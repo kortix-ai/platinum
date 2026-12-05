@@ -7,8 +7,12 @@ from core import Fail, REGISTRY
 
 PAGE = ('<script src="/_next/static/chunks/a.js" async=""></script>'
         '<script src="/_next/static/chunks/b.js" async=""></script>')
-NEW_JS = ('h(PanelSection,{title:"Identity (fingerprint)"});h(PanelSection,{title:"Request signing"});'
-          '[["custom","Your own proxy"]];"Copy as cURL";o.idle_timeout_minutes=15;o.web_bot_auth=!0;o.headful=!0')
+NEW_JS = ('h(BusyLabel,{busy:r,idle:"Launch & open"});h(Button,{},"Use my own proxy");'
+          'h("div",{},"When the timeout ends");{placeholder:"Search countries"};'
+          'o.max_duration_minutes=15;o.idle_timeout_minutes=15;o.web_bot_auth=!0;o.headful=!0')
+# #3907's side panel: every option in one list, none of the launch screen's controls.
+PANEL_JS = ('h(PanelSection,{title:"Identity (fingerprint)"});h(PanelSection,{title:"Request signing"});'
+            '[["custom","Your own proxy"]];"Copy as cURL";o.idle_timeout_minutes=15;o.web_bot_auth=!0;o.headful=!0')
 OLD_JS = 'h("div",{className:"text-[12px] text-zinc-500"},"Starting a browser can take up to a minute and a half.")'
 
 
@@ -36,8 +40,13 @@ class BrowserCreatePanel(unittest.TestCase):
         self.assertEqual(m["browser_create_markers"], len(b.MARKERS))
 
     def test_the_old_modal_fails(self):
-        with self.assertRaisesRegex(Fail, r"carries \['Identity \(fingerprint\)'"):
+        with self.assertRaisesRegex(Fail, r"carries \['Launch & open'"):
             run({"a.js": "x=1", "b.js": OLD_JS})
+
+    def test_the_side_panel_before_the_launch_screen_fails(self):
+        with self.assertRaisesRegex(Fail, r"carries \['Launch & open', 'Use my own proxy', 'When the timeout ends', "
+                                          r"'Search countries', 'max_duration_minutes'\]"):
+            run({"a.js": "x=1", "b.js": PANEL_JS})
 
     def test_both_shipped_fails(self):
         with self.assertRaisesRegex(Fail, "still shipped"):

@@ -4,6 +4,7 @@ import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
 import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 import { forgetPreviewRoute } from './previewRouteCache';
+import { forkStopKeepsMemory } from './config';
 
 type StopState = 'running' | 'starting';
 
@@ -28,10 +29,18 @@ export async function claimAndEnqueueSandboxStop(
      *  instead of ~1 min of RPCs to a guest that will not answer).
      *  `discardMemory`: the caller asked for a stop without memory
      *  (`POST /:id/stop {"memory":"discard"}`): the host syncs the guest, keeps
-     *  the disk and takes no memory image, so the next start cold-boots. */
-    hints?: { guestHung?: boolean; discardMemory?: boolean };
+     *  the disk and takes no memory image, so the next start cold-boots.
+     *  `keepForkMemory`: a warm fork stops with a memory image too (host
+     *  stop_discard_memory.go); defaults to flags.fork_stop_keeps_memory, is
+     *  never sent with discardMemory or guestHung, and for now only for a
+     *  browser's sandbox (metadata browser_id): a Kortix pool fork of up to
+     *  8 GiB would wait out its prefault gate and upload the whole image on
+     *  every stop. */
+    hints?: { guestHung?: boolean; discardMemory?: boolean; keepForkMemory?: boolean };
   },
 ): Promise<string | null> {
+  const askKeepForkMemory = !args.hints?.discardMemory && !args.hints?.guestHung
+    && (args.hints?.keepForkMemory ?? forkStopKeepsMemory());
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
   // the guarded UPDATE, a SELECT of ram_mb for the deadline, the command
   // INSERT, COMMIT — on the critical path of every stop. A data-modifying CTE
@@ -54,14 +63,16 @@ export async function claimAndEnqueueSandboxStop(
       UPDATE ${sandboxes}
          SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb,
+                (${sandboxes.metadata} ->> 'browser_id') IS NOT NULL AS browser
     )
     INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
     SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
            jsonb_build_object('sandboxId', c.id)
              || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
              || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
-             || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`},
+             || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
+             || ${askKeepForkMemory ? sql`CASE WHEN c.browser THEN jsonb_build_object('keepForkMemory', true) ELSE '{}'::jsonb END` : sql`'{}'::jsonb`},
            'pending',
            ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
            ${policy.maxAttempts}

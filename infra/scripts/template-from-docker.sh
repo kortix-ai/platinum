@@ -1664,7 +1664,11 @@ EOF
     fi
     ;;
   *)
-    log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
+    # Only its head goes into the build log: a global template's entrypoint may be up to
+    # 64 KiB (the browser templates carry their guest programs in it), and log prints it twice.
+    _pt_ep_shown="$ENTRYPOINT_MODE"
+    if [ "${#_pt_ep_shown}" -gt 200 ]; then _pt_ep_shown="${_pt_ep_shown:0:200}… (${#ENTRYPOINT_MODE} characters)"; fi
+    log "Entrypoint: explicit — '$_pt_ep_shown'"
     _pt_app=$(rfs_w /sbin/pt-app)
     cat > "$_pt_app" << EOF
 #!/bin/sh

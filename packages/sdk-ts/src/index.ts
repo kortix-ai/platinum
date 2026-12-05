@@ -1098,12 +1098,13 @@ export interface BrowserProxyView {
 }
 
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control
- *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text. Neither
- *  runs script, reads cookies, storage or network traffic, or navigates to a new URL. */
+ *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text; `drive`
+ *  also opens, closes and moves tabs on the public web (an address, back, forward, stop). None
+ *  can run script in the browser's existing pages or read cookies, storage or network traffic. */
 export interface BrowserLiveUrl {
   /** lvl_<ulid>: `browsers.revokeLiveUrl(id, link)` cuts it off. */
   id: string;
-  mode: 'view' | 'control';
+  mode: 'view' | 'control' | 'drive';
   /** The page to show, or embed in an iframe. The link rides in its fragment. */
   url: string;
   /** The same link as a CDP WebSocket URL, for a viewer of your own. */
@@ -1113,8 +1114,8 @@ export interface BrowserLiveUrl {
 }
 
 export interface BrowserLiveUrlOptions {
-  /** `view` (default) or `control`. */
-  mode?: 'view' | 'control';
+  /** `view` (default), `control` or `drive`. */
+  mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
 }
@@ -1154,6 +1155,8 @@ export interface BrowserWithCdp extends Browser {
   cdp_url_expires_at: string;
   /** On the create's answer: what a holder of a CDP URL may do. Never changes. */
   cdp_access?: 'full' | 'restricted';
+  /** On the create's answer: whether CDP clients get the page's console calls and uncaught errors. Never changes. */
+  console_events?: boolean;
 }
 
 export interface BrowserCreateOptions {
@@ -1191,6 +1194,10 @@ export interface BrowserCreateOptions {
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
+  /** `true`: CDP clients (Playwright, Puppeteer) get the page's console calls and uncaught errors,
+   *  and pages can tell a client is attached. Off by default: pages cannot tell, `page.on('pageerror')`
+   *  never fires and `page.on('console')` hears only Chrome's own log entries. Fixed at create. */
+  console_events?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1746,6 +1753,7 @@ export class Platinum {
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
       if (opts?.cdp_access !== undefined) body.cdp_access = opts.cdp_access;
+      if (opts?.console_events !== undefined) body.console_events = opts.console_events;
       if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       if (opts?.metadata !== undefined) body.metadata = opts.metadata;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {

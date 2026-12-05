@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createServer } from 'node:net';
-import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsRange, sfsTryOrder, sharedfsFilesReachable, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
+import { __setSharedfsFilesForTests, call, pinSfsCursor, sfsFiles, sfsMeterBatch, sfsRange, sfsTryOrder, sharedfsFilesReachable, sharedfsUsage, unpinSfsCursor, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { VolConflict } from './volConflict';
 
 test('a listing cursor carries the stamp of its first page', () => {
@@ -275,5 +275,27 @@ test('the health check answers true when any address answers', async () => {
   } finally {
     __setSharedfsFilesForTests(null);
     b.srv.stop(true);
+  }
+});
+
+test('a comma list of tokens (rotation) sends only the first as the bearer, on file calls and the batch usage call', async () => {
+  const seen: string[] = [];
+  const srv = Bun.serve({ port: 0, fetch: (req) => {
+    const auth = req.headers.get('authorization') ?? '';
+    seen.push(auth);
+    // metad's authAny: the bearer must equal one entry of its own list
+    if (auth !== 'Bearer new-key' && auth !== 'Bearer old-key') return new Response('unauthorized', { status: 401 });
+    if (new URL(req.url).pathname === '/v1/usage') return Response.json({ volumes: { vol_rot: { files: 1, bytes: 2, stored: 2, stored_exact: true, exists: true } }, errors: {} });
+    return Response.json({ stamp: null, entries: [], next_cursor: null });
+  } });
+  __setSharedfsFilesForTests({ url: `http://127.0.0.1:${srv.port}`, token: ' new-key , old-key' });
+  try {
+    const r = await sfsMeterBatch([{ id: 'vol_rot', org: 'org_x' }]);
+    expect(r.volumes.vol_rot?.files).toBe(1);
+    await sfsFiles.list('vol_rot', { path: '/' });
+    expect(seen).toEqual(['Bearer new-key', 'Bearer new-key']);
+  } finally {
+    __setSharedfsFilesForTests(null);
+    srv.stop(true);
   }
 });

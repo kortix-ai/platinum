@@ -45,7 +45,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!DB_READY) return pg.end();
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
   await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
@@ -55,7 +54,6 @@ afterAll(async () => {
   for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await cleanupOrg(pg, orgId);
   for (const o of bulkOrgs) {
-    await pg`DELETE FROM volume_chunks WHERE org_id = ${o}`;
     await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
@@ -102,7 +100,6 @@ dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on t
   const b = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }, { sha: c3, raw: 1000 }], []);
   expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'pending'], [c3, 'mine']]));
   expect(await refsRows(orgId, [c1, c2, c3])).toBe(0);
-  expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${c1}, ${c2}, ${c3})`)[0]!.n).toBe(0);
   expect(await reported(orgId, 'vc_up1', [ref(c1, p1)])).toBe(1);
   // One tuple per chunk, in the refs table: inserted once, never updated.
   const xmax = async () => (await pg`SELECT xmax::text AS x, encode(pack_sha, 'hex') AS p FROM volume_chunk_refs WHERE org_id = ${orgId} AND sha = decode(${c1}, 'hex')`)[0];
@@ -189,34 +186,6 @@ dbTest('a stale positive costs a lookup that finds nothing; a stale negative cos
   expect(await claimChunks(orgId, 'vc_s3', [{ sha: neg, raw: 1000 }], [])).toEqual([{ sha: neg, state: 'stored', ref: ref(neg, negPack) }]);
 });
 
-dbTest('pending rows an earlier control plane claimed are still answered, and the report records the chunk in the refs table', async () => {
-  const { claimChunks, legacyFilter: chunkFilter, PENDING_TAKEOVER_MS } = await import('./chunks');
-  const fresh = sha('lp-fresh'), stale = sha('lp-stale'), own = sha('lp-own');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, updated_at) VALUES
-           (${orgId}, ${fresh}, 'pending', 'vc_old_a', 500, now()),
-           (${orgId}, ${stale}, 'pending', 'vc_old_b', 500, now() - make_interval(secs => ${PENDING_TAKEOVER_MS / 1000 + 5})),
-           (${orgId}, ${own}, 'pending', 'vc_lp', 500, now())`;
-  // Looked up (the filter is not loaded): another upload's live claim is
-  // pending, a dead one's is mine without a takeover write, its own is mine.
-  chunkFilter.reset();
-  const got = await claimChunks(orgId, 'vc_lp', [fresh, stale, own].map((s) => ({ sha: s, raw: 500 })), []);
-  expect(new Map(got.map((x) => [x.sha, x.state]))).toEqual(new Map([[fresh, 'pending'], [stale, 'mine'], [own, 'mine']]));
-  const [st] = await pg`SELECT owner FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${stale}`;
-  expect(st!.owner).toBe('vc_old_b');
-  // The filter reads pending rows too: once read, a live one is still looked up and waited on.
-  await chunkFilter.settled();
-  expect(chunkFilter.state(orgId)).toBe('ready');
-  expect((await claimChunks(orgId, 'vc_lp2', [{ sha: fresh, raw: 500 }], []))[0]!.state).toBe('pending');
-  // Whoever reports first records the chunk in the refs table, which a claim
-  // answers from; the old pending row is left to the reaper.
-  // Each in a pack of its own: the catalog keeps a pack's anchor (catalogKeep).
-  expect(await reported(orgId, 'vc_lp', [ref(stale, sha('lp-pack-a'), 500), ref(own, sha('lp-pack-b'), 500)])).toBe(2);
-  expect(await refsRows(orgId, [stale, own])).toBe(2);
-  const rows = await pg`SELECT state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${stale}, ${own})`;
-  expect(rows.map((r: any) => r.state)).toEqual(['pending', 'pending']);
-  expect((await claimChunks(orgId, 'vc_lp3', [{ sha: own, raw: 500 }], []))[0]!.state).toBe('stored');
-});
-
 // Prod 2026-11-08/09: 79% of the reported chunks were not recorded. A report
 // held its INSERT's time, an upload's report time ran out within its first
 // packs, and the rest were answered with nothing recorded.
@@ -295,18 +264,6 @@ dbTest('a stored row of another length is not the chunk: the writer stores its o
   const c = sha('len');
   await reported(orgId, 'vc_l1', [ref(c, sha('lp'), 100)]);
   expect(await claimChunks(orgId, 'vc_l2', [{ sha: c, raw: 200 }], [])).toEqual([]);
-});
-
-dbTest('pending claims past their end of life are reaped; stored rows stay', async () => {
-  const { reapPendingChunks, PENDING_REAP_MS } = await import('./chunks');
-  const old = sha('old-pending'), kept = sha('kept-stored');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len) VALUES (${orgId}, ${old}, 'pending', 'vc_r1', 10)`;
-  await reported(orgId, 'vc_r1', [ref(kept, sha('kp'), 10)]);
-  await pg`UPDATE volume_chunks SET updated_at = now() - make_interval(secs => ${PENDING_REAP_MS / 1000 + 60}) WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
-  expect(await reapPendingChunks()).toBeGreaterThanOrEqual(1);
-  const rows = await pg`SELECT sha, state FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${old}, ${kept})`;
-  expect(rows.map((r: any) => r.sha)).toEqual([]);
-  expect(await refsRows(orgId, [kept])).toBe(1);
 });
 
 dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
@@ -533,8 +490,8 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
   // A row the claim would drop: its pack is gone.
   const kept = sha('left-undone');
   const pack = sha('left-undone-pack');
-  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
-           VALUES (${orgId}, ${kept}, 'stored', 'x', 100, ${pack}, 0, 10, 100, 0, now())`;
+  await pg`INSERT INTO volume_chunk_refs (org_id, sha, pack_sha, frame_off, frame_stored, frame_raw, frame_at, raw_len)
+           VALUES (${orgId}, decode(${kept}, 'hex'), decode(${pack}, 'hex'), 0, 10, 100, 0, 100)`;
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   const held = Array.from({ length: CATALOG_DB_MAX }, () => catalogDb().transaction(async () => { await gate; }));
@@ -557,8 +514,7 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
   release();
   await Promise.all(held);
   await Bun.sleep(300); // the queued transaction has its connection now
-  const rows = await pg`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${kept}`;
-  expect(rows.length).toBe(1);
+  expect(await refsRows(orgId, [kept])).toBe(1);
 }, 30_000);
 
 // The filter's table read sends one row per org a page range holds, its prefixes end to end (2026-11-16: a

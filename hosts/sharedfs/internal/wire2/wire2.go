@@ -259,7 +259,12 @@ type Req struct {
 	// this inode, else ESTALE and nothing done (a client's cleanup of a
 	// name it created under a lease it lost must not remove or move
 	// another client's file that now has the name)
-	IfIno  uint64   `json:"ifi,omitempty"`
+	IfIno uint64 `json:"ifi,omitempty"`
+	// IfDest (rename): what the target name must be, checked in the
+	// rename's own transaction: "*" = it exists, "<ino>.<ver>" = it names
+	// that inode at that version. Else ESTALE and nothing done (a
+	// conditional write's check and its rename are one step).
+	IfDest string   `json:"ifd,omitempty"`
 	Ver    uint64   `json:"v,omitempty"`
 	Chunks []string `json:"c,omitempty"`
 	// Patch publish (BaseRoot != ""): the new version's chunk list is the
@@ -386,14 +391,18 @@ type Statfs struct {
 	Max int64 `json:"max,omitempty"`
 }
 
-// Quota answers OQuota. Max == 0: the volume has no byte quota (the client
+// Quota answers OQuota. Max == 0 without NoRoom: the volume has no byte quota (the client
 // stops counting until it asks again). Otherwise the client may grow files
 // until its consumed counter reaches Grant, for TTLMs from the request.
 type Quota struct {
-	Max   int64 `json:"max,omitempty"`
-	Used  int64 `json:"used"`  // the volume's logical bytes
-	Grant int64 `json:"grant"` // the client's limit on its consumed counter
-	TTLMs int64 `json:"ttl,omitempty"`
+	Max int64 `json:"max,omitempty"`
+	// NoRoom: the quota is 0 (an org with no storage left): Max 0 refuses
+	// all growth, it is not "no quota" (an older metad never sends it: a
+	// client of one treats Max 0 as none, as before).
+	NoRoom bool  `json:"z,omitempty"`
+	Used   int64 `json:"used"`  // the volume's logical bytes
+	Grant  int64 `json:"grant"` // the client's limit on its consumed counter
+	TTLMs  int64 `json:"ttl,omitempty"`
 	// Held: the budget other clients hold and have not used yet. A grant
 	// short of what was asked while Held covers the shortfall is not a full
 	// volume: that budget comes back as its holders renew (0 from an older
