@@ -1,9 +1,9 @@
-"""The New browser panel, as a browser downloads it (apps/web/app/dashboard/BrowsersTab.tsx NewBrowserPanel).
+"""The New browser launch screen, as a browser downloads it (apps/web/app/dashboard/NewBrowserPanel.tsx).
 
-The Browsers tab's "New browser" opens a side panel with every option POST /v1/browsers takes: name, saved
-profile, display, network (direct, the managed residential proxy, your own proxy), identity (fingerprint),
-region, idle timeout and request signing. It used to open a modal with a name and a profile only. The panel's
-section names, and the request fields its body builder (app/dashboard/browser-create.ts) sets, survive
+The Browsers tab's "New browser" opens a launch screen with the options POST /v1/browsers takes: name, saved
+profile, network (direct, the managed residential proxy, your own proxy), region, idle timeout and request
+signing. It used to open a modal with a name and a profile only. The screen's copy, and the request fields its
+body builder (app/dashboard/browser-create.ts) sets, survive
 minification as literals in the /dashboard JavaScript. This check reads the served /dashboard the way a browser
 does: it answers 200, its scripts carry every marker, and none carries the old modal's hint. A rollback fails it.
 
@@ -19,13 +19,13 @@ import checks_web_balance_art as art
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-# What only the panel ships: three section and control names, the copy action, and the POST /v1/browsers fields
-# the old modal never set (it sent name and profile_id only).
+# What only the panel ships: the launch screen's network, credit and profile copy (NewBrowserPanel.tsx), and
+# the POST /v1/browsers fields the old modal never set (it sent name and profile_id only).
 MARKERS = (
-    "Identity (fingerprint)",
-    "Request signing",
-    "Your own proxy",
-    "Copy as cURL",
+    "Detect from the exit IP",
+    "Launch with no proxy",
+    "Residential IPs need credits",
+    "Save changes back to this profile",
     "idle_timeout_minutes",
     "web_bot_auth",
     "headful",
