@@ -1,5 +1,5 @@
 {
-  "id": "e73b86b7-9d2f-4ab0-828a-c5d7d870a451",
+  "id": "89805ef8-de56-4d4c-8a96-588f35cd44cf",
   "prevId": "57451514-757f-45dd-9237-0efefc1d8c4e",
   "version": "7",
   "dialect": "postgresql",
@@ -24120,6 +24120,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "base_check": {
+          "name": "base_check",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -26365,12 +26371,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -27766,12 +27766,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",

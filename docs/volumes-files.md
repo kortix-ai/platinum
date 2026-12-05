@@ -91,6 +91,38 @@ curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Beare
 - **Cancel.** Cancelling an upload whose commit changed nothing (`noop`) answers `200`. Cancelling one that made a commit answers `409 conflict`.
 - **Older servers.** The plan's answer carries `removes`, the number of removes it holds. A server whose volume gateway cannot apply removes refuses the plan with `409 removes_unsupported` and plans nothing. An older API answers without `removes`: the SDKs then cancel the plan and raise `removes_unsupported`.
 
+### Save only on the version you read
+
+Two writers that read the same head must not both land. Pass `base_id`, the commit you read: the upload lands only with that commit as its parent, on the head. It is never merged with another write.
+
+```ts
+const vol = await client.volumes.get("data");
+const base = vol.headCommitId; // the version you read
+await vol.files.upload((up) => { up.file(new TextEncoder().encode("v2"), "/config.yaml"); },
+  { overwrite: true, base_id: base }); // ConflictError head_moved when another write landed first
+```
+```python
+vol = client.volumes.get("data")
+base = vol.head_commit_id  # the version you read
+vol.files.upload(lambda up: up.file(b"v2", "/config.yaml"), overwrite=True, base_id=base)
+```
+```bash
+# The CLI does not take base_id. Use the SDK or the API (cURL tab).
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overwrite": true, "base_id": "vc_…", "files": […]}'
+# {"upload_id": "vu_…", "missing": […], "base_id": "vc_…", …}: send the missing blocks, then
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload/vu_…/commit" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"base_id": "vc_…"}'
+```
+
+- **The plan checks it.** A plan whose `base_id` is not the head answers `409 head_moved`, and `head_commit_id` names the head. Nothing is planned: no upload slot is taken and no bytes are reserved. A `base_id` that names no commit of the volume answers `404 commit_not_found`. Only a commit id is a base: a tag or `head` is refused the same way. While a merge is queued or running, a plan with `base_id` answers `409 head_moved` with `merge_pending: true` and plans nothing. The merge moves the head when it lands: wait for it, read the head, and plan again.
+- **The plan answer echoes it.** The answer carries the `base_id` the request named. An API that does not check `base_id` answers without it: cancel that plan. The SDKs do this and raise `base_id_unsupported`.
+- **The commit checks it again.** Send the same `base_id` on the commit. When another write moved the head after the plan, or a merge is pending (`merge_pending: true`), the commit answers `409 head_moved`. Nothing changes and the upload is released (`upload_released: true`): read the head and plan again. Every later commit call of that upload answers `409 head_moved`, whatever it names, also one that waited for another call's build. A repeated call after a commit that landed answers what the first call answered, also one sent while the first call was still building. The outcome is `fast`, or `noop` when nothing changed, never `merged` or `queued`.
+- **The plan binds it.** An upload planned with `base_id` lands only on that commit, also when its commit call leaves `base_id` out. A commit that names another `base_id` answers `400 base_mismatch`, with `base_id` and `plan_base_id`. Nothing changes and the upload is kept.
+- **Without `base_id`** nothing is checked: a commit after another write moved the head is merged with it.
+
 ## Use any S3 client
 
 Use any S3 client by pointing it at the volume S3 endpoint. Each volume is a bucket, and a file's path is its key.
@@ -159,6 +191,9 @@ A sync copies changes. It does not mirror deletes.
 | --- | --- | --- |
 | `path_not_found` | 404, 409 | 404: no file at that path, or at that `at`. 409: an upload's commit removes a path its base does not hold, and nothing changed. |
 | `removes_unsupported` | 409 | The volume's gateway cannot apply an upload's removes yet. Nothing was planned. |
+| `head_moved` | 409 | An upload's `base_id` is not the volume's head. Nothing changed; a released upload says `upload_released`. Read the head and plan again. |
+| `base_mismatch` | 400 | An upload's commit names another `base_id` than the commit the upload was planned on. Nothing changed. |
+| `base_id_unsupported` | 409 | SDK only: the API answered a plan without echoing `base_id`, so it did not check it. The plan was cancelled. |
 | `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |
