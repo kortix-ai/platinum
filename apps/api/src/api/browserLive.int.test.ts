@@ -60,7 +60,7 @@ mock.module('../invmAgent', () => ({
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { browserLiveRoute } = await import('./browserLive');
 const { liveUpgrade, cdpMessage, tagCdpSocket, _test } = await import('../browsers/liveRelay');
-const { mintLiveToken, readLiveToken } = await import('../browsers/live');
+const { HANDOFF_SETTLE_MS, mintLiveToken, readLiveToken } = await import('../browsers/live');
 const { flushAudit } = await import('../audit');
 const { K, loadConfig, setConfig } = await import('../config');
 
@@ -131,6 +131,20 @@ dbTest('live-url: a view link by default, its TTL honoured and bounded; the page
   const c = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'control' });
   expect(c.body.mode).toBe('control');
   expect((Date.parse(c.body.expires_at) - Date.now()) / 1000).toBeGreaterThan(3590);
+  // A drive link: its token says drive, and the upgrade takes it as drive (its scope: liveScope.ts POLICIES.drive).
+  const d = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, { mode: 'drive', ttl_seconds: 900 });
+  expect(d.status).toBe(200);
+  expect(d.body.mode).toBe('drive');
+  const dt = new URL(d.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  expect(readLiveToken(dt)).toMatchObject({ m: 'drive', b: browserId, o: orgA });
+  const up = await upgrade(d.body.cdp_url);
+  expect(verdict(up)).toBe('through');
+  expect((up as { link: { m: string } }).link.m).toBe('drive');
+  // A control link's token rewritten to drive no longer verifies.
+  const ct = new URL(c.body.cdp_url.replace(/^ws/, 'http')).searchParams.get('t')!;
+  const [p, body, sig] = ct.split('.');
+  const raised = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, 'base64url').toString()), m: 'drive' })).toString('base64url');
+  expect(verdict(await upgrade(c.body.cdp_url.replace(ct, `${p}.${raised}.${sig}`)))).toBe('live-bad-token');
 });
 
 dbTest('org scoping: another organization cannot mint, revoke, hand off or read the handoff of this browser', async () => {
@@ -191,6 +205,16 @@ dbTest('handoff: one at a time, shown on GET, the agent is held, and the person\
   expect(h.body.mode).toBe('control');
   expect(h.body.handoff).toMatchObject({ status: 'active', block: 'input', instructions: 'Enter the 2FA code', ended_at: null });
   expect(Math.abs(Date.parse(h.body.expires_at) - Date.parse(h.body.handoff.expires_at))).toBeLessThan(1000);
+  // When its control links take input at the latest: HANDOFF_SETTLE_MS after the row's written_at,
+  // the database's clock in the statement after the insert committed (to the microsecond).
+  const settle = Date.parse(h.body.handoff.input_at) - Date.parse(h.body.handoff.started_at);
+  expect(settle).toBeGreaterThanOrEqual(HANDOFF_SETTLE_MS - 50);
+  expect(settle).toBeLessThan(HANDOFF_SETTLE_MS + 2000);
+  const [row] = await pg`SELECT value->>'input_at' AS input_at, value->>'written_at' AS written_at FROM region_state WHERE key = ${`browser.handoff.${sandboxId}`}`;
+  expect(row.input_at).toBe(h.body.handoff.input_at);
+  expect(row.written_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+  expect(Date.parse(row.input_at) - Date.parse(row.written_at)).toBeGreaterThanOrEqual(HANDOFF_SETTLE_MS - 1);
+  expect(Date.parse(row.input_at) - Date.parse(row.written_at)).toBeLessThanOrEqual(HANDOFF_SETTLE_MS);
   const again = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, {});
   expect(again.status).toBe(409);
   expect(again.body.code).toBe('handoff_active');
@@ -247,7 +271,16 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
   // A new one may start once the last has ended.
   const next = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, {});
   expect(next.status).toBe(200);
-  await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, {});
+  // handoff_id ends only that handoff: the one that timed out (t) is not the active one, so the next
+  // person's stays; a malformed id is a 400.
+  const stale = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: t.body.handoff.id });
+  expect(stale.status).toBe(409);
+  expect(stale.body.code).toBe('no_active_handoff');
+  expect((await call(orgA, 'GET', `/v1/browsers/${browserId}`)).body.handoff).toMatchObject({ id: next.body.handoff.id, status: 'active' });
+  expect((await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: 'hnd_x' })).status).toBe(400);
+  const own = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff/complete`, { handoff_id: next.body.handoff.id });
+  expect(own.status).toBe(200);
+  expect(own.body.handoff).toMatchObject({ id: next.body.handoff.id, status: 'done' });
 
   await flushAudit();
   const rows = await pg`SELECT action, metadata FROM audit_events WHERE org_id = ${orgA} AND resource_id = ${browserId}
@@ -262,10 +295,19 @@ dbTest('handoff: complete by the API with a result, and a timeout ends one by it
 
 dbTest('another process: a handoff started or ended elsewhere reaches this one by the poll, and so does a revoke', async () => {
   const h = await call(orgA, 'POST', `/v1/browsers/${browserId}/handoff`, { timeout_seconds: 60 });
-  // This process forgets everything, as a second control-plane process would never have known.
+  // This process forgets everything, as a second control-plane process would never have known, and
+  // its last read is fresh: the handoff's link still opens (one more read before refusing it).
+  // (Each poll's after-work round is awaited first: a poll that lands while one runs leaves its own out.)
+  await _test.tidied();
   _test.reset();
+  _test.markFresh();
   expect(_test.gates.has(sandboxId)).toBe(false);
+  expect(verdict(await upgrade(h.body.cdp_url))).toBe('through');
+  expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
+  await _test.tidied();
+  _test.reset();
   await _test.pollOnce();
+  await _test.tidied();
   expect(_test.gates.get(sandboxId)?.id).toBe(h.body.handoff.id);
   // A page open on a view link of this browser, on this process.
   const v = await call(orgA, 'POST', `/v1/browsers/${browserId}/live-url`, {});
@@ -279,11 +321,14 @@ dbTest('another process: a handoff started or ended elsewhere reaches this one b
   // Ended by the other process: only the row says so.
   await pg`UPDATE region_state SET value = value || ${pg.json({ status: 'done', ended_at: new Date().toISOString(), note: null })}
            WHERE key = ${`browser.handoff.${sandboxId}`}`;
+  // Ends and revokes are read just after the poll, off its path.
   await _test.pollOnce();
+  await _test.tidied();
   expect(_test.gates.has(sandboxId)).toBe(false);
   expect(got.map((m) => JSON.parse(m))).toContainEqual({ method: 'Platinum.handoffEnded', params: { id: h.body.handoff.id, status: 'done', note: null } });
   // Revoked by the other process: the catalogue row closes this process's socket on the next poll.
   await pg`INSERT INTO token_revocations (token, reason) VALUES (${`live:${browserId}:${v.body.id}`}, 'test') ON CONFLICT DO NOTHING`;
   await _test.pollOnce();
+  await _test.tidied();
   expect(closed).toEqual([1008, 'live link revoked']);
 });

@@ -153,3 +153,33 @@ refuses it without valid evidence.
 - Report the evidence file in the PR body. A claim not in the file is not made.
 - Read the PR report comment (posted by `tests.yml`'s `gate` job, `evidence/pr_report.py`) before calling a
   PR done: every CI job, the tests each really ran, the evidence and the gate, in one table.
+
+
+## Agentic PR ownership
+
+Canonical skills live in `.agents/skills/<name>/SKILL.md`; `.claude/skills/<name>`
+and `.opencode/skills/<name>` link there. `CLAUDE.md` links to this contract.
+Load create-pr for delivery, worktree for setup, testing for CI parity, agent-browser
+for media, learnings for incident recall; contributing links the loop. Preserve the
+existing platinum-flow-testing skill in `.opencode/skills/` for product journeys.
+
+Agents own an approved task to MERGED with its merge SHA, or CLOSED with a one-line
+reason comment (superseded, obsolete, wrong approach, fails the charter). No drafts,
+parked PRs or required human review. Respect a person's explicit hold. Decide by
+Secure > Reliable > Users happy > Scalable > Profitable; on a tie choose the smaller,
+easier-to-undo change. Critical work (Production infrastructure, secrets, access,
+money, public wording, irreversible actions) gets no PR: ask first.
+
+Use a feature worktree from origin/main, CI-pinned tools, real test output and an
+independent fresh-context review before opening ready into main. Follow the PR template:
+Review in 60 seconds first, video and step screenshots for user-visible changes
+(including CLI, SDK and API behavior), or `No demo video: code-only change` with commands
+and real output. Synthetic media only, frame-checked, uploaded as GitHub attachments.
+Behavior ships off by default behind a flag/per-org grant; name its exact Kortix-org
+enable call. Existing feature evidence requirements above still apply.
+
+Admit with ready-for-test, enable squash auto-merge (`gh pr merge <pr> --auto --squash`),
+watch until merged and fix every failing job. Never bypass gate, force-push, edit the
+bench queue or add bench-priority. Managed agents use `$PDEV pr` and the approved
+agent-kortix identity helper. No deployment/promotion workflow dispatches or Staging/
+Production writes by development agents. Merged is Dev integration, not release proof.

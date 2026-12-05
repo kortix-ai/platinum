@@ -1,10 +1,10 @@
 ---
 title: "Daytona alternative: run the Daytona SDK on Platinum microVMs"
 sidebarTitle: vs Daytona
-description: "A Daytona alternative that runs Daytona SDK code unchanged on KVM microVMs, at lower published rates, in Platinum's cloud or self-hosted."
+description: "A Daytona alternative that runs Daytona SDK code unchanged on KVM microVMs, at lower published rates."
 ---
 
-Daytona alternatives for AI code execution include Platinum, E2B, Modal and Vercel Sandbox. Platinum runs your existing Daytona SDK code with no changes. Set two environment variables, and every sandbox becomes its own Cloud Hypervisor microVM on KVM. Run it in Platinum's cloud, or self-host the control plane and the sandbox hosts on machines you own.
+Daytona alternatives for AI code execution include Platinum, E2B, Modal and Vercel Sandbox. Platinum runs your existing Daytona SDK code with no changes. Set two environment variables, and every sandbox becomes its own Cloud Hypervisor microVM on KVM.
 
 ## Compare Platinum and Daytona
 
@@ -12,12 +12,10 @@ Daytona facts come from Daytona's own pages, checked November 2026. Platinum fac
 
 | | Platinum | Daytona |
 |---|---|---|
-| Default sandbox | A microVM with its own kernel, disk and network: one Cloud Hypervisor process per sandbox, on stock KVM ([Architecture](/docs/self-hosting/architecture)) | A Linux container. Linux VM, Windows, macOS and GPU sandboxes are separate classes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)) |
+| Default sandbox | A microVM with its own kernel, disk and network: one Cloud Hypervisor process per sandbox, on KVM ([Firecracker vs Cloud Hypervisor](/blog/firecracker-vs-cloud-hypervisor)) | A Linux container. Linux VM, Windows, macOS and GPU sandboxes are separate classes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)) |
 | Daytona SDK | Runs unchanged through a compatibility layer ([Daytona SDK compatibility](/docs/sdk/daytona)) | Native |
 | Fork a running sandbox | Any sandbox. The fork gets the disk and cold-boots, and the parent keeps running ([Snapshots](/docs/snapshots)) | Linux VM and Windows sandboxes, with memory state. Not container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes#fork-sandboxes)) |
-| Pause and resume | `stop` and `start` keep memory and processes where possible ([Snapshots](/docs/snapshots#compare-what-survives-what)) | Linux VM and Windows sandboxes. Not container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes#sandbox-lifecycle)) |
-| Run on your own machines | The whole stack: control plane and sandbox hosts ([Self-hosting](/docs/self-hosting)) | Bring Your Own Compute: your runner nodes under Daytona's control plane, enabled per organization ([BYOC](https://www.daytona.io/docs/en/bring-your-own-compute)) |
-| Cold start | Sub-second, create call to running code ([status page](https://www.platinum.dev/status)) | Under 90 ms for container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)) |
+| Pause and resume | `stop` and `start` keep memory and processes where possible ([Snapshots](/docs/snapshots#pick-an-operation)) | Linux VM and Windows sandboxes. Not container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes#sandbox-lifecycle)) |
 | vCPU | $0.0324 per vCPU-hour ([Billing](/docs/billing)) | $0.0504 per vCPU-hour ([Daytona pricing](https://www.daytona.io/pricing)) |
 | RAM | $0.0108 per GiB-hour ([Billing](/docs/billing)) | $0.0162 per GiB-hour ([Daytona pricing](https://www.daytona.io/pricing)) |
 | Disk | $0.000072 per GB-hour ([Billing](/docs/billing)) | $0.000108 per GiB-hour, after the first 5 GiB free ([Daytona pricing](https://www.daytona.io/pricing)) |
@@ -27,14 +25,14 @@ Daytona facts come from Daytona's own pages, checked November 2026. Platinum fac
 
 Each alternative isolates code differently. Each rival fact links the rival's own page, checked November 2026.
 
-| Alternative | Isolation | SDK | Run on your own machines |
-|---|---|---|---|
-| Platinum | Cloud Hypervisor microVM per sandbox ([Architecture](/docs/self-hosting/architecture)) | Its own SDKs, plus the Daytona SDK unchanged | Whole stack ([Self-hosting](/docs/self-hosting)) |
-| E2B | Firecracker-based microVM per sandbox ([e2b.dev](https://e2b.dev)) | Its own SDK | A self-hostable runtime: E2B Embed runs the whole stack on one node with Docker Compose, Terraform or Kubernetes, and BYOC is also offered ([e2b.dev](https://e2b.dev)) |
-| Modal | Containers isolated with gVisor or microVMs ([Modal security](https://modal.com/docs/guide/security)) | Its own SDK | None listed on its [pricing](https://modal.com/pricing) or security pages |
-| Vercel Sandbox | Firecracker microVM with its own filesystem and network ([Vercel Sandbox](https://vercel.com/docs/vercel-sandbox)) | Its own SDK | None listed in its sandbox docs |
+| Alternative | Isolation | SDK |
+|---|---|---|
+| Platinum | Cloud Hypervisor microVM per sandbox | Its own SDKs, plus the Daytona SDK unchanged |
+| E2B | Firecracker-based microVM per sandbox ([e2b.dev](https://e2b.dev)) | Its own SDK |
+| Modal | Containers isolated with gVisor or microVMs ([Modal security](https://modal.com/docs/guide/security)) | Its own SDK |
+| Vercel Sandbox | Firecracker microVM with its own filesystem and network ([Vercel Sandbox](https://vercel.com/docs/vercel-sandbox)) | Its own SDK |
 
-Pick by isolation first, then by the SDK you already run. Daytona SDK code moves to Platinum with two environment variables. Moving to the others means a port to their SDK. Platinum and E2B both run on your own machines.
+Pick by isolation first, then by the SDK you already run. Daytona SDK code moves to Platinum with two environment variables. Moving to the others means a port to their SDK.
 
 ## Point the Daytona SDK at Platinum
 
@@ -69,13 +67,13 @@ An unsupported call on the layer's routes returns a typed HTTP `501` error. The 
 | Lifecycle | Create, get, list, delete, start, stop, pause, archive, resize, auto-stop | Setting labels after create |
 | Fork | Supported, disk only: the fork cold-boots | Memory in the fork |
 | Images | Daytona `snapshot` names a Platinum template | Inline builds (`buildInfo`) and the snapshot registry |
-| Commands | Foreground commands and code execution, with `argv` and `envs` | Background sessions and PTY: use [managed processes](/docs/processes) |
+| Commands | Foreground commands, code execution with `argv` and `envs`, and sessions with one shell each | Session input (`sendSessionCommandInput`) and PTY: use [managed processes](/docs/processes) |
 | Files | List, read, write, upload, bulk transfer, move, permissions, find, search, replace | Git, LSP and GUI automation |
 | Network | Preview URLs with a token, egress settings, `networkBlockAll` at create | — |
 | Storage | — | Volumes: use Platinum [volumes](/docs/volumes) through the native API |
 | Secrets | — | Secrets as environment variables. Platinum [secrets](/docs/secrets) never enter the guest |
 
-Plan for the gaps before you switch. Code that streams a long-running session or opens a PTY needs managed processes or the [terminal](/docs/terminal). Code that calls the Daytona volume API needs the native volume calls.
+Plan for the gaps before you switch. Code that sends input to a session command or opens a PTY needs managed processes or the [terminal](/docs/terminal). Code that calls the Daytona volume API needs the native volume calls.
 
 ## Price a typical agent sandbox
 
@@ -103,25 +101,13 @@ const child = await client.sandboxes.connect(f.id);
 await child.waitRunning();
 ```
 
-The fork carries files, not memory or processes. Each fork reserves the parent's full CPU, RAM and disk. Use it to branch an agent at a decision point, or fan one prepared sandbox into parallel evaluation runs. See [Snapshots](/docs/snapshots#clone-or-fork-a-sandbox) for clone, restore and backup.
-
-## Self-host the whole stack
-
-Self-hosted Platinum runs the same API, SDKs and console on your machines ([Self-hosting](/docs/self-hosting)). To check the Daytona layer on your install, run the steps in [Verify a deployment](/docs/sdk/daytona#verify-a-deployment).
-
-| Part | Runs on |
-|---|---|
-| Control plane | Any `linux/amd64` machine with Docker Engine and Compose. It never needs `/dev/kvm` |
-| Sandbox host | Ubuntu 24.04 on bare metal, x86_64 with `/dev/kvm` ([Hardware](/docs/self-hosting/hardware)) |
-| Evaluation install | Both on one KVM machine ([One machine](/docs/self-hosting/single-server)) |
-
-Daytona's self-run option is different. With Bring Your Own Compute you attach your own runner nodes to a custom region, and Daytona's control plane manages them. Daytona's public GitHub repository says core development moved to a private codebase in June 2026, and the repository gets no further updates ([daytonaio/daytona](https://github.com/daytonaio/daytona), checked November 2026). Its last public release stays free to use and build on, as is and without support.
+The fork carries files, not memory or processes. Each fork reserves the parent's full CPU, RAM and disk. Use it to branch an agent at a decision point, or fan one prepared sandbox into parallel evaluation runs. See [Snapshots](/docs/snapshots#fork-a-sandbox) for clone, restore and backup.
 
 ## When to pick Daytona
 
 - You need Windows or macOS sandboxes. Daytona offers both ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)), and Platinum documents neither.
 - You want GPU sandboxes from a published hourly list, from RTX 4090 to B300 ([Daytona pricing](https://www.daytona.io/pricing)).
-- Container isolation is enough for your workload, and you want the sub-90 ms starts Daytona lists for container sandboxes.
+- Container isolation is enough for your workload, and you want the sub-90 ms starts Daytona lists for container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)).
 - Your code depends on Daytona sessions, PTY, git, LSP or computer use through the SDK.
 - You want a fork that copies memory state. Daytona's VM forks do, and Platinum's forks cold-boot from disk.
 - You want to start on $200 of free compute.
@@ -130,7 +116,6 @@ Daytona's self-run option is different. With Bring Your Own Compute you attach y
 
 - Every sandbox must be hardware-isolated by default, because it runs untrusted code for many tenants.
 - You want to keep your Daytona SDK code and pay lower per-hour rates for CPU and RAM.
-- You must run the control plane yourself and keep your Daytona SDK code.
 - You want to fork any sandbox, or roll it back to a [snapshot](/docs/snapshots), without choosing a VM class first.
 
 Start with the [Quickstart](/docs/quickstart), then switch one Daytona workload with the two variables above.

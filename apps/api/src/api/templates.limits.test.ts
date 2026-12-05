@@ -9,6 +9,8 @@ import { test, expect, mock } from 'bun:test';
 import { Hono } from 'hono';
 
 const selects: Array<{ limit?: number; offset?: number }> = [];
+/** Rows the next selects answer, in order (empty: every select answers no rows). */
+const selectRows: unknown[][] = [];
 mock.module('../db/client', () => {
   const chain = () => {
     const st: { limit?: number; offset?: number } = {};
@@ -17,7 +19,7 @@ mock.module('../db/client', () => {
       from() { return b; }, where() { return b; }, orderBy() { return b; }, leftJoin() { return b; }, $dynamic() { return b; },
       limit(n: number) { st.limit = n; return b; },
       offset(n: number) { st.offset = n; return b; },
-      then(res: any, rej: any) { return Promise.resolve([]).then(res, rej); },
+      then(res: any, rej: any) { return Promise.resolve(selectRows.shift() ?? []).then(res, rej); },
     };
     return b;
   };
@@ -43,6 +45,7 @@ mock.module('../billingGate', () => ({
 }));
 
 const { templatesRoute, TEMPLATE_CMD_MAX } = await import('./templates');
+const { TEMPLATE_ENTRYPOINT_MAX_GLOBAL, SPEC_LINE_MAX_BYTES, specCmdLineBytes } = await import('./templateSpecSteps');
 const { apiOnError } = await import('../apiOnError');
 
 let currentAuth: any = { role: 'org', orgId: 'org_test', apiKeyId: 'key_test' };
@@ -128,6 +131,116 @@ test('from-image / from-spec / from-build refuse an over-long ready_cmd or entry
   }
   // At the cap, validation passes and the build is queued.
   expect((await send('POST', '/from-spec', { name: 'spec-b', base_image: 'node:20', entrypoint: MAXED, ready_cmd: MAXED })).status).toBe(202);
+});
+
+// ── item: a global template's entrypoint ────────────────────────────────────
+// A global template (org_id NULL, only a platform admin can make or edit one) takes an
+// entrypoint up to TEMPLATE_ENTRYPOINT_MAX_GLOBAL whose spec-build Dockerfile line is at most
+// SPEC_LINE_MAX_BYTES, on from-image, from-spec, from-build and PATCH; a tenant template keeps
+// TEMPLATE_CMD_MAX with the same 400 as before, whoever asks.
+const ep = (n: number) => 'e'.repeat(n);
+const tooBig = async (r: Response, max: number) => {
+  expect(r.status).toBe(400);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ code: 'bad_request', error: `entrypoint: at most ${max} characters` });
+  expect(b.issues).toEqual([{ origin: 'string', code: 'too_big', maximum: max, inclusive: true, path: ['entrypoint'], message: `at most ${max} characters` }]);
+};
+const fromImage = (extra: Record<string, unknown>) => send('POST', '/from-image', { name: 'img-g', image: 'node:20', ...extra });
+const fromBuild = (extra: Record<string, unknown>) => send('POST', '/from-build', { name: 'build-g', context_s3_key: 'build-contexts/x.tar.gz', ...extra });
+const fromSpec = (extra: Record<string, unknown>) => send('POST', '/from-spec', { name: 'spec-g', base_image: 'node:20', ...extra });
+// The longest run of one plain character whose line is exactly SPEC_LINE_MAX_BYTES.
+const LINE_FULL = SPEC_LINE_MAX_BYTES - specCmdLineBytes('');
+const tooManyBytes = async (r: Response) => {
+  expect(r.status).toBe(400);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ code: 'bad_request', error: `entrypoint: at most ${TEMPLATE_ENTRYPOINT_MAX_GLOBAL} bytes of UTF-8` });
+  expect(b.issues).toHaveLength(1);
+};
+const tooLongLine = async (r: Response) => {
+  expect(r.status).toBe(400);
+  const b = await r.json() as any;
+  expect(b.code).toBe('bad_request');
+  expect(b.error).toStartWith(`entrypoint: at most ${SPEC_LINE_MAX_BYTES} bytes as a spec build's Dockerfile line`);
+};
+
+test('the global cap sits under one exec argument (MAX_ARG_STRLEN, 131072) and the builder\'s line (65535 bytes)', () => {
+  expect(TEMPLATE_ENTRYPOINT_MAX_GLOBAL).toBe(65_536);
+  expect(TEMPLATE_ENTRYPOINT_MAX_GLOBAL).toBeLessThan(131_072);
+  expect(SPEC_LINE_MAX_BYTES).toBe(65_535);
+});
+
+test('the line is counted as host-agent writes it: Go json.Marshal, which also escapes < > & and U+2028/9', () => {
+  // json.Marshal's own output (Go 1.26, the host agent's toolchain) for each, in bytes.
+  const go: Array<[string, number]> = [['<', 8], ['>', 8], ['&', 8], ['"', 4], ['\\', 4], ['\n', 4], ['\r', 4], ['\t', 4], ['\b', 4], ['\f', 4],
+    ['\x01', 8], ['\x7f', 3], ['é', 4], ['😀', 6], ['\u2028', 8], ['\u2029', 8], ['a && b > "c" < d; $x `y`', 48]];
+  const base = specCmdLineBytes('');
+  expect(base).toBe('CMD ["sh", "-c", ""]'.length);
+  for (const [s, bytes] of go) expect([s, specCmdLineBytes(s) - base + 2]).toEqual([s, bytes]);
+});
+
+test('a tenant template keeps 16384 with the same 400, for an org key and for an admin making a tenant template', async () => {
+  for (const n of [TEMPLATE_CMD_MAX + 1, 60_000, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1]) {
+    await tooBig(await fromImage({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX);
+    await tooBig(await fromBuild({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX);
+    await asAdmin(async () => tooBig(await fromImage({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX));
+    await asAdmin(async () => tooBig(await fromBuild({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX));
+  }
+  // An org key asking for global is refused for that, as before (the entrypoint passes its own bound).
+  expect((await fromImage({ global: true, entrypoint: ep(TEMPLATE_CMD_MAX) })).status).toBe(403);
+});
+
+test('a global template takes an entrypoint of 60000, and one whose line is exactly 65535 bytes, on every build route', async () => {
+  for (const n of [60_000, LINE_FULL]) {
+    await asAdmin(async () => {
+      for (const route of [fromImage, fromSpec, fromBuild]) expect((await route({ global: true, entrypoint: ep(n) })).status).toBe(202);
+    });
+  }
+  // Multi-byte characters count their bytes: 20000 euro signs are 60000 bytes, a 60020-byte line.
+  expect(Buffer.byteLength('€'.repeat(20_000), 'utf8')).toBe(60_000);
+  expect(specCmdLineBytes('€'.repeat(20_000))).toBe(60_020);
+  await asAdmin(async () => {
+    for (const route of [fromImage, fromSpec, fromBuild]) expect((await route({ global: true, entrypoint: '€'.repeat(20_000) })).status).toBe(202);
+  });
+});
+
+test('a global entrypoint over 65536 bytes, or whose line is over 65535 bytes, is a 400', async () => {
+  await asAdmin(async () => {
+    for (const route of [fromImage, fromSpec, fromBuild]) {
+      await tooManyBytes(await route({ global: true, entrypoint: ep(TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1) }));
+      // Bytes, not characters: 65536 euro signs are 196608 bytes of UTF-8, over one exec argument.
+      await tooManyBytes(await route({ global: true, entrypoint: '€'.repeat(TEMPLATE_ENTRYPOINT_MAX_GLOBAL) }));
+      // One byte over the builder's line: podman would drop the line and build on with exit 0.
+      await tooLongLine(await route({ global: true, entrypoint: ep(LINE_FULL + 1) }));
+      // Short enough in characters, too long as JSON: each < takes 6 bytes on the line.
+      await tooLongLine(await route({ global: true, entrypoint: '<'.repeat(20_000) }));
+    }
+  });
+});
+
+test('from-spec: a tenant entrypoint over 16384 gets the same 400, from an org key and from an admin', async () => {
+  for (const n of [TEMPLATE_CMD_MAX + 1, 60_000]) {
+    await tooBig(await fromSpec({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX);
+    await asAdmin(async () => tooBig(await fromSpec({ entrypoint: ep(n) }), TEMPLATE_CMD_MAX));
+  }
+});
+
+test('PATCH: an admin edits a global template up to the global bound, a tenant template up to 16384', async () => {
+  const row = (orgId: string | null) => ({ id: 'tpl_g', orgId, name: 'browser-x', state: 'ready', version: '1.0.0' });
+  const patch = async (orgId: string | null, n: number) => {
+    selectRows.length = 0;
+    selectRows.push([row(orgId)]);
+    try { return await send('PATCH', '/tpl_g', { entrypoint: ep(n) }); } finally { selectRows.length = 0; }
+  };
+  await asAdmin(async () => {
+    expect((await patch(null, 60_000)).status).toBe(200);
+    expect((await patch(null, LINE_FULL)).status).toBe(200);
+    await tooLongLine(await patch(null, LINE_FULL + 1));
+    await tooManyBytes(await patch(null, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1));
+    for (const n of [TEMPLATE_CMD_MAX + 1, 60_000, TEMPLATE_ENTRYPOINT_MAX_GLOBAL + 1]) await tooBig(await patch('org_other', n), TEMPLATE_CMD_MAX);
+    expect((await patch('org_other', TEMPLATE_CMD_MAX)).status).toBe(200);
+  });
+  // An org key on its own template: refused at the body, before the template is read.
+  await tooBig(await patch('org_test', 60_000), TEMPLATE_CMD_MAX);
 });
 
 // ── item: from-patch credit gate ───────────────────────────────────────────

@@ -1840,9 +1840,13 @@ write_enroll_onfailure_alert_script() {
 # Better Stack exists because the webhook alone failed silently. Prod 2026-11-06:
 # PT_ONFAILURE_URL on the CP and on every host was a revoked Slack hook, so each
 # unit's failure alert was a 404 in that unit's own journal and reached nobody.
-# Each destination that is unset is skipped, so a box with neither exits 0, and
-# the trailing `|| true` on curl means a failed POST never turns this oneshot
-# itself into a failed unit.
+# Each destination that is unset is skipped, so a box with neither exits 0. A
+# failed POST never skips the other destination. The exit status says whether
+# anyone was told: 0 when at least one configured destination accepted the
+# alert (or none is configured), 1 when every configured one refused it. A
+# caller that repeats alerts (fdb-watch.sh) retries soon on 1 instead of
+# counting it as sent; an OnFailure= alert unit shows as failed, so the lost
+# alert is visible in `systemctl --failed` and its journal.
 #
 # Both variables come from the unit's EnvironmentFile= lines.
 #
@@ -1856,6 +1860,7 @@ write_enroll_onfailure_alert_script() {
 # failed state on <host>", as before.
 unit="${1:-platinum-host-agent}"
 h=$(hostname)
+tried=0 sent=0
 msg=$(printf '%s' "${2:-${unit} entered failed state on ${h}}" | tr -d '"\\' | tr '\n' ' ')
 
 if [ -n "${PT_SENTRY_DSN:-}" ]; then
@@ -1872,19 +1877,29 @@ if [ -n "${PT_SENTRY_DSN:-}" ]; then
   event="${event},\"message\":\"${msg}\""
   event="${event},\"tags\":{\"unit\":\"${unit}\",\"source\":\"onfailure-alert\"}"
   event="${event},\"fingerprint\":[\"onfailure-alert\",\"${unit}\",\"${h}\"]}"
-  printf 'url = "%s://%s/api/%s/envelope/"\nheader = "X-Sentry-Auth: Sentry sentry_version=7, sentry_client=platinum-onfailure/1, sentry_key=%s"\nheader = "Content-Type: application/x-sentry-envelope"\n' \
+  tried=$((tried + 1))
+  if printf 'url = "%s://%s/api/%s/envelope/"\nheader = "X-Sentry-Auth: Sentry sentry_version=7, sentry_client=platinum-onfailure/1, sentry_key=%s"\nheader = "Content-Type: application/x-sentry-envelope"\n' \
     "$scheme" "${rest%%/*}" "${rest##*/}" "$key" \
     | curl -fsS --max-time 10 -o /dev/null -K - \
-      --data-binary "$(printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event")" \
-    || true
+      --data-binary "$(printf '{"event_id":"%s"}\n{"type":"event"}\n%s\n' "$id" "$event")"; then
+    sent=$((sent + 1))
+  fi
 fi
 
 if [ -n "${PT_ONFAILURE_URL:-}" ]; then
-  curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" \
+  tried=$((tried + 1))
+  if curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" \
     -H 'Content-Type: application/json' \
-    -d "{\"text\":\"🚨 ${msg}\",\"host\":\"${h}\",\"unit\":\"${unit}\",\"state\":\"failed\"}" \
-    || true
+    -d "{\"text\":\"🚨 ${msg}\",\"host\":\"${h}\",\"unit\":\"${unit}\",\"state\":\"failed\"}"; then
+    sent=$((sent + 1))
+  fi
 fi
+
+if [ "$tried" -gt 0 ] && [ "$sent" = 0 ]; then
+  echo "onfailure-alert: no destination accepted the alert for ${unit}" >&2
+  exit 1
+fi
+exit 0
 SCRIPT
   chmod 0755 "$1"
 }

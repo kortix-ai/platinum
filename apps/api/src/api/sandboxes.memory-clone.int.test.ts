@@ -208,6 +208,28 @@ describe('memory fork of a stopped sandbox', () => {
     expect(await clones(id)).toHaveLength(0);
   });
 
+  dbTest("a browser's sandbox is refused, stopped or running, and a running one is never paused for it", async () => {
+    await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
+    const tagBrowser = (id: string) =>
+      pg!`UPDATE sandboxes SET metadata = metadata || ${pg!.json({ browser_id: 'brw_01JBR0WSERMEM0RYF0RK000000' })} WHERE id = ${id}`;
+    const stopped = await box('stopped', true);
+    await tagBrowser(stopped);
+    let res = await fork(stopped, { memory: true });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'memory_fork_unsupported' });
+    expect(await clones(stopped)).toHaveLength(0);
+
+    const running = await box('running', null);
+    await tagBrowser(running);
+    res = await fork(running, { memory: true });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'memory_fork_unsupported' });
+    const cmds = await pg!`SELECT op FROM host_commands WHERE sandbox_id = ${running}` as any[];
+    expect(cmds, 'a refused memory fork must not stop the browser').toHaveLength(0);
+    const [src] = await pg!`SELECT state FROM sandboxes WHERE id = ${running}` as any[];
+    expect(src.state).toBe('running');
+  });
+
   dbTest('a fork without memory still takes the disk path', async () => {
     await setConfig(K.MEMORY_CLONE, true, 'memory-clone.int');
     const id = await box('stopped', true);

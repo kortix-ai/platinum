@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PAGE_MAX, fetchUpTo, moreLabel, nextStep } from '../app/dashboard/browser-list';
+import { PAGE_MAX, fetchUpTo, medianStart, moreLabel, nextStep, startLabel } from '../app/dashboard/browser-list';
 
 // GET /v1/browsers over `n` rows: limit 1..200, offset, { rows, total, has_more }.
 function server(n: number) {
@@ -72,4 +72,23 @@ test('the browsers table reads through fetchUpTo, not one fixed page', () => {
   assert.ok(src.includes("fetchUpTo((url) => api.get(url, { quiet: true }), '/v1/browsers', want)"));
   assert.ok(!src.includes("'/v1/browsers?limit=100'"), 'the table must not stop at one page of 100');
   assert.ok(src.includes('moreLabel(rows.length, total)'), 'the table must say when it is not showing everything');
+});
+
+test('a start reads in tenths of a second, a dash while there is none; the median counts only the ones that started', () => {
+  assert.equal(startLabel(1260), '1.3 s');
+  assert.equal(startLabel(0), '0.0 s');
+  assert.equal(startLabel(null), '—');
+  assert.equal(startLabel(undefined), '—');
+  assert.equal(medianStart([]), null);
+  assert.equal(medianStart([{ started_in_ms: null }, {}]), null);
+  assert.deepEqual(medianStart([{ started_in_ms: 3000 }, { started_in_ms: null }, { started_in_ms: 1000 }, { started_in_ms: 2000 }]), { ms: 2000, n: 3 });
+  assert.deepEqual(medianStart([{ started_in_ms: 1000 }, { started_in_ms: 2001 }]), { ms: 1501, n: 2 });
+});
+
+test('the browsers table shows each start and the median above it', () => {
+  const src = readFileSync(join(import.meta.dirname, '../app/dashboard/BrowsersTab.tsx'), 'utf8');
+  assert.match(src, /h\('th', \{ title: 'How long the create took' \}, 'start'\)/);
+  assert.match(src, /startLabel\(b\.started_in_ms\)/);
+  assert.match(src, /const median = medianStart\(rows\);/);
+  assert.match(src, /'started in ' \+ startLabel\(b\.started_in_ms\)/);
 });

@@ -45,7 +45,7 @@ type Entry =
   | { kind: 'folder'; path: string; label: string; icon?: string; section: string; index?: string; children: Entry[] };
 const meta = (dir: string) => {
   const p = join(DOCS, dir, 'meta.json');
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as { title?: string; icon?: string; pages?: string[] }) : {};
+  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as { title?: string; icon?: string; root?: boolean; pages?: string[] }) : {};
 };
 const isDir = (rel: string) => existsSync(join(DOCS, rel)) && statSync(join(DOCS, rel)).isDirectory();
 const pageEntry = (path: string, section: string): Entry => {
@@ -72,10 +72,11 @@ function items(dir: string, list: string[], section: string): Entry[] {
       if (f.index) out.push(pageEntry(f.index, section));
       out.push(...f.children.map((c) => ({ ...c, section })));
     } else if (item === 'api' && !dir) {
-      // the generated API pages (lib/source.ts names this folder; it is not in docs/)
-      out.push({ kind: 'folder', path: 'api', label: 'Endpoints', icon: 'BracketsAngle', section, children: [] });
+      // the generated API pages (lib/source.ts names this folder, a root of its own; it is not in docs/)
+      out.push({ kind: 'folder', path: 'api', label: 'Endpoints', icon: 'BracketsAngle', section: '', children: [] });
     } else if (isDir(rel(item))) {
-      out.push(folder(rel(item), section));
+      // a root folder is a tab of its own, in no group
+      out.push(folder(rel(item), meta(rel(item)).root ? '' : section));
     } else {
       assert.ok(existsSync(join(DOCS, `${rel(item)}.md`)), `meta.json names "${rel(item)}", which is no docs page`);
       out.push(pageEntry(rel(item), section));
@@ -84,11 +85,17 @@ function items(dir: string, list: string[], section: string): Entry[] {
   return out;
 }
 const ROOT = meta('').pages ?? [];
-const TREE = items('', ROOT, '');
+// A folder whose meta.json says `root: true` is a tab of its own (Self-hosting): Fumadocs mounts it whether or not the
+// root list names it, and naming it would also show it as an entry in the Documentation sidebar.
+const ROOT_TABS = readdirSync(DOCS).filter((n) => isDir(n) && !isExcluded(`${n}/`) && meta(n).root && !ROOT.includes(n));
+const TREE = [...items('', ROOT, ''), ...ROOT_TABS.map((n) => folder(n, ''))];
 const flat = (es: Entry[]): Entry[] => es.flatMap((e) => (e.kind === 'folder' ? [e, ...flat(e.children)] : [e]));
 const ALL = flat(TREE);
 const SIDEBAR_PAGES = ALL.flatMap((e) => (e.kind === 'page' ? [e.path] : e.index ? [e.index] : []));
 const HEADINGS = ROOT.flatMap((i) => i.match(/^---(.+)---$/)?.[1] ?? []);
+// A group of one page is a product (Volumes, Browsers, Runners, Inference): lib/source.ts shows that page as a
+// top-level link instead of a dropdown, so its name and its page's label may be the same word.
+const ONE_PAGE_GROUPS = HEADINGS.filter((h) => TREE.filter((e) => e.section === h).length === 1);
 
 test('every published docs page is in the sidebar exactly once, and the sidebar names no page that does not exist', () => {
   const seen = new Map<string, number>();
@@ -104,7 +111,9 @@ test('every sidebar label and group name fits one line', () => {
 });
 
 test('no group heading repeats as the entry right under it', () => {
+  assert.match(SOURCE_TS, /n\.children\.length === 1 && n\.children\[0\]\.type === 'page' \? n\.children\[0\]/, 'a one-page group shows as its page');
   for (const h of HEADINGS) {
+    if (ONE_PAGE_GROUPS.includes(h)) continue;
     const first = TREE.find((e) => e.section === h);
     assert.ok(first, `group "${h}" is empty`);
     assert.notEqual(first.label.toLowerCase(), h.toLowerCase(), `"${h}" then "${first.label}"`);
@@ -113,23 +122,25 @@ test('no group heading repeats as the entry right under it', () => {
 
 test('group names are in sentence case, like every other heading on the site', () => {
   for (const h of HEADINGS) {
-    const rest = h.split(/\s+/).slice(1).filter((w) => !/^(API|SDKs?|MCP)$/.test(w));
+    const rest = h.split(/\s+/).slice(1).filter((w) => !/^(API|SDKs?|MCP|CLI)$/.test(w));
     assert.ok(rest.every((w) => w === w.toLowerCase() || w === '&'), `"${h}"`);
   }
 });
 
 // alias → component, from lib/source.ts's DOC_ICONS
 const SOURCE = readFileSync(join(WEB, 'lib/source.ts'), 'utf8');
+const SOURCE_TS = SOURCE;
 const ICONS = Object.fromEntries(
   [...(SOURCE.match(/const DOC_ICONS = \{([\s\S]*?)\} as const/)?.[1] ?? '').matchAll(/(\w+):\s*(\w+)/g)].map((m) => [m[1], m[2]]),
 );
 
 test('every icon a sidebar entry names exists, and no two entries share one', () => {
   assert.ok(Object.keys(ICONS).length > 20, 'DOC_ICONS parsed out of lib/source.ts');
-  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\) \}/);
+  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\), root: true \}/);
   const owner = new Map<string, string>();
   for (const e of ALL) {
     if (!e.icon) continue;
+    if (e.kind === 'folder' && (e.path === 'api' || meta(e.path).root)) continue; // a tab, not a sidebar entry
     const glyph = e.icon === 'BracketsAngle' ? 'BracketsAngle' : ICONS[e.icon];
     assert.ok(glyph, `${e.path}: icon "${e.icon}" is not in DOC_ICONS (lib/source.ts), so the sidebar shows none`);
     assert.ok(!owner.has(glyph), `${e.path} and ${owner.get(glyph)} both show ${glyph}`);
@@ -162,15 +173,23 @@ test('the /docs landing shows the sidebar\'s groups, in its order, each card tit
     label: m[1],
     items: [...m[2].matchAll(/href: '\/docs\/([^']+)', title: '([^']+)'/g)].map((i) => ({ page: i[1], title: i[2] })),
   }));
-  assert.ok(sections.length >= 8, 'SECTIONS parsed');
-  const order = sections.map((s) => HEADINGS.indexOf(s.label));
+  assert.ok(sections.length >= 6, 'SECTIONS parsed');
+  // "Products" is the landing's one row for the one-page groups; it sits where the first of them sits in the sidebar.
+  const sectionOfPage = (page: string) => ALL.find((x) => x.kind === 'page' && x.path === page)?.section ?? '';
+  const order = sections.map((s) => HEADINGS.indexOf(s.label === 'Products' ? sectionOfPage(s.items[0]?.page ?? '') : s.label));
   assert.ok(order.every((i) => i >= 0), `every landing group is a sidebar group: ${sections.map((s) => s.label).join(', ')}`);
+  // the product map above the groups: one card per product, every one-page group among them, in the sidebar's order
+  const productMap = src.slice(src.indexOf('const PRODUCTS'), src.indexOf('const GROUP_ICON'));
+  const productPages = [...productMap.matchAll(/href: '\/docs\/([^']+)'/g)].map((m) => m[1]);
+  const productGroups = productPages.map(sectionOfPage).filter((g) => ONE_PAGE_GROUPS.includes(g));
+  assert.deepEqual(productGroups, ONE_PAGE_GROUPS, 'the product map has a card for every one-page group, in order');
+  for (const p of productPages) assert.ok(ALL.some((e) => e.kind === 'page' && e.path === p), `/docs/${p} on the product map is a sidebar page`);
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in the sidebar\'s order');
   for (const s of sections) {
     for (const { page, title } of s.items) {
       const e = ALL.find((x) => x.kind === 'page' && x.path === page);
       assert.ok(e, `/docs/${page} is a sidebar page`);
-      assert.equal(e.section, s.label, `/docs/${page} sits under "${e.section}" in the sidebar, "${s.label}" on /docs`);
+      if (s.label !== 'Products') assert.equal(e.section, s.label, `/docs/${page} sits under "${e.section}" in the sidebar, "${s.label}" on /docs`);
       assert.equal(title, e.label, `/docs/${page}'s card title`);
     }
   }
@@ -181,10 +200,36 @@ test('the sidebar switcher shows on every guide, not only on Quickstart', () => 
   assert.match(layout, /title: 'Documentation', description: '[^']+', url: '\/docs', urls: DOCS_URLS/);
   assert.match(layout, /const DOCS_URLS = new Set\(\['\/docs', \.\.\.source\.getPages\(\)/);
   assert.doesNotMatch(layout, /title: 'Guides'/, 'the switcher\'s half and the "Guides" group would share a name');
+  // Self-hosting is a tab of its own while it is published; docs-site-exclude.txt keeps it off the site until the
+  // repository and images it installs from are public.
+  const selfHostingTab = /title: 'Self-hosting', description: '[^']+', url: '\/docs\/self-hosting'/.test(layout);
+  assert.equal(selfHostingTab, !isExcluded('self-hosting/'), 'the Self-hosting tab shows exactly when its pages are published');
+  assert.equal(meta('self-hosting').root, true, 'docs/self-hosting/meta.json is a root');
 });
 
 test('a folder\'s own index page takes the group the folder sits in as its eyebrow, not "Documentation"', () => {
   const page = readFileSync(join(WEB, 'app/docs/(guides)/[[...slug]]/page.tsx'), 'utf8');
   assert.match(page, /n\.type === 'folder' && n\.index\?\.url === page\.url\) return section;/);
-  assert.ok(ALL.some((e) => e.kind === 'folder' && e.index), 'the sidebar has a folder that opens its own index page');
+  // (no published folder opens its own index page while Self-hosting is off the site; the rule above still holds)
+});
+
+test('every dropdown group has its own icon, for its sidebar row and the eyebrow over its pages', () => {
+  const named = [...(SOURCE.match(/export const GROUP_ICONS[^=]*= \{([\s\S]*?)\n\};/)?.[1] ?? '').matchAll(/^\s*'?([^':]+)'?:\s*(\w+),/gm)]
+    .map((m) => [m[1], m[2]] as const);
+  const icons = new Map(named);
+  for (const h of HEADINGS.filter((x) => !ONE_PAGE_GROUPS.includes(x))) assert.ok(icons.has(h), `group "${h}" has no icon in GROUP_ICONS`);
+  const pageGlyphs = new Set(ALL.flatMap((e) => (e.icon && ICONS[e.icon] ? [ICONS[e.icon]] : [])));
+  for (const [g, glyph] of named) assert.ok(!pageGlyphs.has(glyph), `group "${g}" reuses a page's icon (${glyph})`);
+  const page = readFileSync(join(WEB, 'app/docs/(guides)/[[...slug]]/page.tsx'), 'utf8');
+  assert.match(page, /<span className="pt-docs-eyebrow">\s*\{icon \?/, 'the eyebrow shows the group\'s icon');
+  assert.match(page, /position && position\.of > 1 \? <span className="pt-docs-eyebrow-pos">· \{position\.at\} of \{position\.of\}/,
+    'the eyebrow says where the page sits in its group, and nothing for a one-page group');
+});
+
+test('retired Docker and interpreter tutorials are absent, and Browsers is its own group', () => {
+  for (const page of ['docker', 'code-interpreter']) {
+    assert.ok(!PUBLISHED.includes(page), `${page} is retired`);
+    assert.ok(!SIDEBAR_PAGES.includes(page), `${page} must not appear in navigation`);
+  }
+  assert.equal(ALL.find((e) => e.path === 'browsers')?.section, 'Browsers');
 });

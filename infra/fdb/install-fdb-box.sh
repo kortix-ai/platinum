@@ -6,7 +6,7 @@
 #   infra/fdb/install-fdb-box.sh --private-ip 10.0.0.1 --allow-cidr 10.0.0.0/22 \
 #       --cluster-file /root/fdb.cluster [--configure-new] [--yes] \
 #       [--log-dev /dev/nvme0n1p3 --data-dev /dev/nvme1n1p3] [--fdb-cpus "0-11 16-27"] \
-#       [--ntp ntp.example] [--ssh-from 203.0.113.0/24] [--sentry-dsn-from <a host's host.env copy>]
+#       [--ntp ntp.example] --ssh-from 203.0.113.7/32 [--ssh-from ...] [--sentry-dsn-from <a host's host.env copy>]
 #   infra/fdb/install-fdb-box.sh ... --render DIR   # write every file under DIR, touch nothing
 #
 # The box: Scaleway EM-I220E-NVMe (AMD EPYC 8124P, 16 cores / 32 threads, one
@@ -29,8 +29,14 @@
 #      (log) on the log disk, :4503-:4508 storage on the data disk; one backup_agent.
 #      foundationdb.service is pinned to --fdb-cpus (cores 0-11 with their SMT
 #      siblings 16-27); install-metad.sh pins metad to the other four cores.
-#   6. firewall: FDB (4500-4509) and metad (7600-7602) ports only from
-#      --allow-cidr, in its own nft table; SSH only from --ssh-from if given
+#   6. firewall, two nft tables each loaded by its own unit, both required by
+#      foundationdb.service and platinum-sharedfs-metad-fdb.service (neither
+#      listener starts when a firewall failed to load):
+#        inet platinum_base (platinum-base-firewall.service): input policy
+#          drop; established traffic, ICMP, DHCP replies, SSH from --ssh-from
+#          (required outside --render) and FDB/metad ports from --allow-cidr;
+#        inet platinum_fdb (platinum-fdb-firewall.service): FDB (4500-4509)
+#          and metad (7600-7602) ports only from --allow-cidr
 #   7. the watch timer (fdb-watch.sh) and /etc/platinum/fdb-box.env
 #   8. --configure-new (first box only, after all three are installed):
 #      `configure new $FDB_CONFIGURE_NEW` (lib.sh) if the database has no
@@ -58,9 +64,9 @@ FDB_LOG_TAG=install-fdb-box
 # shellcheck source=infra/fdb/lib.sh
 . "$HERE/lib.sh"
 
-PRIVATE_IP="" CLUSTER_SRC="" CONFIGURE_NEW=0 YES=0 RENDER="" SSH_FROM="" ENV_FROM=""
+PRIVATE_IP="" CLUSTER_SRC="" CONFIGURE_NEW=0 YES=0 RENDER="" ENV_FROM=""
 LOG_DEV="" DATA_DEV="" FDB_CPUS="0-11 16-27"
-ALLOW=() NTP=()
+ALLOW=() NTP=() SSH=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --private-ip) PRIVATE_IP=$2; shift 2 ;;
@@ -72,7 +78,7 @@ while [ $# -gt 0 ]; do
     --data-dev) DATA_DEV=$2; shift 2 ;;
     --fdb-cpus) FDB_CPUS=$2; shift 2 ;;
     --ntp) NTP+=("$2"); shift 2 ;;
-    --ssh-from) SSH_FROM=$2; shift 2 ;;
+    --ssh-from) SSH+=("$2"); shift 2 ;;
     --sentry-dsn-from) ENV_FROM=$2; shift 2 ;;
     --render) RENDER=$2; shift 2 ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
@@ -83,7 +89,11 @@ cidr_ok() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; }
 [[ "$PRIVATE_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fdb_die "--private-ip must be this box's private IPv4 address"
 [ "${#ALLOW[@]}" -gt 0 ] || fdb_die "--allow-cidr is required (the private network the other boxes, hosts and control plane use)"
 for c in "${ALLOW[@]}"; do cidr_ok "$c" || fdb_die "--allow-cidr $c is not an IPv4 CIDR"; done
-[ -z "$SSH_FROM" ] || cidr_ok "$SSH_FROM" || fdb_die "--ssh-from $SSH_FROM is not an IPv4 CIDR"
+for c in ${SSH[@]+"${SSH[@]}"}; do cidr_ok "$c" || fdb_die "--ssh-from $c is not an IPv4 CIDR"; done
+# The base firewall drops every other input: without --ssh-from a real install
+# would lock SSH out.
+if [ -z "$RENDER" ] && [ "${#SSH[@]}" = 0 ]; then fdb_die "--ssh-from is required (the base firewall drops SSH from anywhere else)"; fi
+SSH_FROM=$(IFS=,; echo "${SSH[*]+"${SSH[*]}"}")
 [ -z "$ENV_FROM" ] || [ -f "$ENV_FROM" ] || fdb_die "--sentry-dsn-from $ENV_FROM: no such file"
 [ -f "$CLUSTER_SRC" ] || fdb_die "--cluster-file must name the cluster file (infra/fdb/make-cluster-file.sh)"
 CLUSTER_LINE=$(head -1 "$CLUSTER_SRC" | tr -d '[:space:]')
@@ -296,13 +306,43 @@ if [ -z "$RENDER" ]; then rm -rf /var/lib/foundationdb/data/4500; fi
 
 # Never start fdbserver on the root filesystem when a data disk is missing;
 # fdbmonitor and every fdbserver it starts stay on the FDB cores.
-printf '[Unit]\nRequiresMountsFor=%s %s\n\n[Service]\nCPUAffinity=%s\n' "$LOGDISK" "$DATA" "$FDB_CPUS" \
+# Never start it either when a firewall failed to load (section 6).
+printf '[Unit]\nRequiresMountsFor=%s %s\nRequires=%s\nAfter=%s\n\n[Service]\nCPUAffinity=%s\n' "$LOGDISK" "$DATA" \
+  "platinum-base-firewall.service platinum-fdb-firewall.service" "platinum-base-firewall.service platinum-fdb-firewall.service" "$FDB_CPUS" \
   | put 0644 /etc/systemd/system/foundationdb.service.d/platinum.conf || true
 
 # --- 6. firewall -------------------------------------------------------------------
 allow_set=$(IFS=,; echo "${ALLOW[*]}")
-ssh_rule=""
-[ -n "$SSH_FROM" ] && ssh_rule="    tcp dport 22 ip saddr != { $SSH_FROM, $allow_set } drop"
+ssh_rule="" ssh_accept="    tcp dport 22 accept"
+if [ -n "$SSH_FROM" ]; then
+  ssh_rule="    tcp dport 22 ip saddr != { $SSH_FROM, $allow_set } drop"
+  ssh_accept="    tcp dport 22 ip saddr { $SSH_FROM } accept"
+fi
+cat <<EOF | put 0644 /etc/platinum/base-firewall.nft || true
+#!/usr/sbin/nft -f
+# Rendered by infra/fdb/install-fdb-box.sh, loaded by platinum-base-firewall.service.
+# The FoundationDB box's base firewall: input policy drop. Its own table; inet
+# platinum_fdb (fdb-firewall.nft) is separate.
+table inet platinum_base
+delete table inet platinum_base
+table inet platinum_base {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iif lo accept
+    ct state established,related accept
+    ct state invalid drop
+    meta l4proto icmp accept
+    meta l4proto ipv6-icmp accept
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+$ssh_accept
+    ip saddr { $allow_set } tcp dport { 4500-4509, 7600-7602 } accept
+  }
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+  }
+}
+EOF
 cat <<EOF | put 0644 /etc/platinum/fdb-firewall.nft || true
 #!/usr/sbin/nft -f
 # Rendered by infra/fdb/install-fdb-box.sh, loaded by platinum-fdb-firewall.service.
@@ -321,12 +361,19 @@ $ssh_rule
 }
 EOF
 if [ -z "$RENDER" ]; then
-  install -m 0644 "$HERE/../systemd/platinum-fdb-firewall.service" /etc/systemd/system/platinum-fdb-firewall.service
-  nft -c -f /etc/platinum/fdb-firewall.nft || fdb_die "the rendered firewall does not parse"
+  for fw in base fdb; do
+    install -m 0644 "$HERE/../systemd/platinum-$fw-firewall.service" "/etc/systemd/system/platinum-$fw-firewall.service"
+    nft -c -f "/etc/platinum/$fw-firewall.nft" || fdb_die "the rendered $fw firewall does not parse"
+  done
 fi
 run systemctl daemon-reload
-run systemctl enable platinum-fdb-firewall.service
-run systemctl restart platinum-fdb-firewall.service
+for fw in base fdb; do
+  run systemctl enable "platinum-$fw-firewall.service"
+  # reload, not restart: foundationdb and metad Require= these units, and a
+  # restart would restart them too. reload-or-restart starts a stopped one.
+  run systemctl reload-or-restart "platinum-$fw-firewall.service"
+  if [ -z "$RENDER" ]; then nft list table inet "platinum_$fw" >/dev/null || fdb_die "table inet platinum_$fw is not loaded"; fi
+done
 
 # --- 7. box env + watch -------------------------------------------------------------
 {

@@ -1,0 +1,658 @@
+{
+ "source": "first stealth benchmark 2026-12-03, E-sannysoft (redacted: IPs, ids, geolocation)",
+ "title": null,
+ "status": 200,
+ "text": "Intoli.com tests + additions\nTest Name\tResult\nUser Agent\n(Old)\n\tMozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\nWebDriver\n(New)\n\tmissing (passed)\nWebDriver Advanced\tpassed\nChrome\n(New)\n\tpresent (passed)\nPermissions\n(New)\n\tprompt\nPlugins Length\n(Old)\n\t5\nPlugins is of type PluginArray\tpassed\nLanguages\n(Old)\n\ten-US,en\nWebGL Vendor\tGoogle Inc. (Google)\nWebGL Renderer\tANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)\nBroken Image Dimensions\t16x16\nFingerprint Scanner tests\nPHANTOM_UA\tok\t\n{\n     \"userAgent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\"\n}\n\nPHANTOM_PROPERTIES\tok\t\n{\n     \"attributesFound\": [\n          false,\n          false,\n          false\n     ]\n}\n\nPHANTOM_ETSL\tok\t\n{\n     \"etsl\": 33\n}\n\nPHANTOM_LANGUAGE\tok\t\n{\n     \"languages\": [\n          \"en-US\",\n          \"en\"\n     ]\n}\n\nPHANTOM_WEBSOCKET\tok\t\n{}\n\nMQ_SCREEN\tok\t\n{}\n\nPHANTOM_OVERFLOW\tok\t\n{\n     \"depth\": 12304,\n     \"errorMessage\": \"Maximum call stack size exceeded\",\n     \"errorName\": \"RangeError\",\n     \"errorStacklength\": 846\n}\n\nPHANTOM_WINDOW_HEIGHT\tok\t\n{\n     \"wInnerHeight\": 937,\n     \"wOuterHeight\": 1080,\n     \"wOuterWidth\": 1920,\n     \"wInnerWidth\": 1920,\n     \"wScreenX\": 10,\n     \"wPageXOffset\": 0,\n     \"wPageYOffset\": 0,\n     \"cWidth\": 1904,\n     \"cHeight\": 1660,\n     \"sWidth\": 800,\n     \"sHeight\": 600,\n     \"sAvailWidth\": 800,\n     \"sAvailHeight\": 600,\n     \"sColorDepth\": 24,\n     \"sPixelDepth\": 24,\n     \"wDevicePixelRatio\": 1\n}\n\nHEADCHR_UA\tFAIL\t\n{\n     \"userAgent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\"\n}\n\nHEADCHR_CHROME_OBJ\tok\t\n{}\n\nHEADCHR_PERMISSIONS\tok\t\n{}\n\nHEADCHR_PLUGINS\tok\t\n{\n     \"plugins\": [\n          \"PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Chrome PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Chromium PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Microsoft Edge PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"WebKit built-in PDF::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\"\n     ]\n}\n\nHEADCHR_IFRAME\tok\t\n{}\n\nCHR_DEBUG_TOOLS\tok\t\n{}\n\nSELENIUM_DRIVER\tok\t\n{\n     \"attributesFound\": [\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false\n     ]\n}\n\nCHR_BATTERY\tok\t\n{}\n\nCHR_MEMORY\tFAIL\t\n{}\n\nTRANSPARENT_PIXEL\tok\t\n{\n     \"0\": 0,\n     \"1\": 0,\n     \"2\": 0,\n     \"3\": 0\n}\n\nSEQUENTUM\tok\t\n{}\n\nVIDEO_CODECS\tok\t\n{\n     \"h264\": \"probably\"\n}\nSome details\nnavigator.cookieEnabled\ttrue\nnavigator.doNotTrack\tnull\nnavigator.msDoNotTrack\tundefined\nnavigator.sendBeacon\t\nnavigator.cookieEnabled\ttrue\nnavigator.userAgent\tMozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\nnavigator.appName\tNetscape\nnavigator.vendor\tGoogle Inc.\nnavigator.appCodeName\tMozilla\nnavigator.getUserMedia\t\nnavigator.sayswho\tundefined\nnavigator.javaEnabled\tfalse\nnavigator.plugins\t{\"0\":{\"0\":{},\"1\":{}},\"1\":{\"0\":{},\"1\":{}},\"2\":{\"0\":{},\"1\":{}},\"3\":{\"0\":{},\"1\":{}},\"4\":{\"0\":{},\"1\":{}}}\nscreen.width\t800\nscreen.height\t600\nscreen.colorDepth\t24\nnavigator.language\ten-US\nnavigator.loadPurpose\tundefined\nnavigator.platform\tLinux x86_64\nnavigator.mediaDevices\taudioinput: id =\nvideoinput: id =\naudiooutput: id =\n\nnavigator.getBattery details\tCharging: true\nLevel: 1\nCanvas1\t\nHash: 1165917394\n\nCanvas2\t\nHash: 1165917394\n\nCanvas3 (iframe sandbox)\t\nHash: 1165917394\n\nCanvas4 (iframe sandbox)\t\nHash: 1165917394\n\nCanvas5 (iframe)\t\nHash: 1165917394\nFp-collect info\n{\n     \"plugins\": [\n          \"PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Chrome PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Chromium PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"Microsoft Edge PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\",\n          \"WebKit built-in PDF::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable Document Format\"\n     ],\n     \"mimeTypes\": [\n          \"Portable Document Format~~application/pdf~~pdf\",\n          \"Portable Document Format~~text/pdf~~pdf\"\n     ],\n     \"userAgent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\",\n     \"platform\": \"Linux x86_64\",\n     \"languages\": [\n          \"en-US\",\n          \"en\"\n     ],\n     \"screen\": {\n          \"wInnerHeight\": 937,\n          \"wOuterHeight\": 1080,\n          \"wOuterWidth\": 1920,\n          \"wInnerWidth\": 1920,\n          \"wScreenX\": 10,\n          \"wPageXOffset\": 0,\n          \"wPageYOffset\": 0,\n          \"cWidth\": 1904,\n          \"cHeight\": 1660,\n          \"sWidth\": 800,\n          \"sHeight\": 600,\n          \"sAvailWidth\": 800,\n          \"sAvailHeight\": 600,\n          \"sColorDepth\": 24,\n          \"sPixelDepth\": 24,\n          \"wDevicePixelRatio\": 1\n     },\n     \"touchScreen\": [\n          0,\n          false,\n          false\n     ],\n     \"videoCard\": [\n          \"Google Inc. (Google)\",\n          \"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)\"\n     ],\n     \"multimediaDevices\": {\n          \"speakers\": 1,\n          \"micros\": 1,\n          \"webcams\": 1\n     },\n     \"productSub\": \"20030107\",\n     \"navigatorPrototype\": [\n          \"vendorSub~~~function get vendorSub() { [native code] }\",\n          \"productSub~~~function get productSub() { [native code] }\",\n          \"vendor~~~function get vendor() { [native code] }\",\n          \"maxTouchPoints~~~function get maxTouchPoints() { [native code] }\",\n          \"scheduling~~~function get scheduling() { [native code] }\",\n          \"userActivation~~~function get userActivation() { [native code] }\",\n          \"geolocation~~~function get geolocation() { [native code] }\",\n          \"doNotTrack~~~function get doNotTrack() { [native code] }\",\n          \"webkitTemporaryStorage~~~function get webkitTemporaryStorage() { [native code] }\",\n          \"webkitPersistentStorage~~~function get webkitPersistentStorage() { [native code] }\",\n          \"windowControlsOverlay~~~function get windowControlsOverlay() { [native code] }\",\n          \"hardwareConcurrency~~~function get hardwareConcurrency() { [native code] }\",\n          \"cookieEnabled~~~function get cookieEnabled() { [native code] }\",\n          \"appCodeName~~~function get appCodeName() { [native code] }\",\n          \"appName~~~function get appName() { [native code] }\",\n          \"appVersion~~~function get appVersion() { [native code] }\",\n          \"platform~~~function get platform() { [native code] }\",\n          \"product~~~function get product() { [native code] }\",\n          \"userAgent~~~function get userAgent() { [native code] }\",\n          \"language~~~function get language() { [native code] }\",\n          \"languages~~~function get languages() { [native code] }\",\n          \"onLine~~~function get onLine() { [native code] }\",\n          \"webdriver~~~function get webdriver() { [native code] }\",\n          \"plugins~~~function get plugins() { [native code] }\",\n          \"mimeTypes~~~function get mimeTypes() { [native code] }\",\n          \"pdfViewerEnabled~~~function get pdfViewerEnabled() { [native code] }\",\n          \"connection~~~function get connection() { [native code] }\",\n          \"getGamepads~~~function getGamepads() { [native code] }\",\n          \"javaEnabled~~~function javaEnabled() { [native code] }\",\n          \"sendBeacon~~~function sendBeacon() { [native code] }\",\n          \"vibrate~~~function vibrate() { [native code] }\",\n          \"constructor~~~function Navigator() { [native code] }\",\n          \"cpuPerformance~~~function get cpuPerformance() { [native code] }\",\n          \"deprecatedRunAdAuctionEnforcesKAnonymity~~~function get deprecatedRunAdAuctionEnforcesKAnonymity() { [native code] }\",\n          \"protectedAudience~~~function get protectedAudience() { [native code] }\",\n          \"clipboard~~~function get clipboard() { [native code] }\",\n          \"credentials~~~function get credentials() { [native code] }\",\n          \"keyboard~~~function get keyboard() { [native code] }\",\n          \"managed~~~function get managed() { [native code] }\",\n          \"mediaDevices~~~function get mediaDevices() { [native code] }\",\n          \"serviceWorker~~~function get serviceWorker() { [native code] }\",\n          \"virtualKeyboard~~~function get virtualKeyboard() { [native code] }\",\n          \"wakeLock~~~function get wakeLock() { [native code] }\",\n          \"deviceMemory~~~function get deviceMemory() { [native code] }\",\n          \"userAgentData~~~function get userAgentData() { [native code] }\",\n          \"locks~~~function get locks() { [native code] }\",\n          \"storage~~~function get storage() { [native code] }\",\n          \"gpu~~~function get gpu() { [native code] }\",\n          \"login~~~function get login() { [native code] }\",\n          \"ink~~~function get ink() { [native code] }\",\n          \"mediaCapabilities~~~function get mediaCapabilities() { [native code] }\",\n          \"permissions~~~function get permissions() { [native code] }\",\n          \"devicePosture~~~function get devicePosture() { [native code] }\",\n          \"hid~~~function get hid() { [native code] }\",\n          \"mediaSession~~~function get mediaSession() { [native code] }\",\n          \"presentation~~~function get presentation() { [native code] }\",\n          \"serial~~~function get serial() { [native code] }\",\n          \"usb~~~function get usb() { [native code] }\",\n          \"xr~~~function get xr() { [native code] }\",\n          \"storageBuckets~~~function get storageBuckets() { [native code] }\",\n          \"adAuctionComponents~~~function adAuctionComponents() { [native code] }\",\n          \"runAdAuction~~~function runAdAuction() { [native code] }\",\n          \"canLoadAdAuctionFencedFrame~~~function canLoadAdAuctionFencedFrame() { [native code] }\",\n          \"clearAppBadge~~~function clearAppBadge() { [native code] }\",\n          \"getBattery~~~function getBattery() { [native code] }\",\n          \"getUserMedia~~~function getUserMedia() { [native code] }\",\n          \"requestMIDIAccess~~~function requestMIDIAccess() { [native code] }\",\n          \"requestMediaKeySystemAccess~~~function requestMediaKeySystemAccess() { [native code] }\",\n          \"setAppBadge~~~function setAppBadge() { [native code] }\",\n          \"webkitGetUserMedia~~~function webkitGetUserMedia() { [native code] }\",\n          \"clearOriginJoinedAdInterestGroups~~~function clearOriginJoinedAdInterestGroups() { [native code] }\",\n          \"createAuctionNonce~~~function createAuctionNonce() { [native code] }\",\n          \"joinAdInterestGroup~~~function joinAdInterestGroup() { [native code] }\",\n          \"leaveAdInterestGroup~~~function leaveAdInterestGroup() { [native code] }\",\n          \"updateAdInterestGroups~~~function updateAdInterestGroups() { [native code] }\",\n          \"deprecatedReplaceInURN~~~function deprecatedReplaceInURN() { [native code] }\",\n          \"deprecatedURNToURL~~~function deprecatedURNToURL() { [native code] }\",\n          \"getInstalledRelatedApps~~~function getInstalledRelatedApps() { [native code] }\",\n          \"getInterestGroupAdAuctionData~~~function getInterestGroupAdAuctionData() { [native code] }\",\n          \"registerProtocolHandler~~~function registerProtocolHandler() { [native code] }\",\n          \"unregisterProtocolHandler~~~function unregisterProtocolHandler() { [native code] }\",\n          \"constructor~~~function Navigator() { [native code] }\",\n          \"__defineGetter__~~~\",\n          \"__defineSetter__~~~\",\n          \"hasOwnProperty~~~\",\n          \"__lookupGetter__~~~\",\n          \"__lookupSetter__~~~\",\n          \"isPrototypeOf~~~\",\n          \"propertyIsEnumerable~~~\",\n          \"toString~~~\",\n          \"valueOf~~~\",\n          \"__proto__~~~\",\n          \"toLocaleString~~~\"\n     ],\n     \"etsl\": 33,\n     \"screenDesc\": \"function get width() { [native code] }\",\n     \"phantomJS\": [\n          false,\n          false,\n          false\n     ],\n     \"nightmareJS\": false,\n     \"selenium\": [\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false\n     ],\n     \"webDriver\": true,\n     \"webDriverValue\": false,\n     \"errorsGenerated\": [\n          \"azeaze is not defined\",\n          null,\n          null,\n          null,\n          null,\n          null,\n          null\n     ],\n     \"resOverflow\": {\n          \"depth\": 12304,\n          \"errorMessage\": \"Maximum call stack size exceeded\",\n          \"errorName\": \"RangeError\",\n          \"errorStacklength\": 846\n     },\n     \"accelerometerUsed\": false,\n     \"screenMediaQuery\": true,\n     \"hasChrome\": true,\n     \"detailChrome\": {\n          \"webstore\": \"TypeError: Cannot read properties of undefined (reading 'constructor')\",\n          \"runtime\": \"TypeError: Cannot read properties of undefined (reading 'constructor')\",\n          \"app\": \"function Object() { [native code] }\",\n          \"csi\": \"function Function() { [native code] }\",\n          \"loadTimes\": \"function Function() { [native code] }\",\n          \"connect\": \"Cannot read properties of undefined (reading 'connect')\",\n          \"sendMessage\": \"Cannot read properties of undefined (reading 'sendMessage')\"\n     },\n     \"permissions\": {\n          \"state\": \"prompt\",\n          \"permission\": \"default\"\n     },\n     \"iframeChrome\": \"object\",\n     \"debugTool\": false,\n     \"battery\": true,\n     \"deviceMemory\": 2,\n     \"tpCanvas\": {\n          \"0\": 0,\n          \"1\": 0,\n          \"2\": 0,\n          \"3\": 0\n     },\n     \"sequentum\": false,\n     \"audioCodecs\": {\n          \"ogg\": \"probably\",\n          \"mp3\": \"probably\",\n          \"wav\": \"probably\",\n          \"m4a\": \"maybe\",\n          \"aac\": \"probably\"\n     },\n     \"videoCodecs\": {\n          \"ogg\": \"\",\n          \"h264\": \"probably\",\n          \"webm\": \"probably\"\n     }\n}\n  ",
+ "extra": [
+  {
+   "name": "User Agent\n(Old)",
+   "cells": [
+    {
+     "t": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+     "c": "failed result"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "WebDriver\n(New)",
+   "cells": [
+    {
+     "t": "missing (passed)",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "WebDriver Advanced",
+   "cells": [
+    {
+     "t": "passed",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Chrome\n(New)",
+   "cells": [
+    {
+     "t": "present (passed)",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Permissions\n(New)",
+   "cells": [
+    {
+     "t": "prompt",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Plugins Length\n(Old)",
+   "cells": [
+    {
+     "t": "5",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Plugins is of type PluginArray",
+   "cells": [
+    {
+     "t": "passed",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Languages\n(Old)",
+   "cells": [
+    {
+     "t": "en-US,en",
+     "c": "result passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "WebGL Vendor",
+   "cells": [
+    {
+     "t": "Google Inc. (Google)",
+     "c": "passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "WebGL Renderer",
+   "cells": [
+    {
+     "t": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+     "c": "failed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Broken Image Dimensions",
+   "cells": [
+    {
+     "t": "16x16",
+     "c": "passed"
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_UA",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"userAgent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\"\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_PROPERTIES",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"attributesFound\": [\n          false,\n          false,\n          false\n     ]\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_ETSL",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"etsl\": 33\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_LANGUAGE",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"languages\": [\n          \"en-US\",\n          \"en\"\n     ]\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_WEBSOCKET",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "MQ_SCREEN",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_OVERFLOW",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"depth\": 12304,\n     \"errorMessage\": \"Maximum call stack size exceeded\",\n     \"errorName\": \"RangeError\",\n     \"errorStacklength\": 846\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "PHANTOM_WINDOW_HEIGHT",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"wInnerHeight\": 937,\n     \"wOuterHeight\": 1080,\n     \"wOuterWidth\": 1920,\n     \"wInnerWidth\": 1920,\n     \"wScreenX\": 10,\n     \"wPageXOffset\": 0,\n     \"wP",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "HEADCHR_UA",
+   "cells": [
+    {
+     "t": "FAIL",
+     "c": "failed"
+    },
+    {
+     "t": "{\n     \"userAgent\": \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36\"\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "HEADCHR_CHROME_OBJ",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "HEADCHR_PERMISSIONS",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "HEADCHR_PLUGINS",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"plugins\": [\n          \"PDF Viewer::Portable Document Format::internal-pdf-viewer::__application/pdf~pdf~Portable Document Format,text/pdf~pdf~Portable D",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "HEADCHR_IFRAME",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "CHR_DEBUG_TOOLS",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "SELENIUM_DRIVER",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"attributesFound\": [\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          false,\n          fal",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "CHR_BATTERY",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "CHR_MEMORY",
+   "cells": [
+    {
+     "t": "FAIL",
+     "c": "failed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "TRANSPARENT_PIXEL",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"0\": 0,\n     \"1\": 0,\n     \"2\": 0,\n     \"3\": 0\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "SEQUENTUM",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "VIDEO_CODECS",
+   "cells": [
+    {
+     "t": "ok",
+     "c": "passed"
+    },
+    {
+     "t": "{\n     \"h264\": \"probably\"\n}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.cookieEnabled",
+   "cells": [
+    {
+     "t": "true",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.doNotTrack",
+   "cells": [
+    {
+     "t": "null",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.msDoNotTrack",
+   "cells": [
+    {
+     "t": "undefined",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.sendBeacon",
+   "cells": [
+    {
+     "t": "",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.cookieEnabled",
+   "cells": [
+    {
+     "t": "true",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.userAgent",
+   "cells": [
+    {
+     "t": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.appName",
+   "cells": [
+    {
+     "t": "Netscape",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.vendor",
+   "cells": [
+    {
+     "t": "Google Inc.",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.appCodeName",
+   "cells": [
+    {
+     "t": "Mozilla",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.getUserMedia",
+   "cells": [
+    {
+     "t": "",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.sayswho",
+   "cells": [
+    {
+     "t": "undefined",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.javaEnabled",
+   "cells": [
+    {
+     "t": "false",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.plugins",
+   "cells": [
+    {
+     "t": "{\"0\":{\"0\":{},\"1\":{}},\"1\":{\"0\":{},\"1\":{}},\"2\":{\"0\":{},\"1\":{}},\"3\":{\"0\":{},\"1\":{}},\"4\":{\"0\":{},\"1\":{}}}",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "screen.width",
+   "cells": [
+    {
+     "t": "800",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "screen.height",
+   "cells": [
+    {
+     "t": "600",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "screen.colorDepth",
+   "cells": [
+    {
+     "t": "24",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.language",
+   "cells": [
+    {
+     "t": "en-US",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.loadPurpose",
+   "cells": [
+    {
+     "t": "undefined",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.platform",
+   "cells": [
+    {
+     "t": "Linux x86_64",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.mediaDevices",
+   "cells": [
+    {
+     "t": "audioinput: id =\nvideoinput: id =\naudiooutput: id =",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "navigator.getBattery details",
+   "cells": [
+    {
+     "t": "Charging: true\nLevel: 1",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Canvas1",
+   "cells": [
+    {
+     "t": "Hash: 1165917394",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Canvas2",
+   "cells": [
+    {
+     "t": "Hash: 1165917394",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Canvas3 (iframe sandbox)",
+   "cells": [
+    {
+     "t": "Hash: 1165917394",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Canvas4 (iframe sandbox)",
+   "cells": [
+    {
+     "t": "Hash: 1165917394",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  },
+  {
+   "name": "Canvas5 (iframe)",
+   "cells": [
+    {
+     "t": "Hash: 1165917394",
+     "c": ""
+    }
+   ],
+   "trc": ""
+  }
+ ]
+}

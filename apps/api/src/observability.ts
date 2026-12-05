@@ -262,7 +262,13 @@ export function captureMessage(
   Sentry.withScope((scope) => {
     scope.setLevel(level);
     if (context) for (const [k, v] of Object.entries(context)) scope.setExtra(k, v);
-    if (context?.alertKey) scope.setTag('alertKey', String(context.alertKey));
+    if (context?.alertKey) {
+      scope.setTag('alertKey', String(context.alertKey));
+      // One issue per alert (and region), however its numbers change: the
+      // message carries the live counts, and grouping by it opened a new issue
+      // every time a number moved.
+      scope.setFingerprint(['alert-cron', String(context.alertKey), String(context.region ?? 'home')]);
+    }
     Sentry.captureMessage(message);
   });
 }

@@ -146,7 +146,9 @@ export async function disconnectSource(orgId: string, volumeId: string) {
   const [s] = await db.update(volumeSources).set({ disconnectedAt: new Date(), keysEnc: null, pendingBatch: null })
     .where(and(eq(volumeSources.orgId, orgId), eq(volumeSources.volumeId, volumeId), isNull(volumeSources.disconnectedAt))).returning();
   if (!s) throw new SourceError(404, 'source_not_found', 'no bucket is connected to this volume');
-  // A run still going stops at its next progress write (the source is gone).
+  // A run still going starts no write after this (it checks before each
+  // one), records nothing more (its record writes are fenced on the source
+  // row), and stops; a bucket write already in flight finishes unrecorded.
   await db.update(volumeSourceRuns).set({ state: 'failed', finishedAt: new Date(), error: { code: 'disconnected', message: 'the bucket was disconnected' } })
     .where(and(eq(volumeSourceRuns.sourceId, s.id), inArray(volumeSourceRuns.state, ['queued', 'running'])));
   await db.delete(volumeSourceObjects).where(eq(volumeSourceObjects.sourceId, s.id));
@@ -202,6 +204,30 @@ async function claim(runId: string | null): Promise<RunRow | null> {
 
 class LeaseLost extends Error {}
 
+/** The run still holds its lease and its source is connected, as a WHERE clause on runs `r`. */
+const runLive = (runId: string) => sql`r.id = ${runId} AND r.state = 'running' AND r.lease_owner = ${OWNER}
+       AND EXISTS (SELECT 1 FROM volume_sources s WHERE s.id = r.source_id AND s.disconnected_at IS NULL)`;
+
+/** Throws LeaseLost unless the run is still live (runLive). */
+async function assertLive(runId: string, tx: any = db): Promise<void> {
+  const rows = await tx.execute(sql`SELECT 1 AS x FROM volume_source_runs r WHERE ${runLive(runId)}`) as any[];
+  if (!rows.length) throw new LeaseLost('the run is no longer ours');
+}
+
+/**
+ * Runs `fn` in a transaction that first checks the run is live and holds the
+ * source row (FOR SHARE) until it commits: a disconnect (which updates that
+ * row first, then deletes the records) either waits for it and deletes what
+ * it wrote, or has already committed and fails it.
+ */
+async function fenced(runId: string, fn: (tx: any) => Promise<void>): Promise<void> {
+  await db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT 1 FROM volume_sources s JOIN volume_source_runs r ON r.source_id = s.id WHERE r.id = ${runId} FOR SHARE OF s`);
+    await assertLive(runId, tx);
+    await fn(tx);
+  });
+}
+
 /** Add a run's progress and renew its lease; refused when the lease or the source is gone. */
 async function report(runId: string, p: Progress): Promise<void> {
   const problems = JSON.stringify(p.problems ?? []);
@@ -212,13 +238,13 @@ async function report(runId: string, p: Progress): Promise<void> {
            conflicts = r.conflicts + ${p.conflicts ?? 0}, failed = r.failed + ${p.failed ?? 0},
            problems = (SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM (SELECT x FROM jsonb_array_elements(r.problems || ${problems}::jsonb) x LIMIT 100) s),
            lease_expires_at = now() + ${`${LEASE_MS} milliseconds`}::interval
-     WHERE r.id = ${runId} AND r.state = 'running' AND r.lease_owner = ${OWNER}
-       AND EXISTS (SELECT 1 FROM volume_sources s WHERE s.id = r.source_id AND s.disconnected_at IS NULL)
+     WHERE ${runLive(runId)}
     RETURNING r.id`) as any[];
   if (!rows.length) throw new LeaseLost('the run is no longer ours');
 }
 
-function dbRecords(sourceId: string): RecordStore {
+/** The run's records. Every write is fenced on the run (fenced): a stopped run never writes them again. */
+function dbRecords(sourceId: string, runId: string): RecordStore {
   return {
     async load() {
       const [s] = await db.select({ w: volumeSources.watermarkCommitId, p: volumeSources.pendingBatch }).from(volumeSources).where(eq(volumeSources.id, sourceId)).limit(1);
@@ -230,7 +256,7 @@ function dbRecords(sourceId: string): RecordStore {
       return { records, watermark: s?.w ?? null, pending: (s?.p ?? null) as PendingBatch | null };
     },
     async fold(keys, watermark) {
-      await db.transaction(async (tx: any) => {
+      await fenced(runId, async (tx: any) => {
         if (keys === null) await tx.update(volumeSourceObjects).set({ fileSize: null, fileMtime: null }).where(eq(volumeSourceObjects.sourceId, sourceId));
         else if (keys.length) {
           for (let i = 0; i < keys.length; i += 1000) {
@@ -242,7 +268,7 @@ function dbRecords(sourceId: string): RecordStore {
       });
     },
     async save(rows, opts = {}) {
-      await db.transaction(async (tx: any) => {
+      await fenced(runId, async (tx: any) => {
         for (let i = 0; i < rows.length; i += 500) {
           const chunk = rows.slice(i, i + 500).map((r) => ({
             sourceId, key: r.key, etag: r.etag, size: r.size, lastModified: r.lastModified === null ? null : new Date(r.lastModified),
@@ -260,7 +286,7 @@ function dbRecords(sourceId: string): RecordStore {
       });
     },
     async setPending(p) {
-      await db.update(volumeSources).set({ pendingBatch: p }).where(eq(volumeSources.id, sourceId));
+      await fenced(runId, async (tx: any) => { await tx.update(volumeSources).set({ pendingBatch: p }).where(eq(volumeSources.id, sourceId)); });
     },
   };
 }
@@ -294,7 +320,7 @@ async function drive(run: RunRow): Promise<void> {
   };
   const renew = setInterval(() => { void report(run.id, {}).catch(() => {}); }, RENEW_MS);
   try {
-    const deps = { ...sides, records: dbRecords(s.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p) };
+    const deps = { ...sides, records: dbRecords(s.id, run.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p), live: () => assertLive(run.id) };
     if (run.direction === 'export') await runExport(deps); else await runImport(deps);
     const done = await db.update(volumeSourceRuns).set({ state: 'done', finishedAt: new Date(), leaseOwner: null })
       .where(and(eq(volumeSourceRuns.id, run.id), eq(volumeSourceRuns.leaseOwner, OWNER), eq(volumeSourceRuns.state, 'running'))).returning({ id: volumeSourceRuns.id });
