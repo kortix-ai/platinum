@@ -58,8 +58,16 @@ export type PipelinedTx = {
    * With `commit`, COMMIT goes behind them and the transaction ends with the
    * batch. A statement that fails rejects with its own error, and nothing the
    * batch ran is kept.
+   *
+   * With `check`, the answers are judged before any failure is: `check` gets
+   * the answers of the statements that ran before the first one that failed
+   * (all of them when none did), and what it throws is what `send` rejects
+   * with. A batch that sends a write behind the reads that decide whether it
+   * may run then refuses as those reads would have, one awaited after the
+   * other: a statement the refusal would have kept from running cannot
+   * replace the refusal with its own error.
    */
-  send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean }): Promise<any[]>;
+  send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean; check?: (answers: any[]) => void }): Promise<any[]>;
   /** Guarded autocommit SQL, after the terminal COMMIT on its owned checkout.
    * No transaction work is permitted after registration. The result cannot
    * reject an acknowledged COMMIT; the caller judges/falls back after success. */
@@ -132,8 +140,12 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
         promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
       }
       const settled = await Promise.allSettled(promises);
-      const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
-      if (failed) throw failed.reason;
+      const firstFailed = settled.findIndex((s) => s.status === 'rejected');
+      if (opts.check) {
+        const ran = (firstFailed < 0 ? settled.slice(0, queries.length) : settled.slice(0, Math.min(firstFailed, queries.length)));
+        opts.check(ran.map((s) => (s as PromiseFulfilledResult<any>).value));
+      }
+      if (firstFailed >= 0) throw (settled[firstFailed] as PromiseRejectedResult).reason;
       const rows = settled.map((s) => (s as PromiseFulfilledResult<any>).value);
       if (opts.commit && rows[rows.length - 1]?.command !== 'COMMIT') throw new Error('the transaction did not commit');
       return opts.commit ? rows.slice(0, tail ? -2 : -1) : rows;

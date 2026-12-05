@@ -327,6 +327,34 @@ async function endAttachment(mountId: string, state: 'unmounted' | 'failed', err
 }
 
 /** The CP's reaction to volume.share.attach / volume.share.detach finishing (vol/hostApi.ts onVolCommandComplete). */
+/** A done share attach's mounted state; `finalized` as in mountLandedStatements. */
+function shareAttachMounted(h: Pick<typeof db, 'update'>, mountId: string, finalized: SQL | null) {
+  return h.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: new Date() })
+    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), ...(finalized ? [finalized] : []))).returning();
+}
+
+async function afterShareAttachMounted(mountId: string, got: typeof volumeMounts.$inferSelect | undefined): Promise<void> {
+  notifyVol(mountKey(mountId));
+  if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+}
+
+/** onShareCommandComplete's write for a done share attach, for the completion's finalize batch (vol/hostApi.ts mountLandedStatements). */
+export function shareAttachLandedStatements(h: Pick<typeof db, 'update'>, cmd: Cmd, finalized: SQL):
+  { queries: PromiseLike<unknown>[]; after(answers: any[]): Promise<void> } | null {
+  const mountId = (cmd.payload as any)?.attachmentId;
+  if (typeof mountId !== 'string' || !mountId) return null;
+  return {
+    queries: [shareAttachMounted(h, mountId, finalized)],
+    async after([mounted]) {
+      try {
+        await afterShareAttachMounted(mountId, mounted?.[0]);
+      } catch (e: any) {
+        console.warn(`[vol] completion of ${cmd.op} ${cmd.id}: ${e?.message ?? e}`);
+      }
+    },
+  };
+}
+
 export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promise<void> {
   const p = (cmd.payload ?? {}) as any;
   const r = (body.result ?? {}) as any;
@@ -335,10 +363,8 @@ export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promis
   if (!mountId) return;
   if (cmd.op === SHARE_ATTACH_OP) {
     if (body.status === 'done') {
-      const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
-        .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
-      notifyVol(mountKey(mountId));
-      if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+      const [got] = await shareAttachMounted(db, mountId, null);
+      await afterShareAttachMounted(mountId, got);
     } else {
       // A guest that cannot mount shares at all ends with the fix in its
       // message, whatever the host said (an older host sends no code).
