@@ -5,7 +5,8 @@
 ### Fixed
 - `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `wait_timeout_ms=` to change it), as
   `pause()` returns once it is `stopped`, in `platinum` and `platinum.aio`. It used to return as soon as the API accepted
-  the resume, so a command sent right after it got `409 sandbox_not_running`.
+  the resume, so a command sent right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take
+  longer than 30 s: pass a larger `wait_timeout_ms`.
 
 ## 0.9.0
 

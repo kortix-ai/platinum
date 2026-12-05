@@ -947,13 +947,19 @@ class AsyncSandbox:
         """Resume a paused sandbox (alias of start(): memory and disk come back)
         and return once it is running, as pause() returns once it is stopped. A
         command sent right after resume() reaches a running sandbox instead of
-        a 409 sandbox_not_running."""
+        a 409 sandbox_not_running. One budget covers the server's hold and the
+        polls after it, as in start(). Restoring an archived sandbox can take
+        longer than the 30 s default: pass a larger ``wait_timeout_ms``."""
+        started = time.time()
         r = await self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms},
             timeout=wait_timeout_ms / 1000.0 + 30.0)
-        if not isinstance(r, dict) or r.get("state") != "running":
-            await self.wait_state("running", timeout=wait_timeout_ms / 1000.0)
+        if isinstance(r, dict) and r.get("state") == "running":
+            return
+        await self._wait_until("running", started + wait_timeout_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
+
     async def stop(self, wait_for_stopped: bool = False,
                    wait_timeout_ms: Optional[int] = None,
                    memory: Optional[str] = None) -> dict[str, Any]:

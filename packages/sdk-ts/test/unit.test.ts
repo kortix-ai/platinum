@@ -1401,3 +1401,12 @@ test('resume() makes one request when the server already answers running', async
   expect(calls.length).toBe(1);
   expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('30000');
 });
+
+test('resume() spends one budget across the server hold and its polls, and a failed resume throws', async () => {
+  const stuck = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: 'starting' }));
+  const t0 = Date.now();
+  await expect(new Sandbox(stuck.dn, 'sbx_1').resume({ waitTimeoutMs: 200 })).rejects.toBeInstanceOf(PlatinumTimeoutError);
+  expect(Date.now() - t0).toBeLessThan(1_500);
+  const failed = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: call.method === 'POST' ? 'starting' : 'failed-start' }));
+  await expect(new Sandbox(failed.dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 })).rejects.toThrow();
+});
