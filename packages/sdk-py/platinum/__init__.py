@@ -1443,8 +1443,10 @@ class _Browsers:
                  ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
-        mouse, keys and text. Neither runs script, reads cookies or navigates to a new URL:
-        the control plane enforces it. ``cdp_url(rotate=True)`` revokes every link."""
+        mouse, keys and text; ``"drive"`` also opens, closes and moves tabs on the public web.
+        None can run script in the browser's existing pages or read cookies: the control
+        plane enforces it.
+        ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
             json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))

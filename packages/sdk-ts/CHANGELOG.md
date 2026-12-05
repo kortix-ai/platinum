@@ -47,6 +47,9 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81f
   `compatibility_flags`; the deploy writes them into the manifest and refuses values out of range.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
+- `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged.
+- `POST /v1/browsers/{id}/handoff/complete` takes `handoff_id` (in the generated types): it ends only that handoff.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.

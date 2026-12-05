@@ -209,7 +209,7 @@ pt vol log data                              # history, newest first
 | `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
 | `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
-| `pt browser live-url <id> [--mode view\|control] [--ttl seconds] [--cdp]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, or its CDP URL with `--cdp` |
+| `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, or its CDP URL with `--cdp` |
 | `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
 | `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
 | `pt browser rm <id>` | Deletes the browser and its profile |

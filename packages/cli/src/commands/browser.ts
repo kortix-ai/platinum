@@ -170,13 +170,13 @@ const liveUrl = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: ID,
-    mode: { type: 'string', description: 'view (default) or control' },
+    mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
-    const mode = oneOf('mode', args.mode, ['view', 'control']);
+    const mode = oneOf('mode', args.mode, ['view', 'control', 'drive']);
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp);

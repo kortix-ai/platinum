@@ -41,6 +41,8 @@ The async client (`platinum.aio`) has each of these too.
 - `client.health.check()` reports the API's `version` and `commit`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
   starts, or when it never became ready).
+- `browsers.live_url(id, mode="drive")`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged. The async client takes it too.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

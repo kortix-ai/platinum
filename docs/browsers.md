@@ -87,7 +87,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"headful": true}'
 ```
 
-In the dashboard, pick **Headful** under **Display**.
+In the dashboard's **New browser**, turn on **Headful**.
 
 ## Create a browser
 
@@ -208,7 +208,7 @@ browser = client.browsers.create(console_events=True)
 pt browser create --console-events
 ```
 
-The create's answer says `"console_events": true`.
+The create's answer says `"console_events": true`. In the dashboard's **New browser**, turn on **Console events**.
 
 ## Restricted CDP
 
@@ -251,12 +251,16 @@ A browser whose Chromium exits or stops answering restarts it. Open tabs are los
 
 ## Watch a browser in the dashboard
 
-Watch a browser by opening it in the dashboard. You see the page live, and you can take over the mouse and keyboard.
+Watch a browser by opening it in the dashboard. It opens in a browser tab of its own, like Chrome: tabs, an address bar, back, forward and reload. You see the page live, and you can take over the mouse and keyboard.
 
-1. In **Browsers**, click the browser's row.
-2. Click the live view to enlarge it.
-3. Click **Follow agent** to show whichever tab your code is using.
-4. Click **Take control** to send your mouse and keyboard to the page. Press `Esc` to stop.
+1. In **Browsers**, click **Open in a new tab** on the browser's row. **Launch & open** in **New browser** opens a new browser this way.
+2. Click **Follow agent** to show whichever tab your code is using.
+3. Click the page, or **Take control**, to send your mouse and keyboard to it. The agent's input is held until you press **Release** or `Esc`.
+4. Type an address or a search in the address bar, and press Enter. Click **+** for a new tab.
+
+A blank tab shows as an empty New Tab, with the address bar ready. A browser that starts on Chromium's New Tab page shows it the same way. No live link acts on that page, so an address typed there opens in a new tab.
+
+The view drives the browser over a `drive` [live link](browsers-manage.md#share-a-live-view), so its tabs and address bar work while you hold control. If the API refuses the `drive` mode, the view says so and does not connect.
 
 Use **Take control** to sign in by hand, then [save the login to a profile](browsers-profiles.md).
 
