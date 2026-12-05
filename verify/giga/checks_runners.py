@@ -302,14 +302,17 @@ def _templates(ctx, query=""):
     return [t for t in rows if isinstance(t, dict)]
 
 
-def _runner_template(ctx):
-    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
-    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+def _runner_template(ctx, exact=False):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none.
+    exact: only the recipe's own image (runner_image_2404.json's name), for a check of what this
+    tree's recipe adds that an older image lacks."""
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))
+                    and (not exact or t.get("name") == spec["name"])),
                    key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
     if built:
         return built[-1]["name"]
-    with open(RUNNER_SPEC) as f:
-        spec = json.load(f)
     spec.pop("global", None)   # an org template: a tenant key cannot make a global one
     name = spec["name"]
     if not RUNNER_TEMPLATE.match(name):
@@ -409,6 +412,46 @@ def runners_image_wiring(ctx):
         raise Fail(f"loopback-rcvbuf did not attach or check out: {out[-300:]!r}")
     ctx.metric("runner_image_wiring", True)
     ctx.metric("runner_flavor", flavor)
+
+
+# run-job.sh's vsock path to the runner cache, alone, in the VM: socat from the VM's own address on
+# the cache port to vsock 18060, which the host agent relays to the cache (internal/rcrelay).
+# RJ: the run-job.sh to read.
+CACHE_VSOCK_PROBE = (
+    "rj=\"${RJ:-/opt/ci/run-job.sh}\"; command -v socat >/dev/null || { echo 'no socat'; exit 0; }; "
+    "test -e /dev/vsock || { echo 'no /dev/vsock'; exit 0; }; "
+    "f=\"$(sed -n '/^ci_cache_healthy() {/,/^}$/p; /^ci_cache_vsock() {/,/^}$/p' \"$rj\")\"; "
+    "gw=\"$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == \"via\") { print $(i + 1); exit } }')\"; "
+    "cd \"$(mktemp -d)\" && t0=$(date +%s%N); "
+    "bash -c \"$f\"'\nci_cache_vsock \"$0\" 7470; echo \"rc=$?\"' \"$gw\" 2>&1; "
+    "echo \"ms=$(( ($(date +%s%N)-t0)/1000000 ))\"; pkill -f 'VSOCK-CONNECT:2:' 2>/dev/null; true"
+)
+
+
+@check("runners.cache_vsock_path", "template", kind="correctness", cost="heavy", needs=("fleet",))
+def runners_cache_vsock_path(ctx):
+    """The recipe's runner image reaches the runner cache over vsock, past the VM's NIC cap: it
+    carries socat, the VM has a vsock device, and run-job.sh's ci_cache_vsock starts socat from the
+    VM's own address on :7470 to vsock 18060. Where the host relays it (the host's runner cache has
+    its relay socket and the host firewall admits the VM), the VM's own address answers /healthz as
+    the cache; elsewhere ci_cache_vsock says so and the job falls back to the bridge. A silent miss
+    (no socat, no vsock device, no source address) fails. Never registers with GitHub."""
+    name = _runner_template(ctx, exact=True)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, CACHE_VSOCK_PROBE, timeout_ms=60000)
+    if "no socat" in out or "no /dev/vsock" in out:
+        raise Fail(f"{name}: {out.strip()[:80]}; the vsock path to the runner cache cannot start")
+    url = re.search(r"^http://(\d{1,3}(?:\.\d{1,3}){3}):7470/$", out, re.M)
+    if "rc=0" in out and url:
+        ctx.metric("runner_cache_over_vsock", True)
+    elif "rc=1" in out and "no runner cache over vsock; trying the bridge" in out:
+        ctx.note(f"{name}: socat started, no relay answered on this host: the job keeps the bridge")
+        ctx.metric("runner_cache_over_vsock", False)
+    else:
+        raise Fail(f"{name}: ci_cache_vsock neither reached the cache nor fell back with a reason: {out[-300:]!r}")
+    m = re.search(r"ms=(\d+)", out)
+    if m:
+        ctx.metric("runner_cache_vsock_probe_ms", int(m.group(1)))
 
 
 @check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")

@@ -1,0 +1,169 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-cache-vsock",
+  "pr": 4001,
+  "commit": "b5ba3b3a411af3618bee7066d38958edc7c33b40",
+  "claim": "Runner jobs reach the host's runner cache over vsock instead of the capped guest NIC: on a 500 Mb/s rig VM a Go cache save fell from 5.08 s to 1.64 s.",
+  "rollback": "Revert this PR. Without it the guest has no socat path and the host agent binds no vsock relay, so jobs use the bridge to :7470 as before; CI_RUNNER_CACHE_VSOCK=0 forces the bridge per job without a revert.",
+  "metrics": [
+    {
+      "name": "actions/cache save, Go module + build cache (276 MB archive)",
+      "unit": "s",
+      "before": 5.08,
+      "after": 1.64,
+      "n": 6,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/deps-caches/medians.py over /home/agent/rig-ci/runs/deps-{r1c,br-r3}.log (bridge) and deps-vs-{r2,r4}.log (vsock), RESULT save-go lines, median; rig jang, 2 vCPU runner VM, PT_VM_NET_MBPS=500, real @actions/cache 6.3.0, 3 Dec 21:55-22:11Z"
+    },
+    {
+      "name": "actions/cache restore, Go module + build cache, same-host hit",
+      "unit": "s",
+      "before": 6.03,
+      "after": 3.87,
+      "n": 6,
+      "where": "bench",
+      "source": "same medians.py run, RESULT restore-go-local lines, median (bridge 5.99-6.32 s, vsock 3.77-4.00 s)"
+    },
+    {
+      "name": "actions/cache save, bun install cache (220 MB archive)",
+      "unit": "s",
+      "before": 5.0,
+      "after": 2.67,
+      "n": 6,
+      "where": "bench",
+      "source": "same medians.py run, RESULT save-bun lines, median"
+    },
+    {
+      "name": "actions/cache restore, bun install cache, same-host hit (tar extract bound)",
+      "unit": "s",
+      "before": 7.4,
+      "after": 6.97,
+      "n": 6,
+      "where": "bench",
+      "source": "same medians.py run, RESULT restore-bun-local lines, median"
+    },
+    {
+      "name": "actions/cache restore, Go cache on a second cache node filled from the S3 index",
+      "unit": "s",
+      "before": 6.28,
+      "after": 4.79,
+      "n": 3,
+      "where": "bench",
+      "source": "same medians.py run, groups cross-bridge (deps-r1x.log) and cross-vsock (deps-vs-x4.log), RESULT restore-go-B-s3fill lines, median"
+    },
+    {
+      "name": "289 MB cache blob download, curl, 1 stream",
+      "unit": "MB/s",
+      "before": 63.2,
+      "after": 756.4,
+      "n": 3,
+      "where": "bench",
+      "source": "grep 'RESULT curl-1stream' /home/agent/rig-ci/runs/deps-net.log (bridge: 78.8, 63.2, 63.2 MB/s) and deps-net-vs.log (vsock: 756.4, 829.6, 747.0 MB/s), median; steps file /home/agent/ci-wf/wf/deps-caches/steps/net.steps"
+    },
+    {
+      "name": "289 MB cache blob download, curl, 8 parallel ranges",
+      "unit": "MiB/s",
+      "before": 60,
+      "after": 1467,
+      "n": 3,
+      "where": "bench",
+      "source": "grep 'RESULT curl-8ranges' /home/agent/rig-ci/runs/deps-net.log (bridge: 60, 60, 60 MiB/s) and deps-net-vs.log (vsock: 1467, 1826, 1242 MiB/s), median"
+    },
+    {
+      "name": "run-job.sh ci_cache_vsock fallback on a host with no relay (rig jang, host-agent main)",
+      "unit": "ms",
+      "after": 918,
+      "n": 1,
+      "where": "bench",
+      "source": "ci-replay --pool iolab --vcpu 2 --label ev4001-vsock-probe2 /home/agent/ci-wf/wf/evidence/4001/probe.steps, step with: this branch's run-job.sh, 'ms=918' in /home/agent/rig-ci/runs/ev4001-vsock-probe2.log"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.cache_vsock_path",
+      "kind": "giga",
+      "command": "the check's CACHE_VSOCK_PROBE run as root in a 2 vCPU rig VM (jang) by ci-replay, label ev4001-vsock-probe2; on the PR head's lane via python3 verify/giga/giga.py run --check runners.cache_vsock_path",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Main's runner image (tpl_01M8YV7G1J2V46ZPYHMW3TZNP3): the probe printed 'no socat'. With socat installed by hand and main's run-job.sh: 'ci_cache_vsock: command not found', rc=127. Both fail the check. This branch's run-job.sh: socat started, rc=1 with the bridge fallback line, which passes."
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts (22 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.sh from origin/main: 20 pass, 2 fail. The vsock test found no socat.args (socat never started), and the fallback test expected 'bind=127.0.0.2' and received an empty string."
+    },
+    {
+      "id": "apps/runner-cache/test/relay.test.ts",
+      "kind": "unit",
+      "command": "cd apps/runner-cache && bun test test/relay.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With src/relay.ts removed (origin/main has none): Cannot find module '../src/relay.ts', 0 pass, 1 fail."
+    },
+    {
+      "id": "hosts/host-agent/internal/rcrelay (TestRelayPoolIgnoresGuestHost, TestRelayIdleUpstreamIsCapped, TestFirewallEarlierHooksDenyTheRelay)",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./internal/rcrelay; CI job go (hosts/host-agent) passed on 38a725b03 in Tests run 47337053716",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Recorded by the review-fix verifier (/home/agent/ci-wf/REVIEWFIX.md, #4001): with each fix reverted alone, 40 upstream connections against 1 wanted, 16 idle kept against at most 8, and all 6 earlier-hook deny cases admitted on cbfe28d97."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/runner_cache_relay_fw_test.go::TestRcRelayFollowsHostFirewall",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test -race -run 'RcRelay|RunnerCache' ./cmd/host-agent; CI job go (hosts/host-agent) passed on 38a725b03",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Recorded by the review-fix verifier: with the firewall gate removed from rcRelayEnsure, it failed with 'relay served although the host input chain denies guests the cache'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "38a725b032971dcac4e4f6a0d6adb02cec5f06cc",
+      "result": "pass",
+      "detail": "Tests run 47337053716 on this PR head: 23 jobs succeeded, including runner-cache, api-unit, api-int and go (hosts/host-agent); gate failed only on the missing evidence file and the lane run.",
+      "source": "gh run view 47337053716 --json jobs"
+    },
+    {
+      "kind": "bench",
+      "commit": "b5ba3b3a411af3618bee7066d38958edc7c33b40",
+      "result": "pass",
+      "detail": "On rig jang a real runner VM chose the vsock URL through run-job.sh's probe (chosen: http://10.42.99.105:7470/, socat on :7470), and Go cache save took 1.64 s against 5.08 s over the bridge, 6 interleaved runs each.",
+      "source": "/home/agent/rig-ci/runs/deps-vsetup.log and python3 /home/agent/ci-wf/wf/deps-caches/medians.py"
+    },
+    {
+      "kind": "bench",
+      "commit": "38a725b032971dcac4e4f6a0d6adb02cec5f06cc",
+      "result": "pass",
+      "detail": "The giga check's probe in a fresh rig VM from main's runner template: this head's run-job.sh started socat and fell back to the bridge with its log line in 918 ms; main's image failed it ('no socat', then rc=127).",
+      "source": "/home/agent/rig-ci/bin/ci-replay --pool iolab --vcpu 2 --label ev4001-vsock-probe2 /home/agent/ci-wf/wf/evidence/4001/probe.steps; log /home/agent/rig-ci/runs/ev4001-vsock-probe2.log"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "throughput on this head after the review fixes (relay pool caps, firewall gate)",
+      "why": "The rig numbers were taken on the tree committed as b5ba3b3a4. The later commits cap idle upstream connections at 8 and gate the relay on the host firewall; the 8-range metric uses 8 streams, within that cap, but it was not re-run."
+    },
+    {
+      "what": "host-agent wiring of the relay on a rolled rig host",
+      "why": "Measured through a standalone wrapper around rcrelay.Serve. Per the PR's read-only nft check of 4 Dec, neither rig host offers guests :7470, so a rolled agent serves no relay there; the giga probe took the fallback branch."
+    },
+    {
+      "what": "prod effect",
+      "why": "The win is the per-VM NIC cap (PT_VM_NET_MBPS). Prod's value is not verified, so prod numbers are projections only and not listed here."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs runners.cache_vsock_path on this head with the recipe's own runner image."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4001",
+    "hosts/host-agent/internal/rcrelay/rcrelay.go",
+    "apps/runner-cache/src/relay.ts"
+  ]
+}
