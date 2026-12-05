@@ -66,15 +66,47 @@ func runMetadReach(args []string) error {
 	vols := fs.String("vol", "", "volume(s), comma separated")
 	all := fs.Bool("all", false, "every volume of the store")
 	count := fs.Bool("count", false, "print only the counts")
+	verify := fs.Bool("verify", false, "with -all: check that every chunk named can be read from the bucket (recipe and packs, loose object, or KV blob); fails when one cannot")
+	verifyRead := fs.Int("verify-read", 2000, "with -verify: also read this many chunks whole and check their hash")
+	s3End := fs.String("s3-endpoint", "", "with -verify: metad's -s3-endpoint; creds from env S3_ACCESS_KEY/S3_SECRET_KEY")
+	s3Region := fs.String("s3-region", "us-east-1", "with -verify: metad's -s3-region")
+	s3Bucket := fs.String("s3-bucket", "", "with -verify: metad's -s3-bucket")
+	s3Prefix := fs.String("s3-prefix", "", "with -verify: metad's -s3-prefix")
+	volRoot := fs.String("vol-root", "", "with -verify: metad's -vol-root")
 	fs.Parse(args)
 	if *vols == "" && !*all {
 		return fmt.Errorf("-vol or -all required")
+	}
+	if *verify && !*all {
+		return fmt.Errorf("-verify needs -all")
 	}
 	kv, err := metad.OpenKV(*kvName, *cluster)
 	if err != nil {
 		return err
 	}
 	defer kv.Close()
+	if *verify {
+		var legacy []string
+		if *vols != "" {
+			legacy = strings.Split(*vols, ",")
+		}
+		s3, err := metad.NewS3(*s3End, *s3Region, *s3Bucket, *s3Prefix, os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY"))
+		if err != nil {
+			return err
+		}
+		st, err := metad.VerifyChunks(kv, *prefix, legacy, s3, *volRoot, *verifyRead)
+		if err != nil {
+			return err
+		}
+		for _, m := range st.FirstMissing {
+			fmt.Fprintf(os.Stderr, "reach verify: unreadable: %s\n", m)
+		}
+		fmt.Fprintf(os.Stderr, "reach verify: inodes=%d chunks=%d blobs=%d read=%d missing=%d\n", st.Inodes, st.Chunks, st.Blobs, st.Read, st.Missing)
+		if st.Missing > 0 {
+			return fmt.Errorf("%d chunk(s) the metadata names cannot be read", st.Missing)
+		}
+		return nil
+	}
 	if *all {
 		var legacy []string
 		if *vols != "" {

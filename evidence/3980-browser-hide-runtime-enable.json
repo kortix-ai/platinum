@@ -1,0 +1,225 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-hide-runtime-enable",
+ "pr": 3980,
+ "commit": "9361a312d8f7",
+ "claim": "With Playwright or Puppeteer attached behind the managed proxy, 20 console.debug calls of a 200k-element array take 0 ms instead of 540-559 ms, and Fingerprint and iphey no longer detect the client.",
+ "metrics": [
+  {
+   "name": "20 console.debug calls of a 200k-element array in a page, Playwright attached, managed residential proxy (US), p50",
+   "unit": "ms",
+   "before": 559,
+   "after": 0,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 orig pw 7 (the browser's cdp_url, original guest proxy) and m2 hide pw 7 (this commit's cdp-proxy.cjs on port 3001), Dev browser brw_01M8Z0D9BF1M6113SPW12XEGGS created with proxy type managed, country US"
+  },
+  {
+   "name": "the same probe, Puppeteer attached, managed residential proxy (US), p50",
+   "unit": "ms",
+   "before": 540,
+   "after": 0,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 orig pp 7 and m2 hide pp 7, the same browser"
+  },
+  {
+   "name": "the same probe with a client that never enables Runtime (no-client baseline), managed residential proxy, p50",
+   "unit": "ms",
+   "after": 0,
+   "n": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/timing.mjs m2 hide raw 7"
+  },
+  {
+   "name": "20 console.debug calls of a 200k-element array, Playwright connectOverCDP attached (Runtime on), no proxy, p50",
+   "unit": "ms",
+   "before": 566,
+   "after": 1,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "before: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs a orig pw 7 (the browser's cdp_url, original guest proxy); after: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide pw 7 (this commit's cdp-proxy.cjs on port 3001 via an exposed port). 7 fresh pages on 127.0.0.1:8765/plain in Dev browsers brw_01M8YNEEYY4M70HS267EV82680 (a) and brw_01M8YS278TQC8EHC2EAPYC54FV (c)"
+  },
+  {
+   "name": "the same probe, Puppeteer connect attached, no proxy, p50",
+   "unit": "ms",
+   "before": 547,
+   "after": 1,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "before: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs a orig pp 7; after: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide pp 7 (same browsers and pages)"
+  },
+  {
+   "name": "the same probe with a client that never enables Runtime (the no-client baseline), no proxy, p50",
+   "unit": "ms",
+   "after": 1,
+   "n": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide raw 7: raw CDP, Target.attachToTarget then Runtime.evaluate only, never Runtime.enable"
+  },
+  {
+   "name": "2000 console.debug calls of a small object, Playwright attached, p50",
+   "unit": "ms",
+   "before": 305,
+   "after": 35,
+   "n_before": 7,
+   "n_after": 7,
+   "where": "dev",
+   "source": "before: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs a orig pw 7; after: node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.mjs c hide pw 7 (the no-client baseline was 32-39 ms p50 in the same browsers)"
+  },
+  {
+   "name": "runs where demo.fingerprint.com/playground reported Developer Tools: yes",
+   "unit": "runs",
+   "before": 3,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/sites.mjs with fpdemo (new page, domcontentloaded, 20 s, page text): before a orig pw r1, a orig pp r1, a orig pw r3; after a hide pw r1/r2, a hide pp r1, b orig pw full1/full2, b orig pp full1 (b: this commit's proxy as the guest's own), c hide pw final"
+  },
+  {
+   "name": "runs where iphey.com reported hasCDP true",
+   "unit": "runs",
+   "before": 3,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 7,
+   "where": "dev",
+   "source": "node /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/sites.mjs with iphey (new page, domcontentloaded, 30 s, page text), the same runs as the row above (before a orig pw r2 in place of r3)"
+  },
+  {
+   "name": "headless browser template entrypoint length (cap 65536 for a global template, #3971)",
+   "unit": "characters",
+   "before": 15800,
+   "after": 18652,
+   "n": 1,
+   "where": "local",
+   "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from \"./apps/api/src/browsers/image.ts\"; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at daa7899e2 (before) and at this commit (after)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: the proxy against a scripted Chromium (8 hiding cases, console_events, sizes and fragments)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the original cdp-proxy.cjs 6 of the 8 hiding cases fail: Runtime.enable reached the scripted Chromium and no executionContextCreated was told"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts: setContent message, binding stand-ins (a kept reference forwards, pagehide), answers by session, 1009 both ways, console_events file",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy.test.ts (16 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the proxy at 49f0429d3 all 5 fail: no console message for setContent, no stand-in script, the client's id 2000000001 answer taken (none in 1.5 s), no 1009 for a 300 MiB frame, Runtime.enable hidden with the marker file present"
+  },
+  {
+   "id": "Playwright 1.49.1 (keeps the function it finds at a document's start): exposeFunction called after load, twice, and in the next document",
+   "kind": "e2e",
+   "command": "node t.mjs (scratch harness, playwright-core 1.49.1) through this branch's proxy against local Chromium 159: ack after load 1, ack after load 2, ack next",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "through the proxy at 5b47c5dfa all three calls got no answer within 4 s (the stand-in kept them after its one flush)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: Playwright setContent, a frame's setContent, an exposed function called while parsing, console cost (real Chromium 159)",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome PT_TEST_PLAYWRIGHT=(playwright-core 1.65.2 index.mjs) bun test src/browsers/guest/cdp-proxy.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the proxy at 49f0429d3 page.setContent timed out after 5000 ms, and the inline script's call to the client's binding never arrived"
+  },
+  {
+   "id": "apps/api/src/browsers/restrictedCdp.int.test.ts: console_events written into the guest before the answer (cold boot and restore); a failed write fails the create",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptpo bun test src/browsers/restrictedCdp.int.test.ts (8 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "before the marker the create wrote no console-events file (0 marker steps, expected 1) and a failed write could not fail it"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: a client's Runtime.enable costs the page nothing, and its contexts follow the page (real Chromium 159)",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/cdp-proxy.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against the original cdp-proxy.cjs the page's Error.prepareStackTrace ran on console.debug (hit true, expected false)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.e2e.test.ts: with console_events the client gets console messages and page errors, and the console guard holds",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/cdp-proxy.e2e.test.ts -t console_events",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the init script's console guard off the page's Error.prepareStackTrace ran (hit true, expected false)"
+  },
+  {
+   "id": "apps/api/src/browsers/restrictedCdp.int.test.ts: console_events off by default; true is in the sandbox env and the answer, beside restricted CDP too",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://pt:pt@127.0.0.1:55499/pt bun test src/browsers/restrictedCdp.int.test.ts (a local postgres:16 container after bun run db:migrate)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the create body is strict: console_events was refused with a 400, and the answer and the sandbox env had no console_events"
+  },
+  {
+   "id": "verify/giga/checks_browsers_console.py::browsers.console_events",
+   "kind": "giga",
+   "command": "python3 giga_flow.py (scratch harness): the check's _page_with_runtime and _logged against Dev browser brw_01M8YS278TQC8EHC2EAPYC54FV's proxies of this commit (3001 default: probe 0.5 ms, no console message; 3002 console_events: 517 ms, 'giga console 42' heard). giga.py run on dev skips until Dev has this template",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same flow through the browser's original proxy (its cdp_url): probe 525.6 ms, over the check's 100 ms bound, and the console message reached the client"
+  },
+  {
+   "id": "apps/api/src/browsers/ (guest e2e, restricted e2e with Playwright, image, restricted CDP unit tests)",
+   "kind": "unit",
+   "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome PT_TEST_PLAYWRIGHT=(playwright-core 1.65.2 index.mjs) bun test src/browsers/ (144 pass, 31 skip, 0 fail)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts/test/browser-console-events.test.ts, packages/sdk-py/tests/test_browser_console_events.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/browser-console-events.test.ts; cd packages/sdk-py && python -m pytest tests/test_browser_console_events.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "browsers.create had no console_events option: the TS body and the Python keyword were refused"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "9361a312d8f7",
+   "detail": "This commit's cdp-proxy.cjs (sha256 6a98d040eea8961c) in a Dev browser behind the managed residential proxy (US exit), beside the real proxy: Playwright setContent 44-235 ms, frame.setContent 164 ms, exposed function called by an inline script while parsing (Playwright and Puppeteer), core smoke 15/15; Fingerprint demo Not detected, iphey hasCDP false, deviceandbrowserinfo isBot false; original proxy Yes and true.",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/98499df0-7e3b-4fe7-9668-953686a05ed0/scratchpad/e2e-cdp/check.mjs, smoke2.mjs, timing.mjs and sites.mjs against brw_01M8Z0D9BF1M6113SPW12XEGGS",
+   "result": "pass"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "71a96b555960",
+   "detail": "This commit's cdp-proxy.cjs and stealth.cjs (sha256 4835d4d0a0ab9302, e201a21853a85feb) in a live Dev browser guest beside the real proxy (3001 default, 3002 console_events): Playwright and Puppeteer smoke 43/43 in both modes; Fingerprint demo Not detected, iphey hasCDP false, deviceandbrowserinfo isBot false by default, and Yes, true, true with console_events. Earlier, the hiding ran as the guest's own proxy with the real fingerprint: 43/43, 3 site rounds clear.",
+   "source": "/tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/smoke.mjs, sites.mjs and timing.mjs; logs in /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/sites.log and /tmp/claude-1000/-work-dev-platinum-dev/d4b5f1f4-5ae7-4ca7-a27c-0f12aea59c39/scratchpad/e2e-par/e2e-cdp/timing.log",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on the PR head",
+   "why": "the ready-for-test label queues it on the bench; this file names the Dev runs until it reports"
+  },
+  {
+   "what": "console_events kept across a real pause and resume on Dev",
+   "why": "the API change is not deployed on Dev; the mode rides the sandbox env, which every start and resume reuses as for cdp_access, and the int test shows it in the create's env"
+  }
+ ],
+ "rollback": "Revert this PR's commit: the guest bundle returns to relaying bytes, and browsers created from the new template keep working (the field is optional, and the env var is ignored by the older proxy).",
+ "links": [
+  "apps/api/src/browsers/guest/cdp-proxy.cjs",
+  "docs/browsers.md#console-events",
+  "https://github.com/kortix-ai/platinum/pull/3971"
+ ]
+}

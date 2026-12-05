@@ -18,7 +18,7 @@
 
 import {
   PlatinumError, ValidationError, NotFoundError, CommitFailedError, RateLimitError, PlatinumTimeoutError,
-  PlatinumConnectionError, errorFromResponse,
+  PlatinumConnectionError, ConflictError, errorFromResponse,
 } from './errors.js';
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
@@ -839,6 +839,7 @@ export interface UploadFileOptions { mode?: number; mtime?: number; }
 export class VolumeUploader {
   /** @internal */ readonly _entries: Array<Promise<PlannedFile | PlannedFile[] | string[]>> = [];
   /** @internal */ readonly _dirs: string[] = [];
+  /** @internal */ readonly _removes: string[] = [];
 
   /**
    * Upload one file to `dst`. `src` is a local file path, or the bytes
@@ -893,6 +894,19 @@ export class VolumeUploader {
   /** Create an empty directory (and its parents) at `dst`. */
   mkdir(dst: string): this {
     this._dirs.push(absPath(dst, 'dst'));
+    return this;
+  }
+
+  /**
+   * Remove `path` in the same commit as the files and folders of this
+   * upload. Removes run first, so removing `/a` and writing `/b` is a rename;
+   * a folder is removed with its contents. A path the volume does not hold
+   * refuses the whole commit (409 `path_not_found`) and nothing changes. The
+   * removes go with the first 10,000 files: an upload that fits one plan is
+   * one commit.
+   */
+  remove(path: string): this {
+    this._removes.push(absPath(path, 'path'));
     return this;
   }
 }
@@ -1460,10 +1474,18 @@ export class Volume {
       let result: CommitResult & { files?: number } | undefined;
       let left = Infinity;
       for (let stale = 0; !result;) {
-        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
-          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+        const removes = i === 0 ? up._removes : [];
+        const plan = await whileRefused(() => this.client.requestOnce<{ upload_id: string; missing: string[]; removes?: number }>('POST', `${this.base}/files/upload`, {
+          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [], ...(removes.length ? { removes } : {}),
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+        // An API that predates removes plans the files alone: it does not
+        // count the removes it took. Its plan is cancelled, never committed.
+        if (removes.length && plan.removes !== removes.length) {
+          await this.cancelPlan(uploadId);
+          throw new ConflictError(409, { code: 'removes_unsupported', removes: removes.length },
+            'this API does not take removes in an upload; nothing was planned or changed', 'removes_unsupported');
+        }
         stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
         left = (plan.missing ?? []).length;
         try {
@@ -1565,16 +1587,32 @@ export class VolumeListing implements AsyncIterable<Volume>, PromiseLike<VolumeP
   }
 }
 
+/** The `type` and `sync_mode` of a create or open body, each only when given. */
+function typeBody(opts?: { type?: VolumeType; syncMode?: SyncMode }): Record<string, string> {
+  return { ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) };
+}
+
 export class Volumes {
   constructor(private readonly client: Platinum) {}
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created as a `block` volume (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for your organization, `syncMode` is ignored: a new volume is `drive`, and an existing one opens in the mode it has. */
-  async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /**
+   * The volume called `name`, created if it does not exist.
+   *
+   * A new volume is `sharedfs` unless `type` is `block` or `syncMode` is `git` (`drive` alone does not ask
+   * for block here); with no `type` and no host serving shared volumes it is `block`. `type: 'sharedfs'`
+   * where no host serves them is a 503 `sharedfs_unavailable`, and with `syncMode: 'git'` a 400.
+   *
+   * An existing volume opens as it is: `type` is ignored, so a volume of the other type comes back without
+   * an error (check `volume.type`). With `syncMode`, an existing volume in the other mode is a 409
+   * `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for
+   * your organization, `syncMode` is ignored.
+   */
+  async open(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
-    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, typeBody(opts)));
   }
 
   /**
@@ -1588,7 +1626,7 @@ export class Volumes {
   async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
-      name, ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+      name, ...typeBody(opts), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
     }));
   }
 

@@ -433,6 +433,10 @@ type Mount struct {
 	// commitSince is when the commit try in flight began (a monoclock
 	// stamp; 0: none). Set and cleared by commitEpochFinish, under commitMu.
 	commitSince atomic.Int64
+	// failedAt is when the last commit try failed (noteFailure; a monoclock
+	// stamp, 0: none): a breach of the RPO alerts at once only after a try
+	// failed (breachDue), not while the first one still retries.
+	failedAt atomic.Int64
 	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
 	// vold.rpo_at_risk warning and bpAlert vold.rpo_backpressure (unix nanos).
 	rpoAlert     atomic.Int64

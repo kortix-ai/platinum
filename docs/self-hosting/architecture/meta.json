@@ -1,6 +1,6 @@
 {
   "title": "Architecture",
-  "icon": "Network",
+  "icon": "Blueprint",
   "defaultOpen": false,
   "pages": [
     "components",

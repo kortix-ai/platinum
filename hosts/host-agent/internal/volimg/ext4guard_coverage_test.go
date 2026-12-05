@@ -112,6 +112,7 @@ var notBytes = map[string]string{
 	"volgw/convert.go:clipFiles":                         "format conversion, block for block",
 	"volgw/diff.go:extentsKey":                           "an identity key",
 	"volgw/merge.go:edgeReads.add":                       "read-ahead hints",
+	"volgw/upload.go:freedBytes":                         "block accounting: the image bytes a remove frees, for the size check; never read as a file",
 }
 
 // Every reader that answers for a file's bytes from the index calls the ext4

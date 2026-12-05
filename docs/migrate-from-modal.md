@@ -50,14 +50,14 @@ Modal creates a sandbox inside an App. Platinum creates it through a client: `cl
 | Modal | Platinum TypeScript | Platinum Python | Page |
 |---|---|---|---|
 | [`modal.App.lookup(name, create_if_missing=True)`](https://modal.com/docs/guide/sandboxes) | No App. Create a client: `new Platinum()` | No App. Create a client: `Platinum()` | [Authenticate](#authenticate) |
-| [`Sandbox.create(app=app)` / `modal.sandboxes.create(app, image)`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({}, { waitForRunning: true })` | `client.sandboxes.create(wait_for_running=True)` | [Create](sandboxes.md#create) |
+| [`Sandbox.create(app=app)` / `modal.sandboxes.create(app, image)`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({}, { waitForRunning: true })` | `client.sandboxes.create(wait_for_running=True)` | [Create](sandboxes.md#create-a-sandbox) |
 | [`image=` at create](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ template: "my-agent" })`, or `{ image: builder }` | `client.sandboxes.create(template="my-agent")`, or `image=builder` | [Templates](#templates) |
-| [`cpu=1.0, memory=2048` / `cpu: 1, memoryMiB: 2048`](https://modal.com/docs/guide/sandbox-resources) | `client.sandboxes.create({ cpu: 2, ram_mb: 2048 })` | `client.sandboxes.create(cpu=2, ram_mb=2048)` | [Create](sandboxes.md#create) |
-| [`env={...}` at create, or `Secret.from_dict({...})`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({ env: { KEY: "value" } })` | `client.sandboxes.create(env={"KEY": "value"})` | [Create](sandboxes.md#create) |
-| [`region=`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({ region: "eu-west" })` | `client.sandboxes.create(region="eu-west")` | [Regions](regions.md#select-a-region-at-create) |
-| [`Sandbox.from_id(id)` / `modal.sandboxes.fromId(id)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.connect(id)` | `client.sandboxes.connect(id)` | [Get](sandboxes.md#get) |
-| [`Sandbox.from_name(app, name)`](https://modal.com/docs/guide/sandboxes) | No lookup by name. See [Differences](#differences). | No lookup by name. See [Differences](#differences). | [List](sandboxes.md#list) |
-| [`Sandbox.list(app_id=...)`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.list({ state: "running" })` | `client.sandboxes.list(state="running")` | [List](sandboxes.md#list) |
+| [`cpu=1.0, memory=2048` / `cpu: 1, memoryMiB: 2048`](https://modal.com/docs/guide/sandbox-resources) | `client.sandboxes.create({ cpu: 2, ram_mb: 2048 })` | `client.sandboxes.create(cpu=2, ram_mb=2048)` | [Create](sandboxes.md#create-a-sandbox) |
+| [`env={...}` at create, or `Secret.from_dict({...})`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({ env: { KEY: "value" } })` | `client.sandboxes.create(env={"KEY": "value"})` | [Create](sandboxes.md#create-a-sandbox) |
+| [`region=`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.create({ region: "eu-west" })` | `client.sandboxes.create(region="eu-west")` | [Regions](regions.md#pick-a-region-at-create) |
+| [`Sandbox.from_id(id)` / `modal.sandboxes.fromId(id)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.connect(id)` | `client.sandboxes.connect(id)` | [Find](sandboxes.md#find-a-sandbox) |
+| [`Sandbox.from_name(app, name)`](https://modal.com/docs/guide/sandboxes) | No lookup by name. See [Differences](#differences). | No lookup by name. See [Differences](#differences). | [Find](sandboxes.md#find-a-sandbox) |
+| [`Sandbox.list(app_id=...)`](https://modal.com/docs/sdk/py/latest/Sandbox) | `client.sandboxes.list({ state: "running" })` | `client.sandboxes.list(state="running")` | [Find](sandboxes.md#find-a-sandbox) |
 | [`sb.exec("python", "-c", code)` / `sb.exec(["python", "-c", code])`](https://modal.com/docs/guide/sandbox-spawn) | `sbx.exec(["python3", "-c", code])` | `sbx.exec(["python3", "-c", code])` | [Run a command](exec.md#run-a-command) |
 | [`p.stdout.read()`, `p.wait()`, `p.returncode`](https://modal.com/docs/guide/sandbox-spawn) | `r.stdout`, `r.exit_code`. `exec` returns at exit. | `r.stdout`, `r.exit_code`. `exec` returns at exit. | [Run a command](exec.md#run-a-command) |
 | [`sb.exec(..., workdir=, env=, timeout=)`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.process.start({ cmd, cwd, env, timeoutMs })` | `sbx.process.start(cmd, cwd=..., env=..., timeout_ms=...)` | [Managed processes](processes.md) |
@@ -70,20 +70,20 @@ Modal creates a sandbox inside an App. Platinum creates it through a client: `cl
 | [`filesystem.watch(path)`](https://modal.com/docs/sdk/js/latest/Sandbox) | `sbx.files.watch(path)` (async iterator) | `sbx.files.watch(path)` (generator) | [Watch for changes](filesystem.md#watch-for-changes) |
 | [`encrypted_ports=[8000]`, then `sb.tunnels()[8000].url`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ expose: [{ port: 8000 }] })`, then `sbx.exposedUrl(8000)`. After create: `(await sbx.expose(8000)).url` | `client.sandboxes.create(expose=[{"port": 8000}])`, then `sbx.exposed_url(8000)`. After create: `sbx.expose(8000)["url"]` | [Expose ports at create](networking.md#expose-ports-at-create) |
 | [`unencrypted_ports=[port]`](https://modal.com/docs/guide/sandbox-networking) | `sbx.expose(port, { protocol: "tcp" })` | `sbx.expose(port, protocol="tcp")` | [Expose a raw TCP port](networking.md#expose-a-raw-tcp-port) |
-| [`block_network=True` / `blockNetwork: true`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ allowInternetAccess: false })` | `client.sandboxes.create(allow_internet_access=False)` | [Block internet access](networking.md#block-internet-access) |
-| [`outbound_domain_allowlist` · `outbound_cidr_allowlist`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ network: { allowOut, denyOut } })` | `client.sandboxes.create(network={"allow_out": ..., "deny_out": ...})` | [Allow only some destinations](networking.md#allow-only-some-destinations) |
-| [`timeout=` / `timeoutMs`](https://modal.com/docs/guide/sandboxes) | No equivalent. See [Differences](#differences). | No equivalent. See [Differences](#differences). | [Retention](sandboxes.md#retention) |
-| [`idle_timeout=` / `idleTimeoutMs`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ auto_stop_minutes: 15 })` (stops after 15 idle minutes) | `client.sandboxes.create(auto_stop_minutes=15)` (stops after 15 idle minutes) | [Retention](sandboxes.md#retention) |
-| [`sb.terminate()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#delete) |
-| [`sb.snapshot_filesystem()`, then `Sandbox.create(image=snapshot)`](https://modal.com/docs/guide/sandbox-snapshots) | `sbx.snapshot()`, then `sbx.clone({ snapshotId })` | `sbx.snapshot()`, then `sbx.clone(snapshot_id=...)` | [Clone or fork](snapshots.md#clone-or-fork-a-sandbox) |
-| [Memory snapshots](https://modal.com/docs/guide/sandbox-snapshots) | No new sandbox from memory. `sbx.stop()` and `sbx.start()` keep memory for the same sandbox. | No new sandbox from memory. `sbx.stop()` and `sbx.start()` keep memory for the same sandbox. | [Stop and start](sandboxes.md#stop-and-start) |
+| [`block_network=True` / `blockNetwork: true`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ allowInternetAccess: false })` | `client.sandboxes.create(allow_internet_access=False)` | [Block internet access](egress.md#block-internet-access) |
+| [`outbound_domain_allowlist` · `outbound_cidr_allowlist`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ network: { allowOut, denyOut } })` | `client.sandboxes.create(network={"allow_out": ..., "deny_out": ...})` | [Allow only some destinations](egress.md#allow-only-some-destinations) |
+| [`timeout=` / `timeoutMs`](https://modal.com/docs/guide/sandboxes) | No equivalent. See [Differences](#differences). | No equivalent. See [Differences](#differences). | [Auto-stop](sandboxes-auto-stop.md) |
+| [`idle_timeout=` / `idleTimeoutMs`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ auto_stop_minutes: 15 })` (stops after 15 idle minutes) | `client.sandboxes.create(auto_stop_minutes=15)` (stops after 15 idle minutes) | [Auto-stop](sandboxes-auto-stop.md) |
+| [`sb.terminate()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#delete-a-sandbox) |
+| [`sb.snapshot_filesystem()`, then `Sandbox.create(image=snapshot)`](https://modal.com/docs/guide/sandbox-snapshots) | `sbx.snapshot()`, then `sbx.clone({ snapshotId })` | `sbx.snapshot()`, then `sbx.clone(snapshot_id=...)` | [Clone or fork](snapshots.md#fork-a-sandbox) |
+| [Memory snapshots](https://modal.com/docs/guide/sandbox-snapshots) | No new sandbox from memory. `sbx.stop()` and `sbx.start()` keep memory for the same sandbox. | No new sandbox from memory. `sbx.stop()` and `sbx.start()` keep memory for the same sandbox. | [Lifecycle](sandboxes-lifecycle.md) |
 | [`Volume.from_name(name, create_if_missing=True)`](https://modal.com/docs/guide/volumes) | `client.volumes.open(name)` | `client.volumes.open(name)` | [Volumes](volumes.md#create-a-volume) |
-| [`volumes={"/data": vol}`](https://modal.com/docs/guide/volumes) | `client.sandboxes.create({ volumes: { "/data": vol } })` | `client.sandboxes.create(volumes={"/data": vol})` | [Mount volumes](volumes.md#mount-when-you-create-a-sandbox) |
-| [`vol.with_mount_options(sub_path=..., read_only=True)`](https://modal.com/docs/guide/volumes) | `vol.subdir(path)`, `vol.readOnly()` | `vol.subdir(path)`, `vol.read_only()` | [Mount volumes](volumes.md#mount-when-you-create-a-sandbox) |
-| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()` | `sbx.volumes.get("/data").commit()` | [Commit and pull](volumes.md#commit-and-pull) |
-| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()` | `sbx.volumes.get("/data").pull()` | [Commit and pull](volumes.md#commit-and-pull) |
+| [`volumes={"/data": vol}`](https://modal.com/docs/guide/volumes) | `client.sandboxes.create({ volumes: { "/data": vol } })` | `client.sandboxes.create(volumes={"/data": vol})` | [Mount volumes](volumes.md#mount-a-volume) |
+| [`vol.with_mount_options(sub_path=..., read_only=True)`](https://modal.com/docs/guide/volumes) | `vol.subdir(path)`, `vol.readOnly()` | `vol.subdir(path)`, `vol.read_only()` | [Mount volumes](volumes.md#mount-a-volume) |
+| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()` | `sbx.volumes.get("/data").commit()` | [Commit and pull](volumes.md#commit-and-pull-a-block-volume) |
+| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()` | `sbx.volumes.get("/data").pull()` | [Commit and pull](volumes.md#commit-and-pull-a-block-volume) |
 | [`secrets=[modal.Secret.from_name(name)]`](https://modal.com/docs/guide/secrets) | `client.sandboxes.create({ secrets: ["name"] })` for an HTTP header credential. Else use `env`. | `client.sandboxes.create(secrets=["name"])` for an HTTP header credential. Else use `env`. | [Secrets](secrets.md) |
-| [`set_tags(tags)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ metadata })`, at create only | `client.sandboxes.create(metadata={...})`, at create only | [Create](sandboxes.md#create) |
+| [`set_tags(tags)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ metadata })`, at create only | `client.sandboxes.create(metadata={...})`, at create only | [Create](sandboxes.md#create-a-sandbox) |
 | [`gpu="A100"`](https://modal.com/docs/guide/gpu) | No general equivalent. See [Differences](#differences). | No general equivalent. See [Differences](#differences). | [Differences](#differences) |
 | [`modal.Image` builders](https://modal.com/docs/sdk/py/latest/Image) | `Template` | `Template` | [Templates](#templates) |
 
@@ -274,7 +274,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" \
   -d "{\"snapshot_id\":\"$SNAP\"}" | jq -r .id
 ```
 
-A snapshot holds the disk only, so the copy cold-boots. Processes and memory do not carry over. `/tmp` starts empty on every cold boot, so its files do not carry over either. Keep files you need under `/workspace`. A snapshot stays until you delete it, and it bills while it exists. `sbx.fork()` takes a snapshot and clones it in one call.
+A snapshot holds the disk only, so the copy cold-boots. Processes and memory do not carry over. `/tmp` starts empty on every cold boot, so its files do not carry over either. Keep files you need under `/workspace`. A snapshot bills until you delete it or its sandbox. `sbx.fork()` takes a snapshot and clones it in one call.
 
 ### Mount a volume
 
@@ -306,11 +306,11 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template":"pt-base","volumes":{"/data":{"volume":"data"}}}'
 ```
 
-`pt-base` mounts volumes. A custom template built before volumes launched fails the mount with `template_lacks_volume_support`: rebuild it. Writes commit about every 5 seconds, on `sync`, and when the sandbox stops or is deleted. Other sandboxes see them after a `pull()`, which replaces `reload_volumes()`.
+`volumes.open` creates a block volume when the name is new. Each mount of it is a private copy, and writes commit in the background. `commit()` makes them durable now. `pull()` brings in other mounts' commits now and replaces `reload_volumes()`. An older custom template fails the mount with `template_lacks_volume_support`: rebuild it.
 
 ## Templates
 
-A Modal `Image` is a chain of build steps in code. A Platinum template is an image plus default CPU, RAM, and disk. Pick one of the ports below.
+A Modal `Image` is a chain of build steps in code. A Platinum template is an image plus default CPU, RAM, and disk. Pick one of the three ports below.
 
 ### Build from an image
 
@@ -342,7 +342,7 @@ curl -X POST "$PT_API_URL/v1/templates/from-image" \
   -d '{"name":"my-agent","image":"ubuntu:24.04","default_cpu":2,"default_ram_mb":1024}'
 ```
 
-The image's own `CMD` or `ENTRYPOINT` runs at boot. See [Build from an image](templates.md#build-from-an-image).
+The image's own `CMD` or `ENTRYPOINT` runs at boot. See [Build from an image](templates.md#build-a-template-from-an-image).
 
 ### Translate the Image chain into steps
 
@@ -361,7 +361,7 @@ Use this when your Modal code builds the image with methods. Write each method a
 | [`.add_local_dir(...)`](https://modal.com/docs/guide/images) | No step. Write the files after create, or keep them on a [volume](volumes.md). |
 | [`.entrypoint([...])`, `.cmd([...])`](https://modal.com/docs/sdk/py/latest/Image) | `.entrypoint(cmd)`, one command string |
 | [`.run_function(fn)`](https://modal.com/docs/guide/images) | No step. Run a script with `.runCmd()` / `.run_cmd()`. |
-| [`.dockerfile_commands(...)`, `Image.from_dockerfile(path)`](https://modal.com/docs/sdk/py/latest/Image) | No Dockerfile parser. Build the image in a registry, or see [Build a Dockerfile from git](#build-a-dockerfile-from-git). |
+| [`.dockerfile_commands(...)`, `Image.from_dockerfile(path)`](https://modal.com/docs/sdk/py/latest/Image) | No Dockerfile parser. Build the image, push it to a registry, and [build from the image](#build-from-an-image). |
 | [`runtime="vm"` to run `dockerd`](https://modal.com/docs/guide/sandboxes) | `.containerRuntime()` / `.container_runtime()` |
 | [`Image.from_name(name)`](https://modal.com/docs/sdk/py/latest/Image) | `template: "name"` at create |
 | [`image.build(app)`](https://modal.com/docs/sdk/py/latest/Image) | `.build(client, { name })` / `.build(client, name)` |
@@ -429,7 +429,7 @@ curl -X POST "$PT_API_URL/v1/templates/from-spec" \
   }'
 ```
 
-A failed build does not throw. Check `state` before you use the template.
+A failed build does not throw. Check `state` before you use the template. When the template is `ready`, create sandboxes with `template: "my-agent"`. This replaces `image=` in `Sandbox.create()`.
 
 ### Build inline at create
 
@@ -471,23 +471,17 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
   }'
 ```
 
-An identical spec reuses the cached build. An inline build must finish within 300 s. For a large image, build a named template first. See [Build inline at sandbox create](declarative-builder.md#build-inline-at-sandbox-create).
-
-### Build a Dockerfile from git
-
-Modal's `Image.from_dockerfile(path)` reads a local Dockerfile. When the **apps** feature is enabled for your org, Platinum builds a Dockerfile from a git repo: `pt template build my-agent --repo <url> --dockerfile Dockerfile`. See [Build from git](templates.md#build-from-git).
-
-When the template is `ready`, create sandboxes with `template: "my-agent"`. This replaces `image=` in `Sandbox.create()`.
+An identical spec reuses the cached build. An inline build must finish within 240 s. For a large image, build a named template first. See [Build inline at sandbox create](declarative-builder.md#build-inline-at-sandbox-create).
 
 ## Differences
 
-**Warning:** a Platinum sandbox has no lifetime deadline, so it does not end when Modal's `timeout` would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `auto_stop_minutes` and `auto_delete_days` at create.
+> **Warning:** a Platinum sandbox has no lifetime deadline, so it does not end when Modal's `timeout` would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `auto_stop_minutes` and `auto_delete_days` at create.
 
 | Area | Modal | Platinum |
 |---|---|---|
-| Lifetime | `timeout` is the maximum lifetime. The default is 5 minutes, and the maximum is 24 hours. | A sandbox stays until you delete it, or until its retention timers do. The SDKs set the timers at create only. See [Retention](sandboxes.md#retention). |
-| Idle | `idle_timeout` terminates an idle sandbox. | `auto_stop_minutes` stops an idle sandbox. Stop keeps memory and processes where it can. `start()`, `resume()`, or a request to a [preview URL](networking.md#use-preview-urls) brings it back. See [What a stop saved](sandboxes.md#what-a-stop-saved). |
-| Apps | Each sandbox belongs to an App. | No App. A sandbox belongs to the organization of your API key. To group sandboxes, set `parent_id` at create. See [Parent and child sandboxes](sandboxes.md#parent-and-child-sandboxes). |
+| Lifetime | `timeout` is the maximum lifetime. The default is 5 minutes, and the maximum is 24 hours. | A sandbox stays until you delete it, or until its retention timers do. The SDKs set the timers at create only. See [Auto-stop](sandboxes-auto-stop.md). |
+| Idle | `idle_timeout` terminates an idle sandbox. | `auto_stop_minutes` stops an idle sandbox. Stop keeps memory and processes where it can. `start()`, `resume()`, or a request to a [preview URL](networking.md#use-preview-urls) brings it back. See [Check what a stop kept](sandboxes-lifecycle.md#check-what-a-stop-kept). |
+| Apps | Each sandbox belongs to an App. | No App. A sandbox belongs to the organization of your API key. To group sandboxes, set `parent_id` at create. |
 | Entrypoint | `Sandbox.create("cmd", ...)` runs a command. The sandbox finishes when it exits. `sb.returncode` holds its exit code. | Create takes no command. The template's entrypoint runs at boot. For one job, start a [managed process](processes.md) and `wait()` for it. |
 | Names | `Sandbox.from_name(app, name)` finds a named sandbox. | `name` is a label, unique among your active sandboxes. The SDKs and the API address a sandbox by id. The `pt` CLI accepts a name. |
 | Tags | `set_tags()` works at any time. `Sandbox.list()` filters by tags. | `metadata` (up to 16 KiB) is set at create and comes back on reads. `list` has no metadata filter. |
@@ -495,12 +489,12 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. This
 | Commands | `exec` has no deadline by default. `p.stdout` streams output. | `exec` returns all output at exit. It times out after 30 s by default, and one call waits about 85 s at most. Stream output from a [managed process](processes.md). |
 | Per-command options | `exec` takes `workdir`, `env`, and `secrets`. | `exec` takes none of these. A managed process takes `cwd` and `env`. `exec` also accepts a shell string such as `cd /app && make`. |
 | CPU and memory | `cpu` counts physical cores, and one core is 2 vCPUs. It can be fractional. `memory` is in MiB. | `cpu` counts whole vCPUs, so Modal `cpu=1.0` is `cpu: 2`. Modal `memory=2048` is `ram_mb: 2048`. |
-| Files | Reads go up to 5 GB. `write_text(data, path)` puts the data first. | `files.write(path, data)` puts the path first. One write carries at most 128 MiB less 4 KiB, and one read returns at most 256 MiB. See [Limits](filesystem.md#limits). |
+| Files | Reads go up to 5 GB. `write_text(data, path)` puts the data first. | `files.write(path, data)` puts the path first. Size caps per read and per write are in [Limits](filesystem.md#limits). |
 | Public URL | Anyone with a tunnel URL reaches the port. `create_connect_token()` adds a token. | `expose()` returns a URL with a token by default. The token expires after 1 day. Pass `public: true` for a URL without a token. |
-| Snapshots | `snapshot_filesystem()` returns an `Image`. It expires after 30 days by default. Memory snapshots restore into a new sandbox. | `snapshot()` holds the disk only. It stays until you delete it. `clone()` and `fork()` cold-boot the copy. Only `stop()` and `start()` keep memory. See [Compare what survives what](snapshots.md#compare-what-survives-what). |
+| Snapshots | `snapshot_filesystem()` returns an `Image`. It expires after 30 days by default. Memory snapshots restore into a new sandbox. | `snapshot()` holds the disk only. It stays until you delete it or its sandbox. `clone()` and `fork()` cold-boot the copy. Only `stop()` and `start()` keep memory. See [Compare what survives what](snapshots.md#pick-an-operation). |
 | Directory snapshots | `snapshot_directory()` and `mount_image()` copy one directory. | No directory snapshot. Keep the directory on a [volume](volumes.md): it has history, tags, and fork. |
-| Secrets | A Secret becomes environment variables in the sandbox. | A secret never enters the sandbox. The egress proxy writes it into an HTTP header for exact hosts, over HTTPS on port 443. For a value your code must read, use `env`. See [Know what a secret can carry](secrets.md#know-what-a-secret-can-carry). |
-| Volumes | Changes commit in the background. `reload()` shows other writers' commits. | Each mount is a private working copy. Commits run about every 5 seconds, on `sync`, and at stop, delete, or detach. `pull()` brings in other commits. Snapshots and forks do not include volumes. |
+| Secrets | A Secret becomes environment variables in the sandbox. | A secret's value never enters the sandbox. The egress proxy writes it into an HTTP header for exact hosts, over HTTPS on port 443. For a value your code must read, use `env`. See [Know what a secret can carry](secrets.md#know-what-a-secret-can-carry). |
+| Volumes | Changes commit in the background. `reload()` shows other writers' commits. | On a block volume, each mount is a private copy. Commits run in the background, and `detach` commits first. `pull()` brings in other mounts' commits now. Snapshots and forks do not include volumes. |
 | GPUs | `gpu="A100"` picks a GPU type and count. | GPU sandboxes are not generally available. `gpus` sets a count, not a type. An org without GPU access gets `403 gpu_not_enabled`. |
 | Templates | Each `Image` method is a cached layer. `from_dockerfile()` parses a Dockerfile. `from_registry()` takes registry credentials. | A step chain is one spec, cached by its content. The SDK has no Dockerfile parser. Image tags must be pinned. No build field carries registry credentials. |
 | Billing | CPU bills per physical core and memory per GiB, per second. | Each vCPU and each GiB of RAM bills per second while the sandbox runs. A stopped sandbox bills only its disk and snapshots. See [Billing](billing.md). |

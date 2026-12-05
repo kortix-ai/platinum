@@ -1207,7 +1207,7 @@ async function completeMultipart(ctx: Ctx): Promise<Response> {
   const aligned = parts.every((p, i) => i === parts.length - 1 || p.size % BLOCK === 0);
   const blocks = aligned ? parts.flatMap((p) => p.blocks) : null;
   const work = (async () => {
-    const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p.n), size: p.size })), blocks);
+    const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p), size: p.size })), blocks);
     await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${logSafe(e?.message ?? e)}`));
     return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}</CompleteMultipartUploadResult>`;
   })();

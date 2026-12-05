@@ -583,7 +583,7 @@ func (s *Server) httpHandler() http.Handler {
 		if !local {
 			cs.noteFetch(sha) // read-ahead along the file (fileahead.go)
 		}
-		b, err = s.getChunkAny(cs, sha, local)
+		b, err = s.getChunkAny(cs, r.URL.Query().Get("o"), sha, local, s.legacyBlobOK(r))
 		if errors.Is(err, ErrNotFound) {
 			http.Error(w, "not found", 404)
 			return

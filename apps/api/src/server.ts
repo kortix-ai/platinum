@@ -87,7 +87,7 @@ import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
-import { cdpMessage, liveUpgrade, tagCdpSocket } from './browsers/liveRelay';
+import { cdpMessage, liveUpgrade, retireLiveRelay, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
 import { runnersRoute } from './api/runners';
 import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
@@ -116,7 +116,6 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
-import { startChunkCatalogCopy } from './vol/chunkCatalogCopy';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
@@ -3700,8 +3699,6 @@ startResidentialHealthProbe();
 startPromotionExpiry(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
-// The legacy chunk catalog's sample, copied into the refs table (vol/chunkCatalogCopy.ts).
-startChunkCatalogCopy(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
@@ -4447,6 +4444,11 @@ async function gracefulShutdown(signal: string) {
   // poll interval for the few seconds the drain takes.
   drainWaiters();
   console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
+  // The browser relay stops reading handoffs for good: from here it holds every
+  // agent CDP connection it still has, and its ack row says idle (1 s at most,
+  // awaited after the drain), so a handoff started during the swap does not wait
+  // out this process's row (browsers/liveRelay.ts). Before the sockets close.
+  const liveRetired = retireLiveRelay(1_000);
   // Close live WebSockets with 1012 (Service Restart) so clients reconnect.
   // Under reusePort blue-green overlap they land on the already-live new
   // instance, so a terminal/preview session blips for <1s instead of being
@@ -4462,6 +4464,9 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // Bounded (it never throws, and gives up 1 s after it started): a dead
+  // database leaves the row to go stale, as after a crash.
+  await liveRetired;
   // Flush the audit buffer AFTER the drain (in-flight requests keep enqueueing
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.

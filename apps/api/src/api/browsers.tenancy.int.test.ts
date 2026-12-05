@@ -72,7 +72,8 @@ mock.module('../invmAgent', () => ({
 }));
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
-  return { templatesRoute: new H().post('/from-image', (c: any) => c.json({ error: 'no builds here' }, 500)) };
+  const none = (c: any) => c.json({ error: 'no builds here' }, 500);
+  return { templatesRoute: new H().post('/from-image', none).post('/from-spec', none) };
 });
 
 const { browsersRoute, browsersGate } = await import('./browsers');
