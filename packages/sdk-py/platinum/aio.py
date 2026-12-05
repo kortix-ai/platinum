@@ -1197,45 +1197,51 @@ class _AsyncSandboxFiles:
             raise
 
     async def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
-                        atomic: bool, retried: bool = False) -> None:
-        """``write()`` for a body over one request's limit: each part goes to a
-        hidden sibling of ``path``, up to four at a time, then one exec joins
-        them and removes the parts. A plain write joins in place, so an existing
-        file keeps its inode and mode; ``atomic`` joins into a temp file, flushes
-        it and renames it over ``path``. Parts are removed on failure too."""
+                              atomic: bool, retried: bool = False) -> None:
+        """Async twin of ``Sandbox.files._write_in_parts``: parts up to four at a
+        time, one exec joins them, the first failed part stops the rest, and the
+        parts are removed after any failure (cancellation included) once nothing
+        is still uploading."""
         data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
         parts, tmp = _file_parts(path, len(data), part_bytes)
+        state: Dict[str, Any] = {"next": 0, "stop": False, "error": None}
 
         async def remove_parts() -> None:
             try:
-                await self._sbx.exec(["rm", "-f", "--", *parts], timeout_ms=60_000)
+                await self._sbx.exec(["rm", "-f", "--", *parts, tmp], timeout_ms=60_000)
             except Exception:
                 pass
 
-        async def put(i: int) -> None:
-            async with gate:
-                await self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+        async def worker() -> None:
+            while not state["stop"] and state["next"] < len(parts):
+                i = state["next"]
+                state["next"] = i + 1
+                try:
+                    await self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+                except Exception as e:
+                    if not state["stop"]:
+                        state["stop"], state["error"] = True, e
+                    return
 
-        smaller: Optional[int] = None
-        gate = asyncio.Semaphore(_FILE_WRITE_PARTS_IN_FLIGHT)
-        errors = await asyncio.gather(*(put(i) for i in range(len(parts))), return_exceptions=True)
-        failed = [e for e in errors if isinstance(e, BaseException)]
-        if failed:
-            await remove_parts()
-            limit = _write_limit_from(failed[0])
-            if limit is not None and limit < part_bytes and not retried:
-                smaller = limit
-            else:
-                raise failed[0]
-        if smaller is not None:
-            return await self._write_in_parts(path, data.tobytes(), smaller, timeout, atomic, retried=True)
+        joined = False
         try:
+            await asyncio.gather(*(worker() for _ in range(min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts)))))
+            if state["error"] is not None:
+                err = state["error"]
+                limit = _write_limit_from(err)
+                if limit is not None and limit < part_bytes and not retried:
+                    await remove_parts()
+                    joined = True  # cleaned up here; the retry owns its own parts
+                    return await self._write_in_parts(path, data.tobytes(), limit, timeout, atomic, retried=True)
+                raise err
             r = await self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
-        except Exception:
-            await remove_parts()
-            raise
-        if r.exit_code != 0:
-            raise _join_failed(path, parts, r)
+            if r.exit_code != 0:
+                raise _join_failed(path, parts, r)
+            joined = True
+        finally:
+            if not joined:
+                await remove_parts()
+
     async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
 

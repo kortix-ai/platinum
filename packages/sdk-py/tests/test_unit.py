@@ -2772,7 +2772,7 @@ def test_files_write_413_with_max_bytes_resends_in_parts_joined_in_place():
     parts = _part_puts(seen)
     assert [b for _, b in parts] == [b"abcd", b"efgh", b"ij"]
     for i, (p, _) in enumerate(parts):
-        assert re.fullmatch(rf"/w/\.out\.txt\.pt-part-[0-9a-f]{{12}}-{i}", p)
+        assert re.fullmatch(rf"/w/\.pt-part-[0-9a-f]{{12}}-{i}", p)
     [join] = _execs(seen)
     assert join[:2] == ["sh", "-c"] and 'cat -- "$@" > "$d"' in join[2]
     assert join[3:] == ["sh", "/w/out.txt", *[p for p, _ in parts]]
@@ -2785,7 +2785,7 @@ def test_files_write_over_one_part_skips_the_single_request_and_atomic_renames()
     assert sorted(len(b) for _, b in _part_puts(seen)) == [5, platinum.FILE_WRITE_PART_BYTES]
     [join] = _execs(seen)
     assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/big.bin"
-    assert re.fullmatch(r"/\.big\.bin\.pt-part-[0-9a-f]{12}-all", join[5])
+    assert re.fullmatch(r"/\.pt-part-[0-9a-f]{12}-all", join[5])
     assert join[6:] == [p for p, _ in _part_puts(seen)]
 
 
@@ -2796,8 +2796,10 @@ def test_files_write_failed_part_removes_the_parts_and_raises():
         Sandbox(make_client(handler), "sbx_1").files.write("rel.bin", bytes(platinum.FILE_WRITE_PART_BYTES * 2 + 1))
     [rm] = _execs(seen)
     assert rm[:3] == ["rm", "-f", "--"]
-    assert sorted(rm[3:]) == sorted(p for m, p, _ in seen if m == "PUT")
-    assert all(re.fullmatch(r"\.rel\.bin\.pt-part-[0-9a-f]{12}-[0-2]", p) for p in rm[3:])
+    # Every part is removed, whether or not its upload started (the first failure stops the rest).
+    assert sorted(int(p.rsplit("-", 1)[1]) for p in rm[3:] if not p.endswith("-all")) == [0, 1, 2]
+    assert {p for m, p, _ in seen if m == "PUT"} <= set(rm[3:])
+    assert all(re.fullmatch(r"\.pt-part-[0-9a-f]{12}-([0-2]|all)", p) for p in rm[3:])
 
 
 def test_files_write_join_failure_raises_file_write_join_failed():
@@ -2805,6 +2807,31 @@ def test_files_write_join_failure_raises_file_write_join_failed():
     with pytest.raises(PlatinumError) as e:
         Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(platinum.FILE_WRITE_PART_BYTES + 1))
     assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert join[0] == "sh" and rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_over_the_part_cap_is_refused_before_more_requests():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 1024}))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(1024 * 257))
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_join_failure_removes_the_parts():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+                                if req.url.params.get("path") == "/x" else None, exit_code=1)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/x", b"abcdefghij")
+    with pytest.raises(PlatinumError) as e:
+        run(go())
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
 
 
 def test_files_write_edge_html_413_is_raised_as_before():
