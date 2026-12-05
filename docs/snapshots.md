@@ -170,12 +170,12 @@ curl -sS "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The new sandbox has the size of the snapshot's sandbox and boots on the host that holds the snapshot. A kept snapshot bills as snapshot storage and counts toward your organization's snapshot limit until you delete it.
+The new sandbox has the size of the snapshot's sandbox and boots on the host that holds the snapshot. A kept snapshot bills as snapshot storage and counts toward your organization's snapshot limit until you delete it. An API key scoped to one sandbox cannot use these routes.
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | `404` | `snapshot_not_found` | No snapshot with this id in your organization. |
-| `410` | `snapshot_gone` | The snapshot was removed with its sandbox: it was taken without durable snapshots. |
+| `410` | `snapshot_gone` | The snapshot was removed with its sandbox (taken without durable snapshots), or the host that held it is gone. Delete it to stop its bill. |
 | `503` | `snapshot_host_unavailable` | The host that holds the snapshot is not available. Retry later. |
 
 ## Fork a sandbox

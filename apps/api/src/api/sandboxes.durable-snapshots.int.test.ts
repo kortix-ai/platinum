@@ -17,7 +17,7 @@ import { cfgJson, K, loadConfig, setConfig } from '../config';
 import { sandboxesRoute } from './sandboxes';
 
 const pg: ReturnType<typeof postgres> | null = DB_READY ? intPg() : null;
-let ORG = '', OTHER = '', TPL = '', HOST = '', HOST2 = '', DOWN = '';
+let ORG = '', OTHER = '', TPL = '', HOST = '', HOST2 = '', DOWN = '', OLDAGENT = '', GONE = '';
 let cid = 0;
 let asOrg = '';
 
@@ -32,7 +32,7 @@ async function setOrgOverride(orgId: string, entry: Record<string, unknown> | nu
   await setConfig(K.ORG_OVERRIDES, current, 'sandboxes.durable-snapshots.int.test');
 }
 
-async function readyHost(id: string, state = 'ready') {
+async function readyHost(id: string, state = 'ready', durableAgent = true) {
   await pg!`UPDATE hosts SET
       state = ${state}, cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
       cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
@@ -40,6 +40,7 @@ async function readyHost(id: string, state = 'ready') {
       proxy_reachable = true, last_heartbeat = now(),
       metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true,
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000))
+        || CASE WHEN ${durableAgent} THEN jsonb_build_object('durableSnapshotsV', 1) ELSE '{}'::jsonb END
     WHERE id = ${id}`;
 }
 
@@ -97,7 +98,10 @@ beforeAll(async () => {
   HOST = await makeHost(pg!, { state: 'ready' });
   HOST2 = await makeHost(pg!, { state: 'ready' });
   DOWN = await makeHost(pg!, { state: 'ready' });
+  OLDAGENT = await makeHost(pg!, { state: 'ready' });
+  GONE = await makeHost(pg!, { state: 'ready' });
   await readyHost(HOST); await readyHost(HOST2); await readyHost(DOWN, 'draining');
+  await readyHost(OLDAGENT, 'ready', false); await readyHost(GONE, 'gone');
   await setOrgOverride(ORG, { durableSnapshots: true });
 });
 
@@ -238,4 +242,49 @@ dbTest("the org's snapshot count keeps a durable snapshot of a deleted sandbox, 
   await deleteSandboxRow(src);
   const after = await countUserSnapshots(db, live, ORG);
   expect(before.org - after.org).toBe(1);   // only the plain one stopped counting
+});
+
+dbTest('on a host whose agent predates durable snapshots, a snapshot is taken as before: not durable', async () => {
+  asOrg = ORG;
+  const sbx = await runningSandbox(ORG, OLDAGENT);
+  const host = finishSnapshots(sbx);
+  const res = await post(`/${sbx}/snapshot`, {});
+  await host.done();
+  const body = await res.json() as any;
+  expect(res.status, JSON.stringify(body)).toBe(200);
+  const [row] = await pg!`SELECT durable FROM snapshots WHERE id = ${body.id}`;
+  expect(row.durable).toBe(false);
+  expect('durable' in (host.payloads[0] ?? {})).toBe(false);
+});
+
+dbTest('a snapshot whose host is gone answers 410 snapshot_gone, not a retry forever', async () => {
+  asOrg = ORG;
+  const src = await runningSandbox(ORG);
+  const snap = await snapshotRow(src, { durable: true, host: GONE });
+  await deleteSandboxRow(src);
+  const res = await post('/from-snapshot', { snapshot_id: snap });
+  expect([res.status, (await res.json() as any).code]).toEqual([410, 'snapshot_gone']);
+});
+
+dbTest('DELETE by id of a snapshot that went with its sandbox is not found, as GET is, and tells no host', async () => {
+  asOrg = ORG;
+  const src = await runningSandbox(ORG);
+  const snap = await snapshotRow(src, { durable: false, host: HOST });
+  await deleteSandboxRow(src);
+  const del = await app.request(`/v1/sandboxes/snapshots/${snap}`, { method: 'DELETE' });
+  expect([del.status, (await del.json() as any).code]).toEqual([404, 'snapshot_not_found']);
+  expect((await pg!`SELECT 1 FROM host_commands WHERE op = 'snapshot.delete' AND payload->>'snapshotId' = ${snap}`).length).toBe(0);
+});
+
+dbTest('the soft-delete purge keeps a sandbox row past retention while it anchors a durable snapshot', async () => {
+  const { purgeSoftDeletedSandboxes } = await import('../reconciler');
+  const anchor = await runningSandbox(ORG);
+  const durable = await snapshotRow(anchor, { durable: true, host: HOST });
+  const plain = await runningSandbox(ORG);
+  await snapshotRow(plain, { durable: false, host: HOST });
+  for (const id of [anchor, plain]) await deleteSandboxRow(id, 40 * 86_400_000);   // 40 days ago: past the 30-day retention
+  await purgeSoftDeletedSandboxes({ batch: 500 });
+  expect((await pg!`SELECT 1 FROM sandboxes WHERE id = ${anchor}`).length).toBe(1);
+  expect((await pg!`SELECT 1 FROM snapshots WHERE id = ${durable}`).length).toBe(1);
+  expect((await pg!`SELECT 1 FROM sandboxes WHERE id = ${plain}`).length).toBe(0);    // the rest is purged as before
 });

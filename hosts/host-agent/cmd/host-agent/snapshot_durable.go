@@ -16,15 +16,20 @@ import (
 //
 // The snapshot records it, not a list the CP sends with the delete: a snapshot
 // still being taken when the sandbox is deleted would be missing from any list
-// computed when the delete was queued. The two do not share a lock (snapshotVM
-// holds snapTemplateLock, delete the lifecycle fence), and need not: delete
-// stops the VM first, so a snapshot still in flight fails, and snapshotVM writes
-// snap-meta.json only after the disk copy, so a dir marked durable always holds
-// a whole snapshot. A dir without that mark is removed, as before.
+// computed when the delete was queued. Such a snapshot may finish and be kept:
+// snapshotVM writes snap-meta.json only after the disk copy, so a dir marked
+// durable always holds a whole snapshot, and the CP records the row when the
+// command completes. A dir without that mark is removed, as before.
 //
 // What removes a durable snapshot: its own snapshot.delete, or the orphan sweep
 // once no snapshots row points at the sandbox (snapshot_orphan_sweep.go, whose
 // verdict comes from the CP's rows).
+
+// durableSnapshotsWireVersion is advertised in every heartbeat (durableSnapshotsV):
+// this agent records durable in snap-meta.json and its sandbox.delete keeps
+// such dirs. The CP marks a snapshot durable only on a host that says so, so a
+// host still on an older agent (which would delete the dir) never gets one.
+const durableSnapshotsWireVersion = 1
 
 // snapshotIsDurable reports whether the snapshot dir's snap-meta.json marks it
 // durable. A missing or unreadable meta is not durable: the old behaviour.

@@ -9,37 +9,44 @@
 // "Snapshot, throw the machine away, start new machines from the snapshot
 // later" was impossible.
 //
-// For an org with durableSnapshots (config.ts durableSnapshotsEnabled, decided
-// when the snapshot is taken and stored on the row):
-//   - the row is `durable`, and records the host whose disk holds it (host_id);
-//   - deleting the sandbox keeps the dir: the host delete is told which ids to
-//     keep (keepSnapshots), and the orphan sweep already keeps any dir that a
-//     snapshots row points at (hosts.ts reapSnapshots);
-//   - the storage bill runs until the snapshot itself is deleted;
+// For an org with durableSnapshots (config.ts durableSnapshotsEnabled), on a
+// host whose agent keeps durable snapshots (it says so in its heartbeat,
+// hosts.metadata.durableSnapshotsV; an older agent would delete the dir):
+//   - the snapshot row is `durable` and records the host whose disk holds it
+//     (host_id), decided once when the snapshot is requested;
+//   - the host records it in the snapshot's snap-meta.json, and its
+//     sandbox.delete keeps such dirs; the orphan sweep already keeps any dir a
+//     snapshots row points at (hosts.ts reapSnapshots), and the soft-delete
+//     purge never removes a sandbox row that anchors one (reconciler.ts);
+//   - the storage bill and the org's snapshot count run until the snapshot
+//     itself is deleted;
 //   - POST /v1/sandboxes/from-snapshot boots new sandboxes from it, on its host;
-//   - DELETE /v1/sandboxes/snapshots/:snapshotId removes it by id alone.
+//   - GET / DELETE /v1/sandboxes/snapshots/:snapshotId find and remove it by id.
+//
+// A deleted org's durable snapshots stay like the rest of its data: the
+// reconciler only stops a deleted org's sandboxes and never deletes tenant data
+// (reapTombstonedOrgs). An operator's purge of the org's storage removes them.
 //
 // Not durable across the loss of its host: the disk on that host is the only
 // copy, as it always was for snapshots. Uploading it to object storage (the
 // north star; the CAS uploader the stop snapshots use) is the next step.
-import { and, eq } from 'drizzle-orm';
-import { snapshots } from './db/schema';
+import { sql } from 'drizzle-orm';
 
 /** The columns both inserts of a user snapshot row write (sandboxes.ts POST /:id/snapshot, hosts.ts completion). */
 export function snapshotPlacementFields(hostId: string | null | undefined, durable: boolean): { hostId: string | null; durable: boolean } {
   return { hostId: hostId ?? null, durable };
 }
 
-type Reader = { select: (...a: any[]) => any };
+type Executor = { execute: (q: any) => Promise<any> };
 
 /**
- * The ids of a sandbox's durable snapshots: the host's sandbox.delete keeps
- * their dirs. Empty for every sandbox of an org without the setting, so its
- * delete payload is the one it always was.
+ * Whether the host's agent keeps durable snapshots (its heartbeat's
+ * durableSnapshotsV, stored in hosts.metadata and retracted by an agent rolled
+ * back past it). A snapshot on any other host is taken as before: not durable.
  */
-export async function durableSnapshotIds(ex: Reader, sandboxId: string): Promise<string[]> {
-  const rows: { id: string }[] = await ex.select({ id: snapshots.id }).from(snapshots)
-    .where(and(eq(snapshots.sandboxId, sandboxId), eq(snapshots.durable, true)));
-  return rows.map((r) => r.id);
+export async function hostKeepsDurableSnapshots(ex: Executor, hostId: string): Promise<boolean> {
+  const rows = await ex.execute(sql`
+    SELECT COALESCE((metadata->>'durableSnapshotsV')::int, 0) >= 1 AS ok FROM hosts WHERE id = ${hostId}`) as any;
+  const r = Array.isArray(rows) ? rows[0] : rows?.rows?.[0];
+  return r?.ok === true;
 }
-

@@ -102,7 +102,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, durableSnapshotsEnabled } from '../config';
-import { snapshotPlacementFields } from '../snapshotsDurable';
+import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -2448,6 +2448,9 @@ async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$i
   return c.json({ id: snapId, deleted: true });
 }
 
+/** The snapshot a from-snapshot restores was deleted before its child was written. */
+class SnapshotGoneError extends Error {}
+
 /**
  * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
  * the shared tail of POST /:id/clone and POST /from-snapshot
@@ -2458,6 +2461,7 @@ async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$i
  */
 async function restoreSnapshotAsNewSandbox(
   c: any, auth: AuthCtx, sbx: SandboxRow, snapId: string, hostId: string, meta: Record<string, unknown>,
+  opts: { requireSnapshot?: boolean } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
   // A `sandbox:<id>` key's clone is born a child of its scope root, as its
@@ -2487,6 +2491,12 @@ async function restoreSnapshotAsNewSandbox(
   try {
     newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
       await lockedPoolRecheck(tx, sbx);
+      // from-snapshot: the snapshot must still be there when the child is
+      // written (FOR SHARE holds off a concurrent delete until the commit).
+      if (opts.requireSnapshot) {
+        const [still] = await tx.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.id, snapId)).limit(1).for('share');
+        if (!still) throw new SnapshotGoneError();
+      }
       await tx.insert(sandboxes).values({
         id: newId,
         // Operators may act across orgs. The child always belongs to its
@@ -2525,6 +2535,7 @@ async function restoreSnapshotAsNewSandbox(
   } catch (error: any) {
     await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
     if (error instanceof PoolRefusedError) return { ok: false, res: c.json(poolExceededBody(error.refusal), 429) };
+    if (error instanceof SnapshotGoneError) return { ok: false, res: err(c, 404, 'snapshot_not_found', 'snapshot not found') };
     return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
   }
   wakeHost(hostId);
@@ -11121,8 +11132,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const snapId = `snap_${ulid()}`;
     // Decided once, here: both inserts of the row (below and hosts.ts) read it,
     // the other from the command payload, so a setting flipped mid-snapshot
-    // cannot give one snapshot two answers (snapshotsDurable.ts).
-    const capturedDurable = durableSnapshotsEnabled(sbx.orgId);
+    // cannot give one snapshot two answers (snapshotsDurable.ts). Only on a host
+    // whose agent keeps durable snapshots: an older one would delete the dir. The
+    // host read runs only for an org with the setting.
+    const capturedDurable = durableSnapshotsEnabled(sbx.orgId) && !!sbx.hostId
+      && await hostKeepsDurableSnapshots(db, sbx.hostId);
     let capture: { cmdId: string; hostId: string };
     try {
       capture = await db.transaction(async (tx) => {
@@ -11200,7 +11214,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }).onConflictDoNothing().returning({ id: snapshots.id });
       if (inserted.length) {
         import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
-          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api' })).catch(() => {});
+          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api', durable: capturedDurable })).catch(() => {});
       }
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -11463,10 +11477,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     const hostId = snap.hostId ?? sbx.hostId;
     const [host] = hostId ? await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : [];
-    if (!hostId || host?.state !== 'ready') {
+    // The host's disk is the snapshot's only copy: a host that is gone took it.
+    if (!hostId || !host || host.state === 'gone') {
+      return err(c, 410, 'snapshot_gone', 'the host that held this snapshot is gone, and the snapshot with it; delete it to stop its storage bill');
+    }
+    if (host.state !== 'ready') {
       return err(c, 503, 'snapshot_host_unavailable', 'the host that holds this snapshot is not available right now; retry later', { retryable: true });
     }
-    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id });
+    // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
+    // and a sandbox booted from it carries none of the source's mounts.
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true });
     if (!made.ok) return made.res;
     const state = await maybeWait(c, made.id, 'resuming');
     return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
@@ -11486,7 +11506,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .delete('/snapshots/:snapId', async (c) => {
     const auth = c.get('auth');
     const found = await loadOrgSnapshot(auth, c.req.param('snapId'));
-    if (!found) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    // As GET: a snapshot that went with its sandbox is not found here.
+    if (!found || (found.sbx.deletedAt && !found.snap.durable)) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     return deleteSnapshotRow(c, auth, found.sbx, found.snap);
   })
 

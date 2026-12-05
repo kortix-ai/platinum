@@ -75,7 +75,7 @@ export function snapshotViaFromPayload(payload: unknown): SnapshotVia {
  * existed. Such a snapshot is gone as it is born, so its snapshot.removed
  * follows here, or a subscriber would hold a snapshot that never ends.
  */
-export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; sizeBytes: number; via: SnapshotVia }): void {
+export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; sizeBytes: number; via: SnapshotVia; durable?: boolean }): void {
   (async () => {
     const [sbx] = await db.select({ orgId: sandboxes.orgId, deletedAt: sandboxes.deletedAt })
       .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
@@ -83,7 +83,9 @@ export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; 
     fireWebhook(sbx.orgId, 'snapshot.created', {
       snapshot_id: s.snapshotId, sandbox_id: s.sandboxId, size_bytes: s.sizeBytes, via: s.via,
     });
-    if (sbx.deletedAt) fireSnapshotRemoved(sbx.orgId, s.snapshotId, s.sandboxId, 'sandbox_deleted');
+    // A durable snapshot is not gone as it is born: the host kept it
+    // (snapshotsDurable.ts), and it announces its removal when it is deleted.
+    if (sbx.deletedAt && !s.durable) fireSnapshotRemoved(sbx.orgId, s.snapshotId, s.sandboxId, 'sandbox_deleted');
   })().catch(() => {});
 }
 

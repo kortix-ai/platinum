@@ -35,7 +35,9 @@ test('one decision per snapshot: the request decides once and both inserts of th
   const sbx = SRC('api/sandboxes.ts');
   const route = sbx.slice(sbx.indexOf(".post('/:id/snapshot'"), sbx.indexOf(".get('/:id/snapshots'"));
   // Decided before the capture transaction, from the sandbox's org.
-  expect(route).toContain('const capturedDurable = durableSnapshotsEnabled(sbx.orgId);');
+  expect(route).toContain('const capturedDurable = durableSnapshotsEnabled(sbx.orgId) && !!sbx.hostId');
+  // ...and only on a host whose agent keeps durable snapshots (heartbeat durableSnapshotsV).
+  expect(route).toContain('&& await hostKeepsDurableSnapshots(db, sbx.hostId);');
   // Sent to the host (it records it in snap-meta.json) only when on: an org
   // without the setting sends the payload it always did.
   expect(route).toContain('durable: capturedDurable ? true : undefined,');
@@ -43,4 +45,10 @@ test('one decision per snapshot: the request decides once and both inserts of th
   expect(route).toContain('...snapshotPlacementFields(capture.hostId, capturedDurable),');
   const hosts = SRC('api/hosts.ts');
   expect(hosts).toContain("...snapshotPlacementFields(origCmd.hostId, payload.snapshotKind === 'user' && payload.durable === true),");
+});
+
+test('the orphan sweep drops kept snapshot dirs before it batches, so kept dirs never hold its slots', () => {
+  const hosts = SRC('api/hosts.ts');
+  expect(hosts).toContain('reapSnapshots = reapBatch(reapable.filter(d => !hasSnapshotRows.has(d)));');
+  expect(hosts).not.toContain('reapSnapshots = reapDisk.filter(');
 });

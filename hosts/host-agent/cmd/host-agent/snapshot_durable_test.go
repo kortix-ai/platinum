@@ -116,3 +116,16 @@ func TestSnapshotPayloadCarriesDurableIntoTheMeta(t *testing.T) {
 }
 
 func pathExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// Every beat that carries volV advertises durable snapshots, or the CP reads a
+// short beat as an agent that predates them and stops marking snapshots durable.
+func TestBeatAdvertisesDurableSnapshots(t *testing.T) {
+	body := map[string]any{}
+	volBeatFields(body)
+	if body["durableSnapshotsV"] != durableSnapshotsWireVersion || durableSnapshotsWireVersion < 1 {
+		t.Fatalf("durableSnapshotsV = %v, want %d", body["durableSnapshotsV"], durableSnapshotsWireVersion)
+	}
+	if body["volV"] == nil {
+		t.Fatal("volBeatFields no longer sends volV, so the CP's retraction rule no longer holds")
+	}
+}
