@@ -237,3 +237,44 @@ def browsers_warm_pool(ctx):
                 _override(ctx, admin, org, patch)
             except Fail as e:
                 ctx.note(f"the org override browserWarmPool was not restored: {e}")
+
+
+@check("browsers.warm_pool_switch", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_warm_pool_switch(ctx):
+    """The warm pool's two switches: the org grant browserWarmPool and browsers.warm_pool_size, each validated and put back."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the warm pool is turned on per org by an override")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+    # The grant first: an API without the warm pool refuses the field (400, not patchable).
+    r = _override(ctx, admin, org, {"set": {"browserWarmPool": True}})
+    old_grant = (r.get("old") or {}).get("browserWarmPool")
+    old = None
+    try:
+        old = _config(ctx, admin)
+        if (r.get("entry") or {}).get("browserWarmPool") is not True:
+            raise Fail(f"the org's override entry does not read browserWarmPool true after the PATCH: {str(r.get('entry'))[:200]}")
+        code, bad, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", {"set": {"browserWarmPool": "yes"}},
+                               retry_503=False, headers=_as(admin))
+        if code != 400:
+            raise Fail(f"a non-boolean browserWarmPool was not refused: {code} {str(bad)[:200]}")
+        for bad_size in (9, 1.5, -1):
+            code, b, _ = ctx.req("PUT", f"/internal/admin/config/{SIZE_KEY}", {"value": bad_size}, retry_503=False, headers=_as(admin))
+            if code != 400:
+                raise Fail(f"{SIZE_KEY} = {bad_size} was not refused: {code} {str(b)[:160]}")
+        code, b, _ = ctx.req("PUT", f"/internal/admin/config/{BUCKETS_KEY}", {"value": "headless,sideways:US"}, retry_503=False, headers=_as(admin))
+        if code != 400:
+            raise Fail(f"{BUCKETS_KEY} with an unknown kind was not refused: {code} {str(b)[:160]}")
+        _put(ctx, admin, SIZE_KEY, 2)
+        if _config(ctx, admin).get(SIZE_KEY) != 2:
+            raise Fail(f"{SIZE_KEY} does not read 2 after it was set")
+    finally:
+        if old is not None:
+            _put(ctx, admin, SIZE_KEY, old.get(SIZE_KEY, 0))
+        patch = {"set": {"browserWarmPool": old_grant}} if isinstance(old_grant, bool) else {"unset": ["browserWarmPool"]}
+        back = _override(ctx, admin, org, patch)
+        if (back.get("entry") or {}).get("browserWarmPool") != (old_grant if isinstance(old_grant, bool) else None):
+            raise Fail(f"after the restore the org reads browserWarmPool={(back.get('entry') or {}).get('browserWarmPool')!r}, not {old_grant!r}")
