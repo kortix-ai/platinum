@@ -11,20 +11,23 @@ job environment as gitlab-runner hands it (CUSTOM_ENV_*):
 
 Each case must exit with gitlab-runner's build-failure code and create nothing. If a case does create a
 VM (the executor fell back to the key), the check runs the executor's `cleanup` to delete it, then fails.
-Needs bun on PATH (the package's TypeScript runs as is under bun); skipped without it.
+Needs bun (the package's TypeScript runs as is under bun): on PATH or in one of gutil.tool_dirs(), since the lane's
+giga runs with systemd's default PATH. Skipped without it.
 """
 import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 
+import gutil as g
 from core import Fail, Skip, check
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CLI = os.path.normpath(os.path.join(HERE, "..", "..", "packages", "ci-gitlab", "src", "cli.ts"))
+CLI_REL = os.path.join("packages", "ci-gitlab", "src", "cli.ts")
+# The lane's giga is a copy of verify/giga alone (preprod-gate.sh stages verify/giga and verify/compat). While it runs,
+# lane-roll.sh's remote.sh holds the whole tree of the commit the lane serves at /root/lane-roll/<sha12>/tree.
+LANE_ROLL = "/root/lane-roll"
 BUILD_FAIL, SYS_FAIL = 11, 12
 CREATED = re.compile(r"runner VM (sbx_[A-Za-z0-9_]+)|creating a \S+ \S+ runner VM")
 
@@ -53,8 +56,19 @@ def job_env(ctx, state_dir: str, job_id: str, extra: dict) -> dict:
     return env
 
 
-def stage(bun: str, stage_name: str, env: dict) -> subprocess.CompletedProcess:
-    return subprocess.run([bun, CLI, stage_name], env=env, capture_output=True, text=True, timeout=300)
+def stage(bun: str, cli: str, stage_name: str, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run([bun, cli, stage_name], env=env, capture_output=True, text=True, timeout=300)
+
+
+def lane_trees(ctx) -> list[str]:
+    """The extracted tree of the commit the target serves (GET / sourceVersion git:<sha12>), when this box rolled it."""
+    try:
+        code, body = g.raw(ctx, "GET", "/", auth=False)
+        ver = (json.loads(body).get("sourceVersion") or "") if code == 200 else ""
+    except Exception:  # noqa: BLE001 — no version means no lane tree to look in
+        ver = ""
+    m = re.fullmatch(r"git:([0-9a-f]{12})", ver)
+    return [os.path.join(LANE_ROLL, m.group(1), "tree")] if m else []
 
 
 @check("ci_gitlab.refuses_before_vm", "meta", kind="correctness", cost="light")
@@ -62,11 +76,14 @@ def refuses_before_vm(ctx):
     """The GitLab executor fails closed: a refused OIDC token never falls back to the shared key, and a
     job cannot replace the operator's caches or name a cache after a project it did not prove; each
     case is a build failure with no VM created."""
-    bun = shutil.which("bun")
+    bun = g.find_tool("bun")
     if not bun:
-        raise Skip("no bun on PATH (the executor runs from packages/ci-gitlab/src under bun)")
-    if not os.path.isfile(CLI):
-        raise Skip(f"no {CLI} in this checkout")
+        raise Skip(f"no bun on PATH or in {', '.join(g.tool_dirs())} (the executor runs from packages/ci-gitlab/src under bun)")
+    cli = g.find_in_repo(CLI_REL, extra=lane_trees(ctx))
+    if cli is None:
+        raise Skip(f"no {CLI_REL} beside {g.REPO}, under GIGA_REPO/PT_REPO, {LANE_ROLL}/<sha12>/tree or above {os.getcwd()}")
+    cli = str(cli)
+    ctx.note(f"bun {bun}, executor {cli}")
     cases = [
         ("refused OIDC token", {"CUSTOM_ENV_PLATINUM_ID_TOKEN": fake_token(ctx.run_id)}, "refused this job's OIDC token|never falls back"),
         ("job cache list", {"PLATINUM_RUNNER_CACHES": "giga-ops:/ci-cache/ops",
@@ -78,11 +95,11 @@ def refuses_before_vm(ctx):
     with tempfile.TemporaryDirectory(prefix="giga-ci-gitlab-") as d:
         for i, (name, extra, want) in enumerate(cases):
             env = job_env(ctx, os.path.join(d, "state"), f"{ctx.run_id}-{i}"[:60], extra)
-            p = stage(bun, "prepare", env)
+            p = stage(bun, cli, "prepare", env)
             out = p.stderr + p.stdout
             created = CREATED.search(out)
             if created:
-                c = stage(bun, "cleanup", env)   # deletes the VM the executor made
+                c = stage(bun, cli, "cleanup", env)   # deletes the VM the executor made
                 for sid in re.findall(r"runner VM (sbx_[A-Za-z0-9_]+)", out + c.stderr):
                     ctx.adopt(sid)
                 errs.append(f"{name}: prepare created a runner VM (exit {p.returncode})")
