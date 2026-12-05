@@ -6024,28 +6024,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "browsers_org_pool_idx": {
-          "name": "browsers_org_pool_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pool_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"browsers\".\"pool_key\" is not null and \"browsers\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
