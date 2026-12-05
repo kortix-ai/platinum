@@ -29,12 +29,21 @@ let delays: Record<string, number> = {};
 /** Whether the page has the proxy's stand-in for a binding where a new document starts. */
 let stubHere = false;
 let nextScript = 0;
+// Every proxy here also keeps a session of its own on this Chromium, its page keeper (cdp-proxy.cjs part 5),
+// beside the relay of each client. Each answer goes back on the socket that asked, a session's events on the
+// socket that attached it, and an event a test sends with no session to the relay of its client (`chromium`):
+// with one socket for everything, a keeper's discovery answer (id 1) reached a client as the answer to its own
+// Target.attachToTarget (id 1), which then sent Runtime.enable with no session (about one run in ten; one in
+// three on a loaded runner). Keepers' commands are not in `seen`.
 let chromium: ServerWebSocket<undefined> | null = null;
+const opened: ServerWebSocket<undefined>[] = [];
+const keepers = new WeakSet<object>(), spoke = new WeakSet<object>();
+const bySession = new Map<string, ServerWebSocket<undefined>>();
 let nextContext = 100;
 const worlds = new Map<string, number>();      // `${frame} ${name}` -> isolated world id (this document)
 const worldFrame = new Map<number, string>();  // isolated world id -> frame
 const main = new Map<string, number>();        // frame -> main world id (this document)
-const toClient = (o: Msg) => chromium!.send(JSON.stringify(o));
+const toClient = (o: Msg, to?: ServerWebSocket<undefined>) => (to ?? (o.sessionId ? bySession.get(o.sessionId) : undefined) ?? chromium)!.send(JSON.stringify(o));
 const mainOf = (frame: string) => { if (!main.has(frame)) main.set(frame, ++nextContext); return main.get(frame)!; };
 /** A new document in a frame: its worlds and main world are new (the frames under it go). */
 function newDocument(frame: string) {
@@ -42,16 +51,17 @@ function newDocument(frame: string) {
   main.delete(frame);
 }
 
-function answer(m: Msg) {
+function answer(m: Msg, from: ServerWebSocket<undefined>) {
   const p = m.params || {}, reply = (result: object) => {
-    const send = () => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) });
+    const send = () => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) }, from);
     if (delays[m.method!]) setTimeout(send, delays[m.method!]); else send();
   };
   const target = m.sessionId ? TARGETS[m.sessionId.slice(2)] : TARGETS.B;
   switch (m.method) {
     case 'Target.attachToTarget': {
       const t = TARGETS[p.targetId];
-      toClient({ method: 'Target.attachedToTarget', params: { sessionId: `S-${p.targetId}`, targetInfo: { targetId: p.targetId, type: t.type, url: t.url }, waitingForDebugger: false } });
+      bySession.set(`S-${p.targetId}`, from);
+      toClient({ method: 'Target.attachedToTarget', params: { sessionId: `S-${p.targetId}`, targetInfo: { targetId: p.targetId, type: t.type, url: t.url }, waitingForDebugger: false } }, from);
       return reply({ sessionId: `S-${p.targetId}` });
     }
     case 'Page.getFrameTree': {
@@ -76,7 +86,7 @@ function answer(m: Msg) {
       return reply({ identifier: `script-${++nextScript}` });
     case 'DOM.describeNode': {
       const world = Number(/^-7701\.(\d+)\.1$/.exec(p.objectId)?.[1]);
-      if (!worldFrame.has(world)) return toClient({ id: m.id, error: { code: -32000, message: 'Could not find object' }, sessionId: m.sessionId });
+      if (!worldFrame.has(world)) return toClient({ id: m.id, error: { code: -32000, message: 'Could not find object' }, sessionId: m.sessionId }, from);
       return reply({ node: { nodeType: 9, backendNodeId: 5000 + Object.keys(target.frames!).indexOf(worldFrame.get(world)!) } });
     }
     case 'DOM.resolveNode':
@@ -97,8 +107,22 @@ const fake: Server<undefined> = Bun.serve({
   },
   websocket: {
     maxPayloadLength: 64 * 1024 * 1024,
-    open(ws) { chromium = ws; },
-    message(_ws, data) { const m = JSON.parse(String(data)); seen.push(m); answer(m); },
+    // The newest socket is taken for a client's relay until its first command shows it is a keeper's.
+    open(ws) { opened.push(ws); chromium = ws; },
+    message(ws, data) {
+      const m = JSON.parse(String(data));
+      if (!spoke.has(ws)) {
+        spoke.add(ws);
+        if (m.method === 'Target.setDiscoverTargets' && !m.sessionId) {
+          keepers.add(ws);
+          opened.splice(opened.indexOf(ws), 1);
+          if (chromium === ws) chromium = opened.at(-1) ?? null;
+        }
+      }
+      if (!keepers.has(ws)) seen.push(m);
+      answer(m, ws);
+    },
+    close(ws) { const i = opened.indexOf(ws); if (i >= 0) opened.splice(i, 1); },
   },
 });
 
