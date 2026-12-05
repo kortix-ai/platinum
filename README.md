@@ -4,7 +4,9 @@
 
 <h1>Platinum</h1>
 
-**Sandboxes, browsers and CI runners for AI agents, on micro-VMs you run.**
+**The sandbox cloud for AI agents, on machines you run.**
+
+Micro-VM sandboxes, browsers and CI runners, each in its own hardware-isolated VM.
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
