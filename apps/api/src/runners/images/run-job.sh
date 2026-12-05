@@ -88,11 +88,16 @@ ci_runner_cache() {
   # Only this exact answer (apps/runner-cache, HEALTHY): it says the cache
   # passes artifact calls on to GitHub. Anything else on the port, an older
   # cache that does not, must not become the job's results URL.
-  local body=
-  for _ in 1 2 3; do
-    body="$(curl -fsS --max-time 2 "${url}healthz" 2>/dev/null)" || body=
+  # The runner starts only after this answer, so a missing cache must cost
+  # little: nothing listening (curl 7, refused) is an answer at once, a port
+  # the host's firewall drops gives up after 1 s per try, and a cache that
+  # accepts but does not answer gets two tries, not three.
+  local body= rc
+  for _ in 1 2; do
+    rc=0
+    body="$(curl -fsS --connect-timeout 1 --max-time 2 "${url}healthz" 2>/dev/null)" || { rc=$?; body=; }
     if [ "$body" = "platinum-runner-cache ok" ]; then ok=1; break; fi
-    [ -n "$body" ] && break
+    [ -n "$body" ] || [ "$rc" = 7 ] && break
     sleep 0.3
   done
   if [ "$ok" != 1 ]; then

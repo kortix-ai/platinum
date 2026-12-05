@@ -1351,7 +1351,8 @@ class _Browsers:
                web_bot_auth: Union[bool, dict[str, str], None] = None,
                metadata: Optional[Dict[str, str]] = None,
                max_duration_minutes: Optional[int] = None,
-               on_expire: Optional[str] = None) -> dict[str, Any]:
+               on_expire: Optional[str] = None,
+               console_events: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1368,6 +1369,10 @@ class _Browsers:
         create with ``proxy_auth_failed``.
         ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
         (httpOnly included), request bodies or the browser's files. Default ``"full"``.
+        ``console_events=True``: CDP clients (Playwright, Puppeteer) get the page's console calls and
+        uncaught errors, and pages can tell a client is attached. Off by default: pages cannot tell,
+        ``page.on("pageerror")`` never fires and ``page.on("console")`` hears only Chrome's own log
+        entries. Fixed at create.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
         headless Chromium.
         ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
@@ -1383,7 +1388,8 @@ class _Browsers:
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
                            "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
-                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire}),
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire,
+                           "console_events": console_events}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
@@ -1437,8 +1443,10 @@ class _Browsers:
                  ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
         for a viewer of your own. ``mode="view"`` (default) watches; ``"control"`` also sends
-        mouse, keys and text. Neither runs script, reads cookies or navigates to a new URL:
-        the control plane enforces it. ``cdp_url(rotate=True)`` revokes every link."""
+        mouse, keys and text; ``"drive"`` also opens, closes and moves tabs on the public web.
+        None can run script in the browser's existing pages or read cookies: the control
+        plane enforces it.
+        ``cdp_url(rotate=True)`` revokes every link."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
             json=_compact({"mode": mode, "ttl_seconds": ttl_seconds})))

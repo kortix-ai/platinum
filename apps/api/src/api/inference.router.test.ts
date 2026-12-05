@@ -26,7 +26,12 @@ function fakeUpstream(name: string) {
       return new Response(`: keepalive\n\ndata: ${JSON.stringify({ error: { message: 'busy', code: 429 } })}\n\n`,
         { headers: { 'content-type': 'text/event-stream' } });
     }
-    const upstreamUsage = name === 'openrouter' ? { ...usage, cost: 0.123, is_byok: false } : usage;
+    // Every upstream adds usage fields of its own: a cost, account flags, a
+    // block named after itself, extra detail keys. None may reach the caller.
+    const vendorUsage = { ...usage, opencode: { cost: 0.01, tier: 'zen' }, upstream_inference_cost: 0.02,
+      prompt_tokens_details: { ...usage.prompt_tokens_details, upstream_cache: 'hit' },
+      completion_tokens_details: { reasoning_tokens: 50, opencode_reasoning: 'x' } };
+    const upstreamUsage = name === 'openrouter' ? { ...vendorUsage, cost: 0.123, is_byok: false } : vendorUsage;
     // What real upstreams add: their own ids, fingerprints, provider fields,
     // native finish reasons, and (OpenRouter) a processing comment.
     const tag = { id: `gen-${name}-1`, system_fingerprint: `fp_${name}`, provider: 'SomeHost' };
@@ -185,6 +190,30 @@ test('a stream that asked for usage gets it, priced by Platinum', async () => {
   const j = JSON.parse(usageFrame.slice('data: '.length));
   expect(j.model).toBe('deepseek-v4.1-flash');
   expect(j.usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
+});
+
+test('usage reaches the caller with only OpenAI keys and Platinum cost, streamed or not', async () => {
+  const expected = (u: any) => {
+    expect(Object.keys(u).sort()).toEqual(['completion_tokens', 'completion_tokens_details', 'cost', 'prompt_tokens',
+      'prompt_tokens_details', 'total_tokens']);
+    expect(u.prompt_tokens_details).toEqual({ cached_tokens: 400 });
+    expect(u.completion_tokens_details).toEqual({ reasoning_tokens: 50 });
+    expect(u.cost).toBeCloseTo(DEEPSEEK_COST, 12);
+  };
+  plan.morph = 429; // served by Zen, whose usage carries an `opencode` block
+  const plain = await chat({ model: 'deepseek-v4.1-flash' });
+  const plainText = await plain.text();
+  expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+  expect(plainText).not.toMatch(/opencode|upstream_/);
+  expected(JSON.parse(plainText).usage);
+
+  hits = [];
+  const streamed = await chat({ model: 'deepseek-v4.1-flash', stream: true, stream_options: { include_usage: true } });
+  const streamText = await streamed.text();
+  expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen']);
+  expect(streamText).not.toMatch(/opencode|upstream_/);
+  const usageFrame = streamText.split('\n\n').find((f) => f.includes('"usage"'))!;
+  expected(JSON.parse(usageFrame.slice('data: '.length)).usage);
 });
 
 test('/models lists the named models with limits and USD-per-1M prices', async () => {

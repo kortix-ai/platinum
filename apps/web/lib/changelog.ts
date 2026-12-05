@@ -42,17 +42,17 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-20', kind: 'New', area: 'Browsers', title: 'Saved browser profiles.',
     body: 'Save a browser\'s logins to a profile, then start new browsers from it already signed in. Profiles can be uploaded and downloaded.',
-    prs: [3579], link: { href: '/docs/browsers#saved-profiles', label: 'Saved profiles' },
+    prs: [3579], link: { href: '/docs/browsers-profiles', label: 'Saved profiles' },
   },
   {
     date: '2026-11-20', kind: 'New', area: 'Agents', title: 'Browser tools in the MCP server.',
     body: 'An agent can create a browser, open and read pages, click, type and take screenshots without CDP or Playwright code. The server never puts the CDP URL in a tool result.',
-    prs: [3578], link: { href: '/docs/browsers#drive-a-browser-from-an-ai-agent', label: 'Drive a browser from an agent' },
+    prs: [3578],
   },
   {
     date: '2026-11-20', kind: 'New', area: 'Python SDK', title: 'Agent framework integrations in platinum-sdk 0.8.0.',
     body: 'Run OpenAI Agents SDK, Deep Agents, Pydantic AI and Google ADK agents with their tools in a Platinum sandbox, not on your machine.',
-    prs: [3612], link: { href: '/docs/sdk/openai-agents', label: 'OpenAI Agents SDK' },
+    prs: [3612], link: { href: '/docs/frameworks/openai-agents', label: 'OpenAI Agents SDK' },
   },
   {
     date: '2026-11-22', kind: 'Fixed', area: 'Browsers', title: 'A browser that stops answering restarts itself.',
@@ -82,7 +82,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-16', kind: 'Fixed', area: 'Sandboxes', title: 'A fork keeps its source\'s timers and network policy.',
     body: 'A fork or clone now starts with the same lifecycle timers and network policy as the sandbox it came from.',
-    prs: [3448], link: { href: '/docs/sandboxes#snapshot-and-fork', label: 'Snapshot and fork' },
+    prs: [3448], link: { href: '/docs/snapshots#fork-a-sandbox', label: 'Fork a sandbox' },
   },
   {
     date: '2026-11-15', kind: 'New', area: 'Browsers', title: 'Platinum Browsers.',
@@ -97,12 +97,12 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-09', kind: 'New', area: 'Sandboxes', title: 'A timeline of what happened to a sandbox.',
     body: '`GET /v1/sandboxes/:id/events` lists failed starts and retries, memory that was not restored, disk pressure and resizes, newest first. Events are kept for about a week.',
-    prs: [3164], link: { href: '/docs/sandboxes#events', label: 'Events' },
+    prs: [3164], link: { href: '/docs/sandboxes-events', label: 'Events' },
   },
   {
     date: '2026-11-09', kind: 'New', area: 'Self-hosting', title: 'Install Platinum with one command.',
     body: 'One command installs the control plane on Docker Compose. A single KVM machine can run the control plane and a sandbox host together.',
-    prs: [3165, 3169], link: { href: '/docs/self-hosting/installation#install-with-one-command', label: 'Installation' },
+    prs: [3165, 3169],
   },
   {
     date: '2026-11-08', kind: 'Improved', area: 'Python SDK', title: 'The Python SDK retries refused requests.',
@@ -117,12 +117,12 @@ export const CHANGES: Change[] = [
   {
     date: '2026-10-29', kind: 'New', area: 'Networking', title: 'Residential exit IPs.',
     body: 'A sandbox can send its web traffic out through a residential IP instead of the datacenter address, for sites that block datacenter traffic. Billed per GiB, once your org has bought credits.',
-    prs: [2254, 2258], link: { href: '/docs/networking#exit-through-a-residential-ip', label: 'Exit through a residential IP' },
+    prs: [2254, 2258], link: { href: '/docs/residential-proxy', label: 'Residential proxy' },
   },
   {
     date: '2026-10-29', kind: 'Improved', area: 'Sandboxes', title: 'A stop says whether it saved memory.',
     body: 'Every stop answers `memory_saved`, as do the sandbox and its webhook, so you know whether the next start resumes the running processes.',
-    prs: [2157], link: { href: '/docs/sandboxes#what-a-stop-saved', label: 'What a stop saved' },
+    prs: [2157], link: { href: '/docs/sandboxes-lifecycle#check-what-a-stop-kept', label: 'Check what a stop kept' },
   },
   {
     date: '2026-10-22', kind: 'New', area: 'Inference', title: 'Inference for every organization.',

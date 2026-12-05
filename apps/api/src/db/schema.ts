@@ -1011,6 +1011,9 @@ export const sandboxes = pgTable('sandboxes', {
   // Spend cap for this one sandbox, in micro-dollars over its life (max_cost_usd). null = no cap.
   // The budget reaper stops a running sandbox once its usage reaches it, and /start refuses with 402.
   maxCostMicros:     bigint('max_cost_micros', { mode: 'number' }),
+  // Hard lifetime (ttl_seconds on create or PATCH): past it the sandbox is
+  // DELETED, not stopped (sandboxTtl.ts reapExpiredSandboxes). null = none.
+  expiresAt:         timestamp('expires_at', { withTimezone: true }),
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
   // The instant an existing sandbox was atomically claimed for a start-like
   // lifecycle transition.  This is deliberately distinct from user activity
@@ -1195,6 +1198,9 @@ export const sandboxes = pgTable('sandboxes', {
   // the live working set, not the soft-deleted tail.
   createdIdx:     index('sandboxes_created_idx').on(t.createdAt.desc().nullsFirst()).where(sql`${t.deletedAt} is null`),
   regionIdx:      index('sandboxes_region_idx').on(t.region).where(sql`${t.region} is not null`),
+  // The expiry sweep's scan (sandboxTtl.ts). Built CONCURRENTLY by
+  // migrations/2026-12-03-sandboxes-expires-at-index.sql.
+  expiresAtIdx:   index('sandboxes_expires_at_idx').on(t.expiresAt).where(sql`${t.expiresAt} is not null and ${t.deletedAt} is null`),
   // One live VM per (host, vsock_cid): the cid-collision guard.
   hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
   // One live name per org. Partial (deleted_at is null) so a name frees up when
@@ -1950,7 +1956,8 @@ export const volumePendingCommits = pgTable('volume_pending_commits', {
   hostIdx: index('volume_pending_commits_host_idx').on(t.hostId).where(sql`${t.lostAt} is null`),
 }));
 
-// The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
+// Retired: the format 2 chunk catalog before volume_chunk_refs. No code reads
+// or writes it; a later migration drops it. It was: per org, the frame of a pack
 // that holds a sample of the chunks (hooks, and one anchor per pack; the
 // pack's footer names the rest), so a writer dedups a commit's chunks with
 // one claim instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
@@ -1981,8 +1988,8 @@ export const volumeChunks = pgTable('volume_chunks', {
 // The chunk catalog as it is written now (vol/chunks.ts): the same sample as
 // volume_chunks, with binary shas and only what a stored ref needs. A report
 // inserts into it and nothing updates it: a row is inserted once and deleted
-// with its pack. volume_chunks is read beside it until it is retired
-// (docs/internal/chunk-catalog-refs.md); the copy job moves its sample here.
+// with its pack. volume_chunks is retired: no code reads or writes it, and a
+// later migration drops it (docs/internal/chunk-catalog-refs.md).
 export const volumeChunkRefs = pgTable('volume_chunk_refs', {
   orgId: text('org_id').notNull(),
   sha: bytea('sha').notNull(),
@@ -1999,8 +2006,9 @@ export const volumeChunkRefs = pgTable('volume_chunk_refs', {
   shaLenCk: check('volume_chunk_refs_sha_len_ck', sql`octet_length(${t.sha}) = 32 and octet_length(${t.packSha}) = 32`),
 }));
 
-// Where the copy of volume_chunks' sample into volume_chunk_refs stands
-// (vol/chunkCatalogCopy.ts): one row, the next heap page to copy.
+// Where the copy of volume_chunks' sample into volume_chunk_refs stood: one
+// row, the next heap page to copy. The copy is retired; a later migration
+// drops this table with volume_chunks.
 export const volumeChunkCopy = pgTable('volume_chunk_copy', {
   id: integer('id').primaryKey(),
   nextPage: bigint('next_page', { mode: 'number' }).notNull().default(0),

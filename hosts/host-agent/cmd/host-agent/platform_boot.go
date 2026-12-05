@@ -239,11 +239,17 @@ func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Durat
 // of its own, the caps it saw, and errGuestBusy when the upgrade was left
 // because the guest had open requests.
 func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string, error) {
+	return moveToHostAgentFor(ctx, sandboxID, vold.GuestCap, idleWait, onlyIfIdle, allowSwap)
+}
+
+// moveToHostAgentFor is moveToHostAgent for a guest that lacks the cap need:
+// vold.GuestCap for a volume's disk, volShareGuestCap for a shared volume.
+func moveToHostAgentFor(ctx context.Context, sandboxID, need string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string, error) {
 	mu := platformUpgradeLock(sandboxID)
 	mu.Lock()
 	defer mu.Unlock()
 	// Another mount may have upgraded it while this one waited.
-	ok, caps, err := volGuestSupport(ctx, sandboxID)
+	ok, caps, err := guestHasCap(ctx, sandboxID, need)
 	if err != nil || ok {
 		return ok, caps, nil
 	}
@@ -273,8 +279,8 @@ func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Durati
 		}
 		return false, caps, nil
 	}
-	ok, caps, err = volGuestSupport(ctx, sandboxID)
-	log.Printf("[host-agent] %s: agent upgraded to the host's by %s in %s (volume support=%v)", sandboxID, how, time.Since(t0).Round(time.Millisecond), ok)
+	ok, caps, err = guestHasCap(ctx, sandboxID, need)
+	log.Printf("[host-agent] %s: agent upgraded to the host's by %s in %s (%s=%v)", sandboxID, how, time.Since(t0).Round(time.Millisecond), need, ok)
 	if err != nil {
 		return false, nil, nil
 	}
