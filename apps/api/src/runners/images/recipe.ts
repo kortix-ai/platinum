@@ -23,7 +23,9 @@
 // downloading it, and the runner gets GitHub's environment (ImageOS,
 // ImageVersion, AGENT_TOOLSDIRECTORY, JAVA_HOME_17_X64, ...). Pre-warmed:
 // Chromium for the pinned Playwright, pnpm and yarn in corepack's cache, the
-// image's Bun where setup-bun looks first. 22.04 and 24.04 get the same
+// image's Bun where setup-bun looks first, and the most used actions'
+// archives where the runner's "Set up job" looks before downloading one
+// (bake-actions.sh). 22.04 and 24.04 get the same
 // toolchain; only the package names that changed between releases differ.
 //
 // Integrity: apt packages by apt's signed archive; git, Azure and Google
@@ -77,6 +79,50 @@ export const TESTS_JOB_COMPLETED = '/opt/platinum/tests/job-completed.sh';
 /** The static Node wrapper run-job.actions.sh puts in place of the runner's Node, and its source (built in the template). */
 export const RELEASE_REDIRECT_NODE = '/opt/ci/release-redirect-node';
 const RELEASE_REDIRECT_SRC = '/opt/ci/release-redirect-node.c';
+/**
+ * Action archives baked into the image (bake-actions.sh), where the runner's
+ * ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE points: "Set up job" copies an action
+ * from here instead of downloading it from GitHub when the job uses the
+ * commit a seed names.
+ *
+ * Each seed is a commit, not a tag, so one recipe always bakes the same
+ * bytes: a moved tag changes nothing until the commit here is changed.
+ * bake-actions.sh stores that commit's codeload archive as
+ * <owner>_<repo>/<sha>.tar.gz, the name the runner looks for; a job whose
+ * tag has since moved downloads its action as before. Each archive is
+ * checked (gzip, one top-level directory, as the runner requires) before it
+ * is stored. The archives are an optimisation: a seed that does not
+ * download is logged and skipped, and the image build goes on even when
+ * none did. Its comments stay short: it rides in the spec (bundle.test.ts).
+ */
+export const ACTION_ARCHIVES = '/opt/ci/action-archives';
+/**
+ * The actions baked in: the host cache's default seeds (apps/runner-cache
+ * actions.ts), each at the commit its major tag pointed at on 2026-12-04.
+ * To move one, resolve the tag's commit (the peeled line of `git ls-remote`)
+ * and change the sha here.
+ */
+export const ACTION_SEEDS: ReadonlyArray<{ action: string; tag: string; sha: string }> = [
+  { action: 'actions/checkout', tag: 'v4', sha: '11d5960a326750d5838078e36cf38b85af677262' },
+  { action: 'actions/checkout', tag: 'v5', sha: 'fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09' },
+  { action: 'actions/setup-node', tag: 'v4', sha: '49933ea5288caeca8642d1e84afbd3f7d6820020' },
+  { action: 'actions/setup-python', tag: 'v5', sha: 'a26af69be951a213d495a4c3e4e4022e16d87065' },
+  { action: 'actions/setup-go', tag: 'v5', sha: '40f1582b2485089dde7abd97c1529aa768e1baff' },
+  { action: 'actions/setup-java', tag: 'v4', sha: 'cf277c60eb25467037889841efdb72551f06f6c3' },
+  { action: 'actions/cache', tag: 'v4', sha: '0057852bfaa89a56745cba8c7296529d2fc39830' },
+  { action: 'actions/upload-artifact', tag: 'v4', sha: 'ea165f8d65b6e75b540449e92b4886f43607fa02' },
+  { action: 'actions/download-artifact', tag: 'v4', sha: 'd3f86a106a0bac45b974a628896c90dbdf5c8093' },
+  { action: 'actions/github-script', tag: 'v7', sha: 'f28e40c7f34bde8b3046d885e986cb6290c5673b' },
+  { action: 'oven-sh/setup-bun', tag: 'v2', sha: '0c5077e51419868618aeaa5fe8019c62421857d6' },
+  { action: 'pnpm/action-setup', tag: 'v4', sha: 'b906affcce14559ad1aafd4ab0e942779e9f58b1' },
+  { action: 'docker/setup-buildx-action', tag: 'v3', sha: '8d2750c68a42422c14e847fe6c8ac0403b4cbd6f' },
+  { action: 'docker/setup-qemu-action', tag: 'v3', sha: 'c7c53464625b32c7a7e944ae62b3e17d2b600130' },
+  { action: 'docker/login-action', tag: 'v3', sha: 'c94ce9fb468520275223c153574b00df6fe4bcc9' },
+  { action: 'docker/build-push-action', tag: 'v6', sha: '10e90e3645eae34f1e60eeb005ba3a3d33f178e8' },
+  { action: 'docker/metadata-action', tag: 'v5', sha: 'c299e40c65443455700f0fdfc63efafe5b349051' },
+];
+/** bake-actions.sh's arguments: owner/repo@sha per seed. */
+export const ACTION_SEED_ARGS = ACTION_SEEDS.map((s) => `${s.action}@${s.sha}`);
 
 const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
   // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
@@ -427,6 +473,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     `PATH=${RUNNER_PATH}`,
     // After every job: upload the test reports it wrote (a no-op without the controller's upload token).
     `ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${TESTS_JOB_COMPLETED}`,
+    // "Set up job" takes the baked actions from here (bake-actions.sh).
+    `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=${ACTION_ARCHIVES}`,
   ];
   run(
     'useradd -m -s /bin/bash runner',
@@ -516,6 +564,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     // ESLint result cache: the preload and its wiring; a no-op unless the controller lists the VM's repository.
     { path: '/opt/ci/eslint-cache.cjs', mode: '0644', body: file('eslint-cache.cjs') },
     { path: '/opt/ci/run-job.eslint.sh', mode: '0644', body: file('run-job.eslint.sh') },
+    // Bakes the seed actions' archives in, below.
+    { path: '/opt/ci/bake-actions.sh', mode: '0755', body: file('bake-actions.sh') },
     // TCP buffers and congestion control as on GitHub's runner; run-job.sh applies them.
     { path: '/etc/sysctl.d/60-ci-net.conf', mode: '0644', body: TCP_SYSCTL },
     { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
@@ -544,6 +594,8 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   copy(b.gz, BUNDLE_DST);
   run(`${unpackCmd()} && chown runner:runner ${BUILDX_SHIM}`, `${RUN_JOB} </dev/null; test $? -eq 2`);
   run(`cc -O2 -static -o ${RELEASE_REDIRECT_NODE} ${RELEASE_REDIRECT_SRC}`, `rm -f ${RELEASE_REDIRECT_SRC}`, `chmod 0755 ${RELEASE_REDIRECT_NODE}`);
+  // The seed actions' archives, each at its pinned commit; one that does not download is skipped.
+  run(`/opt/ci/bake-actions.sh ${ACTION_ARCHIVES} ${ACTION_SEED_ARGS.join(' ')}`);
 
   // Docker Hub mirror for dockerd (merged into any existing daemon.json) and
   // for BuildKit builders that buildx creates. Both fall back to Docker Hub.

@@ -48,6 +48,7 @@ mock.module('../billing', () => ({
   getOrgUsage: async () => ({ by_event: {}, total_micros: 0, total_usd: 0 }),
   getOrgUsageFromRollup: async () => ({ by_event: {}, total_micros: 0, total_usd: 0 }),
   getOrgUsageBySandbox: async () => ({ by_sandbox: [] }),
+  countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async () => ({ series: [] }),
 }));
 
