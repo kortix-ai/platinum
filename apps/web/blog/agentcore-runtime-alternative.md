@@ -27,7 +27,7 @@ Choose AWS for those managed integrations. Platinum exposes a [sandbox lifecycle
 |---|---|---|
 | Isolation | Firecracker microVM sessions (comparison below: microVMs) | [Cloud Hypervisor microVMs on KVM](/docs/compare/agent-sandboxes) |
 | Compute lifecycle | MicroVM lifecycle up to 8 hours; [configurable idle timeout](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html), 15 minutes by default | [No lifetime deadline](/docs/migrate-from-modal); explicit lifecycle timers |
-| Stop/resume | MicroVM stop terminates compute; preview session storage restores the configured path to new compute, not RAM or processes; expires after 14 idle days or a runtime version update | [Stop can save RAM and processes](/docs/sandboxes#what-a-stop-saved); check `memory_saved` and `restore`, because disk-only exceptions exist |
+| Stop/resume | MicroVM stop terminates compute; preview session storage restores the configured path to new compute, not RAM or processes; expires after 14 idle days or a runtime version update | [Stop can save RAM and processes](/docs/sandboxes-lifecycle#check-what-a-stop-kept); check `memory_saved` and `restore`, because disk-only exceptions exist |
 | CPU and memory list rates | v2 microVM consumption: $0.1276/vCPU-hour, $0.0169/GB-hour | [$0.0324/vCPU-hour, $0.0108/GiB-hour RAM; stopped disk $0.000072/GB-hour](/docs/billing) |
 | What is billed | v2 microVM consumption meters actual CPU and memory; 128 MB memory minimum | See the idle-billing explanation below |
 

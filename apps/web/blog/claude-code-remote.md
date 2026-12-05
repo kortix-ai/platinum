@@ -54,7 +54,7 @@ We ran this with a counter in tmux in place of Claude Code, which is just anothe
 | Stop, wait 30 s, start | `memory_saved: true`, then `restore: "memory"` |
 | SSH again, same host and port | The same session; the counter at 29, then 31 |
 
-A stopped sandbox bills disk only. When a start reports `restore: "disk_only"`, files survived but processes did not: start `sshd` and Claude Code again. [Stop and start](/docs/sandboxes#stop-and-start) lists when that happens.
+A stopped sandbox bills disk only. When a start reports `restore: "disk_only"`, files survived but processes did not: start `sshd` and Claude Code again. [Stop and start](/docs/sandboxes-lifecycle#stop-a-sandbox) lists when that happens.
 
 ## When to use this instead of headless runs
 

@@ -46,7 +46,7 @@ Firecracker's balloon takes memory back from the guest and returns it, but only 
 
 Cloud Hypervisor can add memory into headroom reserved at boot. With virtio-mem it can also remove memory, partially if the guest cannot free enough. CPU hotplug needs a boot-time maximum and a guest that brings the new CPUs online.
 
-Platinum exposes [live CPU and memory resize](/docs/sandboxes#live-cpu-and-memory-resize) within the headroom set at boot. A shrink can return `partial: true`. An unsupported change returns `409 sandbox_not_resizable`. A `202` means pending: read the new size back before starting the bigger job.
+Platinum does not hotplug a running sandbox. It [changes vCPU and memory while the sandbox is stopped](/docs/sandboxes-resize#change-vcpu-and-memory) and [grows the disk while it runs](/docs/sandboxes-resize#grow-the-disk-of-a-running-sandbox). The monitor can do more than the API offers.
 
 ## The provider's API decides
 

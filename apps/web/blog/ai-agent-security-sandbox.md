@@ -22,7 +22,7 @@ A prompt-injected agent that can reach any host can send your code anywhere. Den
 pt sandbox network $SBX --allow-out github.com,registry.npmjs.org --deny-out all
 ```
 
-In our run, `github.com` answered and `example.com` failed. The API host of a key attached to the sandbox stayed reachable: Platinum adds it to the policy on its own. [Allow only some destinations](/docs/networking#allow-only-some-destinations) has the rules.
+In our run, `github.com` answered and `example.com` failed. The API host of a key attached to the sandbox stayed reachable: Platinum adds it to the policy on its own. [Allow only some destinations](/docs/egress#allow-only-some-destinations) has the rules.
 
 ## Give it keys it cannot read
 

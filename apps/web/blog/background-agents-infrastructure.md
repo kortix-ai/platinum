@@ -59,8 +59,8 @@ A disconnected client, an idle worker and a branched task need different operati
 
 ![A running worker continues beyond a client request, stops with a checked memory result, or forks into a disk-only worker.](/blog/background-agents-infrastructure/worker-lifecycle.svg)
 
-Check `memory_saved` on stop and `restore` on start. A successful stop can save only disk; a start reporting `disk_only` means the old processes are gone. Have the orchestrator relaunch the task from persisted progress in that case. [Stop and start](/docs/sandboxes#stop-and-start) documents the fallback conditions.
+Check `memory_saved` on stop and `restore` on start. A successful stop can save only disk; a start reporting `disk_only` means the old processes are gone. Have the orchestrator relaunch the task from persisted progress in that case. [Stop and start](/docs/sandboxes-lifecycle#stop-a-sandbox) documents the fallback conditions.
 
-A [fork](/docs/snapshots#clone-or-fork-a-sandbox) leaves the parent running and reserves the parent's full CPU, RAM and disk for the new sandbox. Budget fan-out against capacity, not just task count. Detach mounted volumes before cloning or forking; their history is separate from the sandbox snapshot.
+A [fork](/docs/snapshots#fork-a-sandbox) leaves the parent running and reserves the parent's full CPU, RAM and disk for the new sandbox. Budget fan-out against capacity, not just task count. Detach mounted volumes before cloning or forking; their history is separate from the sandbox snapshot.
 
 Sources checked November 2026: [sandbox lifecycle](/docs/sandboxes), [sandbox keys](/docs/api-keys#scope-a-key-to-one-sandbox), [managed processes](/docs/processes), [snapshots](/docs/snapshots), [Claude Code CLI](https://code.claude.com/docs/en/headless).

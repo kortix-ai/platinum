@@ -17,7 +17,7 @@ The production example below uses 1 vCPU and 512 MiB RAM. At [published rates](/
 
 A preview needs two things to survive independently: a server process and a reachable address. A command that ends with the SDK request is the wrong place for a dev server. Platinum's managed processes can be reconnected to from another client while the sandbox stays running.
 
-[Lifecycle timers](/docs/sandboxes#retention) default to no idle auto-stop and no auto-delete. A stopped sandbox archives after seven days by default. Set your own timers for disposable previews. No lifetime deadline does not make a preview permanent: deletion ends its processes, and a cold disk-only restore needs the server started again.
+[Lifecycle timers](/docs/sandboxes-auto-stop#know-the-defaults) default to no idle auto-stop and no auto-delete. A stopped sandbox archives after seven days by default. Set your own timers for disposable previews. No lifetime deadline does not make a preview permanent: deletion ends its processes, and a cold disk-only restore needs the server started again.
 
 ## Compare continuous runtime
 
