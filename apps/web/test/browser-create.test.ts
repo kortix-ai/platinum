@@ -1,26 +1,37 @@
-// The New browser panel (app/dashboard/BrowsersTab.tsx NewBrowserPanel) and its body
-// builder (app/dashboard/browser-create.ts): every POST /v1/browsers option, alone and
-// together, the checks that refuse a form before the API would, and the copied curl command.
+// The New browser panel (app/dashboard/NewBrowserPanel.tsx) and its body builder
+// (app/dashboard/browser-create.ts): every POST /v1/browsers option, alone and together, the
+// checks that refuse a form before the API would, the cost line, and the controls the API gates.
+// The panel's code (Connect) is test/browser-connect.test.ts; its globe, test/browser-globe.test.ts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_FORM, IDLE_MAX, PLATFORMS, PROXY_COUNTRIES, SUPPORTED_COUNTRIES, PASSWORD_ENV, countriesByName, countryLabel,
-  buildCreateBody, curlFor, fieldCount, residentialNote, startSeconds, type CreateForm,
+  API_CREATE_FIELDS, DEFAULT_FORM, EXPIRY_SWEEP_MINUTES, FINGERPRINT_DEFAULT_COUNTRY, IDLE_MAX, MAX_DURATION_MAX, PLATFORMS,
+  PROXY_COUNTRIES, SUPPORTED_COUNTRIES, TIMEOUT_PRESETS, apiHas, buildCreateBody, costLine, countriesByName, countryLabel,
+  countryName, durationLabel, fieldCount, flagOf, money, noLocaleNote, regionChoices, residentialCostLine, residentialNote,
+  runCost, startSeconds, timeoutMinutes, type CreateForm,
 } from '../app/dashboard/browser-create';
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
-const body = (form: Partial<CreateForm>) => {
+/** The whole body the form posts. */
+const full = (form: Partial<CreateForm>) => {
   const out = buildCreateBody(form);
   assert.equal(out.error, undefined, `unexpected refusal: ${out.error}`);
   return out.body!;
 };
-const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegExp) => {
+// Every create carries the timeout (max_duration_minutes, 15 unless set). body() checks it is there and
+// leaves it out, so each test below reads as the options it sets.
+const body = (form: Partial<CreateForm>) => {
+  const { max_duration_minutes, ...rest } = full(form);
+  assert.equal(max_duration_minutes, timeoutMinutes(form) ?? 15);
+  return rest;
+};
+const refused = (form: Partial<CreateForm>, field: keyof CreateForm, says: RegExp, row?: number) => {
   const out = buildCreateBody(form);
   assert.equal(out.body, undefined, `expected a refusal for ${JSON.stringify(form)}`);
   assert.equal(out.field, field);
   assert.match(out.error!, says);
+  assert.equal(out.row, row);
 };
 
 // Every option set, the way a user who opened every section would leave the panel.
@@ -29,13 +40,18 @@ const FULL: Partial<CreateForm> = {
   network: 'custom', proxyServer: 'socks5://proxy.example.com:1080', proxyUsername: 'me', proxyPassword: 's3cret', proxyCountry: 'de',
   identity: 'custom', fpCountry: 'DE', fpTimezone: 'Europe/Berlin', fpLocale: 'de-DE', fpPlatform: 'windows',
   region: 'eu-west', idle: '15', webBotAuth: true,
+  timeout: 'custom', timeoutCustom: '90', onExpire: 'delete', cdpRestricted: true, consoleEvents: true,
+  metadata: [{ key: 'user.id', value: 'u_1' }, { key: '', value: '  ' }, { key: 'tier', value: 'pro' }],
 };
 
-test('a form left at its defaults asks for nothing: the body is {}', () => {
+test('a form left at its defaults asks only for the 15-minute timeout', () => {
+  assert.deepEqual(full({}), { max_duration_minutes: 15 });
+  assert.deepEqual(full({ ...DEFAULT_FORM }), { max_duration_minutes: 15 });
   assert.deepEqual(body({}), {});
-  assert.deepEqual(body({ ...DEFAULT_FORM }), {});
   // Blank text and whitespace are "not set".
-  assert.deepEqual(body({ name: '   ', profileId: '', region: ' ' }), {});
+  assert.deepEqual(body({ name: '   ', profileId: '', region: ' ', metadata: [{ key: ' ', value: '' }] }), {});
+  // The default form is frozen, its metadata rows too: a panel that edits it in place edits a copy.
+  assert.ok(Object.isFrozen(DEFAULT_FORM) && Object.isFrozen(DEFAULT_FORM.metadata));
 });
 
 test('each option alone sets exactly its field', () => {
@@ -61,6 +77,17 @@ test('each option alone sets exactly its field', () => {
   assert.deepEqual(body({ idle: 'custom', idleCustom: '120' }), { idle_timeout_minutes: 120 });
   assert.deepEqual(body({ idle: 'custom', idleCustom: String(IDLE_MAX) }), { idle_timeout_minutes: IDLE_MAX });
   assert.deepEqual(body({ webBotAuth: true }), { web_bot_auth: true });
+  for (const m of TIMEOUT_PRESETS) assert.deepEqual(full({ timeout: m }), { max_duration_minutes: Number(m) });
+  assert.deepEqual(full({ timeout: 'custom', timeoutCustom: '1' }), { max_duration_minutes: 1 });
+  assert.deepEqual(full({ timeout: 'custom', timeoutCustom: ` ${MAX_DURATION_MAX} ` }), { max_duration_minutes: MAX_DURATION_MAX });
+  assert.deepEqual(body({ onExpire: 'delete' }), { on_expire: 'delete' });
+  assert.deepEqual(body({ cdpRestricted: true }), { cdp_access: 'restricted' });
+  assert.deepEqual(body({ consoleEvents: true }), { console_events: true });
+  assert.deepEqual(body({ metadata: [{ key: ' user.id ', value: ' u 1 ' }] }), { metadata: { 'user.id': ' u 1 ' } });
+  // A key that names Object.prototype's accessor is a tag like any other.
+  assert.equal(JSON.stringify(body({ metadata: [{ key: '__proto__', value: 'x' }] })), '{"metadata":{"__proto__":"x"}}');
+  assert.equal(Object.getPrototypeOf(body({ metadata: [{ key: '__proto__', value: 'x' }] }).metadata), Object.prototype);
+  assert.deepEqual(body({ profileId: 'bpf_01', persist: true }), { profile_id: 'bpf_01', persist: true });
 });
 
 test('a choice equal to the API default is left out', () => {
@@ -70,10 +97,12 @@ test('a choice equal to the API default is left out', () => {
   assert.deepEqual(body({ idle: 'custom', idleCustom: '0' }), {});
   assert.deepEqual(body({ idle: 'never', idleCustom: 'garbage' }), {});
   assert.deepEqual(body({ webBotAuth: false }), {});
+  // pause is what the API does at the timeout when told nothing; restricted CDP is off by default.
+  assert.deepEqual(body({ onExpire: 'pause', cdpRestricted: false, persist: false }), {});
 });
 
 test('fields of a mode the user did not pick are ignored', () => {
-  const leftovers = { proxyServer: 'nonsense', proxyPassword: 'x', managedCountry: 'USA', fpCountry: 'XX', fpTimezone: 'Mars/Base' };
+  const leftovers = { proxyServer: 'nonsense', proxyPassword: 'x', managedCountry: 'USA', fpCountry: 'XX', fpTimezone: 'Mars/Base', timeoutCustom: 'abc', idleCustom: '-1' };
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'auto' }), {});
   assert.deepEqual(body({ ...leftovers, network: 'direct', identity: 'off' }), { fingerprint: false });
 });
@@ -96,14 +125,15 @@ test('your own proxy with credentials and a country', () => {
 test('fingerprint off with a proxy and the rest: every option at once', () => {
   assert.deepEqual(body({ network: 'custom', proxyServer: 'http://p.example:8080', identity: 'off', display: 'headful' }),
     { proxy: { type: 'custom', server: 'http://p.example:8080' }, fingerprint: false, headful: true });
-  const all = body(FULL);
+  const all = full(FULL);
   assert.deepEqual(all, {
     name: 'checkout-bot', profile_id: 'bpf_01', headful: true,
     proxy: { type: 'custom', server: 'socks5://proxy.example.com:1080', username: 'me', password: 's3cret', country: 'DE' },
     fingerprint: { country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE', platform: 'windows' },
-    region: 'eu-west', idle_timeout_minutes: 15, web_bot_auth: true,
+    region: 'eu-west', idle_timeout_minutes: 15, max_duration_minutes: 90, on_expire: 'delete', cdp_access: 'restricted',
+    console_events: true, metadata: { 'user.id': 'u_1', tier: 'pro' }, web_bot_auth: true,
   });
-  assert.equal(fieldCount(all), 8);
+  assert.equal(fieldCount(all), 13);
 });
 
 test('the checks refuse what the API would, and name the field', () => {
@@ -135,29 +165,31 @@ test('the checks refuse what the API would, and name the field', () => {
   for (const bad of ['', ' ', '-1', '1.5', 'abc', String(IDLE_MAX + 1)]) {
     refused({ idle: 'custom', idleCustom: bad }, 'idleCustom', /whole minutes from 0 to 43200/);
   }
+  for (const bad of ['', '0', '-5', '2.5', 'ten', String(MAX_DURATION_MAX + 1)]) {
+    refused({ timeout: 'custom', timeoutCustom: bad }, 'timeoutCustom', /whole minutes from 1 to 10080/);
+  }
+  refused({ persist: true }, 'persist', /pick a profile/);
+  refused({ metadata: [{ key: 'ok', value: 'v' }, { key: 'bad key', value: 'v' }] }, 'metadata', /a key is 1 to 64/, 1);
+  refused({ metadata: [{ key: 'k'.repeat(65), value: 'v' }] }, 'metadata', /a key is 1 to 64/, 0);
+  refused({ metadata: [{ key: '', value: 'orphan value' }] }, 'metadata', /a key is/, 0);
+  refused({ metadata: [{ key: 'k', value: '' }] }, 'metadata', /a value is 1 to 512/, 0);
+  refused({ metadata: [{ key: 'k', value: 'x'.repeat(513) }] }, 'metadata', /a value is 1 to 512/, 0);
+  refused({ metadata: [{ key: 'k', value: 'a' }, { key: ' k ', value: 'b' }] }, 'metadata', /k is set twice/, 1);
+  refused({ metadata: Array.from({ length: 51 }, (_, i) => ({ key: `k${i}`, value: 'v' })) }, 'metadata', /at most 50 keys/);
+  refused({ metadata: Array.from({ length: 40 }, (_, i) => ({ key: `k${i}`, value: 'v'.repeat(500) })) }, 'metadata', /16 KiB/);
 });
 
-test('Copy as cURL: the same body, with the password read from the environment', () => {
-  assert.match(curlFor({}), /-d '\{\}'$/);
-  const b = body({ ...FULL, name: "bob's browser" });
-  const cmd = curlFor(b);
-  assert.ok(!cmd.includes('s3cret'), 'the password is not in the copied command');
-  assert.ok(cmd.includes(`$${PASSWORD_ENV}`));
-  assert.match(cmd, /^curl -X POST "\$PT_API_URL\/v1\/browsers" -H "Authorization: Bearer \$PT_TOKEN"/);
-  // The -d argument, run through a real shell with the password in the environment, is the body.
-  const arg = cmd.slice(cmd.indexOf("-d '") + 3);
-  const sh = spawnSync('sh', ['-c', `printf '%s' ${arg}`], { env: { ...process.env, [PASSWORD_ENV]: 's3cret' }, encoding: 'utf8' });
-  assert.equal(sh.status, 0, sh.stderr);
-  assert.deepEqual(JSON.parse(sh.stdout), b);
-});
-
-// Create fields the API has (or is about to have, in open PRs) that the panel deliberately does not
-// offer yet. A field the API adds that is neither in the panel nor here fails the test below.
-const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access', 'console_events', 'max_duration_minutes', 'on_expire']);
+// Fields an open PR adds to the API, which the panel offers only once API_CREATE_FIELDS has them (the
+// commit's own CreateBody): solve_captchas (#3996) and persist (#3994). Each maps to these form fields.
+const GATED: Record<string, Partial<CreateForm>> = {
+  solve_captchas: { solveCaptchas: true },
+  persist: { profileId: 'bpf_01', persist: true },
+};
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is
-// either in the panel or named in NOT_IN_PANEL_YET. The panel offers exactly the API's countries.
+// in the panel. API_CREATE_FIELDS is exactly CreateBody's keys, so a PR that adds a field adds it there
+// too, and the panel's control for it appears. The panel offers exactly the API's countries.
 test('the panel follows the API contract on main', () => {
   const fp = read('../../api/src/browsers/fingerprint.ts');
   const platforms = /export const PLATFORMS: readonly Platform\[\] = \[([^\]]*)\]/.exec(fp)![1];
@@ -190,14 +222,25 @@ test('the panel follows the API contract on main', () => {
     extKeys = [...inner.matchAll(/(\w+)\s*:/g)].map((m) => m[1]);
   }
   const createKeys = [...new Set([...create.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).concat(extKeys))].sort();
-  const panelKeys = Object.keys(body(FULL)).sort();
+  assert.deepEqual([...API_CREATE_FIELDS].sort(), createKeys, 'API_CREATE_FIELDS is exactly the API\'s CreateBody');
+  const gated = Object.entries(GATED).filter(([k]) => apiHas(k)).flatMap(([, form]) => Object.keys(full(form)));
+  const panelKeys = [...new Set([...Object.keys(full(FULL)), ...gated])].sort();
   assert.deepEqual(panelKeys.filter((k) => !createKeys.includes(k)), [], 'every panel field is a CreateBody field');
-  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k) && !NOT_IN_PANEL_YET.has(k)), [],
-    'every CreateBody field is settable from the panel or named in NOT_IN_PANEL_YET');
+  assert.deepEqual(createKeys.filter((k) => !panelKeys.includes(k)), [], 'every CreateBody field is settable from the panel');
+  for (const k of Object.keys(GATED)) assert.equal(apiHas(k), createKeys.includes(k), `${k}: offered exactly when the API has it`);
+  assert.match(create, new RegExp(`max_duration_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${MAX_DURATION_MAX}\\)`));
+  assert.match(create, /on_expire: z\.enum\(\['pause', 'delete'\]\)/);
+  assert.match(create, /cdp_access: z\.enum\(\['full', 'restricted'\]\)/);
+  const meta = read('../../api/src/browsers/metadata.ts');
+  assert.match(meta, /export const METADATA_MAX_KEYS = 50;/);
+  assert.match(meta, /export const METADATA_KEY_MAX = 64;/);
+  assert.match(meta, /export const METADATA_VALUE_MAX = 512;/);
+  assert.match(meta, /const KEY_RE = \/\^\[A-Za-z0-9_\.:-\]\+\$\/;/);
+  assert.match(read('../../api/src/callerMetadata.ts'), /METADATA_MAX_BYTES = 16 \* 1024;/);
   assert.match(create, new RegExp(`idle_timeout_minutes: z\\.number\\(\\)\\.int\\(\\)\\.min\\(0\\)\\.max\\(${IDLE_MAX}\\)`));
   const fpBody = api.slice(api.indexOf('const FingerprintBody'), api.indexOf('}).strict()]);'));
   const fpKeys = [...fpBody.matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
-  assert.deepEqual(Object.keys(body(FULL).fingerprint as object).sort(), fpKeys);
+  assert.deepEqual(Object.keys(full(FULL).fingerprint as object).sort(), fpKeys);
 
   const proxy = read('../../api/src/browsers/proxy.ts');
   // A proxy country is checked against isoCountry.ts and nothing else, so the exit country list is that list.
@@ -209,34 +252,71 @@ test('the panel follows the API contract on main', () => {
     const from = proxy.indexOf(`const ${name} = z.object({`);
     return [...proxy.slice(from, proxy.indexOf('}).strict();', from)).matchAll(/^\s{2}(\w+): /gm)].map((m) => m[1]).sort();
   };
-  assert.deepEqual(Object.keys(body(FULL).proxy as object).sort(), keysOf('Custom'));
-  assert.deepEqual(Object.keys(body({ network: 'managed', managedCountry: 'US' }).proxy as object).sort(), keysOf('Managed'));
+  assert.deepEqual(Object.keys(full(FULL).proxy as object).sort(), keysOf('Custom'));
+  assert.deepEqual(Object.keys(full({ network: 'managed', managedCountry: 'US' }).proxy as object).sort(), keysOf('Managed'));
 });
 
-// The tab opens the side panel, and the panel posts what browser-create.ts builds.
-test('BrowsersTab opens the New browser panel, not the old name-only modal', () => {
-  const src = read('../app/dashboard/BrowsersTab.tsx');
-  assert.ok(!src.includes('NewBrowserModal'), 'the name-only modal is gone');
-  const start = src.indexOf('function NewBrowserPanel(');
+// The tab opens the panel, and the panel posts what browser-create.ts builds.
+test('BrowsersTab opens NewBrowserPanel, and the panel launches what browser-create.ts builds', () => {
+  const tab = read('../app/dashboard/BrowsersTab.tsx');
+  assert.ok(!tab.includes('NewBrowserModal'), 'the name-only modal is gone');
+  assert.ok(!tab.includes('function NewBrowserPanel('), 'the panel lives in its own file');
+  assert.match(tab, /import \{ NewBrowserPanel \} from '\.\/NewBrowserPanel';/);
+  assert.match(tab, /showNew && h\(NewBrowserPanel, \{ api, ui, me,/);
+  // Launch & open: the new browser opens once it answers, in its full-size view, where a click takes control: in the
+  // browser tab the click opened (onLaunch), or here when that tab was blocked (browser-view.test.ts has the rest).
+  assert.match(tab, /onCreated: \(b, open, tab\) => \{\n        if \(open\) setShowNew\(false\);\n        if \(b\?\.id && tab && !tab\.closed\) tab\.location\.replace\(viewHref\(b\.id\)\); else if \(open && b\?\.id\) openView\(b\.id\);\n        reload\(\);/);
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  const start = src.indexOf('export function NewBrowserPanel(');
   assert.ok(start > 0, 'NewBrowserPanel exists');
-  const panel = src.slice(start, src.indexOf('\n}\n', start));
-  assert.match(panel, /return h\(Drawer, \{/);
-  assert.match(panel, /const out = buildCreateBody\(form\);/);
-  assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, /);
+  const panel = src.slice(start);
+  assert.match(panel, /return h\(Drawer, \{ title: 'New browser', onClose, width: 'min\(1180px, 100vw\)', flush: true, footer \}/);
+  // The form on screen, or the one the credits callout launches instead (the same form with no proxy).
+  assert.match(panel, /const f = next && typeof next === 'object' && 'network' in next \? next : form;/);
+  assert.match(panel, /const out = buildCreateBody\(f\);/);
+  assert.match(panel, /onClick: \(\) => launch\(\{ \.\.\.form, network: 'direct' \}\) \}, 'Launch with no proxy'\)/);
+  assert.match(panel, /api\.post\('\/v1\/browsers', out\.body, \{ quiet: true \}\)/);
   // The button counts the start up live; it never promises a worst case ("up to 90 s").
-  assert.match(panel, /working: `Starting… \$\{startSeconds\(elapsed\)\}`/);
+  assert.match(panel, /idle: 'Launch & open', working: `Launching… \$\{startSeconds\(elapsed\)\}`/);
   assert.ok(!/up to 90/.test(panel));
-  assert.match(panel, /h\(InlineError, \{ msg: err/);
-  assert.match(src, /showNew && h\(NewBrowserPanel, \{/);
+  // A refusal shows next to its field; one about a field with no slot of its own shows above the footer.
+  assert.match(panel, /h\(InlineError, \{ msg: INLINE\.has\(bad\) \? '' : err, busy/);
+  for (const key of Object.keys(DEFAULT_FORM)) {
+    const inline = /const INLINE = new Set\(\[([^\]]*)\]\)/.exec(src)![1];
+    if (new RegExp(`'${key}'`).test(inline)) assert.match(panel, new RegExp(`(fieldErr\\('${key}'\\)|field\\('${key}'|sw\\('${key}'|bad === '${key}')`), `${key} shows its refusal`);
+  }
   // Every form field has a control in the panel.
   for (const key of Object.keys(DEFAULT_FORM)) {
     assert.ok(new RegExp(`(form\\.${key}\\b|'${key}')`).test(panel), `the panel has a control for ${key}`);
   }
+  // A refusal is shown next to its field (and opens Advanced when the field is there), not only in the footer.
+  assert.match(panel, /const refuse = \(out\) => \{/);
+  assert.match(panel, /if \(ADVANCED\.has\(out\.field\)\) setAdvanced\(true\);/);
+  assert.match(panel, /const field = \(key, label, control, help, extra = \{\}\) => h\(Field, \{ id: fid\(key\), label, help, error: fieldErr\(key\), \.\.\.extra \}, control\);/);
+  // The code follows the form; a password never reaches it (browser-connect.test.ts runs that).
+  assert.match(panel, /snippet\(\{ lang, client: shownClient, body: lastGood\.current, apiUrl: API_ORIGIN \}\)/);
 });
 
-test('the exit country is a dropdown of every country a proxy may name, Any country first', () => {
-  const src = read('../app/dashboard/BrowsersTab.tsx');
-  assert.match(src, /select\('managedCountry', \[\['', 'Any country'\], \.\.\.countriesByName\(PROXY_COUNTRIES\)\.map\(\(c\) => \[c, countryLabel\(c\)\]\)\]\)/);
+test('controls for fields an open PR adds appear only when the API has them; persist only with a profile', () => {
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /apiHas\('persist'\) && form\.profileId && h\('div', \{ className: 'nb-sub' \},/);
+  assert.match(src, /apiHas\('solve_captchas'\) && sw\('solveCaptchas',/);
+  // Picking "No profile" turns persist off, so a hidden switch never sends it.
+  assert.match(src, /onChange: \(v\) => set\(\{ profileId: v, \.\.\.\(v \? \{\} : \{ persist: false \}\) \}\)/);
+  // Whether they show is the API's own CreateBody on this commit (pinned in the contract test above).
+  assert.equal(apiHas('max_duration_minutes'), true);
+  assert.equal(apiHas('no_such_field'), false);
+});
+
+test('the location is every country a managed proxy may name, by name with its flag, after No proxy and Any country', () => {
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /countriesByName\(PROXY_COUNTRIES\)\.map\(\(c\) => \(\{ value: c, label: countryName\(c\), icon: flagOf\(c\), hint: c \}\)\)/);
+  assert.match(src, /\{ value: 'direct', label: 'No proxy',/);
+  assert.match(src, /\{ value: 'any', label: 'Any country',/);
+  assert.match(src, /\{ value: 'detect', label: 'Detect from the exit IP',/);
+  // The location sets the managed proxy's country, or with a custom proxy the proxy's own country.
+  assert.match(src, /if \(custom\) return set\(\{ proxyCountry: v === 'detect' \? '' : v \}\);/);
+  assert.match(src, /set\(\{ network: 'managed', managedCountry: v === 'any' \? '' : v \}\);/);
   const listed = countriesByName(PROXY_COUNTRIES);
   assert.equal(listed.length, 249);
   assert.deepEqual([...listed].sort(), [...PROXY_COUNTRIES].sort());
@@ -246,6 +326,9 @@ test('the exit country is a dropdown of every country a proxy may name, Any coun
   const first = listed[0];
   listed.reverse();
   assert.equal(countriesByName(PROXY_COUNTRIES)[0], first);
+  assert.equal(countryName('US'), 'United States');
+  assert.equal(flagOf('US'), '\u{1F1FA}\u{1F1F8}');
+  assert.equal(flagOf('de'), '');
 });
 
 test('the residential note shows the live per-GiB prices, and the same words without a number when they are missing', () => {
@@ -258,14 +341,85 @@ test('the residential note shows the live per-GiB prices, and the same words wit
     assert.equal(residentialNote(missing), without);
   }
   // The panel reads them from the API (GET /v1/browsers/limits, live pricing config), never from a copy.
-  const src = read('../app/dashboard/BrowsersTab.tsx');
-  assert.match(src, /api\.get\('\/v1\/browsers\/limits', \{ quiet: true \}\)\s*\.then\(\(r\) => \{ if \(!cancelled\) setPrices\(r\?\.prices \?\? null\); \}\)/);
-  assert.match(src, /h\(Note, null, residentialNote\(prices\)\)/);
-  assert.ok(!/\$\d+(\.\d+)? per GiB/.test(src), 'no price is typed into the panel');
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const prices = useGet\(api, '\/v1\/browsers\/limits', \(r\) => r\?\.prices \?\? null, null\);/);
+  assert.match(src, /\? residentialNote\(prices\)/);
+  assert.match(src, /h\('span', \{ className: 'nb-cost-main' \}, costLine\(prices, minutes\)\)/);
+  assert.match(src, /managed && h\('span', \{ className: 'nb-cost-sub' \}, residentialCostLine\(prices\)\)/);
+  assert.ok(!/\$\d+(\.\d+)?/.test(src.replace(/\$\{[^}]*\}/g, '')), 'no price is typed into the panel');
   const limits = read('../../api/src/browsers/limits.ts');
   assert.match(limits, /prices: browserPrices\(\),/);
   assert.match(limits, /residential_gib_usd: meterPrice\(K\.RESIDENTIAL_PRICE\) \/ 1_000_000/);
   assert.match(limits, /egress_gib_usd: meterPrice\(K\.EGRESS_PRICE\) \/ 1_000_000/);
+  assert.match(limits, /running_hour_usd: microsPerHour \/ 1_000_000/);
+});
+
+// The footer's line: the most a run with the timeout bills, at the API's own price, and egress on top.
+test('the cost line is the timeout plus one expiry sweep times the API\'s running price, with egress on top, and says how billing works without one', () => {
+  const prices = { residential_gib_usd: 8, egress_gib_usd: 0.04, running_hour_usd: 0.08712 };
+  // 16 min at $0.08712 an hour: the sweep that pauses the browser runs once a minute, so a run bills up to a minute past its timeout.
+  assert.equal(costLine(prices, 15), 'Up to $0.023 with the timeout at 15 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 5), 'Up to $0.0087 with the timeout at 5 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 30), 'Up to $0.045 with the timeout at 30 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 60), 'Up to $0.089 with the timeout at 1 h · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, 90), 'Up to $0.13 with the timeout at 1 h 30 min · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, MAX_DURATION_MAX), 'Up to $14.64 with the timeout at 7 days · plus egress at $0.04 per GiB');
+  for (const m of [1, 5, 15, 60, 1441, MAX_DURATION_MAX]) {
+    assert.ok(costLine(prices, m).startsWith(`Up to ${money(runCost(prices, m + EXPIRY_SWEEP_MINUTES)!)} `), `${m} min`);
+  }
+  // The sweep's interval is the API's (apps/api/src/browsers/expiry.ts), not a copy that drifts.
+  const sweep = /export const EXPIRY_SWEEP_MS = ([\d_]+);/.exec(read('../../api/src/browsers/expiry.ts'));
+  assert.ok(sweep, 'expiry.ts names EXPIRY_SWEEP_MS');
+  assert.equal(EXPIRY_SWEEP_MINUTES * 60_000, Number(sweep[1].replace(/_/g, '')));
+  // Egress with no price named: an API that sends none, or one that bills none.
+  assert.equal(costLine({ running_hour_usd: 0.08712 }, 15), 'Up to $0.023 with the timeout at 15 min · plus egress');
+  assert.equal(costLine({ ...prices, egress_gib_usd: 0 }, 15), 'Up to $0.023 with the timeout at 15 min');
+  // An API before running_hour_usd, a failed read, or a price that is not one: the same without a number.
+  for (const p of [null, undefined, {}, { running_hour_usd: -1 }, { running_hour_usd: Number.NaN }]) {
+    assert.equal(costLine(p, 15), 'Timeout 15 min · billed per second while it runs · plus egress');
+  }
+  assert.equal(costLine({ residential_gib_usd: 8, egress_gib_usd: 0.04 }, 15), 'Timeout 15 min · billed per second while it runs · plus egress at $0.04 per GiB');
+  assert.equal(costLine(prices, null), 'Billed per second while it runs · plus egress at $0.04 per GiB');
+  assert.equal(runCost(prices, 0), null);
+  assert.ok(Math.abs(runCost(prices, 60)! - 0.08712) < 1e-12);
+  assert.equal(residentialCostLine(prices), '+ $8.00 per GiB of residential traffic, both directions');
+  assert.equal(residentialCostLine(null), '+ residential traffic, billed per GiB');
+  assert.equal(money(0), '$0');
+  assert.equal(money(0.1), '$0.10');
+  assert.equal(money(0.0999), '$0.1');
+  assert.equal(money(1234.5), '$1234.50');
+  assert.deepEqual([1, 59, 60, 61, 120, 1440, 2880].map(durationLabel), ['1 min', '59 min', '1 h', '1 h 1 min', '2 h', '1 day', '2 days']);
+  assert.equal(timeoutMinutes({}), 15);
+  assert.equal(timeoutMinutes({ timeout: '60' }), 60);
+  assert.equal(timeoutMinutes({ timeout: 'custom', timeoutCustom: '0' }), null);
+});
+
+test('the location warns when the exit has no fingerprint locale data, naming the country the fingerprint presents', () => {
+  const exit = 'AD';
+  assert.ok((PROXY_COUNTRIES as readonly string[]).includes(exit) && !(SUPPORTED_COUNTRIES as readonly string[]).includes(exit));
+  const us = `The fingerprint has no locale data for Andorra, so the browser presents a ${FINGERPRINT_DEFAULT_COUNTRY} desktop.`;
+  const de = 'The fingerprint has no locale data for Andorra. The browser presents the identity’s country: Germany.';
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit }), us);
+  assert.equal(noLocaleNote({ network: 'custom', proxyServer: 'socks5://p.example:1080', proxyCountry: 'ad' }), us);
+  // A custom identity's own country wins over the exit's (the API's order): the note names it, not the US.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'DE' }), de);
+  assert.equal(noLocaleNote({ network: 'custom', proxyServer: 'socks5://p.example:1080', proxyCountry: exit, identity: 'custom', fpCountry: ' de ' }), de);
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'GB' }),
+    'The fingerprint has no locale data for Andorra. The browser presents the identity’s country: United Kingdom.');
+  // A custom identity without a country (a timezone or locale only), or with one the API refuses: the default.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpTimezone: 'Europe/Andorra' }), us);
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'custom', fpCountry: 'XX' }), us);
+  // Nothing to warn about: the identity off, a country with a table, no country picked, or no proxy.
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: exit, identity: 'off' }), '');
+  assert.equal(noLocaleNote({ network: 'managed', managedCountry: 'DE', identity: 'custom', fpCountry: 'FR' }), '');
+  assert.equal(noLocaleNote({ network: 'managed' }), '');
+  assert.equal(noLocaleNote({ network: 'direct', managedCountry: exit }), '');
+  // The API's own default and order (apps/api/src/browsers/fingerprint.ts and service.ts initialize).
+  assert.match(read('../../api/src/browsers/fingerprint.ts'), new RegExp(`const DEFAULT_COUNTRY = '${FINGERPRINT_DEFAULT_COUNTRY}';`));
+  assert.match(read('../../api/src/browsers/service.ts'), /if \(proxyCountry && SUPPORTED_COUNTRIES\.includes\(proxyCountry\) && !fpIn\.country && /);
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const noTable = noLocaleNote\(form\);/);
+  assert.doesNotMatch(src, /presents a US desktop/);
 });
 
 test('the identity country list holds every supported country once, by English name', () => {
@@ -281,4 +435,17 @@ test('a start reads in tenths of a second', () => {
   assert.equal(startSeconds(0), '0.0 s');
   assert.equal(startSeconds(1260), '1.3 s');
   assert.equal(startSeconds(-5), '0.0 s');
+});
+
+// Region works as a sandbox template's does (#3952): the organization's own regions, and a choice only
+// when it has more than one. Never a fixed list, never a "let the platform choose" entry.
+test('region choices are the organization\'s own regions, offered only when there is more than one', () => {
+  assert.deepEqual(regionChoices(undefined), []);
+  assert.deepEqual(regionChoices([{ region: 'eu-west', label: 'Europe (Amsterdam)' }, { region: 'us-east', label: 'us-east' }, { label: 'no key' }, { region: '' }]),
+    [['eu-west', 'Europe (Amsterdam) (eu-west)'], ['us-east', 'us-east']]);
+  const src = read('../app/dashboard/NewBrowserPanel.tsx');
+  assert.match(src, /const region = regionList\.length > 1 && h\(Section, \{ title: 'Region'/);
+  assert.match(src, /\[\['', 'Default region'\], \.\.\.regionList\]/);
+  assert.doesNotMatch(src, /Let the platform choose/);
+  assert.doesNotMatch(src, /'us-east'|'eu-west'/);
 });

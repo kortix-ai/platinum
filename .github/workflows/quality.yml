@@ -138,12 +138,12 @@ jobs:
     # warns, and the job is continue-on-error. On a push it gated nothing yet
     # cost the main pipeline ~460-490 s of its database lane (2026-10-02:
     # 493 s of a 662 s quality run), re-running every apps/api test file just
-    # for this report. It runs where the report is read: on ready pull
-    # requests (the sticky comment), nightly on main (the lcov artifact) and
-    # on demand.
-    # Admission is `changes`'s (skipped unless admitted, and so is this job).
+    # for this report. It runs nightly on main (the lcov artifact) and on
+    # demand. On a pull request the sticky comment comes from tests.yml's
+    # api-coverage, which merges the lcov api-unit and api-int write as they
+    # run: this job re-ran those same files (~1100 s of a 4-vCPU runner).
     needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.api == 'true'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
@@ -158,8 +158,10 @@ jobs:
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
@@ -280,8 +282,10 @@ jobs:
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
