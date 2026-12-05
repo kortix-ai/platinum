@@ -2785,6 +2785,8 @@ def test_async_from_snapshot_and_snapshots_by_id():
 def test_snapshots_by_id_refuse_a_path_in_the_id():
     seen = []
     dn = make_client(lambda r: seen.append(r) or httpx.Response(200, json={}))
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         dn.snapshots.delete("../sbx_x")
+    with pytest.raises(ValidationError):
+        dn.snapshots.get("a/b")
     assert seen == []
