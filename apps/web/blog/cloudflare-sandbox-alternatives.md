@@ -22,18 +22,18 @@ An agent starts a development server, then waits for a person to review it. Keep
 | Option | Isolation | After idle or stop | Lifetime control |
 |---|---|---|---|
 | Cloudflare Sandbox SDK 0.x | Cloudflare Containers microVM, own kernel | Default sleep loses local files, processes and shell state; external storage needs its own recovery | `sleepAfter` defaults to 10 minutes; `keepAlive` prevents idle shutdown |
-| Cloudflare Sandbox SDK 1.0 (Containers) | Cloudflare Containers microVM, own kernel | A filesystem snapshot (public beta) restores files, not memory or processes | Inactivity timeout up to 6 hours; activity can keep the instance running |
-| Platinum | Cloud Hypervisor microVM on KVM | Memory-saving stops retain processes and RAM; disk-only stops require process restart | [No lifetime deadline](/docs/migrate-from-modal); configurable idle-stop and retention timers |
+| Cloudflare Sandbox SDK 1.0 (Containers) | Cloudflare Containers microVM, own kernel | A container snapshot (public beta) restores the root filesystem, not memory or processes | Inactivity timeout up to 6 hours; activity can keep the instance running |
+| Platinum | Cloud Hypervisor microVM on KVM | Memory-saving stops retain processes and RAM; disk-only stops require process restart | [No lifetime deadline](/docs/sandboxes-auto-stop#know-the-defaults); configurable idle-stop and retention timers |
 
-Sources: Cloudflare [SDK lifecycle](https://developers.cloudflare.com/sandbox/sdk/concepts/sandboxes/), [SDK options](https://developers.cloudflare.com/sandbox/sdk/configuration/sandbox-options/), [current lifetime](https://developers.cloudflare.com/sandbox/concepts/lifetime/), [environment isolation](https://developers.cloudflare.com/sandbox/) and Platinum [isolation](/docs/compare/agent-sandboxes), [lifecycle](/docs/sandboxes); checked December 2026.
+Sources: Cloudflare [SDK lifecycle](https://developers.cloudflare.com/sandbox/sdk/concepts/sandboxes/), [SDK options](https://developers.cloudflare.com/sandbox/sdk/configuration/sandbox-options/), [current lifetime](https://developers.cloudflare.com/sandbox/concepts/lifetime/), [environment isolation](https://developers.cloudflare.com/sandbox/) and Platinum [isolation](/docs/compare/agent-sandboxes), [lifecycle](/docs/sandboxes-lifecycle); checked December 2026.
 
 ## Keep Workers integration when it is the better fit
 
-The [0.x Sandbox class](https://developers.cloudflare.com/sandbox/sdk/) gives a Worker commands, file operations, background processes and service exposure. Its `keepAlive: true` option is a direct solution when the container should never sleep automatically. A longer `sleepAfter` also bridges gaps between visits without changing providers. 
+The [0.x Sandbox class](https://developers.cloudflare.com/sandbox/sdk/) gives a Worker commands, file operations, background processes and service exposure. Its `keepAlive: true` option is a direct solution when the container should never sleep automatically. A longer `sleepAfter` also bridges gaps between visits without changing providers.
 
-A kept-alive instance bills memory and disk through the wait ([idle billing](https://developers.cloudflare.com/sandbox/concepts/lifetime/#an-idle-instance-is-still-billed)); When Platinum auto-stops the sandbox, CPU and RAM billing stops; disk billing continues.
+A kept-alive instance bills memory and disk through the wait ([idle billing](https://developers.cloudflare.com/sandbox/concepts/lifetime/#an-idle-instance-is-still-billed)). When Platinum auto-stops the sandbox, CPU and RAM billing stops; disk billing continues.
 
-Cloudflare's current API offers filesystem snapshots and mounted R2 buckets. Those can preserve a workspace across instances, but its lifetime docs explicitly exclude running processes from snapshots.
+Cloudflare's current API offers container snapshots and mounted R2 buckets. Those can preserve a workspace across instances, but its lifetime docs explicitly exclude running processes from snapshots.
 
 ## Let a preview request wake the server
 
@@ -91,7 +91,7 @@ woke and answered in 1.0 s
 
 The host polls sandbox state, then sends HTTP to the exposed port; it does not call `start()`.
 
-Use [preview URLs](/docs/networking) with authentication ([private-preview example](/blog/sandbox-preview-url)) for real applications: this demonstration explicitly makes the port public. Auto-resume needs a positive [balance](/docs/billing) and `auto_resume` left on (the default). Stop is not a durability guarantee: inspect `memory_saved` and `restore` in the [lifecycle API](/docs/sandboxes), and restart the service when restore is disk-only.
+Use [preview URLs](/docs/networking) with authentication ([private-preview example](/blog/sandbox-preview-url)) for real applications: this demonstration explicitly makes the port public. Auto-resume needs a positive [balance](/docs/billing#zero-balance) and `auto_resume` left on (the default). Stop is not a durability guarantee: inspect `memory_saved` and `restore` in the [lifecycle API](/docs/sandboxes-lifecycle#check-what-a-stop-kept), and restart the service when restore is disk-only.
 
 ## When to pick each
 
