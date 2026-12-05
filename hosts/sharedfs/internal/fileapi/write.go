@@ -276,6 +276,10 @@ func checkIf(cond string, cur *wire2.Inode, path string) error {
 	switch {
 	case cond == "":
 		return nil
+	case cond == "*":
+		if cur == nil {
+			return aerr(412, "precondition_failed", path+" does not exist", map[string]any{"current": nil})
+		}
 	case cond == "absent":
 		if cur != nil {
 			e := entryOf(path, cur)
@@ -348,30 +352,41 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
 	}
+	// the condition is checked in the rename's own transaction: "absent"
+	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
+	// precondition (IfDest), so two writers from one version cannot both
+	// land
 	var flags uint32
 	if o.If == "absent" {
 		flags = 1 // RENAME_NOREPLACE
-	} else if o.If != "" {
-		// the window between this check and the rename is one round trip;
-		// a write that lands in it is still in the file's history
-		cur, e := c.LibServerLookup(dir, name)
-		if e != 0 {
-			cur = nil
-		}
-		if err := checkIf(o.If, cur, path); err != nil {
-			return Entry{}, err
-		}
 	}
-	if e := c.LibRenameFlags(dir, tmp, dir, name, flags); e != 0 {
+	if o.If != "" && o.If != "absent" {
+		e = c.LibRenameIf(dir, tmp, dir, name, o.If)
+	} else {
+		e = c.LibRenameFlags(dir, tmp, dir, name, flags)
+	}
+	if e != 0 {
 		if flags == 1 && isErr(e, wire2.EEXIST, syscall.EEXIST) {
 			cur, _ := c.LibServerLookup(dir, name)
 			return Entry{}, checkIf("absent", cur, path)
 		}
+		if flags == 0 && o.If != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+			cur, le := c.LibServerLookup(dir, name)
+			if le != 0 {
+				cur = nil
+			}
+			if err := checkIf(o.If, cur, path); err != nil {
+				return Entry{}, err
+			}
+			return Entry{}, aerr(412, "precondition_failed", path+" changed", map[string]any{"current": entryOf(path, cur)})
+		}
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
+	// the version this write installed (the name may already be another
+	// writer's): its own inode, which the rename moved into place
+	in, e := c.LibGetattr(ino)
 	c.LibForget(ino) // published: the writer's cache need not keep it
-	in, e := c.LibServerLookup(dir, name)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}

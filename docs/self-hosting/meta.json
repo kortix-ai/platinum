@@ -1,9 +1,9 @@
 {
   "title": "Self-hosting",
   "icon": "Server",
+  "root": true,
   "pages": [
     "index",
-    "architecture",
     "installation",
     "sandbox-hosts",
     "single-server",
@@ -16,6 +16,7 @@
     "upgrades",
     "backups",
     "hardening",
-    "troubleshooting"
+    "troubleshooting",
+    "architecture"
   ]
 }

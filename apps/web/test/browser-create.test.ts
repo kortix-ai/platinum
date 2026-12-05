@@ -153,7 +153,7 @@ test('Copy as cURL: the same body, with the password read from the environment',
 
 // Create fields the API has (or is about to have, in open PRs) that the panel deliberately does not
 // offer yet. A field the API adds that is neither in the panel nor here fails the test below.
-const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access', 'max_duration_minutes', 'on_expire']);
+const NOT_IN_PANEL_YET = new Set(['metadata', 'cdp_access', 'console_events', 'max_duration_minutes', 'on_expire']);
 
 // The copies of the API's lists and limits must agree with apps/api. The panel never offers what the
 // API refuses (a field, platform or country it does not have), and every create field the API has is

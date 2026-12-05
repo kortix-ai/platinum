@@ -41,9 +41,15 @@ function store() {
 const volumeDir = (root: string, org: string, vol: string) => `${root}${org}/${vol}/`;
 const uploadDir = (root: string, org: string, vol: string, id: string) => `${volumeDir(root, org, vol)}${id}/`;
 const partName = (n: number) => `parts/${String(n).padStart(5, '0')}`;
+/**
+ * A part's bytes: each upload of a part is its own object (`rev`), never
+ * overwritten, and the sidecar names the one its ETag and size describe. A
+ * sidecar without `rev` (staged before revisions) names `parts/NNNNN.bin`.
+ */
+const partBin = (n: number, rev?: string) => `${partName(n)}${rev ? `.${rev}` : ''}.bin`;
 
 export type UploadMeta = { key: string; created: number };
-export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number };
+export type PartInfo = { n: number; size: number; etag: string; blocks: string[]; at: number; rev?: string };
 
 async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ keys: string[]; prefixes: string[] }> {
   const keys: string[] = [], prefixes: string[] = [];
@@ -130,9 +136,21 @@ export async function putPart(org: string, vol: string, id: string, n: number, b
   // A store that fails the write (a 5xx, a dropped connection) is the client's
   // to retry: the part is not recorded, and S3 clients resend a part on a 503.
   const failed = (e: any) => new StagingUnavailable(`the part could not be staged (${String(e?.code ?? e?.message ?? e).slice(0, 120)}); retry it`);
-  await s3.write(`${dir}${partName(n)}.bin`, new Response(hashed)).catch((e: unknown) => { throw over ? new PartTooLarge(maxBytes) : failed(e); });
-  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now() };
-  await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => { throw failed(e); });
+  // The bytes go to a new object, so a replacement that fails (or races a
+  // completion) never changes the bytes an earlier sidecar names; the
+  // sidecar, written last, switches the part to them in one write.
+  const rev = randomBytes(8).toString('hex');
+  await s3.write(`${dir}${partBin(n, rev)}`, new Response(hashed)).catch((e: unknown) => { throw over ? new PartTooLarge(maxBytes) : failed(e); });
+  const info: PartInfo = { n, size, etag: md5.digest('hex'), blocks, at: Date.now(), rev };
+  const prev = await (s3.file(`${dir}${partName(n)}.json`).json() as Promise<PartInfo>).catch(() => null);
+  await s3.write(`${dir}${partName(n)}.json`, JSON.stringify(info)).catch((e: unknown) => {
+    void s3.delete(`${dir}${partBin(n, rev)}`).catch(() => {});
+    throw failed(e);
+  });
+  // The replaced bytes: a completion still reading them fails (S3's
+  // InvalidPart for a replaced part) rather than publish other bytes. One
+  // that is not deleted here goes with the upload (dropUpload lists them all).
+  if (prev && prev.rev !== rev) await s3.delete(`${dir}${partBin(n, prev.rev)}`).catch(() => {});
   return info;
 }
 
@@ -149,10 +167,10 @@ export async function partInfos(org: string, vol: string, id: string): Promise<P
   return out.sort((a, b) => a.n - b.n);
 }
 
-/** Part `n`'s bytes. */
-export function partStream(org: string, vol: string, id: string, n: number): ReadableStream<Uint8Array> {
+/** The bytes of the part revision `p` (a sidecar from partInfos) describes. */
+export function partStream(org: string, vol: string, id: string, p: PartInfo): ReadableStream<Uint8Array> {
   const { s3, root } = store();
-  return s3.file(`${uploadDir(root, org, vol, id)}${partName(n)}.bin`).stream();
+  return s3.file(`${uploadDir(root, org, vol, id)}${partBin(p.n, p.rev)}`).stream();
 }
 
 /** Delete an upload and every part it holds. */

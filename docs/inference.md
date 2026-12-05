@@ -1,97 +1,134 @@
 ---
 icon: Sparkles
 title: Inference
-description: "OpenAI-compatible model inference: one fixed price per model, zero data retention, billed per token from your credits."
+description: Call large language models through an OpenAI-compatible API, billed per token from your credits.
 ---
 
-Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL and an API key, then call chat completions.
+Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL to `$PT_API_URL/v1/inference` and pass a Platinum API key.
 
-- **One price per model.** Every model has one fixed price per token, at all hours. The price is in [`GET /v1/inference/models`](#list-models) and on every response as `usage.cost`.
-- **Zero data retention.** Prompts and outputs are never stored or used for training.
-- **Tools, vision and reasoning.** Function calling on every model; image input and `reasoning_effort` where the model lists them.
-- **Billed from your credits**, per token, like every other Platinum meter.
-
-> **Available to every organization that has paid by card.** Trial and promotion credit cover sandboxes only: an organization that has never added credits by card gets `402 payment_required` on every inference request except the model list and usage reads, and its first card top-up unlocks inference within 15 seconds. No sign-up step: create a key with the `inference` scope and call it. Usage is billed to your credits like every other Platinum resource; when your organization is billed and its balance is zero, a request gets `402 insufficient_credits` before anything runs.
-
-## Base URL and authentication
-
-| Setting | Value |
-|---|---|
-| Base URL | `https://api.platinum.dev/v1/inference` |
-| Auth | `Authorization: Bearer pt_live_…` |
-| Scope | `inference` (`inference:read` lists models and usage; `inference:write` sends completions) |
-
-Create a key with the `inference` scope:
-
-- **Dashboard:** Inference tab → **Create an inference key**, or API keys → new key → scope Inference.
-- **CLI:** `pt key create --name inference --scope inference`
-- **API:** `POST /v1/auth/api-keys` with `{"name": "inference", "scopes": ["inference"]}` (needs a `*` key or a dashboard session).
-
-The key is shown once. See [API keys](api-keys.md).
+See usage, models, a quickstart and a playground in the **Inference** tab of the [dashboard](https://www.platinum.dev/dashboard#inference).
 
 ## Quickstart
 
-```bash
-curl https://api.platinum.dev/v1/inference/chat/completions \
-  -H "Authorization: Bearer $PLATINUM_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-v4.1-flash",
-    "messages": [{"role": "user", "content": "What is 2 + 2? Answer with the number only."}]
-  }'
-```
+Install the OpenAI client.
 
+```ts
+npm install openai
+```
 ```python
-import os
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="https://api.platinum.dev/v1/inference",
-    api_key=os.environ["PLATINUM_API_KEY"],
-)
-
-completion = client.chat.completions.create(
-    model="deepseek-v4.1-flash",
-    messages=[{"role": "user", "content": "What is 2 + 2? Answer with the number only."}],
-)
-print(completion.choices[0].message.content)
-print(completion.usage)  # includes `cost` in USD
+pip install openai
 ```
+
+Send one chat completion. `PT_TOKEN` must be a key with the `inference` scope.
 
 ```ts
 import OpenAI from "openai";
 
 const client = new OpenAI({
-  baseURL: "https://api.platinum.dev/v1/inference",
-  apiKey: process.env.PLATINUM_API_KEY,
+  baseURL: `${process.env.PT_API_URL}/v1/inference`,
+  apiKey: process.env.PT_TOKEN,
 });
 
 const completion = await client.chat.completions.create({
   model: "deepseek-v4.1-flash",
   messages: [{ role: "user", content: "What is 2 + 2? Answer with the number only." }],
 });
-console.log(completion.choices[0].message.content);
+console.log(completion.choices[0].message.content); // 4
+console.log(completion.usage?.cost); // 0.000042
+```
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=f"{os.environ['PT_API_URL']}/v1/inference",
+    api_key=os.environ["PT_TOKEN"],
+)
+
+completion = client.chat.completions.create(
+    model="deepseek-v4.1-flash",
+    messages=[{"role": "user", "content": "What is 2 + 2? Answer with the number only."}],
+)
+print(completion.choices[0].message.content)  # 4
+print(completion.usage.cost)  # 3.96e-05
 ```
 
 The response is the OpenAI chat completion object. `usage.cost` is what the request cost, in USD.
 
-## Streaming
+## Pick a model
 
-Set `stream: true`. The response is server-sent events, ending with `data: [DONE]`. Ask for `stream_options.include_usage` to get a final chunk with `usage` (including `cost`). Lines starting with `:` are keepalive comments; skip them, as every SSE client does.
+Pick a model from the models list. It lists the models your organization can call, with their limits and prices. The list changes over time, so read it rather than hard-coding a model.
 
-```python
-stream = client.chat.completions.create(
-    model="glm-5.3-flash",
-    messages=[{"role": "user", "content": "Count from 1 to 5."}],
-    stream=True,
-    stream_options={"include_usage": True},
-)
-for chunk in stream:
-    if chunk.choices and chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")
-    if chunk.usage:
-        print("\ncost:", chunk.usage.cost)
+```ts
+const models = await client.models.list();
+for (const m of models.data) console.log(m.id);
 ```
+```python
+for m in client.models.list().data:
+    print(m.id)
+```
+```bash
+pt api /v1/inference/models
+```
+```curl
+curl "$PT_API_URL/v1/inference/models" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Each entry looks like this:
+
+```json
+{
+  "id": "deepseek-v4.1-flash",
+  "object": "model",
+  "owned_by": "platinum",
+  "name": "DeepSeek V4.1 Flash",
+  "context_length": 1000000,
+  "max_output_tokens": 65536,
+  "modalities": { "input": ["text", "image"], "output": ["text"] },
+  "capabilities": { "tools": true, "reasoning": true },
+  "reasoning_efforts": ["none", "low", "high", "max"],
+  "zdr": true,
+  "data_collection": "deny",
+  "pricing": { "input": …, "cached_input": …, "output": … }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Pass as `model`. |
+| `context_length` | Maximum prompt plus output tokens. |
+| `max_output_tokens` | Maximum output tokens per request. |
+| `modalities.input` | `text`, plus `image` on models that accept images. |
+| `reasoning_efforts` | The `reasoning_effort` values the model accepts. |
+| `zdr` | `true`: the model is served with zero data retention. |
+| `pricing` | USD per 1M tokens: `input`, `cached_input` and `output`. |
+
+## Create an inference key
+
+Create a key with the `inference` scope. `inference:read` lists models and usage. `inference:write` sends completions. `inference` grants both.
+
+1. In **Inference**, click **Create an inference key**.
+2. Copy the key. It is shown once.
+
+```ts
+// POST /v1/auth/api-keys with a key that may create keys (see the curl tab).
+```
+```python
+# POST /v1/auth/api-keys with a key that may create keys (see the curl tab).
+```
+```bash
+pt key create --name inference --scope inference
+```
+```curl
+curl -X POST "$PT_API_URL/v1/auth/api-keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "inference", "scopes": ["inference"]}'
+```
+
+See [API keys](api-keys.md).
+
+## Stream a response
+
+Stream a response by setting `stream: true`. Ask for `stream_options.include_usage` to get a final chunk with `usage`, `cost` included.
 
 ```ts
 const stream = await client.chat.completions.create({
@@ -105,11 +142,43 @@ for await (const chunk of stream) {
   if (chunk.usage) console.log("\ncost:", (chunk.usage as any).cost);
 }
 ```
+```python
+stream = client.chat.completions.create(
+    model="glm-5.3-flash",
+    messages=[{"role": "user", "content": "Count from 1 to 5."}],
+    stream=True,
+    stream_options={"include_usage": True},
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="")
+    if chunk.usage:
+        print("\ncost:", chunk.usage.cost)  # cost: 9.15e-05
+```
 
-## Tool calling
+The stream is server-sent events and ends with `data: [DONE]`. Lines that start with `:` are keepalive comments. OpenAI clients skip them.
 
-Pass `tools` as in the OpenAI API. Send the tool result back as a `tool` message.
+## Call tools
 
+Call tools by passing `tools` as in the OpenAI API. Send each result back as a `tool` message.
+
+```ts
+const tools = [{
+  type: "function" as const,
+  function: {
+    name: "get_weather",
+    description: "Weather for a city",
+    parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+  },
+}];
+const messages: any[] = [{ role: "user", content: "What is the weather in Paris? Use the tool." }];
+
+const first = await client.chat.completions.create({ model: "deepseek-v4.1-flash", messages, tools });
+const call = first.choices[0].message.tool_calls![0];
+messages.push(first.choices[0].message, { role: "tool", tool_call_id: call.id, content: '{"temp_c": 21, "sky": "sunny"}' });
+const final = await client.chat.completions.create({ model: "deepseek-v4.1-flash", messages, tools });
+console.log(final.choices[0].message.content);
+```
 ```python
 import json
 
@@ -125,17 +194,29 @@ messages = [{"role": "user", "content": "What is the weather in Paris? Use the t
 
 first = client.chat.completions.create(model="deepseek-v4.1-flash", messages=messages, tools=tools)
 call = first.choices[0].message.tool_calls[0]
-print(call.function.name, json.loads(call.function.arguments))
+print(call.function.name, json.loads(call.function.arguments))  # get_weather {'city': 'Paris'}
 
 messages += [first.choices[0].message, {"role": "tool", "tool_call_id": call.id, "content": '{"temp_c": 21, "sky": "sunny"}'}]
 final = client.chat.completions.create(model="deepseek-v4.1-flash", messages=messages, tools=tools)
 print(final.choices[0].message.content)
 ```
 
-## Vision
+## Send an image
 
-On models whose `modalities.input` includes `image`, send an `image_url` content part: an `https://` URL or a `data:` URL.
+Send an image to a model whose `modalities.input` includes `image`. Add an `image_url` content part with an `https://` URL or a `data:` URL.
 
+```ts
+const completion = await client.chat.completions.create({
+  model: "deepseek-v4.1-flash",
+  messages: [{
+    role: "user",
+    content: [
+      { type: "text", text: "Describe this image in one sentence." },
+      { type: "image_url", image_url: { url: "https://example.com/photo.png" } },
+    ],
+  }],
+});
+```
 ```python
 completion = client.chat.completions.create(
     model="deepseek-v4.1-flash",
@@ -143,90 +224,65 @@ completion = client.chat.completions.create(
         "role": "user",
         "content": [
             {"type": "text", "text": "Describe this image in one sentence."},
-            {"type": "image_url", "image_url": {"url": "https://platinum.dev/brand/platinum-app-icon-dark-512.png"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/photo.png"}},
         ],
     }],
 )
 ```
 
-## Reasoning effort
+Set `reasoning_effort` to one of the model's `reasoning_efforts` in the same way. Reasoning tokens are billed as output tokens.
 
-Set `reasoning_effort` to one of the model's `reasoning_efforts`. Lower effort answers faster with fewer reasoning tokens. Reasoning tokens are output tokens and are billed as such; the reasoning text is in `message.reasoning_content`.
+## Read your usage
 
+Read your organization's usage over the last `hours`. The answer has totals, a row per model, and a series: hourly up to 48 hours, daily beyond.
+
+```ts
+// GET /v1/inference/usage (see the curl tab).
+```
 ```python
-completion = client.chat.completions.create(
-    model="glm-5.3-flash",
-    reasoning_effort="low",
-    messages=[{"role": "user", "content": "Is 7 prime? Answer yes or no."}],
-)
+# GET /v1/inference/usage (see the curl tab).
 ```
-
-A value the model does not list returns `400`.
-
-## List models
-
-`GET /v1/inference/models` returns the models your organization can call, in order of preference.
-
 ```bash
-curl https://api.platinum.dev/v1/inference/models -H "Authorization: Bearer $PLATINUM_API_KEY"
+pt api /v1/inference/usage --query "hours=24"
 ```
-
-| Field | Meaning |
-|---|---|
-| `id` | Pass as `model` |
-| `name` | Display name |
-| `context_length` | Maximum prompt + output tokens |
-| `max_output_tokens` | Maximum output tokens per request |
-| `pricing` | USD per 1M tokens: `input`, `cached_input`, `output` |
-| `modalities.input` | `text`, plus `image` on vision models |
-| `capabilities` | `tools`, `reasoning` |
-| `reasoning_efforts` | Accepted `reasoning_effort` values |
-| `zdr` | `true`: zero data retention |
-| `data_collection` | `deny`: never used for training |
-
-## Usage and billing
-
-- **Metered per token** at the model's price: input, cached input and output. Cached input is the part of the prompt the model served from its prompt cache; it costs less. Repeat a long, stable prefix (system prompt, tool definitions, documents) at the start of your messages to benefit.
-- **Every response carries `usage.cost`** in USD; streams carry it on the final usage chunk.
-- **Billed to your credits** like every other Platinum resource, at the listed per-token price (input, cached input and output), on the billing page with your other usage. A request is refused with `402 insufficient_credits` when your balance is zero; nothing is sent upstream and nothing is charged. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
-- **An aborted stream** is billed for the tokens it produced.
-
-`GET /v1/inference/usage?hours=720` returns your organization's usage: totals, per model, and a series (hourly up to 48 h, daily beyond).
-
-```bash
-curl "https://api.platinum.dev/v1/inference/usage?hours=24" -H "Authorization: Bearer $PLATINUM_API_KEY"
+```curl
+curl "$PT_API_URL/v1/inference/usage?hours=24" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 ```json
 {
   "hours": 24, "days": 1, "bucket": "hour",
-  "totals": { "requests": 12, "input_tokens": 4810, "cached_input_tokens": 2048, "output_tokens": 913, "cost_usd": 0.0026 },
-  "models": [{ "model": "deepseek-v4.1-flash", "requests": 12, "input_tokens": 4810, "cached_input_tokens": 2048, "output_tokens": 913, "cost_usd": 0.0026 }],
-  "series": [{ "start": "2026-10-22T00:00:00.000Z", "requests": 0, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "cost_usd": 0 }]
+  "totals": { "requests": 2, "input_tokens": 88, "cached_input_tokens": 0, "output_tokens": 46, "cost_usd": 0.0000816 },
+  "models": [{ "model": "deepseek-v4.1-flash", "requests": 2, "input_tokens": 88, "cached_input_tokens": 0, "output_tokens": 46, "cost_usd": 0.0000816 }],
+  "series": [{ "start": "2026-12-03T18:00:00.000Z", "requests": 2, "input_tokens": 88, "cached_input_tokens": 0, "output_tokens": 46, "cost_usd": 0.0000816 }]
 }
 ```
 
-The dashboard **Inference** tab shows the same usage for 24 h, 7 d and 30 d, the model list with prices, quickstart snippets and a playground.
+The **Inference** tab shows the same usage for 24 hours, 7 days and 30 days.
 
-## Errors
+### When a request fails
 
-Errors from a model request use the OpenAI shape: `{"error": {"message", "type", "code"}}`. A request refused before it reaches a model gets `{"error": "<message>", "code": "<code>"}` instead: `401` (missing or invalid key), `403` for a key without the `inference` scope, and `402`.
+A request refused before it reaches a model gets `{"error": "<message>", "code": "<code>"}`. An error from the model request itself uses the OpenAI shape, `{"error": {"message", "type", "code"}}`.
 
-| Status | Meaning | What to do |
-|---|---|---|
-| `400` / `413` / `422` | The request is invalid (bad `messages`, context too long, unsupported `reasoning_effort`). The message explains why. | Fix the request. Do not retry unchanged. |
-| `401` | Missing or invalid API key | Check the key |
-| `403` `inference_not_enabled` | Inference was turned off for your organization | [Contact us](https://platinum.dev/contact) |
-| `403` scope | The key lacks the `inference` scope | Use a key with `inference` |
-| `404` | Inference is temporarily unavailable on this deployment | Retry later |
-| `402` `payment_required` | Your organization has never added credits by card; trial and promotion credit do not cover inference | Add credits by card |
-| `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit |
-| `429` | The model is busy | Retry with exponential backoff, starting at 1 s |
-| `503` | The model is temporarily unavailable | Retry with backoff |
-
-Inference retries internally before it returns `429` or `503`, so a retry after a short wait usually succeeds.
+| Status | Code | Meaning | What to do |
+| --- | --- | --- | --- |
+| 400, 413, 422 | | The request is invalid, such as a context that is too long. The message says why. | Fix the request. |
+| 402 | `payment_required` | Your organization has never bought credits. Trial and promotion credit cover compute only. | Buy credits. Inference unlocks within seconds. |
+| 402 | `insufficient_credits` | Your balance is empty. | Add credits. |
+| 403 | `insufficient_scope` | The key lacks the `inference` scope. | Use a key with `inference`. |
+| 403 | `inference_not_enabled` | This model is not enabled for your organization. | Pick another model from the list. |
+| 429 | | The model is busy. | Retry with backoff, starting at 1 second. |
+| 503 | | The model is unavailable for now. | Retry with backoff. |
 
 ## Limits
 
-- Context and output limits per model are in `GET /v1/inference/models`.
-- Inference requests do not count against the per-organization write rate limit; your spend limits apply instead.
+| Limit | Value |
+| --- | --- |
+| Context and output per request | Per model, in `context_length` and `max_output_tokens` |
+| Usage window | 1 to 2160 hours |
+
+Inference requests do not count against your organization's write rate limit.
+
+## Billing
+
+Each request is billed per token at the model's price: input, cached input and output. Cached input is the part of the prompt the model served from its cache, at a lower price. A stream that you abort is billed for the tokens it produced. See [Billing](billing.md) for how credits are charged, and `GET /v1/inference/models` for each model's price.

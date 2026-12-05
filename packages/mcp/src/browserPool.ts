@@ -43,6 +43,11 @@ export const CDP_URL_TTL_SECONDS = 600;
 const CONNECT_TIMEOUT_MS = 30_000;
 /** Opening a socket that has to wake a paused browser first. */
 const WAKE_TIMEOUT_MS = 120_000;
+/** After a connect that woke the browser, how long a refused upgrade is dialled again, and how often:
+ *  a browser's resume is a cold boot, and the edge refused the upgrades that beat its CDP server
+ *  (Dev 2026-12-03: the first connect after a pause failed, one 3 s later opened). */
+const WOKE_REDIAL_MS = 20_000;
+const WOKE_REDIAL_STEP_MS = 1_000;
 /** A URL closer than this to its expiry is not used for a new connection. */
 const URL_MIN_REMAINING_MS = 60_000;
 
@@ -91,6 +96,9 @@ export interface BrowserPoolOpts {
   urlTtlSeconds?: number;
   connectTimeoutMs?: number;
   wakeTimeoutMs?: number;
+  /** After a connect that woke the browser: how long, and how often, a refused upgrade is dialled again. */
+  wokeRedialMs?: number;
+  wokeRedialStepMs?: number;
   /** A nearer way to the socket a CDP URL names (same path and token), tried
    *  before the URL itself; undefined means dial the URL as given. */
   nearRoute?: (cdpUrl: string) => CdpRoute | undefined;
@@ -114,6 +122,8 @@ export class BrowserPool {
   readonly urlTtlSeconds: number;
   private readonly connectTimeoutMs: number;
   private readonly wakeTimeoutMs: number;
+  private readonly wokeRedialMs: number;
+  private readonly wokeRedialStepMs: number;
   private readonly nearRoute?: (cdpUrl: string) => CdpRoute | undefined;
 
   constructor(opts: BrowserPoolOpts = {}) {
@@ -123,6 +133,8 @@ export class BrowserPool {
     this.urlTtlSeconds = opts.urlTtlSeconds ?? CDP_URL_TTL_SECONDS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     this.wakeTimeoutMs = opts.wakeTimeoutMs ?? WAKE_TIMEOUT_MS;
+    this.wokeRedialMs = opts.wokeRedialMs ?? WOKE_REDIAL_MS;
+    this.wokeRedialStepMs = opts.wokeRedialStepMs ?? WOKE_REDIAL_STEP_MS;
     this.nearRoute = opts.nearRoute;
   }
 
@@ -297,14 +309,17 @@ export class BrowserPool {
   private async open(client: Platinum, e: Entry, notes: string[]): Promise<CdpConnection> {
     const id = e.browserId;
     // 1. A URL from create/resume, if it has life left. A refusal falls through to minting.
+    let cachedRefused = false;
     if (e.url && (e.urlExpiresAt ?? 0) - Date.now() > URL_MIN_REMAINING_MS) {
       const url = e.url;
       try {
         const conn = await this.dial(url, this.connectTimeoutMs);
         e.connExpiresAt = e.urlExpiresAt;
         return conn;
-      } catch {
+      } catch (err) {
         e.url = undefined;
+        // Refused while opening: on a paused browser this connect is what woke it.
+        cachedRefused = err instanceof CdpClosedError;
       }
     }
     e.url = undefined;
@@ -329,10 +344,23 @@ export class BrowserPool {
     //    Retry-After until it answers, and the client's own retries honour that,
     //    so a quick restart is waited out and a long one ends in that 503.
     const minted = await client.browsers.cdpUrl(id, { ttlSeconds: this.urlTtlSeconds });
+    // A connect that wakes a browser can be refused while its CDP server starts (the resume is a
+    // cold boot): dialled again for a while, on a refusal only, never after a timeout.
+    const redialUntil = waking || cachedRefused || status === 'resuming' ? Date.now() + this.wokeRedialMs : 0;
+    const dialWoken = async (): Promise<CdpConnection> => {
+      for (;;) {
+        try {
+          return await this.dial(minted.cdp_url, waking ? this.wakeTimeoutMs : this.connectTimeoutMs);
+        } catch (err) {
+          if (!(err instanceof CdpClosedError) || Date.now() + this.wokeRedialStepMs >= redialUntil) throw err;
+          await new Promise((r) => setTimeout(r, this.wokeRedialStepMs));
+        }
+      }
+    };
     try {
-      const conn = await this.dial(minted.cdp_url, waking ? this.wakeTimeoutMs : this.connectTimeoutMs);
+      const conn = await dialWoken();
       e.connExpiresAt = Date.parse(minted.expires_at) || Date.now() + this.urlTtlSeconds * 1000;
-      if (status === 'paused') notes.push(`browser ${id} was paused; connecting woke it (it bills again while running)`);
+      if (status === 'paused' || cachedRefused) notes.push(`browser ${id} was paused; connecting woke it (it bills again while running)`);
       else if (status === 'unresponsive') notes.push(`browser ${id} was unresponsive and its browser server restarted; tabs open before are gone`);
       else if (status !== 'running') notes.push(`browser ${id} was ${status}; connected`);
       return conn;

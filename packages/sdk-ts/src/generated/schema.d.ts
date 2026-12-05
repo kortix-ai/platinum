@@ -1508,6 +1508,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/folder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVFilesFolder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/move": {
         parameters: {
             query?: never;
@@ -1863,6 +1879,8 @@ export interface components {
             proxy?: components["schemas"]["BrowserProxyView"] | null;
             created_at: string;
             updated_at: string;
+            /** @description How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready. */
+            started_in_ms: number | null;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none. */
             metadata: {
                 [key: string]: string;
@@ -1884,7 +1902,7 @@ export interface components {
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1917,6 +1935,8 @@ export interface components {
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
+            console_events?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -2766,6 +2786,15 @@ export interface components {
             path: string;
             reason: string;
         };
+        /** @description Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted. */
+        OnBehalfOf: {
+            /** @description e.g. user, agent, system. */
+            kind: string;
+            /** @description An opaque id in the caller's system. */
+            id: string;
+            /** @description A display name. */
+            label: string;
+        };
         VolumeCommit: {
             id: string;
             volume_id: string;
@@ -2782,6 +2811,10 @@ export interface components {
                 id?: string | null;
                 mount_id?: string | null;
             };
+            /** @description Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with. */
+            on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+            /** @description Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs. */
+            message?: string | null;
             created_at: string;
             logical_bytes?: number;
             file_count?: number;
@@ -4390,6 +4423,10 @@ export interface operations {
             query: {
                 path: string;
                 recursive?: boolean;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: never;
             path: {
@@ -4932,6 +4969,11 @@ export interface operations {
                      * @enum {string}
                      */
                     cdp_access?: "full" | "restricted";
+                    /**
+                     * @description false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on("pageerror") never fires; page.on("console") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
@@ -6632,6 +6674,10 @@ export interface operations {
                 overwrite?: boolean;
                 mode?: string;
                 mtime_ms?: number;
+                on_behalf_of_kind?: string;
+                on_behalf_of_id?: string;
+                on_behalf_of_label?: string;
+                message?: string;
             };
             header?: {
                 /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
@@ -6798,6 +6844,10 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
+                    message?: string | null;
                 };
             };
         };
@@ -8626,6 +8676,10 @@ export interface operations {
                     dst: string;
                     recursive?: boolean;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };
@@ -8637,6 +8691,53 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesFolder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The folder, created with any missing parents. */
+                    path: string;
+                    /** @description Shared volumes: the folder's mode. */
+                    mode?: number;
+                    /** @description Shared volumes: its modification time, unix ms. */
+                    mtime_ms?: number;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitResult"] & {
+                        files?: number;
+                        path?: string;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -8663,6 +8764,10 @@ export interface operations {
                     src: string;
                     dst: string;
                     overwrite?: boolean;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };
@@ -8697,7 +8802,12 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
+                };
             };
         };
         responses: {
@@ -8709,6 +8819,10 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CommitResult"] & {
                         files?: number;
+                        /** @description Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call's pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent. */
+                        on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                        /** @description Paired with on_behalf_of: read from the same commit. */
+                        message?: string | null;
                     };
                 };
             };
@@ -8801,6 +8915,10 @@ export interface operations {
                 "application/json": {
                     /** @description A commit id or tag. */
                     to: string;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
+                    /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
+                    message?: string | null;
                 };
             };
         };

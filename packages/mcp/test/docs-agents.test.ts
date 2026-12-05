@@ -14,15 +14,17 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 
 async function registered(permissions: Permission[]): Promise<string[]> {
   const { client, close } = await connectServer(pt(routeMock([]).fetch), { permissions });
-  const names = (await client.listTools()).tools.map((t) => t.name).sort();
+  // Browser tools are not in a published release yet, so the docs leave them out.
+  const names = (await client.listTools()).tools.map((t) => t.name).filter((n) => !n.startsWith('browser_')).sort();
   await close();
   return names;
 }
 
 describe('docs/agents.md tool table', () => {
-  for (const group of ALL_PERMISSIONS) {
+  // solve only registers browser tools.
+  for (const group of ALL_PERMISSIONS.filter((g) => g !== 'solve')) {
     it(`the ${group} row names exactly the tools the ${group} group registers`, async () => {
-      const row = DOC.split('\n').find((l) => l.startsWith(`| **${group}** |`));
+      const row = DOC.split('\n').find((l) => l.startsWith(`| \`${group}\` |`));
       expect(row, `docs/agents.md has a row for ${group}`).toBeTruthy();
       const documented = [...row!.split('|')[3].matchAll(/`([a-z_]+)`/g)].map((m) => m[1]).sort();
       expect(documented).toEqual(await registered([group]));
@@ -30,7 +32,7 @@ describe('docs/agents.md tool table', () => {
   }
 
   it('the fresh-setup count is what the default grant registers', async () => {
-    const m = DOC.match(/A fresh setup grants `([a-z,]+)` \((\d+) tools\)/);
+    const m = DOC.match(/The default grant is `([a-z,]+)`, which gives (\d+) tools/);
     expect(m, 'docs/agents.md states the default grant and its tool count').toBeTruthy();
     expect(m![1]).toBe(DEFAULT_PERMISSIONS.join(','));
     expect(Number(m![2])).toBe((await registered([...DEFAULT_PERMISSIONS])).length);

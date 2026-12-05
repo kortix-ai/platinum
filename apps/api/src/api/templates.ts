@@ -39,7 +39,7 @@ import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { FLOATING_TAGS, floatingImageRefusal } from '../imageTag';
-import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, captureCondition, captureEnv } from './templateSpecSteps';
+import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, captureCondition, captureEnv, entrypointFor, scopedEntrypoint } from './templateSpecSteps';
 // ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
 export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
@@ -1145,7 +1145,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          imageRefZ,
-      entrypoint:     templateCmd.optional(),
+      entrypoint:     entrypointFor(auth).optional(),
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
@@ -1183,6 +1183,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (orgId ULIDs are uppercase). ULIDs are case-insensitive, stays unique.
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
+    scopedEntrypoint(scope.orgId, body.entrypoint);
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const expectedKernel = '/var/platinum/data/templates/_kernel/vmlinux';
@@ -1279,7 +1280,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       base_image:     imageRefZ,
       steps:          specSteps.default([]),
-      entrypoint:     templateCmd.optional(),
+      entrypoint:     entrypointFor(auth).optional(),
       ready_cmd:      templateCmd.optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
@@ -1307,6 +1308,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Lowercased — see /from-image comment. podman image tags reject uppercase.
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
+    scopedEntrypoint(scope.orgId, body.entrypoint);
     const tplDirName = templateDirName(scope.orgId, body.name);
     const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const admission = await admitBaseTemplateBuild(auth, {
@@ -1430,7 +1432,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
-      entrypoint:      templateCmd.optional(),
+      entrypoint:      entrypointFor(auth).optional(),
       region:          z.string().min(1).max(64).optional(),
       // Stateful capture, same shape as register/derive — lets ANY client mark
       // its built base template warm-bakeable without admin help (parity with
@@ -1450,6 +1452,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplId = `tpl_${ulid()}`;
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
+    scopedEntrypoint(scope.orgId, body.entrypoint);
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const admission = await admitBaseTemplateBuild(auth, {
@@ -1852,13 +1855,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb: z.number().int().min(128).max(32768).optional(),
       default_disk_gb:z.number().int().min(1).max(100).optional(),
       ready_cmd:      templateCmd.nullable().optional(),
-      entrypoint:     templateCmd.nullable().optional(),
+      entrypoint:     entrypointFor(auth).nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
     if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    scopedEntrypoint(tpl.orgId, body.entrypoint);
     // Editing a runner edits what every cell of the org boots (its entrypoint,
     // its ready command): Worker access, as creating one is.
     if (isCellRunnerName(tpl.name) && !workerAccessAllowed(auth)) {

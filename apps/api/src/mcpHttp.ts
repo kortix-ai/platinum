@@ -5,7 +5,7 @@
 // published @platinum-dev/mcp package and all control-plane calls still travel
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
-import { discoveryApiUrl, HOSTED_API_URL, publicApiUrl } from './publicUrl';
+import { discoveryApiUrl, publicApiUrl, publicApiUrlForHost } from './publicUrl';
 import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute, type Permission } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
@@ -108,8 +108,14 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const groups = hostedPermissions(requestUrl);
   if (groups.error) return Response.json({ error: groups.error, code: 'invalid_permissions' }, { status: 400 });
 
-  const requestOrigin = requestUrl.origin;
-  const apiUrl = publicApiUrl(process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : requestOrigin);
+  // The tools call this control plane back at its own public URL. Unset, a
+  // production control plane (TLS ends in front of it, so the request reads
+  // http://) uses https://<the request's Host>, as its install commands do; a
+  // self-hosted one also runs with PT_PRODUCTION=1 and must never be sent to
+  // the hosted API.
+  const apiUrl = process.env.PT_PRODUCTION === '1'
+    ? publicApiUrlForHost(requestUrl.host)
+    : publicApiUrl(requestUrl.origin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
   const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions });
   const transport = newMcpTransport();

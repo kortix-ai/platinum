@@ -34,7 +34,7 @@ import { Button, Segmented } from '@/components/ui/button';
 import { Frame } from '@/components/ui/data';
 import { Input, NativeSelect } from '@/components/ui/field';
 import { addKnown, agentOf, ago, applyEvent, hostOf, seedEntries, tabName, urlLabel } from './browser-tabs';
-import { PAGE_STEP, fetchUpTo, moreLabel, nextStep } from './browser-list';
+import { PAGE_STEP, fetchUpTo, medianStart, moreLabel, nextStep, startLabel } from './browser-list';
 
 const h = React.createElement as any;
 
@@ -403,7 +403,9 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
         b.region && h('span', null, h(Svg, { n: 'globe' }), b.region),
         sbx?.cpu != null && h('span', null, h(Svg, { n: 'cpu' }), sbx.cpu + ' vCPU'),
         ram != null && h('span', null, h(Svg, { n: 'mem' }), (ram / 1024).toFixed(ram % 1024 ? 1 : 0) + ' GiB'),
-        h('span', null, h(Svg, { n: 'clock' }), ui.fmtDate(b.created_at))),
+        h('span', null, h(Svg, { n: 'clock' }), ui.fmtDate(b.created_at)),
+        b.started_in_ms != null && h('span', { title: 'How long the create took, from the request to taking CDP connections' },
+          h(Svg, { n: 'rotate' }), 'started in ' + startLabel(b.started_in_ms))),
       live.tabs.length > 0 && section('Tabs · ' + live.tabs.length, h(FollowToggle, { live }), h(TabList, { live })),
       b.status !== 'failed' && section('Activity', null, h(Activity, { trail: live.trail })),
       section('Connect', null, h(Connect, { api, ui, browser: b, onRotated: () => { live.restart(); setTick((x) => x + 1); } })),
@@ -720,11 +722,14 @@ export function BrowsersTab({ api, me, ui }) {
     finally { setBusy(b.id, null); reload(); }
   };
 
-  const cols = 5;
+  const cols = 6;
+  const median = medianStart(rows);
   return h(React.Fragment, null,
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1' }),
+      h('div', { className: 'flex-1 text-[13px] text-zinc-500' },
+        median && h('span', { title: 'Median of how long these browsers took to start, from the request to taking CDP connections' },
+          'Median start ', h('span', { className: 'text-zinc-300 tabular-nums' }, startLabel(median.ms)), ` · ${median.n} browser${median.n === 1 ? '' : 's'}`)),
       // An empty list's own empty state carries the one "New browser"; while
       // loading the header keeps its place hidden so nothing flashes or shifts.
       // A failed load keeps it, so there is always a way to create.
@@ -743,7 +748,7 @@ export function BrowsersTab({ api, me, ui }) {
           h('table', { className: 'w-full data-table' },
             h('thead', { className: 'bg-zinc-950 text-zinc-500' },
               h('tr', null,
-                h('th', null, 'browser'), h('th', null, 'status'), h('th', null, 'region'), h('th', null, 'created'),
+                h('th', null, 'browser'), h('th', null, 'status'), h('th', { title: 'How long the create took' }, 'start'), h('th', null, 'region'), h('th', null, 'created'),
                 h('th', { className: 'text-right' }, 'actions'))),
             h('tbody', { className: 'divide-y divide-zinc-900' },
               loading && rows.length === 0
@@ -753,6 +758,7 @@ export function BrowsersTab({ api, me, ui }) {
                     return h('tr', { key: b.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(b.id) },
                       h('td', { className: 'text-zinc-200 ' + (b.name ? '' : 'font-mono text-[13px]') }, label(b)),
                       h('td', null, h(ToneBadge, { cls: badgeClass(b.status) }, busy || b.status)),
+                      h('td', { className: 'text-zinc-400 text-[13px] tabular-nums whitespace-nowrap' }, startLabel(b.started_in_ms)),
                       h('td', { className: 'text-zinc-400 text-[13px]' }, b.region || '—'),
                       h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(b.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },

@@ -1,154 +1,239 @@
 ---
 icon: Camera
-title: Snapshots & persistence
-sidebarTitle: "Snapshots & forks"
-description: Snapshot, restore, clone and fork a running Platinum sandbox, back it up, and see exactly what each operation keeps.
+title: Snapshots & forks
+description: Snapshot a running sandbox's disk, roll it back, clone or fork it into new sandboxes, and back it up off its host.
 ---
 
-Fork a running Platinum sandbox in one call: the parent keeps running, and the fork boots from a copy of its disk. A snapshot is that copy, a full image of a sandbox's disk at one point in time. Restore rolls a sandbox back to it, and clone boots new sandboxes from it, as many as you need for parallel attempts. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) or with the API below.
+A snapshot is a copy of a running sandbox's disk at one moment. Use it to roll a sandbox back, or to boot new sandboxes from the same state for parallel attempts.
 
-## Take, list, restore, and delete snapshots
+Take snapshots in the **Snapshots** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A snapshot holds the disk only: memory and processes are not in it.
 
-The sandbox must be `running` before you snapshot it. `restore` rolls the sandbox back. It uses the latest snapshot unless you pass an id.
+## Quickstart
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
-const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-const sbx = await client.sandboxes.connect("sbx_01K…");
 
+const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+const sbx = await client.sandboxes.create({ template: "pt-base" }, { waitForRunning: true });
+
+const f = await sbx.fork();
+// { id: "sbx_…", forked_from: "sbx_…", snapshot_id: "snap_…", state: "resuming", … }
+const copy = await client.sandboxes.connect(f.id);
+await copy.waitRunning({ timeoutMs: 120_000 });
+
+await copy.delete();
+await sbx.delete();
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+sbx = client.sandboxes.create(template="pt-base", wait_for_running=True)
+
+f = sbx.fork()
+copy = client.sandboxes.connect(f["id"])
+copy.wait_running(timeout=120)
+
+copy.delete()
+sbx.delete()
+```
+
+The fork is a new sandbox booted from a copy of the source's disk. The source keeps running.
+
+## Pick an operation
+
+| Operation | You get | Use it to |
+|---|---|---|
+| `snapshot` → `restore` | the same sandbox, rolled back to the snapshot | undo changes |
+| `snapshot` → `clone` | a new sandbox from a snapshot you took | start many copies of a prepared state |
+| `fork` | a new sandbox from the disk as it is now | branch a running sandbox in one call |
+| `backup` → `restore-from-backup` | the same sandbox from its off-host copy | recover from a lost host |
+
+All four start from the disk alone. Processes start again, and `/tmp` is empty. Only [stop and start](sandboxes-lifecycle.md) keep memory and processes.
+
+## Take a snapshot
+
+In the dashboard, open the sandbox, go to **Snapshots**, and click **Snapshot now**.
+
+Take a snapshot of a `running` sandbox. A snapshot stays until you delete it or its sandbox.
+
+```ts
 const snap = await sbx.snapshot();
+// { id: "snap_…", sandbox_id: "sbx_…", size_bytes: 2147483685, took_ms: 43, signed: true }
 const snaps = await sbx.listSnapshots();
-await sbx.restore({ snapshotId: snap.id });
-await sbx.waitRunning();
 await sbx.deleteSnapshot(snap.id);
 ```
 ```python
-from platinum import Platinum
-client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
-sbx = client.sandboxes.connect("sbx_01K…")
-
 snap = sbx.snapshot()
 snaps = sbx.list_snapshots()
-sbx.restore(snapshot_id=snap["id"])
-sbx.wait_running()
 sbx.delete_snapshot(snap["id"])
 ```
 ```bash
 pt sandbox snapshot $SBX
 pt sandbox snapshots $SBX
-pt sandbox restore $SBX --snapshot snap_…
 pt sandbox snapshot-rm $SBX snap_…
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/snapshot" -H "Authorization: Bearer $PT_TOKEN"
-curl "$PT_API_URL/v1/sandboxes/$SBX/snapshots" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"snapshot_id": "snap_…"}'
-curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/snapshot" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/sandboxes/$SBX/snapshots" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-- A restore deletes files created after the snapshot. Files deleted after the snapshot come back.
-- Scrub flags wipe secrets from the sandbox's disk before the snapshot is taken, so a clone of it never sees them. They change the running sandbox too.
-  - `scrub_env: ["KEY", …]` removes those variables from `/etc/pt-env` and `/etc/environment`, and from s6's envdir when it is on disk. A clone boots without them.
-  - `clear_ssh_keys: true` empties every user's `authorized_keys` and deletes their private keys (`~/.ssh/id_*` and any other file in `.ssh` holding a private key). Public keys, `known_hosts` and `config` stay.
-  - `clear_tmp: true` empties `/tmp` and `/var/tmp`.
-  - The snapshot fails instead of capturing a secret it could not remove.
-  - A sandbox whose template predates the agent that can scrub gets `409 scrub_unsupported_agent`: rebuild the template and snapshot a sandbox created from it. If the agent does not answer its capability probe, the answer is `503 scrub_unverifiable`; retry.
-- Each snapshot is a full disk copy. It stays until you delete it.
+### Remove secrets before the snapshot
 
-## Clone or fork a sandbox
+Pass scrub flags to remove secrets from the disk before the copy. They change the running sandbox too.
 
-`clone` boots a **new** sandbox from one of this sandbox's snapshots. It uses the latest snapshot when you omit the id. `fork` takes a snapshot and clones it in one call.
+```ts
+const snap = await sbx.snapshot({ scrub_env: ["API_TOKEN"], clear_ssh_keys: true, clear_tmp: true });
+```
+```python
+snap = sbx.snapshot(scrub_env=["API_TOKEN"], clear_ssh_keys=True, clear_tmp=True)
+```
+```bash
+# no CLI flag: use the SDK or cURL tab
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/snapshot" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"scrub_env":["API_TOKEN"],"clear_ssh_keys":true,"clear_tmp":true}'
+```
 
-Each fork reserves the parent's full cpu, ram, and disk. Capacity limits how far you can fan out.
+| Flag | What it removes |
+|---|---|
+| `scrub_env` | Those environment variables, from every file the sandbox wrote them to. |
+| `clear_ssh_keys` | Every user's `authorized_keys` and private keys. |
+| `clear_tmp` | The contents of `/tmp` and `/var/tmp`. |
+
+## Restore a snapshot
+
+Roll a `running` sandbox back to a snapshot. With no id, it uses the latest snapshot.
+
+```ts
+await sbx.restore({ snapshotId: snap.id });
+// { id: "sbx_…", snapshot_id: "snap_…", state: "resuming" }
+await sbx.waitRunning({ timeoutMs: 120_000 });
+```
+```python
+sbx.restore(snapshot_id=snap["id"])
+sbx.wait_running(timeout=120)
+```
+```bash
+pt sandbox restore $SBX --snapshot snap_…
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"snapshot_id":"snap_…"}'
+```
+
+Files created after the snapshot are gone. Files deleted after it come back. The sandbox boots again from the restored disk.
+
+## Clone a snapshot
+
+Boot a new sandbox from one of this sandbox's snapshots. With no id, it uses the latest snapshot.
 
 ```ts
 const c = await sbx.clone({ snapshotId: snap.id });
-const f = await sbx.fork();
-const child = await client.sandboxes.connect(f.id);
-await child.waitRunning();
+const copy = await client.sandboxes.connect(c.id);
+await copy.waitRunning({ timeoutMs: 120_000 });
 ```
 ```python
 c = sbx.clone(snapshot_id=snap["id"])
-f = sbx.fork()
-child = client.sandboxes.connect(f["id"])
-child.wait_running()
+copy = client.sandboxes.connect(c["id"])
+copy.wait_running(timeout=120)
 ```
 ```bash
 pt sandbox clone $SBX --snapshot snap_…
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"snapshot_id":"snap_…"}'
+```
+
+A clone has the size of its source, counts against your organization's total, and keeps the source's [cleanup timers](sandboxes-auto-stop.md).
+
+## Fork a sandbox
+
+In the dashboard, open the menu of a running sandbox and click **Fork**.
+
+Fork a `running` sandbox to snapshot it and boot a copy in one call.
+
+```ts
+const f = await sbx.fork();
+```
+```python
+f = sbx.fork()
+```
+```bash
 pt sandbox fork $SBX
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"snapshot_id": "snap_…"}'
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{}'
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_…","forked_from":"sbx_…","snapshot_id":"snap_…","state":"resuming",…}
 ```
 
-The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
+The source keeps running. The copy has the source's size and [cleanup timers](sandboxes-auto-stop.md), and counts against your organization's total.
 
-A clone or fork keeps the parent's `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` and `auto_resume`.
+## Back up a sandbox
 
-Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](volumes.md). A volume keeps its own history. `clone` and `fork` fail with `volume_busy` while the source has volumes mounted: detach them first, then attach them to the new sandbox.
-
-## Back up and restore from backup
-
-`backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.
-
-`restore-from-backup` **cold-boots** the latest completed backup, and answers `409` until one has completed. Files as of the backup survive. Process state does not.
+A backup copies a running sandbox's disk off its host. Platinum takes backups for you. Call `backup` when you need a fresher copy.
 
 ```ts
-const b = await sbx.backup();
-const r = await sbx.restoreFromBackup();
+await sbx.backup();
+// { id: "sbx_…", backup_state: "pending" }
+await sbx.restoreFromBackup();
+// { id: "sbx_…", state: "restoring", … }
 ```
 ```python
-b = sbx.backup()
-r = sbx.restore_from_backup()
+sbx.backup()
+sbx.restore_from_backup()
 ```
 ```bash
 pt sandbox backup $SBX
 pt sandbox restore-from-backup $SBX
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Call `backup` yourself when you need a fresher copy than the automatic schedule gives.
-
-### Know what a backup protects
+`restore-from-backup` boots the sandbox from its latest completed backup.
 
 | Property | Automatic backups |
 |---|---|
-| When | Only while the sandbox is `running`. The first one about 3 minutes after the sandbox is created, then whenever the last completed backup is older than `backup_interval_min` (default `60`). `0` turns automatic backups off; a manual `backup` still works. |
-| What | The root disk. Memory and running processes are not backed up. |
-| How many | One per sandbox. Each backup overwrites the last, so there is no backup history. Use [snapshots](#take-list-restore-and-delete-snapshots) for points in time. |
-| Not covered | Sandboxes whose root disk is a [volume](volumes.md) (the volume keeps its own copy), and runtimes without snapshot support. |
+| When | While the sandbox is `running`: about 3 minutes after create, then each time the last backup is older than `backup_interval_min` (60 by default). |
+| What | The disk. Memory and processes are not backed up. |
+| How many | One per sandbox. Each backup replaces the last. Use snapshots for points in time. |
+| Turn off | Create the sandbox with `backup_interval_min: 0`. A `backup` call still works. |
 
-When a host is lost:
+When a sandbox's host stops answering for 10 minutes, Platinum restores the sandbox on another host from its backup. It does so only when the backup is at most 1.5 × `backup_interval_min` old: 90 minutes by default. Disk writes after the backup are lost. With an older backup, or none, the sandbox goes to `failed-start` and its backup stays. Call `restore-from-backup` to accept the older copy.
 
-- After the host has been silent for 10 minutes, each of its running sandboxes is restored on another host from its backup. This happens only when that backup is at most 1.5 × `backup_interval_min` old (90 minutes at the default). With `backup_interval_min: 0`, a manual backup is restored whatever its age.
-- Disk writes made after that backup are lost, and so is all memory. At the default interval that can be up to about 90 minutes of disk writes.
-- With an older backup, or none, the sandbox goes to `failed-start` instead. Its disk stays on the lost host, and any backup stays in storage. Call `restore-from-backup` to accept the older copy.
-- A `stop` answers before its snapshot has finished copying off the host. If the host is lost before that copy completes, `start` answers `503` with `code: "relocation_snapshot_unavailable"`. Call `restore-from-backup` to boot the last backup (disk only) on another host.
+## Limits
 
-## Compare what survives what
+| Limit | Value |
+|---|---|
+| Snapshots per sandbox | 32 |
+| Snapshots per organization | 256 |
+| Snapshot rate per sandbox | a burst of 5, then 1 per second |
+| `backup_interval_min` | 0 to 43,200 |
 
-| Operation | You get | Use when |
+## Errors
+
+| Status | `code` | Cause |
 |---|---|---|
-| [`stop` / `start`](sandboxes.md) | the same sandbox, its memory and running processes; `restore` says if only the disk came back | pause work, bill only the disk |
-| [`archive`](sandboxes.md#archive) | the same sandbox, restored on next `start` | stopped for days, keep it cheap |
-| `backup` → `restore-from-backup` | the same sandbox on a fresh host | host loss, disaster recovery |
-| `snapshot` → `restore` | the sandbox rolled back to a point in time | checkpoints, undo |
-| `clone` | a **new** sandbox from a snapshot | duplicate a prepared sandbox |
-| `fork` | a **new** sandbox beside the running parent | branch a live sandbox |
+| `404` | none | The sandbox has no snapshot with that id. |
+| `409` | `volume_busy` | A clone or fork source has [volumes](volumes.md) mounted. Detach them, copy, then mount them on the copy. |
+| `409` | `sandbox_not_running` | Snapshot, restore and fork need a `running` sandbox. |
+| `409` | `snapshot_limit` | 32 snapshots on the sandbox, or 256 in the organization. Delete one. |
+| `409` | `scrub_unsupported_agent` | The template is too old to scrub. Rebuild it. |
+| `409` | none | `restore-from-backup` on a sandbox with no backup. |
+| `429` | `pool_exceeded` | The copy would pass your organization's total. Stop or delete sandboxes. |
+| `429` | `rate_limited` | Over the snapshot rate. |
+| `503` | `capacity` | A clone boots on its source's host, and that host is full. Try again later, or use `fork`. |
+| `503` | `scrub_unverifiable` | The sandbox did not answer the scrub check. Try again. |
 
-Only `stop`/`start` and `archive` keep memory and running processes. The other operations start from disk alone. Processes restart and `/tmp` does not survive.
+## Billing
 
-## See also
-
-- **[Sandboxes](sandboxes.md)** — stop/start, archive, `auto_archive_days`, lifecycle states
-- **[Templates](templates.md)** — build routes, stateful capture, warm spawns
-- **[Volumes](volumes.md)** — persistent, versioned disks shared across sandboxes
-- **[RL environments, cloned per rollout](/blog/rl-environments-fork)** — snapshot a prepared environment once, clone a sandbox per rollout
-- **[API reference](/docs/api)** — full request/response shapes
+A snapshot you take bills the blocks it holds on disk until you delete it or its sandbox. A clone or a fork is a new sandbox and bills as one. See [Billing](billing.md#snapshots-and-volumes) for rates.

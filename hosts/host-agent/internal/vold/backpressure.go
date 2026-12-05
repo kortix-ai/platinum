@@ -8,7 +8,9 @@ package vold
 //     (UnsavedSince), across a daemon restart too (epochRec.FirstWrite).
 //     It goes to the control plane in the heartbeat (volSave, host-agent).
 //   - Alert: past Policy.RpoAlertS, vold.rpo_breach with the mount, the
-//     volume and the last commit error, at most once an hour per mount.
+//     volume and the last commit error, at most once an hour per mount;
+//     while the first commit try is still retrying, only rpoInFlightGrace
+//     past it (breachDue).
 //   - Bounded RPO (M0, Policy.RpoTargetS, docs/internal/vol-rpo.md): the
 //     mount projects its unsaved age (the oldest unsaved write's age plus
 //     its dirty bytes over how fast its commits drain them, noteDrain) and
@@ -491,12 +493,39 @@ func (m *Mount) rpoCheck(now time.Time) {
 		m.warnOnce(&m.bpAlert, &m.bpWarned, now, "vold.rpo_backpressure", fmt.Errorf("a volume mount's unsaved writes passed the RPO limit; its writes are slowed until a commit lands (unsaved %s, %d dirty bytes, %s): %s",
 			age.Round(time.Second), dirty, throttleText(rate), why()), age)
 	}
-	// The breach is judged by the worst the age could be.
-	if worst := now.Sub(since); alertS > 0 && worst > time.Duration(alertS)*time.Second {
+	// The breach is judged by the worst the age could be, and pages only
+	// once the commit path has had its say (breachDue).
+	if worst := now.Sub(since); alertS > 0 && m.breachDue(worst, time.Duration(alertS)*time.Second, at) {
 		// One message that does not change with the duration, so the
 		// alerts group instead of paging per mount per minute.
 		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", why()), worst)
 	}
+}
+
+// rpoInFlightGrace is how far past the RPO a commit try still in flight,
+// with no try failed since the oldest unsaved write, may run before the
+// breach alerts. It covers the store's retries of one stalled object (three
+// short rounds and three cut at the per-request deadline, about 50 s for a
+// small one: volimg putDeadline). On 2026-12-03 one map segment PUT hung
+// ~70 s before a 500, the next round landed a second later and nothing was
+// lost, yet the breach paged. The breach is still counted at once by the
+// control plane (aec_vol_rpo_mounts_breached); only the page waits.
+const rpoInFlightGrace = time.Minute
+
+// breachDue reports whether unsaved writes worst old, past the alert
+// threshold limit, are a breach to alert: no commit try in flight (nothing
+// is saving them), a try failed since the oldest unsaved write at (its
+// retries were spent), or the try in flight has run rpoInFlightGrace past
+// the limit.
+func (m *Mount) breachDue(worst, limit time.Duration, at int64) bool {
+	if worst <= limit {
+		return false
+	}
+	if m.commitSince.Load() == 0 || worst > limit+rpoInFlightGrace {
+		return true
+	}
+	f := m.failedAt.Load()
+	return f != 0 && f >= at
 }
 
 // judgedAge is the unsaved age the throttle and the at-risk warning go by.

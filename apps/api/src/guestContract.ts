@@ -105,7 +105,10 @@ export const GUEST_CONTRACT = 6;
  *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
  *  a host still running the old script would bake the old pt-init under the
  *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'f8fc719668ed90b9bf641ae45d5e320a39d930a738b30e1b665e40b8e10fd2e5';
+/* 2026-12-03 (no GUEST_CONTRACT bump, #3971): the build log shows an explicit
+ *  entrypoint's first 200 characters and its length instead of all of it (a global
+ *  template's may be 64 KiB). Nothing that reaches a guest changes. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd796c928e8973ae5dc07d4291d3fc72ea2d7dc376c709a7fe45f8a77f4650c95';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
