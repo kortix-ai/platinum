@@ -1694,6 +1694,7 @@ class SandboxCreated(BaseModel):
     pool: str | None = Field(None, description='Host pool requested; null = none.')
     pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
+    expires_at: AwareDatetime | None = Field(None, description='Present when the create set ttl_seconds: the sandbox is deleted at this time.')
     exposed: list[ExposedPort] | None = None
     volume_mounts: list[VolumeMount] | None = None
     mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')
@@ -1763,6 +1764,7 @@ class SandboxState(BaseModel):
     orgId: str | None = None
     templateId: str | None = None
     hostId: str | None = None
+    expires_at: AwareDatetime | None = Field(None, description='Hard lifetime (ttl_seconds): deleted at this time; null = none.')
     state: State
     type: Type3 | None = None
     region: str | None = None

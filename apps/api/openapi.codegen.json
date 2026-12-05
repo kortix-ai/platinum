@@ -2426,6 +2426,14 @@
               "null"
             ]
           },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Hard lifetime (ttl_seconds): deleted at this time; null = none."
+          },
           "state": {
             "type": "string",
             "enum": [
@@ -2888,6 +2896,11 @@
               "null"
             ],
             "description": "Host pool it landed in ('general' or the requested pool)."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present when the create set ttl_seconds: the sandbox is deleted at this time."
           },
           "exposed": {
             "type": "array",
@@ -5758,6 +5771,12 @@
                     "exclusiveMinimum": 0,
                     "maximum": 1000000,
                     "description": "Spend cap for this sandbox over its life, in dollars; null removes it."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "description": "A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged."
                   }
                 }
               }
@@ -8842,6 +8861,12 @@
                     "minimum": 0,
                     "maximum": 43200,
                     "description": "Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "description": "Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime."
                   },
                   "metadata": {
                     "type": "object",

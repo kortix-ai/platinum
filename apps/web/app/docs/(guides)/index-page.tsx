@@ -35,6 +35,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/sandboxes', title: 'Create & manage', desc: 'Create, stop, resume, resize, archive, and delete.' },
       { href: '/docs/snapshots', title: 'Snapshots & forks', desc: 'Snapshot, restore, clone, fork, and back up a sandbox.' },
       { href: '/docs/networking', title: 'Ports & preview URLs', desc: 'Expose ports with signed preview URLs; control egress.' },
+      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
     ],
   },
@@ -66,7 +67,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
   {
     label: 'Account',
     items: [
-      { href: '/docs/secrets', title: 'Secrets', desc: 'Credentials a sandbox can spend but never holds.' },
       { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
       { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
       { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
