@@ -1551,7 +1551,7 @@ describe('files.write in parts', () => {
     await new Sandbox(dn, 'sbx_1').files.write('/w/out.txt', 'abcdefghij');
     const parts = putPaths(calls).filter((p) => p !== '/w/out.txt');
     expect(parts.length).toBe(3);
-    for (const [i, p] of parts.entries()) expect(p).toMatch(new RegExp(`^/w/\\.out\\.txt\\.pt-part-[0-9a-f]{12}-${i}$`));
+    for (const [i, p] of parts.entries()) expect(p).toMatch(new RegExp(`^/w/\\.pt-part-[0-9a-f]{12}-${i}$`));
     const bodies = await Promise.all(calls.filter((c) => parts.includes(c.url.searchParams.get('path')!))
       .sort((a, b) => a.url.searchParams.get('path')!.localeCompare(b.url.searchParams.get('path')!)).map((c) => bodyText(c.body)));
     expect(bodies).toEqual(['abcd', 'efgh', 'ij']);
@@ -1572,7 +1572,7 @@ describe('files.write in parts', () => {
     const [join] = execArgv(calls);
     expect(join[2]).toContain('mv -f -- "$t" "$d"');
     expect(join[4]).toBe('/big.bin');
-    expect(join[5]).toMatch(/^\/\.big\.bin\.pt-part-[0-9a-f]{12}-all$/);
+    expect(join[5]).toMatch(/^\/\.pt-part-[0-9a-f]{12}-all$/);
     expect(join.slice(6)).toEqual(putPaths(calls));
   });
 
@@ -1582,15 +1582,61 @@ describe('files.write in parts', () => {
     const argv = execArgv(calls);
     expect(argv.length).toBe(1);
     expect(argv[0].slice(0, 3)).toEqual(['rm', '-f', '--']);
-    expect([...argv[0].slice(3)].sort()).toEqual(putPaths(calls));
-    expect(argv[0].slice(3).every((p) => /^\.rel\.bin\.pt-part-[0-9a-f]{12}-[0-2]$/.test(p))).toBe(true);
+    expect(argv[0].slice(3).filter((p) => !p.endsWith('-all')).sort()).toEqual(putPaths(calls));
+    expect(argv[0].slice(3).every((p) => /^\.pt-part-[0-9a-f]{12}-([0-2]|all)$/.test(p))).toBe(true);
   });
 
-  test('a join that exits non-zero throws file_write_join_failed', async () => {
-    const { dn } = filesFake({ exitCode: 1 });
+  test('a join that exits non-zero throws file_write_join_failed and removes the parts', async () => {
+    const { dn, calls } = filesFake({ exitCode: 1 });
     const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(FILE_WRITE_PART_BYTES + 1)).catch((e) => e);
     expect(err).toBeInstanceOf(PlatinumError);
     expect(err.code).toBe('file_write_join_failed');
+    const [join, rm] = execArgv(calls);
+    expect(join[0]).toBe('sh');
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect(rm.slice(3, 5).sort()).toEqual(putPaths(calls));
+  });
+
+  test('the first failed part stops the rest, and the parts are removed only once nothing is uploading', async () => {
+    let inFlight = 0;
+    let inFlightAtRemove = -1;
+    const { dn, calls } = client(async (call) => {
+      if (call.method === 'PUT') {
+        const i = Number(call.url.searchParams.get('path')!.split('-').pop());
+        if (i === 0) return json(500, { error: 'boom' });
+        inFlight++;
+        await new Promise((r) => setTimeout(r, 30));
+        inFlight--;
+        return json(200, { ok: true });
+      }
+      inFlightAtRemove = inFlight;
+      return json(200, { result: { stdout: '', stderr: '', exit_code: 0 } });
+    });
+    // 4 MiB parts (a 413 states the limit) of a 40 MiB body: 10 parts, 4 in flight.
+    let first = true;
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const body = new Uint8Array(40 * 1024 * 1024);
+    const orig = dn.request.bind(dn);
+    (dn as any).request = async (...a: any[]) => {
+      if (first && a[0] === 'PUT') { first = false; throw new PlatinumError(413, { code: 'payload_too_large', max_bytes: 4 * 1024 * 1024 }, 'too large', 'payload_too_large'); }
+      return orig(...a);
+    };
+    await expect(sbx.files.write('/x', body)).rejects.toBeInstanceOf(PlatinumError);
+    const puts = calls.filter((c) => c.method === 'PUT').length;
+    expect(puts).toBeLessThanOrEqual(4);
+    expect(inFlightAtRemove).toBe(0);
+    const [rm] = execArgv(calls);
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
+  });
+
+  test('a body that would take more than 256 parts is refused before any request', async () => {
+    const { dn, calls } = filesFake({
+      put: () => json(413, { code: 'payload_too_large', max_bytes: 1024 }),
+    });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(1024 * 257)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
   });
 
   test('the edge\'s HTML 413 (no max_bytes) on a small write is thrown as it was', async () => {

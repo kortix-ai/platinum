@@ -3142,59 +3142,73 @@ export class Sandbox {
 
   /**
    * files.write() for a body over one request's limit: each part goes to a
-   * hidden sibling of `path` (same directory, so the rename stays on one
+   * hidden file next to `path` (same directory, so the rename stays on one
    * filesystem), up to four at a time, then one exec joins them and removes the
    * parts. A plain write joins in place, so an existing file keeps its inode and
-   * mode as a single write does; `atomic` joins into a temp file, flushes it and
-   * renames it over `path`. Parts are removed on failure too.
+   * mode as a single write does (and, as with a single write, a join that fails
+   * part way leaves the file partly written); `atomic` joins into a temp file,
+   * flushes it and renames it over `path`, so a failure leaves the old file.
+   * The first failed part stops the rest; the parts are removed after any
+   * failure, once nothing is still uploading.
    */
   private async writeFileInParts(path: string, body: Exclude<FileBody, string>, size: number, partBytes: number,
     opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }, retried = false): Promise<void> {
-    const slash = path.lastIndexOf('/');
-    const dir = slash < 0 ? '' : path.slice(0, slash + 1);
-    const base = path.slice(slash + 1);
+    const count = Math.ceil(size / partBytes);
+    if (count > FILE_WRITE_MAX_PARTS) {
+      throw new PlatinumError(413, { code: 'payload_too_large', max_bytes: partBytes * FILE_WRITE_MAX_PARTS },
+        `files.write(${path}): ${size} bytes would take ${count} parts of ${partBytes} bytes; the most is ${FILE_WRITE_MAX_PARTS}`,
+        'payload_too_large');
+    }
+    const dir = path.slice(0, path.lastIndexOf('/') + 1);
     const tag = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
-    const parts: string[] = [];
-    for (let off = 0; off < size; off += partBytes) parts.push(`${dir}.${base}.pt-part-${tag}-${parts.length}`);
+    const parts = Array.from({ length: count }, (_, i) => `${dir}.pt-part-${tag}-${i}`);
+    const joined = `${dir}.pt-part-${tag}-all`;
     const removeParts = async () => {
-      await this.exec(['rm', '-f', '--', ...parts], { timeoutMs: 60_000 }).catch(() => undefined);
+      await this.exec(['rm', '-f', '--', ...parts, joined], { timeoutMs: 60_000 }).catch(() => undefined);
     };
     let next = 0;
+    let stop = false;
+    let failure: unknown;
     let smallerLimit: number | null = null;
     const upload = async (): Promise<void> => {
-      while (next < parts.length && smallerLimit === null) {
+      while (!stop && next < count) {
         const i = next++;
         const start = i * partBytes;
         try {
           await this.putFileOnce(parts[i], fileBodySlice(body, start, Math.min(size, start + partBytes)),
             { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
         } catch (e) {
+          if (stop) return;
+          stop = true;
           const limit = writeLimitFrom(e);
-          if (limit !== null && limit < partBytes && !retried) { smallerLimit = limit; return; }
-          throw e;
+          if (limit !== null && limit < partBytes && !retried) smallerLimit = limit;
+          else failure = e;
+          return;
         }
       }
     };
+    // Every worker settles before anything is removed: a part still uploading
+    // when the parts are removed would be left behind.
+    await Promise.all(Array.from({ length: Math.min(FILE_WRITE_PARTS_IN_FLIGHT, count) }, upload));
+    if (stop) {
+      await removeParts();
+      if (smallerLimit !== null) return this.writeFileInParts(path, body, size, smallerLimit, opts, true);
+      throw failure;
+    }
+    const argv = opts?.atomic
+      ? ['sh', '-c', JOIN_PARTS_ATOMIC_SH, 'sh', path, joined, ...parts]
+      : ['sh', '-c', JOIN_PARTS_SH, 'sh', path, ...parts];
+    let r: ExecResult;
     try {
-      await Promise.all(Array.from({ length: Math.min(FILE_WRITE_PARTS_IN_FLIGHT, parts.length) }, upload));
+      r = await this.exec(argv, { timeoutMs: MAX_EXEC_TIMEOUT_MS, signal: opts?.signal });
     } catch (e) {
       await removeParts();
       throw e;
     }
-    if (smallerLimit !== null) {
-      await removeParts();
-      return this.writeFileInParts(path, body, size, smallerLimit, opts, true);
-    }
-    const argv = opts?.atomic
-      ? ['sh', '-c', JOIN_PARTS_ATOMIC_SH, 'sh', path, `${dir}.${base}.pt-part-${tag}-all`, ...parts]
-      : ['sh', '-c', JOIN_PARTS_SH, 'sh', path, ...parts];
-    const r = await this.exec(argv, { timeoutMs: MAX_EXEC_TIMEOUT_MS, signal: opts?.signal }).catch(async (e) => {
-      await removeParts();
-      throw e;
-    });
     if (r.exit_code !== 0) {
+      await removeParts();
       throw new PlatinumError(500, { stderr: r.stderr, exit_code: r.exit_code },
-        `files.write(${path}): joining ${parts.length} parts failed (exit ${r.exit_code}): ${r.stderr.slice(0, 300)}`, 'file_write_join_failed');
+        `files.write(${path}): joining ${count} parts failed (exit ${r.exit_code}): ${r.stderr.slice(0, 300)}`, 'file_write_join_failed');
     }
   }
 
@@ -3666,6 +3680,8 @@ const WAIT_CONTINUE_INTERVAL_MS = 1_000;
  */
 export const FILE_WRITE_PART_BYTES = 64 * 1024 * 1024;
 const FILE_WRITE_PARTS_IN_FLIGHT = 4;
+/** The most parts one files.write() sends: 16 GiB at 64 MiB each. */
+const FILE_WRITE_MAX_PARTS = 256;
 
 type FileBody = Uint8Array | string | ArrayBuffer | Blob;
 
@@ -3696,10 +3712,11 @@ function writeLimitFrom(e: unknown): number | null {
 }
 
 /** Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
- *  part must exist first, so a join that cannot complete never truncates the destination. */
-const JOIN_PARTS_SH = 'd=$1; shift; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; cat -- "$@" > "$d"; rc=$?; rm -f -- "$@"; exit $rc';
+ *  part must exist first, so a join missing one never touches the destination. The parts are
+ *  removed whatever happens. */
+const JOIN_PARTS_SH = 'd=$1; shift; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; [ $rc = 0 ] && { cat -- "$@" > "$d"; rc=$?; }; rm -f -- "$@"; exit $rc';
 /** Joins the parts into a sibling temp file, flushes it and renames it over the destination. */
-const JOIN_PARTS_ATOMIC_SH = 'd=$1; t=$2; shift 2; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; rm -f -- "$@" "$t"; exit $rc';
+const JOIN_PARTS_ATOMIC_SH = 'd=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; [ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; rm -f -- "$@" "$t"; exit $rc';
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).

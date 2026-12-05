@@ -30,6 +30,7 @@ import json as _json
 import concurrent.futures
 import os
 import re
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -2449,15 +2450,17 @@ class Sandbox:
 #: ``max_bytes``, and the write is redone in parts of that size.
 FILE_WRITE_PART_BYTES = 64 * 1024 * 1024
 _FILE_WRITE_PARTS_IN_FLIGHT = 4
+# The most parts one files.write() sends: 16 GiB at 64 MiB each.
+_FILE_WRITE_MAX_PARTS = 256
 # Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
-# part must exist first, so a join that cannot complete never truncates the destination.
-_JOIN_PARTS_SH = ('d=$1; shift; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; '
-                  'cat -- "$@" > "$d"; rc=$?; rm -f -- "$@"; exit $rc')
+# part must exist first, so a join missing one never touches the destination. The parts are
+# removed whatever happens.
+_JOIN_PARTS_SH = ('d=$1; shift; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                  '[ $rc = 0 ] && { cat -- "$@" > "$d"; rc=$?; }; rm -f -- "$@"; exit $rc')
 # Joins the parts into a sibling temp file, flushes it and renames it over the destination.
-_JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; exit 3; }; done; '
-                         'cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; '
-                         'rc=$?; rm -f -- "$@" "$t"; exit $rc')
-
+_JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                         '[ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; '
+                         'rm -f -- "$@" "$t"; exit $rc')
 
 def _write_limit_from(e: BaseException) -> Optional[int]:
     """The per-write limit a 413 from the API states (``max_bytes``), or None (the edge's HTML 413 states none)."""
@@ -2478,13 +2481,17 @@ def _sized_file_body(body: "_Bytes") -> "tuple[_Bytes, int]":
 
 
 def _file_parts(path: str, size: int, part_bytes: int) -> "tuple[List[str], str]":
-    """Hidden siblings of ``path`` for each part (same directory, so a rename stays on one filesystem), and the join's temp path."""
-    slash = path.rfind("/")
-    d, base = path[:slash + 1], path[slash + 1:]
-    tag = os.urandom(6).hex()
+    """Hidden files next to ``path`` for each part (same directory, so a rename stays on one
+    filesystem), and the atomic join's temp path. Raises the 413 a write over the part cap
+    would get."""
     n = (size + part_bytes - 1) // part_bytes
-    return [f"{d}.{base}.pt-part-{tag}-{i}" for i in range(n)], f"{d}.{base}.pt-part-{tag}-all"
-
+    if n > _FILE_WRITE_MAX_PARTS:
+        raise PlatinumError(413, {"code": "payload_too_large", "max_bytes": part_bytes * _FILE_WRITE_MAX_PARTS},
+                            f"files.write({path}): {size} bytes would take {n} parts of {part_bytes} bytes; "
+                            f"the most is {_FILE_WRITE_MAX_PARTS}", code="payload_too_large")
+    d = path[:path.rfind("/") + 1]
+    tag = os.urandom(6).hex()
+    return [f"{d}.pt-part-{tag}-{i}" for i in range(n)], f"{d}.pt-part-{tag}-all"
 
 def _join_argv(path: str, parts: List[str], tmp: str, atomic: bool) -> List[str]:
     if atomic:
@@ -2562,43 +2569,52 @@ class _SandboxFiles:
     def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
                         atomic: bool, retried: bool = False) -> None:
         """``write()`` for a body over one request's limit: each part goes to a
-        hidden sibling of ``path``, up to four at a time, then one exec joins
+        hidden file next to ``path``, up to four at a time, then one exec joins
         them and removes the parts. A plain write joins in place, so an existing
-        file keeps its inode and mode; ``atomic`` joins into a temp file, flushes
-        it and renames it over ``path``. Parts are removed on failure too."""
+        file keeps its inode and mode (and, as with a single write, a join that
+        fails part way leaves the file partly written); ``atomic`` joins into a
+        temp file, flushes it and renames it over ``path``, so a failure leaves
+        the old file. The first failed part stops the rest; the parts are
+        removed after any failure, once nothing is still uploading."""
         data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
         parts, tmp = _file_parts(path, len(data), part_bytes)
+        stop = threading.Event()
 
         def remove_parts() -> None:
             try:
-                self._sbx.exec(["rm", "-f", "--", *parts], timeout_ms=60_000)
+                self._sbx.exec(["rm", "-f", "--", *parts, tmp], timeout_ms=60_000)
             except Exception:
                 pass
 
         def put(i: int) -> None:
-            self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+            if stop.is_set():
+                return
+            try:
+                self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+            except BaseException:
+                stop.set()
+                raise
 
-        smaller: Optional[int] = None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts))) as pool:
-            futures = [pool.submit(put, i) for i in range(len(parts))]
-            errors = [f.exception() for f in futures]
-        failed = [e for e in errors if e is not None]
-        if failed:
-            remove_parts()
-            limit = _write_limit_from(failed[0])
-            if limit is not None and limit < part_bytes and not retried:
-                smaller = limit
-            else:
-                raise failed[0]
-        if smaller is not None:
-            return self._write_in_parts(path, data.tobytes(), smaller, timeout, atomic, retried=True)
+        joined = False
         try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts))) as pool:
+                futures = [pool.submit(put, i) for i in range(len(parts))]
+                # Every part settles before anything is removed (the pool's exit waits).
+            failed = [e for e in (f.exception() for f in futures) if e is not None]
+            if failed:
+                limit = _write_limit_from(failed[0])
+                if limit is not None and limit < part_bytes and not retried:
+                    remove_parts()
+                    joined = True  # cleaned up here; the retry owns its own parts
+                    return self._write_in_parts(path, data.tobytes(), limit, timeout, atomic, retried=True)
+                raise failed[0]
             r = self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
-        except Exception:
-            remove_parts()
-            raise
-        if r.exit_code != 0:
-            raise _join_failed(path, parts, r)
+            if r.exit_code != 0:
+                raise _join_failed(path, parts, r)
+            joined = True
+        finally:
+            if not joined:
+                remove_parts()
 
     def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
