@@ -26,6 +26,8 @@
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
 
 ### Added
+- `volumes.open(name, { type })` opens or creates a volume of the given type (`'sharedfs'` or `'block'`), sent as `create`
+  sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`.
 - `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
   folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
   commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is

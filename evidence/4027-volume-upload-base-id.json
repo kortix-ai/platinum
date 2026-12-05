@@ -128,11 +128,11 @@
    "why": "an older control plane ignores base_id on the commit and can answer merged; the client sees outcome merged and can refuse it (the plan echo already proved the plan was checked). Not testable in one process"
   },
   {
-   "what": "migration 0221 against the sibling volume branches",
-   "why": "the retention and purge branches also add 0221/0222; whichever merges later renumbers its migration and journal entry"
+   "what": "migration 0222 against the sibling volume branches",
+   "why": "the retention and purge branches (#3919, #4026) are stacked on this one and add 0223/0224 after it; a branch that merges first takes the next number, and the others renumber their migration and journal entry"
   }
  ],
- "rollback": "git revert of this PR. Migration 0221 only adds the nullable column volume_commit_intents.base_check, which a reverted API ignores. A client that sends base_id to the reverted API gets no echo, and both SDKs cancel that plan (base_id_unsupported).",
+ "rollback": "git revert of this PR. Migration 0222 only adds the nullable column volume_commit_intents.base_check, which a reverted API ignores. A client that sends base_id to the reverted API gets no echo, and both SDKs cancel that plan (base_id_unsupported).",
  "links": [
   "docs/volumes.md",
   "apps/api/src/vol/uploadBaseId.int.test.ts",

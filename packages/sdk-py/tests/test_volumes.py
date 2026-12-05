@@ -752,3 +752,26 @@ def test_redact():
         ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "confirm_data_loss": True}),
         ("GET", f"/v1/volumes/{VOL['id']}/redactions/vrd_1", None),
     ]
+
+
+def test_open_type():
+    """open sends type in the PUT body as create does, only when given; sync and async alike."""
+    seen = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content or b"{}")
+        seen.append((req.method, req.url.path, body))
+        return httpx.Response(201, json={**VOL, **({"type": body["type"]} if "type" in body else {})})
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert dn.volumes.open("data").type == "block"
+    assert dn.volumes.open("data", type="block").type == "block"
+    assert dn.volumes.open("data", type="sharedfs").type == "sharedfs"
+    dn.volumes.open("data", type="block", sync_mode="git")
+
+    async def run():
+        adn = AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+        return await adn.volumes.open("data", type="block")
+    assert asyncio.run(run()).type == "block"
+    assert {(m, p) for m, p, _ in seen} == {("PUT", "/v1/volumes/data")}
+    assert [b for _, _, b in seen] == [{}, {"type": "block"}, {"type": "sharedfs"}, {"type": "block", "sync_mode": "git"}, {"type": "block"}]

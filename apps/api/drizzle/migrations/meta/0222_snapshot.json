@@ -1,6 +1,6 @@
 {
-  "id": "dae03f87-0055-4a92-a251-fc9a7a78b2f4",
-  "prevId": "89805ef8-de56-4d4c-8a96-588f35cd44cf",
+  "id": "17cac4f1-6fd0-4b58-890c-ad1c598f73ec",
+  "prevId": "7b3b499b-f0b8-4ed2-a586-8e289f4fd646",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -19207,6 +19207,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_activity_at": {
           "name": "last_activity_at",
           "type": "timestamp with time zone",
@@ -19665,6 +19671,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"region\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -26371,12 +26393,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -27772,12 +27788,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",

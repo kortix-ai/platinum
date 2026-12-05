@@ -1011,6 +1011,9 @@ export const sandboxes = pgTable('sandboxes', {
   // Spend cap for this one sandbox, in micro-dollars over its life (max_cost_usd). null = no cap.
   // The budget reaper stops a running sandbox once its usage reaches it, and /start refuses with 402.
   maxCostMicros:     bigint('max_cost_micros', { mode: 'number' }),
+  // Hard lifetime (ttl_seconds on create or PATCH): past it the sandbox is
+  // DELETED, not stopped (sandboxTtl.ts reapExpiredSandboxes). null = none.
+  expiresAt:         timestamp('expires_at', { withTimezone: true }),
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
   // The instant an existing sandbox was atomically claimed for a start-like
   // lifecycle transition.  This is deliberately distinct from user activity
@@ -1195,6 +1198,9 @@ export const sandboxes = pgTable('sandboxes', {
   // the live working set, not the soft-deleted tail.
   createdIdx:     index('sandboxes_created_idx').on(t.createdAt.desc().nullsFirst()).where(sql`${t.deletedAt} is null`),
   regionIdx:      index('sandboxes_region_idx').on(t.region).where(sql`${t.region} is not null`),
+  // The expiry sweep's scan (sandboxTtl.ts). Built CONCURRENTLY by
+  // migrations/2026-12-03-sandboxes-expires-at-index.sql.
+  expiresAtIdx:   index('sandboxes_expires_at_idx').on(t.expiresAt).where(sql`${t.expiresAt} is not null and ${t.deletedAt} is null`),
   // One live VM per (host, vsock_cid): the cid-collision guard.
   hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
   // One live name per org. Partial (deleted_at is null) so a name frees up when
@@ -1631,7 +1637,7 @@ export const volumes = pgTable('volumes', {
   // The volume's own history retention (vol/retention.ts parseRetention), set
   // at create or by PATCH: {"mode":"never_expire"[,"max_stored_bytes":N]} or
   // {"mode":"window","days":D,"keep_last":K}. NULL: the default policy
-  // (vol/policy.ts historyPolicy), every volume before 0222.
+  // (vol/policy.ts historyPolicy), every volume before 0223.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -1715,7 +1721,7 @@ export const volumeDirectory = pgTable('volume_directory', {
 // nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
 // and org-usage triggers, and this row is written on every read. retention:
 // the setting (volumes.retention) the visit that wrote the row applied; NULL
-// also for a row written before 0222. A never_expire value means none of the
+// also for a row written before 0223. A never_expire value means none of the
 // volume's commits is expired: a visit then reads no commit (retainVolume).
 export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   volumeId: text('volume_id').primaryKey(),
@@ -1853,7 +1859,7 @@ export const volumeCommits = pgTable('volume_commits', {
   // expired_at and purged_at: every read of the version answers 410
   // version_redacted, its files are deleted, and the row stays as the
   // tombstone the history lists (the purged-commit reaper skips it). NULL for
-  // every row before 0223.
+  // every row before 0224.
   redactedAt: timestamp('redacted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
@@ -2293,7 +2299,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // plan named base_id and its commit lands only on that commit, on the head;
   // 'head_moved', it was released because the head was not its base, and
   // every later commit call answers 409 head_moved. NULL: no base_id, and
-  // every intent before 0221.
+  // every intent before 0222.
   baseCheck: text('base_check').$type<'bound' | 'head_moved'>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),

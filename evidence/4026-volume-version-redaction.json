@@ -594,7 +594,7 @@
       "why": "not read for the redacted version's content: its tags cannot name each logged block's home block, so filesystem metadata would count as content and refuse with false 409s. docs/volumes.md states it"
     }
   ],
-  "rollback": "git revert of this PR. Migration 0223 adds one nullable column (volume_commits.redacted_at) and one table; the reverted code reads neither. Versions already redacted stay purged: their files are gone and the reverted API answers commit_not_found for them.",
+  "rollback": "git revert of this PR. Migration 0224 adds one nullable column (volume_commits.redacted_at) and one table; the reverted code reads neither. Versions already redacted stay purged: their files are gone and the reverted API answers commit_not_found for them.",
   "links": [
     "docs/volumes.md",
     "hosts/host-agent/internal/volgw/redact_test.go",
