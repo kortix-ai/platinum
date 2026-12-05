@@ -5,7 +5,7 @@
 -- names an external_id already there answers that profile (browsers/profiles.ts createProfile);
 -- this index is what makes two such creates at once converge on one row.
 -- browser_profiles_exclusive_browser_idx: the profile a deleted browser held (browsers/
--- profileLease.ts releaseLease), without reading the org's profiles.
+-- profileLease.ts releaseExclusive), without reading the org's profiles.
 --
 -- browser_profiles exists (src/db/lint-migrations.ts): CONCURRENTLY, so this lives here, applied
 -- by psql outside any transaction after db:migrate, after dropping an INVALID copy an
