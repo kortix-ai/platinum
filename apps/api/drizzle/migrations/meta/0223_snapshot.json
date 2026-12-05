@@ -1,6 +1,6 @@
 {
-  "id": "d2fa1c1e-fb15-451f-b27e-1b376e03ecd3",
-  "prevId": "17cac4f1-6fd0-4b58-890c-ad1c598f73ec",
+  "id": "0518624e-a324-47e6-924d-86be159ca046",
+  "prevId": "f64f0dc7-b3b3-4f59-a551-0361d85fdd59",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4257,6 +4257,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "exit_zones": {
+          "name": "exit_zones",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by": {
           "name": "created_by",
           "type": "text",
@@ -4519,6 +4525,12 @@
         },
         "ready_at": {
           "name": "ready_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chromium_answered_at": {
+          "name": "chromium_answered_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -19207,12 +19219,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "last_activity_at": {
           "name": "last_activity_at",
           "type": "timestamp with time zone",
@@ -19515,6 +19521,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -19675,22 +19687,6 @@
           "method": "btree",
           "with": {}
         },
-        "sandboxes_expires_at_idx": {
-          "name": "sandboxes_expires_at_idx",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "sandboxes_host_vsock_cid_uniq": {
           "name": "sandboxes_host_vsock_cid_uniq",
           "columns": [
@@ -19803,6 +19799,22 @@
           ],
           "isUnique": false,
           "where": "\"sandboxes\".\"deleted_at\" is null and \"sandboxes\".\"state\" = 'running' and \"sandboxes\".\"runtime\" = 'cell'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sandboxes_expires_at_idx": {
+          "name": "sandboxes_expires_at_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"sandboxes\".\"expires_at\" is not null and \"sandboxes\".\"deleted_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -24142,12 +24154,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "base_check": {
-          "name": "base_check",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -26393,12 +26399,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -27794,12 +27794,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'async'"
-        },
-        "retention": {
-          "name": "retention",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_by": {
           "name": "created_by",

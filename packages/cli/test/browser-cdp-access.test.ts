@@ -36,3 +36,10 @@ test('create --cdp-access restricted asks for it; a bad value is refused before 
   expect(bad.err).toContain('--cdp-access must be full or restricted');
   expect(seen).toHaveLength(1);
 });
+
+test('create --solve-captchas asks the browser to click Turnstile itself; without it, nothing is sent', async () => {
+  seen.length = 0;
+  expect((await pt(['browser', 'create', '--solve-captchas'])).code).toBe(0);
+  expect((await pt(['browser', 'create'])).code).toBe(0);
+  expect(seen).toEqual([{ solve_captchas: true }, {}]);
+});

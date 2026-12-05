@@ -1269,6 +1269,10 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	// Not a volume field, but it rides with volV on purpose: the control plane
+	// drops templatePageCacheV from a beat that carries volV without it
+	// (api/hosts.ts), so every beat that sends volV must send it too.
+	body["templatePageCacheV"] = templatePageCacheV
 	// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Here, not in the main loop
 	// only: every beat that carries volV must carry it, or the control plane reads a short beat
 	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.

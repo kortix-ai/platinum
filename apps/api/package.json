@@ -36,9 +36,17 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@browserbasehq/sdk": "2.30.0",
     "@dotenvx/dotenvx": "^2.18.0",
+    "@hyperbrowser/sdk": "1.6.0",
+    "@onkernel/sdk": "0.159.0",
     "@types/bun": "latest",
+    "@types/node": "25.6.2",
+    "anchorbrowser": "1.0.0",
+    "browser-use-sdk": "3.12.1",
     "drizzle-kit": "^0.31.10",
+    "playwright-core": "1.65.1",
+    "steel-sdk": "0.24.0",
     "typescript": "^5.7.2"
   },
   "patchedDependencies": {

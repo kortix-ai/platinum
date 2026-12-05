@@ -46,7 +46,7 @@ mock.module('../browsers/service', () => ({
 }));
 mock.module('../browsers/profiles', () => ({
   ...real.profiles,
-  profileLoader: async () => { calls.loads++; return async () => {}; },
+  profileLoader: async () => { calls.loads++; return { pin: null, sealed: false, prepare: async () => {} }; },
   MAX_PROFILE_STATE_BYTES: 4 * 1024 * 1024,
   createProfile: async () => ({}), deleteProfile: async () => ({}), getProfile: async () => ({}),
   getProfileState: async () => ({ json: '{}' }), listProfiles: async () => ({ rows: [] }),

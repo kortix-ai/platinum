@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- A browser a create returned before its Chromium answered reads `starting` from the API, not `unresponsive`. A page
+  tool on it connects and says it was still starting, not that its browser server restarted and its tabs are gone.
 - Browser console events are off by default, so pages cannot tell a CDP client is attached. `browser_create` takes
   `console_events: true` to turn them on.
+- `browser_downloads` and `browser_download_read` (exec) list and read the files a browser's pages downloaded (text, or
+  base64 for a binary file, paged); `browser_upload` (write) puts a file into a browser and, with `selector` (exec too), on
+  a file input of the current tab.
+- `browser_create` takes `start_url`: the browser comes back already on that page (the navigation committed), so no
+  `browser_navigate` is needed first.
 - `browser_captcha_detect` (exec) names each CAPTCHA on a tab: Turnstile, the Cloudflare challenge page, reCAPTCHA,
   hCaptcha and GeeTest, with its state, frame origin and box. It clicks nothing and runs no script in the page.
 - `browser_captcha_solve`, in a new opt-in `solve` group, tries to pass Turnstile or the Cloudflare challenge page with

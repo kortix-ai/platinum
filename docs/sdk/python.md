@@ -294,7 +294,7 @@ client.browsers.delete(browser["id"])
 
 | `client.browsers` | Returns |
 | --- | --- |
-| `create(name=None, idle_timeout_minutes=None, region=None, idempotency_key=None, profile_id=None, fingerprint=None, proxy=None, cdp_access=None, headful=None, web_bot_auth=None, metadata=None)` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
+| `create(name=None, idle_timeout_minutes=None, region=None, idempotency_key=None, profile_id=None, fingerprint=None, proxy=None, cdp_access=None, headful=None, web_bot_auth=None, metadata=None, record=None, viewport=None, start_url=None)` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option. `start_url` [opens a page](../browsers.md#open-a-page-at-create) before it returns |
 | `list(limit=None, offset=None, metadata=None)` | `{rows, total, has_more}`. Rows carry no CDP URL. `metadata` keeps the browsers [tagged](../browsers-manage.md#tag-browsers-and-profiles) with every pair |
 | `get(browser_id)` | The browser |
 | `pause(browser_id)` | The browser. Every CDP connection closes |
@@ -302,8 +302,9 @@ client.browsers.delete(browser["id"])
 | `cdp_url(browser_id, ttl_seconds=None, rotate=None)` | `{cdp_url, expires_at}`. `rotate` stops every earlier URL and live link |
 | `live_url(browser_id, mode=None, ttl_seconds=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}` / `{id, revoked: True}` |
 | `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A control link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `recordings.list(browser_id, limit=None, before=None)` / `recordings.get(browser_id, recording_id)` / `recordings.delete(browser_id, recording_id)` | `{rows, has_more}`, newest first / the recording with its MP4 `url` / `{id, deleted}`. See [Record sessions](../browsers-recordings.md) |
 | `delete(browser_id)` | `{id, status: "deleted"}`. The profile goes too |
-| `save_profile(browser_id, profile_id)` | The saved profile. It holds the browser's cookies and localStorage |
+| `save_profile(browser_id, profile_id, require_origins=None, min_cookies=None)` | The saved profile. It holds the browser's cookies and localStorage. `require_origins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |
 | `profiles.create(name, exportable=None, metadata=None)` / `profiles.list(limit=None, offset=None, metadata=None)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | [Saved profiles](../browsers-profiles.md). Reads carry counts and origins, never values. `exportable=False` [seals](../browsers-profiles.md#seal-a-profile) a profile |
 | `profiles.update(profile_id, exportable=None, metadata=None)` | The profile, sealed (`exportable=False`, permanent) or with new metadata |
 | `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | The profile / its Playwright `storageState` JSON |

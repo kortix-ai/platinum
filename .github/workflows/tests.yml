@@ -281,7 +281,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # The unit run takes about 8 minutes on the 4-vCPU runner; the managed-policy e2e about one more.
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -310,6 +311,20 @@ jobs:
           # used to run these same files a second time for it).
           [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+      - name: restricted CDP managed-policy e2e (real Chromium, a private mount namespace)
+        working-directory: apps/api
+        # restricted-policy.e2e.test.ts writes Chromium's managed policy, whose directory only root
+        # may make (Chrome for Testing reads /etc/opt/chrome_for_testing/policies/managed). In the
+        # run above it skips. Here it runs in a user and mount namespace of its own, no root on the
+        # runner: a tmpfs over /etc/opt, seen by nothing else. A run that skips (no Chromium, no
+        # namespace) fails the step, so it cannot pass without proving anything.
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/restricted-policy-e2e.log"
+          unshare -Urm sh -c 'mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-policy.e2e.test.ts' 2>&1 | tee "$log"
+          if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
+            echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
+          fi
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

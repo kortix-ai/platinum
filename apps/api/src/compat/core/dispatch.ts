@@ -29,12 +29,13 @@ type Vars = { auth: AuthCtx };
 /**
  * Reserved sandbox metadata an in-process service sets on a create it sends
  * here (the browsers service's `browser_id`, and `browser_profile_id` for a
- * browser started from a saved profile). The create strips the same keys
- * from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
+ * browser started from a saved profile, or `residentialExitRaceUntil` for one
+ * whose exit is being raced, browsers/exitRace.ts). The create strips the same
+ * keys from the caller's metadata (sandboxes.ts stripReservedMetadata) and adds
  * these back (serviceMetadataOf). Only this dispatcher can put them in a
  * request's env: an HTTP request's env is the Bun server.
  */
-export type ServiceMetadata = { browser_id: string; browser_profile_id?: string };
+export type ServiceMetadata = { browser_id: string; browser_profile_id?: string; residentialSession?: number; residentialExitRaceUntil?: number };
 /**
  * A delete the expiry sweep sends (sandboxTtl.ts): admitted only while the
  * sandbox's expires_at is still this value (ISO text, full precision) and past.

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Openbox for Platinum's headful browser (browsers/image.ts HEADFUL_STEPS): the image's own
+  rc.xml, with every browser window maximized and without its Alt+drag move and resize. The
+  display is also a live view's (guest/screen.cjs): the screen, and so the fingerprint, stays one
+  maximized window under the work area's top bar (the supervisor adds the margins, image.ts
+  HEADFUL_WORK_AREA). Only Chromium's tabbed windows (role "browser") are
+  maximized: a page's window.open popup keeps the size it asked for, and its resizeTo works, as
+  on a desktop.
+
+  Decoration is left to Chromium, which asks per window through _MOTIF_WM_HINTS: the main window
+  draws its own, popups get openbox's. The root window is unbound: no root menu.
+-->
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <theme>
+    <name>kernel-light</name>
+    <titleLayout>LC</titleLayout>
+    <animateIconify>no</animateIconify>
+  </theme>
+  <dock>
+    <noStrut>yes</noStrut>
+  </dock>
+  <applications>
+    <application role="browser" type="normal">
+      <maximized>yes</maximized>
+    </application>
+  </applications>
+  <mouse>
+    <context name="Frame">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+    </context>
+    <context name="Titlebar Close">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+    </context>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Middle" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Right" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+    </context>
+    <context name="Close">
+      <mousebind button="Left" action="Click">
+        <action name="Close"/>
+      </mousebind>
+    </context>
+  </mouse>
+</openbox_config>

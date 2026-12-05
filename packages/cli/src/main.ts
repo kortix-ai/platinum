@@ -28,6 +28,7 @@ import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
+import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
@@ -60,7 +61,8 @@ const main = defineCommand({
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
-    browser: browserCommand,
+    // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
+    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
     runner: runnerCommand,
     billing: billingCommand,
     audit: auditCommand,

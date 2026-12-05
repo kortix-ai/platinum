@@ -130,13 +130,13 @@ const fake: Server<undefined> = Bun.serve({
 
 const PORT = 21000 + Math.floor(Math.random() * 8000);
 const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent' },
+  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // The same proxy for a browser created with console_events (part 4 off).
 const CONSOLE_PORT = PORT + 1;
 const consoleProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CONSOLE_EVENTS: '1' },
+  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_BROWSER_CONSOLE_EVENTS: '1' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // And one whose console_events comes only from the file the create writes (no env).
@@ -144,11 +144,23 @@ const FILE_PORT = PORT + 2;
 const markerDir = mkdtempSync(join(tmpdir(), 'pt-console-events-'));
 const MARKER = join(markerDir, 'console-events');
 const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER,
+  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_CONSOLE_EVENTS_FILE: MARKER,
     PT_PROXY_MAX_MESSAGE_DOWN: String(1024 * 1024) },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
+// And one of a browser created with camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4).
+const CAMO4_PORT = PORT + 4;
+const camo4Proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(CAMO4_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CAMO: '4' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+// And one of a browser created with PT_BROWSER_HUMAN (browsers that read like a person's, part 6).
+const HUMAN_PORT = PORT + 3;
+const humanProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(HUMAN_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_HUMAN: '1' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); humanProxy.kill(9); camo4Proxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
 
 beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); delays = {}; stubHere = false; });
 
@@ -295,6 +307,41 @@ test("Runtime.enable on any other target, or on none, goes to Chromium; so does 
   expect(sentToChromium('Runtime.enable')).toEqual([{ id: 1, method: 'Runtime.enable', params: {} }, { id: 3, method: 'Runtime.enable', params: {}, sessionId }]);
   expect(c.created()).toEqual([]);
   c.close();
+});
+
+test("PT_BROWSER_HUMAN: a client's mouse event with no force reaches Chromium with a mouse's (0.5); a force, a pen, a touch or a key goes as sent; without it every one goes as sent", async () => {
+  // Chromium's PointerEvent.pressure is the event's force while a button is held, and a CDP mouse
+  // event's force defaults to 0: every client click read pressure 0 on pointerdown, a real mouse 0.5.
+  const press = { type: 'mousePressed', x: 10, y: 20, button: 'left', buttons: 1, clickCount: 1 };
+  const events = (sessionId: string) => [
+    [press, sessionId], [{ type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse' }, sessionId],
+    [{ type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1 }, undefined],
+    [{ ...press, force: 0.25 }, sessionId], [{ ...press, force: 0 }, sessionId], [{ ...press, pointerType: 'pen' }, sessionId],
+  ] as [object, string | undefined][];
+  const drive = async (port: number) => {
+    seen = [];
+    const c = await client(port);
+    const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+    for (const [params, s] of events(sessionId)) await c.send('Input.dispatchMouseEvent', params, s);
+    await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] }, sessionId);
+    await c.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a' }, sessionId);
+    c.close();
+    return sessionId;
+  };
+  const on = await drive(HUMAN_PORT);
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => [m.params, m.sessionId])).toEqual([
+    [{ ...press, force: 0.5 }, on],
+    [{ type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse', force: 0.5 }, on],
+    [{ type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1, force: 0.5 }, undefined],
+    [{ ...press, force: 0.25 }, on], [{ ...press, force: 0 }, on], [{ ...press, pointerType: 'pen' }, on],
+  ]);
+  // Each with the client's own id, answered as Chromium answers it.
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => m.id)).toEqual([2, 3, 4, 5, 6, 7]);
+  expect(sentToChromium('Input.dispatchTouchEvent')[0].params).toEqual({ type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] });
+  expect(sentToChromium('Input.dispatchKeyEvent')[0].params).toEqual({ type: 'keyDown', key: 'a' });
+  // Without PT_BROWSER_HUMAN: every event as the client sent it.
+  const off = await drive(PORT);
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => [m.params, m.sessionId])).toEqual(events(off));
 });
 
 test('a browser created with console_events: Runtime.enable reaches Chromium as sent, and its console messages and page errors reach the client', async () => {
@@ -506,4 +553,50 @@ test('messages of every size pass both ways unchanged, and a fragmented client m
   await settle();
   expect(seen.at(-1)).toEqual({ id: 9, method: 'Browser.getVersion', params: {} });
   sock.destroy();
+});
+
+// Camouflage wave 4: the names Playwright and Puppeteer give their own code (a page reads them in a
+// stack: rebrowser's sourceUrlLeak) are out of the code a client has Chromium run; the code is
+// otherwise as sent, and every other message, and every message without wave 4, is as sent.
+test('wave 4: Playwright\'s UtilityScript gets a name of the proxy\'s and Puppeteer\'s pptr: script URLs go, only in code sent to run', async () => {
+  const pw = '(() => { var UtilityScript = class { evaluate(f) { return f(); } }; return new UtilityScript(); })()';
+  const pp = 'function () { return 1; }\n//# sourceURL=pptr:evaluate;file%3A%2F%2F%2Fagent.js%3A12%3A7';
+  const old = 'function () { return 2; }\n//# sourceURL=__puppeteer_evaluation_script__';
+  const text = { text: 'UtilityScript pptr:x' };
+  for (const [port, wave4] of [[CAMO4_PORT, true], [PORT, false]] as const) {
+    seen = [];
+    const c = await client(port);
+    await c.send('Runtime.evaluate', { expression: pw });
+    await c.send('Runtime.callFunctionOn', { functionDeclaration: pp, objectId: 'o1' });
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: old });
+    await c.send('Runtime.compileScript', { expression: pw, sourceURL: '', persistScript: false });
+    await c.send('Input.insertText', text);
+    const [ev, call, add, compile, input] = ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.addScriptToEvaluateOnNewDocument', 'Runtime.compileScript', 'Input.insertText'].map((m) => sentToChromium(m).at(-1)!.params);
+    if (wave4) {
+      const name = /var (\w+) = class/.exec(ev.expression)![1];
+      expect(name).toMatch(/^U[0-9a-f]{10}$/);
+      expect(ev.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(compile.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(call.functionDeclaration).toBe('function () { return 1; }\n');
+      expect(add.source).toBe('function () { return 2; }\n');
+    } else {
+      expect([ev.expression, compile.expression, call.functionDeclaration, add.source]).toEqual([pw, pw, pp, old]);
+    }
+    // Not code: as sent, either way.
+    expect(input).toEqual(text);
+    c.close();
+  }
+});
+
+// A client that writes its JSON with spaces (Python's json.dumps) gets the same: the rename keys on
+// the method, not on how the message is spaced.
+test('wave 4: a message spaced the way Python writes JSON is renamed too', async () => {
+  seen = [];
+  const c = await client(CAMO4_PORT);
+  const w = new WebSocket(`ws://127.0.0.1:${CAMO4_PORT}/devtools/browser/y`);
+  await new Promise((r) => { w.onopen = r; });
+  w.send('{"id": 901, "method": "Runtime.evaluate", "params": {"expression": "class UtilityScript {}"}}');
+  expect(await until(() => sentToChromium('Runtime.evaluate').length > 0)).toBe(true);
+  expect(sentToChromium('Runtime.evaluate')[0].params.expression).toMatch(/^class U[0-9a-f]{10} \{\}$/);
+  w.close(); c.close();
 });
