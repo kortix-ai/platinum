@@ -36,7 +36,7 @@ The [public benchmark repository](https://github.com/kortix-ai/coding-agent-cli-
 
 [Build a template](/docs/templates) with the runtime, CLI and project dependencies installed. Each sandbox boots a fresh copy; the template itself does not change. Give each task its own checkout and credentials rather than sharing a writable working directory between agents.
 
-For many Claude Code or Codex agents in parallel, create one sandbox per task from that prepared template, run the agent there, collect its changes, then delete the task sandbox. Use the [development sandbox guide](/docs/dev-sandbox) for resource sizing and scoped credentials. Increase memory for builds and language servers; a successful version command does not establish that a repository's tests fit.
+For many Claude Code or Codex agents in parallel, create one sandbox per task from that prepared template, run the agent there, collect its changes, then delete the task sandbox. See [sandbox limits](/docs/sandboxes#limits) for sizing and [sandbox-scoped keys](/docs/api-keys#scope-a-key-to-one-sandbox) for credentials. Increase memory for builds and language servers; a successful version command does not establish that a repository's tests fit.
 
 ## Reproduce the measurement
 
@@ -82,4 +82,4 @@ print(sbx.files.read("/root/bench.tsv").decode())
 sbx.delete()
 ```
 
-Sources checked December 2026: [benchmark method and results](https://github.com/kortix-ai/coding-agent-cli-start-times), [templates](/docs/templates), [isolation](/docs/sandboxes), [billing](/docs/billing), [development sandbox](/docs/dev-sandbox).
+Sources checked December 2026: [benchmark method and results](https://github.com/kortix-ai/coding-agent-cli-start-times), [templates](/docs/templates), [isolation](/docs/sandboxes), [billing](/docs/billing), [API keys](/docs/api-keys).
