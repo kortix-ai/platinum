@@ -11,26 +11,27 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { API_CACHE_REPO, CLEAN_STOP, LEASE_STALE_MS, settleSticky, type StickyVolumes } from './sticky';
 import {
-  bindCaches, cachesOf, cleanStopScript, copyRefusal, deleteCache, leaseCaches, listCaches, markFinished, settleCaches, CacheError,
-  MAX_OPEN_API_COPIES,
+  bindCaches, cachesOf, cleanStopScript, copyRefusal, deleteCache, dropCaches, leaseCaches, listCaches, markFinished, settleCaches, CacheError,
+  MAX_OPEN_API_COPIES, SETTLE_BATCH, resetSettleCursor,
 } from './apiCaches';
+import { K, cfgJson, loadConfig, setConfig, volLimits } from '../config';
 import { runnerCachesRoute } from '../api/runnerCaches';
 import { requiredScope } from '../scopes';
 
 const pg = intPg();
-let orgA = '', orgB = '', tpl = '';
+let orgA = '', orgB = '', orgC = '', tpl = '';
 
-type FakeVol = { org: string; from: string | null; mounted: boolean; deleted: boolean; cleanStop?: number | null };
+type FakeVol = { org: string; from: string | null; mounted: boolean; deleted: boolean; cleanStop?: number | null; sizeGiB?: number };
 const vols = new Map<string, FakeVol>();
 let n = 0;
 let failFork = false;
 const fake: StickyVolumes = {
-  async create(orgId) { const id = `fv_${++n}`; vols.set(id, { org: orgId, from: null, mounted: false, deleted: false }); return { id }; },
-  async fork(orgId, src) {
+  async create(orgId, _name, sizeGiB) { const id = `fv_${++n}`; vols.set(id, { org: orgId, from: null, mounted: false, deleted: false, sizeGiB }); return { id }; },
+  async fork(orgId, src, _name, sizeGiB) {
     if (failFork) throw new Error('fork refused');
     const s = vols.get(src);
     if (!s || s.org !== orgId || s.deleted) throw new Error(`volume ${src} is not this organization's`);
-    const id = `fv_${++n}`; vols.set(id, { org: orgId, from: src, mounted: false, deleted: false }); return { id };
+    const id = `fv_${++n}`; vols.set(id, { org: orgId, from: src, mounted: false, deleted: false, sizeGiB }); return { id };
   },
   async remove(orgId, id) {
     const v = vols.get(id);
@@ -60,12 +61,12 @@ const lease = async (id: string) => (await pg`SELECT * FROM runner_sticky_leases
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  orgA = await makeOrg(pg); orgB = await makeOrg(pg);
+  orgA = await makeOrg(pg); orgB = await makeOrg(pg); orgC = await makeOrg(pg);
   tpl = await makeTemplate(pg);
 }, 60_000);
 afterAll(async () => {
   if (!DB_READY) return;
-  for (const o of [orgA, orgB]) {
+  for (const o of [orgA, orgB, orgC]) {
     await pg`DELETE FROM runner_sticky_leases WHERE org_id=${o}`;
     await pg`DELETE FROM runner_sticky_disks WHERE org_id=${o}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id=${o})`;
@@ -235,4 +236,77 @@ dbTest('GET / DELETE /v1/runners/caches: graded as sandboxes, a sandbox-scoped k
   expect((await app.request('/v1/runners/caches/last', { method: 'DELETE' })).status).toBe(200);
   scopes = ['sandbox:sbx_x'];
   expect((await app.request('/v1/runners/caches')).status).toBe(403);
+});
+
+dbTest('a full batch of copies whose VMs still run never keeps a gone VM\'s copy from being settled', async () => {
+  // A batch's worth of copies, older than everything else, all on one VM that lives (another org: the open-copy cap is per org).
+  const live = await makeSandbox(pg, { orgId: orgC, templateId: tpl });
+  await pg`INSERT INTO runner_sticky_leases (id, org_id, repo, key, volume_id, base_generation, runner_name, state, mount_path, sandbox_id, created_at, updated_at)
+           SELECT 'rsl_STARVE' || lpad(g::text, 5, '0'), ${orgC}, ${API_CACHE_REPO}, 'busy', 'fv_live_' || g, 0, 'api:live', 'leased', '/busy', ${live},
+                  now() - interval '1 day', now() - interval '1 day' + g * interval '1 ms'
+             FROM generate_series(1, ${SETTLE_BATCH + 5}) g`;
+  try {
+    const gone = await runnerWith(orgA, ['starve']);
+    await markFinished(orgA, [gone.copies[0]!.leaseId], false, new Date());
+    await deleteVm(gone.sbx);
+    await settleCaches(fake);
+    expect(['discarding', 'discarded']).toContain((await lease(gone.copies[0]!.leaseId)).state);
+    // The live VM's copies are untouched.
+    expect((await pg`SELECT count(*)::int AS n FROM runner_sticky_leases WHERE org_id=${orgC} AND state='leased'`)[0]!.n).toBe(SETTLE_BATCH + 5);
+  } finally {
+    await pg`DELETE FROM runner_sticky_leases WHERE org_id=${orgC}`;
+  }
+});
+
+dbTest('copies a pass leaves as they are (mounts still saving) do not starve the next pass either', async () => {
+  const held = await Promise.all(Array.from({ length: 3 }, () => runnerWith(orgA, ['held'])));
+  for (const h of held) { await deleteVm(h.sbx); vols.get(h.copies[0]!.forkVolumeId)!.mounted = true; }
+  const later = await runnerWith(orgA, ['held-later']);
+  await markFinished(orgA, [later.copies[0]!.leaseId], false, new Date());
+  await deleteVm(later.sbx);
+  // A batch of 2: the first pass takes two held copies, the next goes on to the rest.
+  resetSettleCursor();
+  await settleCaches(fake, Date.now(), 2);
+  await settleCaches(fake, Date.now(), 2);
+  expect(['discarding', 'discarded']).toContain((await lease(later.copies[0]!.leaseId)).state);
+  for (const h of held) {
+    expect((await lease(h.copies[0]!.leaseId)).state).toBe('leased');
+    vols.get(h.copies[0]!.forkVolumeId)!.mounted = false;
+  }
+  // The cursor stopped past them; the pass after the end starts over.
+  resetSettleCursor();
+  await settleCaches(fake);
+  for (const h of held) expect(['discarding', 'discarded']).toContain((await lease(h.copies[0]!.leaseId)).state);
+});
+
+dbTest('size_gb: each copy is made at the size class that holds it, within the org\'s volume limit', async () => {
+  const prev = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...prev, [orgA]: { ...prev[orgA], volMaxGiB: 100 } }, 'apiCaches.int.test');
+  await loadConfig();
+  try {
+    // First use: a new volume of the class. 'deps' has a version, so its copy is a fork grown to the class.
+    const sized = await leaseCaches(orgA, [{ tag: 'sized', path: '/s', size_gb: 60 }, { tag: 'deps', path: '/d', size_gb: 20 }, { tag: 'plain', path: '/p' }], 'api:sized', fake);
+    try {
+      expect(vols.get(sized[0]!.forkVolumeId)!.from).toBeNull();
+      expect(vols.get(sized[0]!.forkVolumeId)!.sizeGiB).toBe(100);
+      expect(vols.get(sized[1]!.forkVolumeId)!.from).not.toBeNull();
+      expect(vols.get(sized[1]!.forkVolumeId)!.sizeGiB).toBe(50);
+      // No size_gb: the volume layer's own size.
+      expect(vols.get(sized[2]!.forkVolumeId)!.sizeGiB).toBeUndefined();
+    } finally {
+      await dropCaches(orgA, sized.map((c) => c.leaseId), 'test');
+    }
+    // Past the org's per-volume limit: refused before any copy is made.
+    const ceiling = volLimits(orgA).volMaxGiB;
+    expect(ceiling).toBe(100);
+    const made = n;
+    const err = await leaseCaches(orgA, [{ tag: 'small', path: '/a' }, { tag: 'huge', path: '/h', size_gb: ceiling + 1 }], 'api:huge', fake).catch((e) => e);
+    expect(err).toBeInstanceOf(CacheError);
+    expect([err.status, err.code]).toEqual([400, 'cache_size_over_limit']);
+    expect(n).toBe(made);
+    expect((await pg`SELECT count(*)::int AS n FROM runner_sticky_leases WHERE runner_name='api:huge'`)[0]!.n).toBe(0);
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, prev, 'apiCaches.int.test');
+    await loadConfig();
+  }
 });

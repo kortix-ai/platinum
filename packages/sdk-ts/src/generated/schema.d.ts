@@ -548,6 +548,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/runners/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1RunnersLive"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes": {
         parameters: {
             query?: never;
@@ -1816,7 +1832,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply (live runners: 429 runner_limit). */
+        /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
         RunnerSpec: {
             /**
              * @description 4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
@@ -1841,7 +1857,7 @@ export interface components {
             tag: string;
             /** @description Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts). */
             path: string;
-            /** @description Accepted; the cache volume grows on demand within the organization's volume limits. */
+            /** @description The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs. */
             size_gb?: number;
         };
         RunnerCache: {
@@ -1879,6 +1895,29 @@ export interface components {
             error?: string;
             /** @description delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it. */
             code?: string;
+        };
+        /** @description The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer. */
+        RunnerLive: {
+            /** @description The region that answered. */
+            region: string | null;
+            /** @description Live runner VMs made through POST /v1/sandboxes with `runner`. */
+            api_runners: number;
+            /** @description Those plus the organization's live GitHub runner VMs. */
+            runners: number;
+            limits: components["schemas"]["RunnerLimits"];
+            regions?: components["schemas"]["RunnerLiveRegions"];
+        };
+        RunnerLimits: {
+            /** @description The most API runner VMs live at once (429 runner_limit_reached past it). */
+            api_runners: number;
+            /** @description The most vCPUs one API runner VM may have (403 runner_size_over_cap). */
+            api_runner_vcpus: number;
+            /** @description The most runner VMs of every kind live at once (429 runner_limit). */
+            runners: number;
+        };
+        /** @description With ?regions=all: the regions that did not answer (their runners are not in the counts). */
+        RunnerLiveRegions: {
+            unavailable: string[];
         };
         RunnerCacheEntry: {
             tag?: string;
@@ -1988,10 +2027,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -2112,6 +2151,8 @@ export interface components {
              * @enum {string}
              */
             cdp_access?: "full" | "restricted";
+            /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
+            console_events?: boolean;
         };
         /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
         BrowserProfile: {
@@ -3025,6 +3066,16 @@ export interface components {
             overwritten_count?: number;
             duration_ms?: number;
         };
+        /** @description A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it. */
+        SharedfsFileWrite: {
+            /** @enum {string} */
+            outcome: "created" | "moved" | "removed";
+            /** @description The same value as stamp. */
+            commit_id: string;
+            stamp: string;
+            /** @description The folder created, the path moved to, or the path removed. */
+            path: string;
+        };
         VolumeMount: {
             /** @description vm_<ulid> */
             id: string;
@@ -3437,12 +3488,14 @@ export interface components {
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
         };
-        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
         BrowserPrices: {
             /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
             residential_gib_usd: number;
             /** @description Per GiB the browser sends to the internet. */
             egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk. */
+            running_hour_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
@@ -3471,6 +3524,7 @@ export interface components {
             };
             scopes: string[];
             ttl_seconds: number;
+            /** @description What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin. */
             created_by?: string | null;
             /** Format: date-time */
             created_at: string;
@@ -3534,6 +3588,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         ok: boolean;
+                        /** @description Live keys revoked: those the trust minted that had not expired, and the keys minted from them. */
                         keys_revoked: number;
                     };
                 };
@@ -3921,7 +3976,7 @@ export interface operations {
                     auto_resume?: boolean;
                     /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
                     max_cost_usd?: number | null;
-                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). */
+                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged. */
                     ttl_seconds?: number;
                 };
             };
@@ -4740,7 +4795,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -5346,6 +5401,11 @@ export interface operations {
                      * @enum {string}
                      */
                     cdp_access?: "full" | "restricted";
+                    /**
+                     * @description false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers that for them instead. What differs for the client: it gets none of the page's console calls or uncaught errors (page.on("pageerror") never fires; page.on("console") hears only Chrome's own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. true: clients get the page's console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when it cannot be turned on. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    console_events?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
                         /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
@@ -5757,6 +5817,35 @@ export interface operations {
                     "application/json": {
                         caches: components["schemas"]["RunnerCacheEntry"][];
                     };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1RunnersLive: {
+        parameters: {
+            query?: {
+                regions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerLive"];
                 };
             };
             /** @description Unauthorized */
@@ -7249,6 +7338,8 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
+                    removes?: string[];
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -7271,7 +7362,18 @@ export interface operations {
                         reserved_bytes?: number;
                         /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
                         codecs?: string[];
+                        /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
+                        removes?: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -7280,6 +7382,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -7896,6 +8034,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };
@@ -7933,11 +8073,11 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600
@@ -9228,10 +9368,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"] & {
+                    "application/json": (components["schemas"]["CommitResult"] & {
                         files?: number;
                         path?: string;
-                    };
+                    }) | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -9272,7 +9412,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -9326,6 +9466,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

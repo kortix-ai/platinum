@@ -118,7 +118,7 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
     async write(base, items, onCommitId) {
       const vol = await load();
       if (vol.headCommitId !== base) return 'head_moved';
-      const plan = { overwrite: true, dirs: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: 0o644, blocks: i.blocks })) };
+      const plan = { overwrite: true, dirs: [], removes: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: 0o644, blocks: i.blocks })) };
       const release = await assertPlanFits(vol, plan);
       try {
         let r: Awaited<ReturnType<typeof planUpload>>;

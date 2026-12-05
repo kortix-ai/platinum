@@ -134,7 +134,7 @@ function Viewer({ url }: { url: string }) {
   const cur = live.tabs.find((t) => t.id === live.watched);
   const handoff = info?.handoff;
   const msg = live.state === 'closed' ? (ended ? 'The handoff has ended. Control went back to the agent.' : live.note || 'disconnected')
-    : isLive ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+    : isLive ? (live.switching ? 'loading tab…' : '') : live.state === 'empty' ? 'No page is open in this browser.' : live.note || 'connecting…';
 
   return (
     <main className="lv-root">

@@ -6,10 +6,10 @@
 import { test, expect, beforeEach } from 'bun:test';
 import { verifyOidcToken, __setOidcFetchForTests, OidcError, JWKS_REFRESH_MIN_MS } from './jwt';
 import {
-  normalizeIssuer, globMatch, trustProblem, trustAdmits, pickTrust, specificity,
+  normalizeIssuer, globMatch, trustProblem, trustAdmits, trustPinsToken, pickTrust, specificity,
   GITHUB_ISSUER, GITLAB_ISSUER, BUILDKITE_ISSUER, type TrustRow,
 } from './match';
-import { canonicalTrust, TrustInputError } from './service';
+import { canonicalTrust, trustMaker, TrustInputError } from './service';
 import { FakeIssuers, makeKey, sign, githubClaims, gitlabClaims, buildkiteClaims, now } from './testIssuer';
 
 const SELF_GITLAB = 'https://gitlab.acme.example';
@@ -224,6 +224,39 @@ test('pickTrust: most specific wins inside one org; two orgs are ambiguous unles
   const twinB = trust({ subjectPattern: 'repo:acme/*' });
   const t = pickTrust([twinB, twinA], githubClaims());
   expect(t.ok && t.trust.id).toBe(twinA.id);
+});
+
+test('trustPinsToken: who may hear of a refused token is an org whose trust names its tenant', () => {
+  const c = githubClaims({ ref: 'refs/tags/v1' });
+  // Same tenant, a globbed part fails: told.
+  expect(trustPinsToken(trust({ claims: { ref: 'refs/heads/*' } }), c)).toBe(true);
+  // Same issuer and audience, another tenant: not told, by subject or by exact claim.
+  expect(trustPinsToken(trust({ subjectPattern: 'repo:other/*' }), c)).toBe(false);
+  expect(trustPinsToken(trust({ subjectPattern: 'repo:*', claims: { repository_owner_id: '9999' } }), c)).toBe(false);
+  // A literal prefix that only looks like the tenant: repo:acme-evil/* does not name acme.
+  expect(trustPinsToken(trust({ subjectPattern: 'repo:acme-evil/*' }), c)).toBe(false);
+  // Pinned by an exact owner id, subject open: told.
+  expect(trustPinsToken(trust({ subjectPattern: 'repo:*', claims: { repository_owner_id: '1001', ref: 'refs/heads/*' } }), c)).toBe(true);
+  // Every exact claim must hold, not only the tenant one.
+  expect(trustPinsToken(trust({ claims: { environment: 'prod' } }), c)).toBe(false);
+  // Another audience: not told.
+  expect(trustPinsToken(trust({ audience: 'https://github.com/other' }), c)).toBe(false);
+  // A self-managed issuer is one tenant, but the trust's literal text must still hold.
+  const selfTrust = trust({ issuer: SELF_GITLAB, audience: 'https://api.platinum.test', subjectPattern: 'project_path:acme/*', claims: { ref: 'release-*' } });
+  expect(trustPinsToken(selfTrust, gitlabClaims({ iss: SELF_GITLAB }))).toBe(true);
+  expect(trustPinsToken(selfTrust, gitlabClaims({ iss: SELF_GITLAB, sub: 'project_path:other/x' }))).toBe(false);
+  // Whatever a trust admits, it also pins.
+  for (const t of [trust({}), trust({ subjectPattern: 'repo:acme/app:*', claims: { repository_owner_id: '1001' } })]) {
+    expect(trustAdmits(t, githubClaims())).toBe(true);
+    expect(trustPinsToken(t, githubClaims())).toBe(true);
+  }
+});
+
+test('trustMaker: a trust made with an API key stands on that key, a session on the person', () => {
+  expect(trustMaker({ apiKeyId: 'key_01', userId: 'usr_1' })).toBe('key_01');
+  expect(trustMaker({ apiKeyId: null, userId: 'usr_1' })).toBe('usr_1');
+  expect(trustMaker({ apiKeyId: 'oauth:client', userId: 'usr_1' })).toBe('usr_1');
+  expect(trustMaker({ apiKeyId: null, userId: undefined })).toBeNull();
 });
 
 test('GitLab and Buildkite shaped tokens match their usual trusts', () => {

@@ -11,8 +11,9 @@
 //   names no idle_timeout_minutes gets. 0 (never) unless config says otherwise.
 // - GET /v1/browsers/limits and the X-Total-Running header on the list: the org's running
 //   browsers, and how many its pool fits (orgPool.ts, the cap every sandbox create checks).
-//   The limits also carry the per-GiB prices a browser's bytes bill at now (browserPrices), so a
-//   client shows the real price of a residential exit instead of a copy that drifts.
+//   The limits also carry the prices a browser bills at now (browserPrices): per GiB of its bytes,
+//   and per running hour of its size, so a client shows the real price of a residential exit and
+//   of a run instead of a copy that drifts.
 //
 // The policy rides on the browser's sandbox, as metadata.browser_lifetime, written by the
 // browser's own create and reserved to it (browsers/lifetimeKey.ts). A table column would need a
@@ -37,6 +38,7 @@ import { browsers } from './schema';
 import { BROWSER_SANDBOX } from './image';
 import { K, browserIdleTimeoutDefault } from '../config';
 import { meterPrice } from '../meterCharge';
+import { quotedPrices } from '../billingFinalize';
 import { effectiveOrgPool, orgPoolUsage, regionSupply } from '../orgPool';
 import type { AuthCtx } from '../auth';
 import { LIFETIME_KEY, MAX_DURATION_MAX, MAX_DURATION_MIN } from './lifetimeKey';
@@ -140,14 +142,23 @@ export function idleTimeoutFor(auth: AuthCtx, asked: number | undefined): number
 // ── per-GiB prices ──────────────────────────────────────────────────────────
 
 /**
- * What a browser's bytes bill at now, in dollars per GiB: the same config reads the egress meter
+ * What a browser bills at now, in dollars. Bytes per GiB: the same config reads the egress meter
  * settles with (egressMetering.ts) and usage.ts estimates with. A managed (residential) proxy's
- * bytes are counted in both directions and charged on top of egress.
+ * bytes are counted in both directions and charged on top of egress. running_hour_usd is one
+ * running browser of BROWSER_SANDBOX's size for an hour, at the prices billing settles a sandbox's
+ * running time with (billingFinalize.ts quotedPrices): its vCPUs and memory per second, and its
+ * disk per GB-hour, which a paused browser keeps paying, but only while flags.bill_storage meters
+ * disk (off, disk is free and quotedPrices prices it at 0). A client multiplies it by a run time to
+ * show what a browser costs.
  */
-export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: number } {
+export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: number; running_hour_usd: number } {
+  const p = quotedPrices();
+  const perSecond = BROWSER_SANDBOX.cpu * p.cpu + (BROWSER_SANDBOX.ram_mb / 1024) * p.ram;
+  const microsPerHour = perSecond * 3600 + BROWSER_SANDBOX.disk_gb * p.storage;
   return {
     residential_gib_usd: meterPrice(K.RESIDENTIAL_PRICE) / 1_000_000,
     egress_gib_usd: meterPrice(K.EGRESS_PRICE) / 1_000_000,
+    running_hour_usd: microsPerHour / 1_000_000,
   };
 }
 

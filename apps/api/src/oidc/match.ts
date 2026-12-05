@@ -138,6 +138,27 @@ export function trustAdmits(t: TrustRow, claims: Record<string, unknown>): boole
   return true;
 }
 
+/**
+ * Does the token come from the tenant this trust names? True when the token
+ * satisfies every literal part of the trust: its audience, the subject's literal
+ * prefix, and every exact-value claim, and (on a shared issuer) those include
+ * the tenant pin. The globbed parts may still fail. This is who may be told
+ * about a refused token: an org whose trust names some other tenant, or that
+ * only shares the issuer and audience, learns nothing of it. Every trust that
+ * admits a token also pins it.
+ */
+export function trustPinsToken(t: TrustRow, claims: Record<string, unknown>): boolean {
+  if (!audienceMatches(claims.aud, t.audience)) return false;
+  if (typeof claims.sub !== 'string') return false;
+  const prefix = literalPrefix(t.subjectPattern);
+  if (!claims.sub.startsWith(prefix)) return false;
+  const exact = Object.entries(t.claims ?? {}).filter(([, p]) => isLiteral(p));
+  for (const [k, v] of exact) if (claimText(claims[k]) !== v) return false;
+  const pin = TENANT_PINS[t.issuer];
+  if (pin) return pin.subject.test(prefix) || exact.some(([k]) => pin.claims.includes(k));
+  return prefix.length > 0 || exact.length > 0;
+}
+
 /** Literal characters in a trust: the more it pins, the more specific it is. */
 export function specificity(t: TrustShape): number {
   const lit = (p: string) => p.replace(/[*?]/g, '').length;

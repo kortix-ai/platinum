@@ -25,6 +25,9 @@ export const oidcTrusts = pgTable('oidc_trusts', {
   // Lifetime of a minted key, seconds.
   ttlSeconds: integer('ttl_seconds').notNull(),
   name: text('name'),
+  // What the trust stands on (service.ts trustMaker): the API key it was made
+  // with (key_...), else the dashboard session's user id. It mints only while
+  // that key is live and its person an owner or admin (trustCreatorRefusal).
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),

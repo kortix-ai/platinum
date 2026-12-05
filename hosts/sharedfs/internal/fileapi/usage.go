@@ -3,7 +3,7 @@ package fileapi
 // Usage and quotas, for the control plane's metering (metad/quota.go):
 //
 //	GET  /v1/volumes/{vol}/usage                 one volume's usage
-//	PUT  /v1/volumes/{vol}/quota?max_bytes=N     its byte quota (0 = none)
+//	PUT  /v1/volumes/{vol}/quota?max_bytes=N     its byte quota (0 = no room, "none" = no quota)
 //	POST /v1/usage   {"volumes":[{"id","max_bytes"?,"org"?}]}
 //	                 sets each quota (and org) named, answers every volume's usage:
 //	                 {"volumes":{"<id>":{files,bytes,stored,stored_exact,…}}}
@@ -42,8 +42,13 @@ func (a *API) metadUsage(vol string) (json.RawMessage, error) {
 	return b, nil
 }
 
+// metadSetQuota sets vol's byte quota: max bytes (0: no room), < 0: none.
 func (a *API) metadSetQuota(vol string, max int64) error {
-	req, _ := http.NewRequest(http.MethodPut, a.httpBase+"/vol/"+url.PathEscape(vol)+"/quota?max="+strconv.FormatInt(max, 10), nil)
+	m := "none"
+	if max >= 0 {
+		m = strconv.FormatInt(max, 10)
+	}
+	req, _ := http.NewRequest(http.MethodPut, a.httpBase+"/vol/"+url.PathEscape(vol)+"/quota?max="+m, nil)
 	resp, err := a.hc.Do(req)
 	if err != nil {
 		return err
@@ -91,9 +96,12 @@ func (a *API) hUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) hQuota(w http.ResponseWriter, r *http.Request) {
-	max, err := strconv.ParseInt(r.URL.Query().Get("max_bytes"), 10, 64)
-	if err != nil || max < 0 {
-		fail(w, aerr(400, "bad_request", "max_bytes must be a byte count (0 = no quota)"))
+	max, err := int64(-1), error(nil)
+	if s := r.URL.Query().Get("max_bytes"); s != "none" {
+		max, err = strconv.ParseInt(s, 10, 64)
+	}
+	if err != nil || max < -1 {
+		fail(w, aerr(400, "bad_request", `max_bytes must be a byte count (0 = no room) or "none"`))
 		return
 	}
 	if err := a.metadSetQuota(r.PathValue("vol"), max); err != nil {
@@ -107,8 +115,9 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Volumes []struct {
 			ID       string `json:"id"`
-			MaxBytes *int64 `json:"max_bytes"`
-			Org      string `json:"org"` // the volume's org: whose store holds its chunks (metad volorg.go)
+			MaxBytes *int64 `json:"max_bytes"` // the byte quota (0: no room); absent: left as it is
+			NoLimit  bool   `json:"no_limit"`  // no quota (an older control plane sent max_bytes 0)
+			Org      string `json:"org"`       // the volume's org: whose store holds its chunks (metad volorg.go)
 		} `json:"volumes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil || len(body.Volumes) > usageBatchMax {
@@ -129,6 +138,11 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 	for _, v := range body.Volumes {
 		wg.Add(1)
 		sem <- struct{}{}
+		max := v.MaxBytes
+		if v.NoLimit {
+			none := int64(-1)
+			max = &none
+		}
 		go func(id string, max *int64, org string) {
 			defer func() { <-sem; wg.Done() }()
 			var err error
@@ -149,7 +163,7 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out[id] = u
-		}(v.ID, v.MaxBytes, v.Org)
+		}(v.ID, max, v.Org)
 	}
 	wg.Wait()
 	writeJSON(w, 200, map[string]any{"volumes": out, "errors": errs})

@@ -32,7 +32,7 @@ import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw, recipeRefsRaw } from './format';
-import { forgetPacks, reapPendingChunks } from './chunks';
+import { forgetPacks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
@@ -47,6 +47,7 @@ import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
 import { fencedDrops } from './fencedDrops';
 import { sharedfsReach } from './sharedfsReach';
+import { flushChainShas, FlushChainUnreadable } from './flushChainHeld';
 import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles';
 
 const HOUR = 3_600_000;
@@ -405,7 +406,6 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   // purge does not look at pins: its expired commits wait for a pass that
   // gets through it.
   const purged = await purgeExpired(now - trashMs, new Set(failed));
-  await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   // Row reaping is housekeeping: a slow batch must not fail the pass (its
   // purge already ran) nor keep the stale-job page below from running.
@@ -1273,6 +1273,30 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
       for (const x of h.shas) out.add(x);
       for (const m of h.maps) for (const b of parseMapSegment(m)) out.add(b);
       for (const x of await dbRetry(`${org} pending blocks`, () => pendingBlockShas(org))) out.add(x);
+      // What `peer` mounts acknowledged and no commit holds yet: their flush
+      // chains name it (flushChainHeld.ts). Only volumes that run, or ran,
+      // fsync-class have chains.
+      const fsync = await dbRetry(`${org} fsync volumes`, () => sdb.execute(sql`
+        SELECT v.id FROM volumes v WHERE v.org_id = ${org} AND v.deleted_at IS NULL AND v.fs_type = 'block'
+           AND (v.durability = 'fsync' OR EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.opened_durability = 'peer'))`)) as Array<{ id: string }>;
+      const chainIO = {
+        list,
+        get: (key: string) => getObject(s3, key),
+        readBlock: (sha: string) => readObj('blocks', sha),
+        async newestLanded(volumeId: string, ids: string[]) {
+          const [row] = await dbRetry(`${org} landed commits of ${volumeId}`, () => sdb.select({ id: volumeCommits.id }).from(volumeCommits)
+            .where(and(eq(volumeCommits.volumeId, volumeId), inArray(volumeCommits.id, ids))).orderBy(sql`${volumeCommits.createdAt} DESC`).limit(1));
+          return row?.id ?? null;
+        },
+      };
+      for (const v of fsync) {
+        try {
+          await flushChainShas(chainIO, v.id, `${orgPrefix(s3.cfg, org)}${v.id}/`, out);
+        } catch (e) {
+          if (e instanceof FlushChainUnreadable) throw new SweepAbort(`flush chain of ${v.id}: ${e.message}`);
+          throw e;
+        }
+      }
       return out;
     },
     async oldestIntentMs() {
@@ -1938,17 +1962,6 @@ function volLoopDb(): object | null {
 
 export function runReapers(): Promise<void> {
   return runInLane(volLoopDb(), reapAll);
-}
-
-/**
- * Run `fn` on the reapers' client (volLoopDb), for other background volume
- * jobs that must not hold request connections (vol/chunkCatalogCopy.ts).
- * Its statements get the same VOL_LOOP_STATEMENT_DEADLINE_MS. `fn` awaits its
- * statements: a drizzle query returned unawaited is lazy, and runs where it is
- * awaited, outside the lane.
- */
-export function inVolLoopLane<T>(fn: () => Promise<T>): Promise<T> {
-  return runInLane(volLoopDb(), fn);
 }
 
 /**
