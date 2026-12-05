@@ -1376,3 +1376,40 @@ test('browsers: create sends max_duration_minutes and on_expire, and limits() re
   expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
   expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
 });
+
+// Durable snapshots: a new sandbox from a snapshot id, and snapshots by id alone.
+test('sandboxes.fromSnapshot posts the snapshot id, asks the server to wait, and polls until running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(201, { id: 'sbx_new', snapshot_id: 'snap_1', snapshot_of: 'sbx_gone', state: 'resuming' });
+    gets++;
+    return json(200, { id: 'sbx_new', state: gets < 2 ? 'resuming' : 'running' });
+  });
+  const sbx = await dn.sandboxes.fromSnapshot('snap_1', { waitForRunning: true, waitTimeoutMs: 5_000 });
+  expect(sbx.id).toBe('sbx_new');
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/from-snapshot');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ snapshot_id: 'snap_1' });
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(gets).toBe(2);
+});
+
+test('sandboxes.fromSnapshot without waiting makes one request', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'sbx_new', state: 'resuming' }));
+  await dn.sandboxes.fromSnapshot('snap_1');
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBeNull();
+});
+
+test('snapshots.get and snapshots.delete address a snapshot by its id alone, and refuse a path in it', async () => {
+  const { dn, calls } = client((call) => json(200, call.method === 'GET'
+    ? { id: 'snap_1', sandboxId: 'sbx_gone', durable: true, sandbox_deleted: true }
+    : { id: 'snap_1', deleted: true }));
+  expect((await dn.snapshots.get('snap_1')).durable).toBe(true);
+  expect((await dn.snapshots.delete('snap_1')).deleted).toBe(true);
+  expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+    'GET /v1/sandboxes/snapshots/snap_1', 'DELETE /v1/sandboxes/snapshots/snap_1',
+  ]);
+  await expect(dn.snapshots.delete('../sbx_x')).rejects.toThrow();
+  expect(calls.length).toBe(2);
+});

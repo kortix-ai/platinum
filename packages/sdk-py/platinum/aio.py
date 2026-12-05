@@ -155,6 +155,7 @@ class AsyncPlatinum:
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
         self.browsers = _AsyncBrowsers(self)
+        self.snapshots = _AsyncSnapshots(self)
         self.secrets = _AsyncSecrets(self)
         self.volumes = _AsyncVolumes(self)
 
@@ -261,6 +262,26 @@ class AsyncPlatinum:
         """Identity + role of the current bearer token."""
         return cast("dict[str, Any]", await self.request("GET", "/v1/me"))
 
+
+class _AsyncSnapshots:
+    """Snapshots by their id alone. A durable snapshot (an organization
+    setting) outlives its sandbox; these find and delete it after the sandbox
+    is gone. Boot a new sandbox from one with ``await sandboxes.from_snapshot()``."""
+
+    def __init__(self, c: "AsyncPlatinum"):
+        self._c = c
+
+    async def get(self, snapshot_id: str) -> dict[str, Any]:
+        """GET /v1/sandboxes/snapshots/:id. ``sandbox_deleted`` says whether its sandbox is gone."""
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+    async def delete(self, snapshot_id: str) -> dict[str, Any]:
+        """DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+
 class _AsyncSandboxes:
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
@@ -358,6 +379,29 @@ class _AsyncSandboxes:
         s = await self.get(sandbox_id)
         return AsyncSandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                             host_id=s.get("hostId"))
+
+    async def from_snapshot(self, snapshot_id: str, *, wait_for_running: bool = False,
+                            wait_timeout_ms: Optional[int] = None) -> "AsyncSandbox":
+        """A new sandbox from one of your organization's snapshots (POST
+        /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+        snapshots on for the organization, this also works after the
+        snapshot's sandbox was deleted. Waits like create(): with
+        ``wait_for_running=True`` (or ``wait_timeout_ms``) it returns only once
+        the sandbox is running, or raises."""
+        query = None
+        rpc_timeout = None
+        effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+        if wait_for_running or wait_timeout_ms is not None:
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
+            rpc_timeout = effective_wait / 1000.0 + 30.0
+        started = time.time()
+        r = await self._c.request("POST", "/v1/sandboxes/from-snapshot", json={"snapshot_id": snapshot_id},
+                                  query=query, timeout=rpc_timeout)
+        sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"))
+        if query is not None and r.get("state") != "running":
+            await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                  poll_past_deadline=False, last=r)
+        return sbx
 
     async def list(self, *, limit: int = 50, offset: int = 0,
                    state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,

@@ -2735,3 +2735,56 @@ def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
 
     run(scenario())
     assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+def _from_snapshot_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_new", "snapshot_id": "snap_1", "snapshot_of": "sbx_gone", "state": "resuming"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_new", "state": "resuming" if gets < 2 else "running"})
+    return handler
+
+
+def test_from_snapshot_posts_the_id_waits_and_polls_until_running():
+    seen = []
+    sbx = make_client(_from_snapshot_handler(seen)).sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+    assert sbx.id == "sbx_new"
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/from-snapshot"
+    assert json.loads(post.content) == {"snapshot_id": "snap_1"}
+    assert post.url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_from_snapshot_and_snapshots_by_id():
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/from-snapshot"):
+            return _from_snapshot_handler(seen)(request)
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "snap_1", "deleted": True})
+        if "/snapshots/" in request.url.path:
+            return httpx.Response(200, json={"id": "snap_1", "durable": True, "sandbox_deleted": True})
+        return _from_snapshot_handler(seen)(request)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            sbx = await adn.sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+            got = await adn.snapshots.get("snap_1")
+            gone = await adn.snapshots.delete("snap_1")
+            return sbx.id, got["durable"], gone["deleted"]
+    assert run(go()) == ("sbx_new", True, True)
+    paths = [f"{r.method} {r.url.path}" for r in seen if "/snapshots/" in r.url.path]
+    assert paths == ["GET /v1/sandboxes/snapshots/snap_1", "DELETE /v1/sandboxes/snapshots/snap_1"]
+
+
+def test_snapshots_by_id_refuse_a_path_in_the_id():
+    seen = []
+    dn = make_client(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    with pytest.raises(Exception):
+        dn.snapshots.delete("../sbx_x")
+    assert seen == []

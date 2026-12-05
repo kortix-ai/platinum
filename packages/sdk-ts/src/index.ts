@@ -924,6 +924,8 @@ export interface SandboxSnapshotRow {
   sandboxId: string;
   sizeBytes?: number;
   createdAt?: string;
+  /** Outlives its sandbox (the organization's durable snapshots setting when it was taken). */
+  durable?: boolean;
   [k: string]: unknown;
 }
 
@@ -1689,6 +1691,32 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null, placedPool: s.placedPool ?? null });
     },
+    /**
+     * A new sandbox from one of your organization's snapshots (POST
+     * /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+     * snapshots on for the organization, this also works after the snapshot's
+     * sandbox was deleted. Waits like create(): with `waitForRunning: true` (or
+     * `waitTimeoutMs`) it resolves only once the sandbox is `running`, or throws.
+     */
+    fromSnapshot: async (
+      snapshotId: string,
+      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
+    ): Promise<Sandbox> => {
+      const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
+      const waitMs = opts?.waitTimeoutMs ?? 60_000;
+      const startedAt = Date.now();
+      const created = await this.request<{ id: string; state: string; snapshot_id: string; snapshot_of: string; api_url?: string }>(
+        'POST', '/v1/sandboxes/from-snapshot', { snapshot_id: snapshotId }, {
+          query: wait ? { wait_for_state: 'running', wait_timeout_ms: waitMs } : undefined,
+          timeoutMs: wait ? waitMs + 30_000 : this.timeoutMs, signal: opts?.signal,
+        },
+      );
+      const sbx = new Sandbox(this.forOrigin(created.api_url), created.id, { state: created.state });
+      if (wait && created.state !== 'running') {
+        await sbx._waitUntil('running', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created });
+      }
+      return sbx;
+    },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
@@ -1735,6 +1763,20 @@ export class Platinum {
   /** Volumes: named, versioned filesystems you mount into sandboxes or reach
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
+
+  /**
+   * Snapshots by their id alone. A durable snapshot (an organization setting)
+   * outlives its sandbox; these find and delete it after the sandbox is gone.
+   * Boot a new sandbox from one with sandboxes.fromSnapshot().
+   */
+  readonly snapshots = {
+    /** GET /v1/sandboxes/snapshots/:id. `sandbox_deleted` says whether its sandbox is gone. */
+    get: async (id: string): Promise<SandboxSnapshotRow & { sandbox_deleted: boolean }> =>
+      this.request('GET', `/v1/sandboxes/snapshots/${resourceIdSegment(id, 'sandbox snapshot id')}`),
+    /** DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host. */
+    delete: async (id: string): Promise<{ id: string; deleted: boolean }> =>
+      this.request('DELETE', `/v1/sandboxes/snapshots/${resourceIdSegment(id, 'sandbox snapshot id')}`),
+  };
 
   /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
