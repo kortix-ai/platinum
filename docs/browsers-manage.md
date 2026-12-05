@@ -216,8 +216,11 @@ A live link shows a browser's screen to someone who must not hold its CDP URL. E
 | --- | --- | --- |
 | `view` | Watch every tab, follow the agent's tab, take a still. | Click, type, run script, read cookies or network traffic, or navigate. |
 | `control` | Also click, type, scroll, reload, and answer dialogs. | Run script, read cookies, storage or network traffic, or open a URL by itself. |
+| `drive` | Also open and close tabs, go to an address, step back or forward, and stop a load. | Run script in the browser's pages, read cookies, storage or network traffic, or open anything but the public web, `data:` or `about:blank`. |
 
-The control plane checks every command against the link's mode. A link holds no credential for the browser's CDP port. A `control` link acts from the browser's place on the network, so a click on a page's link reaches whatever the browser can reach. Mint control links only for people you would let use the browser.
+The control plane checks every command against the link's mode. A link holds no credential for the browser's CDP port. A `control` or `drive` link acts from the browser's place on the network, so a click on a page's link reaches whatever the browser can reach. A `drive` link also browses as the browser's profile, signed in. Mint `control` and `drive` links only for people you would let use the browser.
+
+A `drive` link judges an address by its name, as written. A public page can still send a tab to a private address. The link then shows that tab no frames and sends it no input. A public name that resolves to a private address is not caught. A `data:` page that a `drive` link opens runs its own script.
 
 ```ts
 const link = await client.browsers.liveUrl(browser.id, { mode: "view", ttlSeconds: 600 });
@@ -243,7 +246,7 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
-`mode` defaults to `view`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
+`mode` defaults to `view`. The other modes are `control` and `drive`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
 
 ### Embed the live page
 
@@ -264,7 +267,7 @@ The live view shows page content only. Native pickers, permission prompts and fi
 
 ### Build your own viewer
 
-Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. Any other command answers a CDP error, and the connection stays open.
+Connect any CDP client to the link's `cdp_url`. Both modes accept target discovery and screencast commands, such as `Page.startScreencast` and `Page.captureScreenshot`. A `control` link also accepts `Input` commands, `Page.reload` and `Page.handleJavaScriptDialog`. A `drive` link also accepts `Target.createTarget`, `Target.closeTarget`, `Page.navigate`, `Page.navigateToHistoryEntry` and `Page.stopLoading`. Any other command answers a CDP error, and the connection stays open.
 
 ### Revoke a live link
 
@@ -320,7 +323,9 @@ While the handoff is active, connections made with the browser's CDP URL (the ag
 
 In both modes, the agent's network and storage events lose cookies, headers, bodies and stored values. A refused command answers a CDP error that names the handoff. The connection stays open, and the agent can retry after the handoff ends.
 
-Live links are not held: every `control` link can act during a handoff. So give an agent the CDP URL, never a control link.
+Live links are not held: every `control` or `drive` link can act during a handoff. So give an agent the CDP URL, never a control link.
+
+A handoff's first moments are the exception. Each control-plane process reads a new handoff within about a second. Until every process has read it, the input of a `control` or `drive` link waits, then goes on in order. The wait is usually about a second. It ends at the handoff's `input_at` at most, 8.5 seconds after the start. If the person's control-plane process cannot reach the database, it waits up to 13.5 seconds. The screencast is not held.
 
 A handoff ends when the person presses a button, when you complete it, or when its timeout passes. `timeout_seconds` is 30 to 3600, default 600. The handoff's link stops working when it ends.
 
@@ -343,6 +348,8 @@ curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 The browser's `handoff` field holds the active handoff, or the last one to end. Its `status` is `active`, `done`, `failed` or `timeout`. Poll it to learn when the agent may go on.
+
+To complete only the handoff you started, send its id as `handoff_id`. If another handoff is active by then, it stays active, and the call answers 409 `no_active_handoff`.
 
 ## Keep CDP URLs safe
 

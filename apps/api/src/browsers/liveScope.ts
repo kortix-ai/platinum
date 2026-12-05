@@ -16,6 +16,23 @@
 //            a full-access browser's first tab starts on chrome://newtab, and a step back
 //            (Page.navigateToHistoryEntry, or the mouse's back button) would land a session
 //            judged a web page at its attach on that page, which runs with powers no site has.
+//   drive    control plus a browser window's own buttons: open a tab, close one, go to an
+//            address, step back or forward, stop a load. A destination is judged by name and
+//            address as written (the restricted filter's webUrl: the public web, inline data or a
+//            blank page; never chrome://, file://, the DevTools port, a loopback or private
+//            address), a history step only by an entry this connection was shown by
+//            Page.getNavigationHistory, and only page tabs close. That check is by name: a public
+//            page that redirects, or a public name that resolves to a loopback address, still
+//            takes the tab there. So a drive link watches and acts only in a tab whose URL names a
+//            public host (driveTarget): a tab whose URL names a loopback or private host or the
+//            DevTools port takes no command, and the relay drops its frames and the answers to its
+//            stills, and holds both for a moment after it was last there (liveRelay.ts). This too
+//            is by name and best effort: a public name that resolves to a loopback address stays
+//            shown and drivable, and it relies on Chromium reporting each move of the tab.
+//            Still no Runtime, Network, Storage, DOM or cookie read: it cannot run script in the
+//            browser's existing pages, though a data: page it opens runs its own. The dashboard's
+//            own viewer holds one, so its tab strip and address bar work while its person holds a
+//            handoff (the browser's CDP URL is held then).
 //
 // The one Runtime call either scope may make is the live view's own probe of a tab's age
 // (apps/web live-session.ts): `performance.timeOrigin`, by value, in exactly that form.
@@ -41,6 +58,9 @@ type Check = (p: any, m?: any, st?: FilterState) => boolean;
 export type Policy = { methods: Set<string>; checks: Map<string, Check>; refused: string; webTarget?: (t: Target) => boolean };
 type Filter = {
   command(text: string, sessions: Sessions, st?: FilterState, policy?: Policy): { forward?: string; reply?: string };
+  historyAnswer(text: string, st: FilterState): void;
+  webUrl(s: unknown): boolean;
+  publicHttp(u: URL): boolean;
   event(text: string, sessions: Sessions, st?: FilterState): string | null;
   newState(sessions?: Sessions): FilterState;
   relay(client: Socket, upstream: Socket, head: Buffer, log?: (...a: unknown[]) => void): void;
@@ -52,8 +72,8 @@ type Filter = {
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const filter = require('./guest/cdp-filter.cjs') as Filter;
 
-export type LiveMode = 'view' | 'control';
-export const LIVE_MODES: readonly LiveMode[] = ['view', 'control'];
+export type LiveMode = 'view' | 'control' | 'drive';
+export const LIVE_MODES: readonly LiveMode[] = ['view', 'control', 'drive'];
 
 const names = (s: string) => s.trim().split(/\s+/);
 
@@ -100,6 +120,40 @@ export function liveTarget(t: Target | undefined): boolean {
   return webPage(u);
 }
 
+/** What a drive link adds to control: a browser window's own buttons (see the top of this file). */
+export const DRIVE_METHODS = [...CONTROL_METHODS, ...names(`
+  Target.createTarget Target.closeTarget Page.navigate Page.navigateToHistoryEntry Page.stopLoading`)];
+
+/** A target a drive link may watch or act in: liveTarget's, but a page served over http(s) only when
+ *  its URL names a public host (the restricted filter's publicHttp). A drive link can send a tab
+ *  wherever a public page redirects, so a tab on a loopback or private address, or the DevTools port,
+ *  is not shown or driven. Judged by the URL as written: a public name that resolves to a loopback
+ *  address is shown. */
+export function driveTarget(t: Target | undefined): boolean {
+  if (!liveTarget(t)) return false;
+  if (t!.type === 'browser' || t!.url === '' || /^about:/i.test(t!.url!)) return true;
+  const u = parseUrl(t!.url!);
+  if (!u) return false;
+  if (u.protocol === 'data:') return true;
+  if (u.protocol === 'blob:') { const inner = parseUrl(u.pathname); return !!inner && filter.publicHttp(inner); }
+  return filter.publicHttp(u);
+}
+
+/** Whether a link still shows a session's page: the session's target as attached, where its main
+ *  frame is going, and the target as discovery sees it now must all be ones the link's policy
+ *  watches (as filter.command judges a session for a command). */
+export function sessionShows(policy: Policy, sessions: Sessions, st: FilterState, sessionId: string): boolean {
+  const isWeb = policy.webTarget ?? filter.webTarget;
+  const t = sessions.get(sessionId) as (Target & { pending?: string }) | undefined;
+  if (!t) return false;
+  const now = t.targetId !== undefined ? st.targets.get(t.targetId) : undefined;
+  if (!isWeb(t) || (now && !isWeb(now))) return false;
+  return t.pending === undefined || isWeb({ type: t.type, url: t.pending });
+}
+
+/** Target.createTarget on a drive link: a tab on an address, in this browser's own context, shown. */
+const CREATE_KEYS = new Set(['url', 'newWindow', 'background']);
+
 const checks = (extra: [string, Check][]) => new Map<string, Check>([
   // Flat sessions only, and drag data without files: the restricted filter's own checks.
   ['Target.attachToTarget', filter.CHECKS.get('Target.attachToTarget')!],
@@ -108,19 +162,36 @@ const checks = (extra: [string, Check][]) => new Map<string, Check>([
   ...extra,
 ]);
 
+// A reload may carry a script to run in the page: a person's link sends none.
+const noScriptReload: [string, Check] = ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined];
+// The mouse's back and forward buttons step through the tab's history (Chromium 1255 navigates on
+// their release), into chrome://newtab too: never from a link, whatever it may do with Page.*.
+const noHistoryButtons: [string, Check] = ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'];
+
 export const POLICIES: Record<LiveMode, Policy> = {
   view: { methods: new Set(VIEW_METHODS), checks: checks([]), refused: 'this live link is view only', webTarget: liveTarget },
   control: {
     methods: new Set(CONTROL_METHODS),
     webTarget: liveTarget,
-    checks: checks([
-      // A reload may carry a script to run in the page: a control link sends none.
-      ['Page.reload', (p) => p.scriptToEvaluateOnLoad === undefined],
-      // The mouse's back and forward buttons step through the tab's history (Chromium 1255
-      // navigates on their release), into chrome://newtab too: no history from a link.
-      ['Input.dispatchMouseEvent', (p) => p.button !== 'back' && p.button !== 'forward'],
-    ]),
+    checks: checks([noScriptReload, noHistoryButtons]),
     refused: 'a control live link sends input and watches, nothing else',
+  },
+  drive: {
+    methods: new Set(DRIVE_METHODS),
+    webTarget: driveTarget,
+    checks: checks([
+      noScriptReload, noHistoryButtons,
+      // Where a page may go: the restricted filter's webUrl (public web, data:, about:blank).
+      ['Page.navigate', (p) => filter.webUrl(p.url)],
+      // Only url, newWindow and background: no other context, no hidden or begin-frame-controlled tab.
+      ['Target.createTarget', (p) => filter.webUrl(p.url) && Object.keys(p).every((k) => CREATE_KEYS.has(k))],
+      // A step only to an entry this connection was shown, on a page Page.navigate could go to.
+      ['Page.navigateToHistoryEntry', filter.CHECKS.get('Page.navigateToHistoryEntry')!],
+      // Only a page tab closes (not the browser, a worker or Chromium's own pages), and only one
+      // this connection's discovery has seen.
+      ['Target.closeTarget', (p, _m, st) => { const t = st?.targets.get(p.targetId); return !!t && t.type === 'page' && driveTarget(t); }],
+    ]),
+    refused: 'a drive live link watches, sends input and opens or moves web pages, nothing else',
   },
 };
 
@@ -150,7 +221,9 @@ export function handoffRefuses(block: HandoffBlock, method: string): boolean {
   return method.startsWith('Input.') || RACES_THE_PERSON.has(method);
 }
 
-export type Gate = { id: string; block: HandoffBlock };
+/** What holds an agent's connection: a handoff, or (`held`, the reason the agent reads) a process
+ *  that cannot rule one out (liveRelay.ts fenced). */
+export type Gate = { id: string; block: HandoffBlock; held?: string };
 
 /** block "all": a release it lets through releases the request as the browser made it. An
  *  override would let the agent rewrite what the person's page sends or gets (url, method,
@@ -176,7 +249,7 @@ const gateError = (id: number, sessionId: unknown, code: number, message: string
  * be a command there.
  */
 export function gateCommand(text: string, gate: Gate): { forward: string } | { reply: string } {
-  const held = `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
+  const held = gate.held ?? `a person has control of this browser (handoff ${gate.id}); retry once it ends`;
   let m: any;
   try { m = JSON.parse(text); } catch { return gateError(0, undefined, -32700, `Message is not valid JSON, and ${held}`); }
   if (!m || typeof m !== 'object' || Array.isArray(m)) return gateError(0, undefined, -32600, `Message must be an object, and ${held}`);

@@ -77,10 +77,10 @@ test('an over-long value is refused by its length before it is split into charac
 });
 
 // A value is blank when nothing is left once every control, format,
-// unassigned, private-use and separator code point (Unicode general
-// categories C and Z) and the five characters that are letters or symbols
-// but draw nothing (the Hangul fillers and the blank braille pattern) are
-// taken out.
+// surrogate, private-use and separator code point (Unicode general
+// categories Cc, Cf, Cs, Co and Z) and the five characters that are letters
+// or symbols but draw nothing (the Hangul fillers and the blank braille
+// pattern) are taken out.
 const cp = (...points: number[]) => String.fromCodePoint(...points);
 const refusal = (run: () => unknown): string => {
   try { run(); return 'accepted'; } catch (e) { return (e as Error).message; }
@@ -102,7 +102,6 @@ test('a kind, id, label or message with no visible character is blank, whatever 
     ['U+200C and U+200D joiners alone', cp(0x200C, 0x200D)],
     ['U+E0001 language tag', cp(0xE0001)],
     ['U+E000 private use', cp(0xE000)],
-    ['U+FFFE noncharacter', cp(0xFFFE)],
     ['U+115F Hangul choseong filler', cp(0x115F)],
     ['U+1160 Hangul jungseong filler', cp(0x1160)],
     ['U+3164 Hangul filler', cp(0x3164)],
@@ -145,4 +144,23 @@ test('one visible character is enough: direction marks, joiners and fillers besi
     expect([name, parseMessage(v)]).toEqual([name, v]);
   }
   expect(parseMessage('\n  indented\n\tand tabbed\n')).toBe('\n  indented\n\tand tabbed\n');
+});
+
+// The rule names categories whose members never change between Unicode
+// versions. Before, it named all of C, whose unassigned part (Cn) shrinks with
+// every version: a value of one code point Unicode had not assigned was blank
+// on one runtime and not on the next one that assigned it.
+test('every code point outside the named categories counts, whether or not the runtime\'s Unicode assigns it', () => {
+  const counted: Array<[string, string]> = [
+    ['U+0378, unassigned', cp(0x0378)],
+    ['U+FFFE, a noncharacter', cp(0xFFFE)],
+    ['U+FE0F variation selector alone', cp(0xFE0F)],
+    ['U+034F combining grapheme joiner alone', cp(0x034F)],
+  ];
+  for (const [name, v] of counted) {
+    for (const field of ['kind', 'id', 'label'] as const) {
+      expect([name, field, refusal(() => parseOnBehalfOf({ ...WHO_OK, [field]: v }))]).toEqual([name, field, 'accepted']);
+    }
+    expect([name, refusal(() => parseMessage(v))]).toEqual([name, 'accepted']);
+  }
 });

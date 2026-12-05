@@ -5,6 +5,10 @@
 ### Added
 - `volumes.open(name, { type })` opens or creates a volume of the given type (`'sharedfs'` or `'block'`), sent as `create`
   sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`.
+- `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
+  folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
+  commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
+  refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled.
 - Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
@@ -45,6 +49,9 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81f
   `compatibility_flags`; the deploy writes them into the manifest and refuses values out of range.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
+- `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged.
+- `POST /v1/browsers/{id}/handoff/complete` takes `handoff_id` (in the generated types): it ends only that handoff.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.

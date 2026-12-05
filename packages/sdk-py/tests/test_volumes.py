@@ -332,6 +332,66 @@ def test_failed_upload_cancels_its_plan():
     assert gw.cancelled == [f"/v1/volumes/{VOL['id']}/files/upload/vu_1"]
 
 
+class RemovesGateway(FlakyGateway):
+    """Counts the removes a plan holds, as the API does, or not (`counts`
+    False), as an API that predates removes answers."""
+
+    def __init__(self, counts):
+        super().__init__()
+        self.plans = 1  # no refusal
+        self.counts = counts
+        self.commits = 0
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p.endswith("/files/upload") and req.method == "POST":
+            self.plan = json.loads(req.content)
+            need = {s for f in self.plan["files"] for s in f["blocks"]} - set(self.store)
+            answer = {"upload_id": "vu_1", "missing": sorted(need)}
+            if self.counts and self.plan.get("removes"):
+                answer["removes"] = len(self.plan["removes"])
+            return httpx.Response(200, json=answer)
+        if p.endswith("/commit"):
+            self.commits += 1
+        return super().__call__(req)
+
+
+def test_remove_sends_removes_in_the_plan_of_one_commit():
+    """A rename plus an edit is one upload; an API that does not count the
+    removes is refused, and its plan is cancelled before any commit."""
+    fill = lambda up: up.remove("/a.txt").file(b"b" * 5, "/b.txt").file(b"c" * 3, "/c.txt")  # noqa: E731
+    gw = RemovesGateway(counts=True)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw))
+    r = dn.volumes.get("data").files.upload(fill, overwrite=True)
+    assert gw.plan["removes"] == ["/a.txt"] and [f["path"] for f in gw.plan["files"]] == ["/b.txt", "/c.txt"]
+    assert gw.commits == 1 and r["commit_id"] == "vc_2" and not gw.cancelled
+
+    old = RemovesGateway(counts=False)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(old))
+    with pytest.raises(ConflictError) as e:
+        dn.volumes.get("data").files.upload(fill, overwrite=True)
+    assert e.value.code == "removes_unsupported"
+    assert old.commits == 0 and old.cancelled == [f"/v1/volumes/{VOL['id']}/files/upload/vu_1"]
+
+    async def go(gw):
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw)) as adn:
+            return await (await adn.volumes.get("data")).files.upload(fill, overwrite=True)
+
+    agw = RemovesGateway(counts=True)
+    asyncio.run(go(agw))
+    assert agw.plan["removes"] == ["/a.txt"] and agw.commits == 1
+    aold = RemovesGateway(counts=False)
+    with pytest.raises(ConflictError):
+        asyncio.run(go(aold))
+    assert aold.commits == 0 and aold.cancelled == [f"/v1/volumes/{VOL['id']}/files/upload/vu_1"]
+
+    # An upload without removes sends no removes field.
+    plain = FakeGateway()
+    Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(plain)).volumes.get("data").files.upload(
+        lambda up: up.file(b"x", "/x"))
+    assert "removes" not in plain.plan
+
+
 class FakeFiles:
     """Answers files calls with a new head each time and pages listings."""
 

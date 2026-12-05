@@ -5,6 +5,10 @@
 ### Added
 - `volumes.open(name, type=...)` opens or creates a volume of the given type (`"sharedfs"` or `"block"`), sent as `create`
   sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`. The async client takes it too.
+- `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
+  folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
+  commit (409 `path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
+  refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled. The async client takes it too.
 - Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
@@ -39,6 +43,8 @@ The async client (`platinum.aio`) has each of these too.
 - `client.health.check()` reports the API's `version` and `commit`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
   starts, or when it never became ready).
+- `browsers.live_url(id, mode="drive")`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged. The async client takes it too.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

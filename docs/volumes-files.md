@@ -59,6 +59,38 @@ How a large file gets in depends on the volume's type.
 
 On a shared volume, put larger files through a mount or the [S3 API](#use-any-s3-client). On a block volume, `files.upload` sends a whole directory and skips data the volume already holds.
 
+### Save several changes as one version
+
+On a block volume, one upload can remove paths and write files in the same commit. A rename plus an edit is one version, not two.
+
+```ts
+await vol.files.upload((up) => {
+  up.remove("/a.txt"); // removed first
+  up.file(new TextEncoder().encode("b"), "/b.txt");
+  up.file(new TextEncoder().encode("c2"), "/c.txt");
+}, { overwrite: true });
+```
+```python
+vol.files.upload(lambda up: up.remove("/a.txt").file(b"b", "/b.txt").file(b"c2", "/c.txt"), overwrite=True)
+```
+```bash
+# The CLI does not remove paths in an upload. Use the SDK or the API (cURL tab).
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/data/files/upload" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"overwrite": true, "removes": ["/a.txt"],
+    "files": [{"path": "/b.txt", "size": 1, "blocks": ["3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"]}]}'
+# {"upload_id": "vu_…", "missing": ["3e23…"], "removes": 1, …}: send the missing blocks, then commit the upload.
+```
+
+- **Order.** The commit removes the paths in `removes` first, then makes the folders in `dirs`, then writes `files`. So removing `/a.txt` and writing `/b.txt` is a rename, and removing `/cfg` and writing `/cfg/new.yaml` replaces the folder.
+- **Folders.** A folder in `removes` goes with everything in it. A path inside it may be named too: `["/cfg", "/cfg.bak", "/cfg/x.yaml"]` removes all three in one commit.
+- **Paths.** A path in `removes` is absolute, not the root, not `/lost+found`, and named once. It must not also be in `files` or `dirs` (`400 bad_request`). A plan may hold only removes, at most 10,000.
+- **All or nothing.** Every path in `removes`, also one inside a removed folder, must exist in the commit the upload was planned on. One that does not refuses the whole commit with `409 path_not_found`, and `path` names it. Nothing changes and the upload is released (`upload_released: true`): plan it again.
+- **Size.** A plan without `overwrite` is refused with `403 quota_exceeded` when what the volume holds, less what its removes free, plus what it writes is over the volume's size. What the volume holds and what a remove frees are counted in filesystem blocks. A removed file frees the blocks it holds, at most its size: a sparse file's holes free nothing, a hardlinked file frees nothing (its other links keep the data), and space reserved but never written (`fallocate`) is not counted. The count reads at most 100,000 paths and 262,144 extents of the removes; past that, the refusal says the upload frees "at least" the bytes counted.
+- **Cancel.** Cancelling an upload whose commit changed nothing (`noop`) answers `200`. Cancelling one that made a commit answers `409 conflict`.
+- **Older servers.** The plan's answer carries `removes`, the number of removes it holds. A server whose volume gateway cannot apply removes refuses the plan with `409 removes_unsupported` and plans nothing. An older API answers without `removes`: the SDKs then cancel the plan and raise `removes_unsupported`.
+
 ## Use any S3 client
 
 Use any S3 client by pointing it at the volume S3 endpoint. Each volume is a bucket, and a file's path is its key.
@@ -115,6 +147,7 @@ A sync copies changes. It does not mirror deletes.
 | One `PUT /files/content` to a shared volume without `Content-Length` | 64 MiB |
 | One file | The volume's size |
 | Files in one upload (block) | 10,000 |
+| Removes in one upload plan (block) | 10,000 |
 | Upload block size (block) | 1 MiB |
 | Uploads in progress per organization | 4 |
 | Objects in one bucket sync run | 10,000 |
@@ -124,7 +157,8 @@ A sync copies changes. It does not mirror deletes.
 
 | `code` | Status | Meaning |
 | --- | --- | --- |
-| `path_not_found` | 404 | No file at that path, or at that `at`. |
+| `path_not_found` | 404, 409 | 404: no file at that path, or at that `at`. 409: an upload's commit removes a path its base does not hold, and nothing changed. |
+| `removes_unsupported` | 409 | The volume's gateway cannot apply an upload's removes yet. Nothing was planned. |
 | `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |

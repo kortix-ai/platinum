@@ -331,6 +331,13 @@ function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
 
 type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
+  /**
+   * The row of the commit `commitId` names, as this submit wrote or read it:
+   * the new commit, the one recorded before under the same id, or the base
+   * on a noop. A caller reads its fields from here, not with a second read
+   * that can fail after the commit landed.
+   */
+  record?: CommitRecord | null;
   /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
   commandsFinished?: string[];
 };
@@ -880,6 +887,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
+      // A commit the gateway built for an API write (headKind 'api',
+      // vol/files.ts) is built once. The same id with another image is a
+      // second build of it, whose files replaced the recorded ones under that
+      // id: it is never answered as the recorded commit. A host's submit
+      // keeps the answer it always had.
+      if (args.headKind === 'api' && (prior.imageSha !== args.imageSha || (args.indexSha != null && prior.indexSha !== args.indexSha))) {
+        throw new VolConflict(409, 'conflict', `commit ${prior.id} is recorded with another image: this submission is a second build of it`, { commit_id: prior.id });
+      }
       if (prior.onHead) {
         // The commit is on the head already: whatever fenced it was decided
         // by the try that landed it. Only the caller's authority (authorize,
@@ -889,11 +904,11 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
           finishedRows = await finishedWith(tx, args, f);
           finishedIds = finishedRows.map((r) => r.id);
         }
-        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
+        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id, record: prior };
       }
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
       queuedUnsettled = job?.state !== 'done';
-      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
+      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id, record: prior };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
     if (!ended) checkRootWriter(root, vol, args);
@@ -946,7 +961,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (base && args.imageSha === base.imageSha && (args.indexSha === base.indexSha || args.indexSha == null) && subPath === ''
       && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
-      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
+      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id, record: base };
     }
     // Without an index only the single writer's fast-forward (checkRootWriter
     // held it to base == head): a side commit is merged, and a merge reads
@@ -1096,6 +1111,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (row.sandboxId) notifySandbox(row.sandboxId);
   }
   if (finishedIds.length) result.commandsFinished = finishedIds;
+  if (written && result.record === undefined) result.record = written;
   if (written) void writeCommitJson(written);
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);

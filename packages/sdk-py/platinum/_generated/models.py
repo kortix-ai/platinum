@@ -120,10 +120,11 @@ class SandboxKeyMinted(SandboxKey):
 
 class BrowserLiveMode(Enum):
     """
-    view: watch. control: watch and send mouse, keys and text.
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
     """
     view = 'view'
     control = 'control'
+    drive = 'drive'
 
 
 class BrowserHandoffStatus(Enum):
@@ -1137,6 +1138,22 @@ class CommitResult(BaseModel):
     duration_ms: int | None = None
 
 
+class Outcome1(Enum):
+    created = 'created'
+    moved = 'moved'
+    removed = 'removed'
+
+
+class SharedfsFileWrite(BaseModel):
+    """
+    A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.
+    """
+    outcome: Outcome1
+    commit_id: str = Field(..., description='The same value as stamp.')
+    stamp: str
+    path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
+
+
 class State3(Enum):
     pending = 'pending'
     mounted = 'mounted'
@@ -1587,10 +1604,11 @@ class BrowserCostBreakdown(BaseModel):
 
 class BrowserPrices(BaseModel):
     """
-    What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.
+    What a browser bills at now, in US dollars, read from the live pricing configuration.
     """
     residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
     egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
 
 
 class BrowserSize(BaseModel):
