@@ -7,8 +7,45 @@
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
   carries `console_events`.
+
+## 0.11.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.10.1 lacked everything below.
+
+### Added
+- `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
+  profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
+  `BrowserStatus` gains `unresponsive`.
+- `browsers.create({ fingerprint, proxy })`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or `false`
+  for none); `proxy` is your own (`{ server, username, password }`) or the managed residential one
+  (`{ type: 'managed', country }`). A browser carries `proxy` (exit IP, country, timezone, locale; never the credentials).
+  `web_bot_auth: true` signs every request under the platform key.
+- `browsers.limits()`: running browsers against what the organization's pool fits, the default idle timeout and the
+  longest `max_duration_minutes`. `browsers.get(id)` carries `usage`: running time, bytes and an estimated cost so far.
+- `client.volumes.create(name, { type: 'block' | 'sharedfs', source })`, `volume.type`, and a connected bucket per
+  volume: `connectSource`, `source`, `testSource`, `syncSource`, `sourceRuns`, `disconnectSource`
+  (`client.volumes.testSource(source)` checks one before a create).
+- Secrets placeholder mode: `client.secrets.create({ name, value, allow, mode: 'placeholder' })`; `env` on an attach entry
+  names the variable that holds the `pt_secret_…` placeholder.
+- `sandbox.createKey|listKeys|revokeKey`: an API key confined to the sandbox and its direct children, so each level of
+  an agent tree gets its own, narrower key.
+- `sandbox.runCode(code, { context, reset })` runs in a named Python interpreter that keeps its state between calls; the
+  result carries `results` and `exception`.
+- `exec`, `sh` and `runCode` take `resume: true`, which starts a stopped or archived sandbox first instead of a 409
+  `sandbox_not_running`.
+- `sandbox.stop({ memory: 'discard' })` stops without a memory image, so the next start cold-boots the kept disk. A
+  waited stop carries `memory_saved`.
+- `sandbox.getBlockedConnections()` lists the egress the sandbox's policy denied. An egress policy set on a stopped
+  sandbox answers `pending: true` and applies at its next start (`applied_at`).
+- `Template.stateful(when?, env?)` builds a stateful template from code.
+- `client.health.check()` reports the API's `version` and `commit`.
+- A Worker's Wrangler config may set `limits` (`cpu_ms` up to 300000, `subrequests` up to 10000000) and
+  `compatibility_flags`; the deploy writes them into the manifest and refuses values out of range.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
   starts, or when it never became ready).
+- `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged.
+- `POST /v1/browsers/{id}/handoff/complete` takes `handoff_id` (in the generated types): it ends only that handoff.
 - `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
   uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
   `web_bot_auth_key_id`.

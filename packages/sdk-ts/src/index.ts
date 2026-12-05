@@ -1098,12 +1098,13 @@ export interface BrowserProxyView {
 }
 
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control
- *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text. Neither
- *  runs script, reads cookies, storage or network traffic, or navigates to a new URL. */
+ *  plane enforces the scope: `view` watches; `control` also sends mouse, keys and text; `drive`
+ *  also opens, closes and moves tabs on the public web (an address, back, forward, stop). None
+ *  can run script in the browser's existing pages or read cookies, storage or network traffic. */
 export interface BrowserLiveUrl {
   /** lvl_<ulid>: `browsers.revokeLiveUrl(id, link)` cuts it off. */
   id: string;
-  mode: 'view' | 'control';
+  mode: 'view' | 'control' | 'drive';
   /** The page to show, or embed in an iframe. The link rides in its fragment. */
   url: string;
   /** The same link as a CDP WebSocket URL, for a viewer of your own. */
@@ -1113,8 +1114,8 @@ export interface BrowserLiveUrl {
 }
 
 export interface BrowserLiveUrlOptions {
-  /** `view` (default) or `control`. */
-  mode?: 'view' | 'control';
+  /** `view` (default), `control` or `drive`. */
+  mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
 }

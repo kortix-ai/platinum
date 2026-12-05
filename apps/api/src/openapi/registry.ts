@@ -145,7 +145,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
   // name them too, rather than renumbering every other model's.
-  BrowserLiveMode: { type: 'string', enum: ['view', 'control'], description: 'view: watch. control: watch and send mouse, keys and text.' },
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control', 'drive'], description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
   BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
   BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
   BrowserLiveUrl: {
@@ -1500,12 +1500,13 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   BrowserPrices: {
     type: 'object',
-    description: 'What a browser\'s bytes bill at now, in US dollars per GiB, read from the live pricing configuration.',
+    description: 'What a browser bills at now, in US dollars, read from the live pricing configuration.',
     properties: {
       residential_gib_usd: { type: 'number', description: 'Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.' },
       egress_gib_usd: { type: 'number', description: 'Per GiB the browser sends to the internet.' },
+      running_hour_usd: { type: 'number', description: 'One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.' },
     },
-    required: ['residential_gib_usd', 'egress_gib_usd'],
+    required: ['residential_gib_usd', 'egress_gib_usd', 'running_hour_usd'],
   },
   BrowserSize: {
     type: 'object',
@@ -1714,7 +1715,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/browsers/{id}/live-url': {
     type: 'object', additionalProperties: false,
     properties: {
-      mode: { type: 'string', enum: ['view', 'control'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text.' },
+      mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
     },
   },
@@ -1731,6 +1732,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
       note: { type: 'string', maxLength: 500 },
+      handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {

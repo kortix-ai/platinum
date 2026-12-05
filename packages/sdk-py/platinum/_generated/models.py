@@ -120,10 +120,11 @@ class SandboxKeyMinted(SandboxKey):
 
 class BrowserLiveMode(Enum):
     """
-    view: watch. control: watch and send mouse, keys and text.
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
     """
     view = 'view'
     control = 'control'
+    drive = 'drive'
 
 
 class BrowserHandoffStatus(Enum):
@@ -1587,10 +1588,11 @@ class BrowserCostBreakdown(BaseModel):
 
 class BrowserPrices(BaseModel):
     """
-    What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.
+    What a browser bills at now, in US dollars, read from the live pricing configuration.
     """
     residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
     egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
 
 
 class BrowserSize(BaseModel):

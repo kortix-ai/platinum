@@ -85,7 +85,18 @@ export async function listVms(auth: AuthCtx) {
     db.select().from(runnerVms).where(and(eq(runnerVms.orgId, auth.orgId), notInArray(runnerVms.state, LIVE_STATES)))
       .orderBy(desc(runnerVms.createdAt)).limit(RECENT_VMS),
   ]);
-  return { vms: [...live, ...finished].map(vmView) };
+  const vms = [...live, ...finished];
+  const jobIds = [...new Set(vms.map((v) => v.jobId).filter((id): id is number => id != null))];
+  const jobs = jobIds.length === 0 ? [] : await db.select({
+    id: runnerJobs.id, workflow: runnerJobs.workflow, name: runnerJobs.name, htmlUrl: runnerJobs.htmlUrl, headBranch: runnerJobs.headBranch,
+  }).from(runnerJobs).where(and(eq(runnerJobs.orgId, auth.orgId), inArray(runnerJobs.id, jobIds)));
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  return {
+    vms: vms.map((v) => {
+      const j = v.jobId == null ? undefined : byId.get(v.jobId);
+      return { ...vmView(v), job: j ? { workflow: j.workflow, name: j.name, url: j.htmlUrl, branch: j.headBranch } : null };
+    }),
+  };
 }
 
 /** Spawns that produced no runner in the last 24 hours, and labels the org's jobs could not get, newest first. */

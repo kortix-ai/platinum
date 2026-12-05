@@ -7,8 +7,38 @@
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
+
+## 0.9.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 54f81ffdb). 0.8.0 lacked everything below.
+The async client (`platinum.aio`) has each of these too.
+
+### Added
+- `browsers.create(fingerprint=..., proxy=...)`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or
+  `False` for none); `proxy` is your own (`{"server": ..., "username": ..., "password": ...}`) or the managed residential
+  one (`{"type": "managed", "country": "US"}`). A browser carries `proxy` (exit IP, country, timezone, locale; never the
+  credentials). `web_bot_auth=True` signs every request under the platform key.
+- `browsers.limits()`: running browsers against what the organization's pool fits, the default idle timeout and the
+  longest `max_duration_minutes`. `browsers.get(id)` carries `usage`: running time, bytes and an estimated cost so far.
+- `client.volumes.create(name, type="block" | "sharedfs")` and `Volume.type`.
+- Secrets placeholder mode: `client.secrets.create(name, value, allow=[...], mode="placeholder")`: the sandbox env holds a
+  `pt_secret_…` placeholder that the egress proxy swaps for the value inside the header the client put it in. `headers`
+  is optional in placeholder mode (default `["authorization", "x-api-key"]`).
+- `Sandbox.create_key|list_keys|revoke_key`: an API key confined to the sandbox and its direct children, so each level of
+  an agent tree gets its own, narrower key.
+- `Sandbox.run_code(code, context=..., reset=...)` runs in a named Python interpreter that keeps its state between calls;
+  the result carries `results` and `exception`.
+- `exec`, `sh` and `run_code` take `resume=True`, which starts a stopped or archived sandbox first instead of a 409
+  `sandbox_not_running`.
+- `Sandbox.stop(memory="discard")` stops without a memory image, so the next start cold-boots the kept disk.
+- `Sandbox.get_blocked_connections()` lists the egress the sandbox's policy denied.
+- `Template.stateful(when=None, env=None)` builds a stateful template from code: the builder is captured, memory
+  included, once `when` passes.
+- `client.health.check()` reports the API's `version` and `commit`.
 - A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (None while it
   starts, or when it never became ready).
+- `browsers.live_url(id, mode="drive")`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged. The async client takes it too.
 - `browsers.signing_keys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated
   or uploaded, never returned), and `browsers.create(web_bot_auth={"key_id": ...})` signs with one. The async client has the
   same methods.

@@ -134,7 +134,8 @@ jobs:
   test-guards:
     needs: changes
     if: needs.changes.outputs.guards == 'true'
-    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    # 4 vCPU: the giga guards below run one module per core (344 s serial on 2 vCPU).
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -179,15 +180,49 @@ jobs:
       - name: Prod / load-lane configuration parity checker (verify/env-parity)
         run: python3 -m unittest discover -s verify/env-parity -p 'test_*.py'
       - name: Giga benchmark evidence guards
+        # One unittest process per verify/giga module, one per core, largest file
+        # first. Each child discovers exactly its own file, so imports, load_tests
+        # and import errors behave as in one discovery over the directory. The
+        # tests are CPU-bound (no sleeps to cut): one process ran 344 s here.
         run: |
           python3 - <<'PY'
-          import sys
-          import unittest
-          suite = unittest.defaultTestLoader.discover("verify/giga", pattern="test_*.py")
-          if suite.countTestCases() == 0:
+          import concurrent.futures as cf, glob, os, subprocess, sys, time
+          CHILD = (
+              "import sys, unittest\n"
+              "suite = unittest.defaultTestLoader.discover('verify/giga', pattern=sys.argv[1])\n"
+              "result = unittest.TextTestRunner(verbosity=2).run(suite)\n"
+              "print(f'giga-tests-run={result.testsRun}')\n"
+              "sys.exit(not result.wasSuccessful())\n"
+          )
+          mods = sorted(os.path.basename(p) for p in glob.glob("verify/giga/test_*.py"))
+          # Children run top-level modules only; one discovery over the directory
+          # also found test modules in sub-packages. Red, not skipped, if one appears.
+          nested = sorted(p for p in glob.glob("verify/giga/*/**/test_*.py", recursive=True))
+          if nested:
+              raise SystemExit(f"::error::giga test modules below verify/giga/ would not run: {nested}")
+          def run(mod):
+              t0 = time.monotonic()
+              p = subprocess.run([sys.executable, "-c", CHILD, mod], capture_output=True, text=True)
+              out = p.stdout + p.stderr
+              n = sum(int(l.split("=", 1)[1]) for l in out.splitlines() if l.startswith("giga-tests-run="))
+              print(f"{'ok  ' if p.returncode == 0 else 'FAIL'} {mod} ({time.monotonic() - t0:.0f}s, {n} tests)", flush=True)
+              return mod, (p.returncode, n, out)
+          t0 = time.monotonic()
+          jobs = len(os.sched_getaffinity(0))
+          order = sorted(mods, key=lambda m: -os.path.getsize(os.path.join("verify/giga", m)))
+          with cf.ThreadPoolExecutor(max_workers=jobs) as ex:
+              res = dict(ex.map(run, order))
+          print("── full output, in module order ──")
+          for m in mods:
+              print(f"=== {m}\n{res[m][2]}")
+          failed = [m for m in mods if res[m][0] != 0]
+          total = sum(res[m][1] for m in mods)
+          print(f"── {len(mods)} modules, {total} tests in {time.monotonic() - t0:.0f}s, {jobs} at a time: {len(failed)} failed ──")
+          if total == 0:
               raise SystemExit("Giga detector discovery found no tests")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(not result.wasSuccessful())
+          for m in failed:
+              print(f"::error::giga module failed: {m}")
+          sys.exit(1 if failed else 0)
           PY
       - name: Paired evaluator honesty guards
         run: |
@@ -201,29 +236,12 @@ jobs:
           sys.exit(not result.wasSuccessful())
           PY
           python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke
-      - name: host deployment guards
+      - name: host deployment guards (syntax)
+        # The infra/test/*.test.sh suites run in infra-sh (every one, secret-gate
+        # included), whose lane holds every path they read. Running them here
+        # too cost this job ~100 s a run for the same verdict.
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh infra/scripts/apply-migrate-rsync-guard.sh infra/pt-migrate-rsync-guard.sh
-          # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
-          # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
-          # simply never runs, with nothing red to tell you. A test that never
-          # runs is worse than no test, because it reads as coverage.
-          # (verify-fleet-list.test.sh landed in exactly that hole.)
-          #
-          # secret-gate.test.sh is deliberately excluded: it runs in
-          # secret-scan.yml, which is where its gating belongs.
-          shopt -s nullglob
-          ran=0
-          for t in infra/test/*.test.sh; do
-            case "$(basename "$t")" in
-              secret-gate.test.sh) continue ;;
-            esac
-            echo "--- $t"
-            bash "$t" || exit 1
-            ran=$((ran+1))
-          done
-          [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
-          echo "host deployment guards: $ran suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
@@ -287,6 +305,10 @@ jobs:
           n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-unit matched no test files — a glob or rename slipped"; exit 1; }
           jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
+          # On a pull request every file also writes its lcov report, merged by
+          # the api-coverage job below into the PR's coverage comment (quality.yml
+          # used to run these same files a second time for it).
+          [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
         if: failure()
@@ -295,12 +317,35 @@ jobs:
           name: api-unit-logs
           path: ${{ runner.temp }}/api-unit.log
           retention-days: 14
+      - name: merge this job's lcov
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true # coverage is informational; it never reds the suite
+        working-directory: apps/api
+        run: mkdir -p "$RUNNER_TEMP/cov-part" && bun ../../scripts/merge-lcov.ts --out "$RUNNER_TEMP/cov-part/api-unit.info" "$RUNNER_TEMP"/cov/*/lcov.info
+      - name: upload this job's lcov
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: api-coverage-part-unit
+          path: ${{ runner.temp }}/cov-part/api-unit.info
+          if-no-files-found: ignore
+          retention-days: 3
 
+  # Two shards, each with its own Postgres and MinIO. One service database takes
+  # at most 4 files at a time (slot leases), so more runners is the only way to
+  # more parallelism: one runner ran 2095 file-seconds in 641 s. test-files.sh
+  # deals the files longest first over both shards' slots
+  # (scripts/test-durations.txt); every file runs in exactly one shard.
   api-int:
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -309,9 +354,15 @@ jobs:
           POSTGRES_PASSWORD: platinum
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
+        # The runner waits for `healthy`, re-checking 2 s, ~6 s and ~14 s after
+        # start. Postgres on tmpfs answers in about 1 s, but a 5 s interval
+        # reports healthy only at 5 s, so the job waited for the 6 s check;
+        # probing every 1 s while starting makes the 2 s check pass.
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
@@ -381,7 +432,9 @@ jobs:
           # selfHeal.reuseport asserts which process answers on a kernel port,
           # and the port space is shared by every process on the machine, so it
           # runs alone after the others.
+          [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.int.test.ts' | sort | \
+            TEST_SHARD="${{ matrix.shard }}/2" \
             TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
@@ -390,9 +443,23 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: api-int-logs
+          name: api-int-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/api-int.log
           retention-days: 14
+      - name: merge this shard's lcov
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true # coverage is informational; it never reds the suite
+        working-directory: apps/api
+        run: mkdir -p "$RUNNER_TEMP/cov-part" && bun ../../scripts/merge-lcov.ts --out "$RUNNER_TEMP/cov-part/api-int-${{ matrix.shard }}.info" "$RUNNER_TEMP"/cov/*/lcov.info
+      - name: upload this shard's lcov
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: api-coverage-part-int-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cov-part/api-int-${{ matrix.shard }}.info
+          if-no-files-found: ignore
+          retention-days: 3
 
   edge:
     needs: changes
@@ -933,6 +1000,8 @@ jobs:
     if: ${{ always() }}
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
+    env:
+      MIN_COVERAGE: '0' # raise to ratchet total apps/api line coverage % (the coverage steps)
     permissions:
       contents: read
       actions: read # the report reads this run's jobs and logs
@@ -942,7 +1011,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          sparse-checkout: infra/ci
+          # scripts and apps/api/src: the coverage merge below.
+          sparse-checkout: |
+            infra/ci
+            scripts
+            apps/api/src
       - name: verdict
         id: verdict
         env:
@@ -978,6 +1051,92 @@ jobs:
       - if: steps.verdict.outputs.prove_go == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
+      # The PR's apps/api coverage comment, from the lcov that api-unit and both
+      # api-int shards wrote as they ran (quality.yml's api-coverage re-ran every
+      # file for it; it now runs only nightly and on dispatch). Here rather than
+      # in a job of its own: no extra runner or queue on the way to the verdict.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
+        continue-on-error: true
+        with: { bun-version: 1.4.2 }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
+        continue-on-error: true # coverage is informational: it never reds the gate
+        with:
+          pattern: api-coverage-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+      - name: merge lcov + check MIN_COVERAGE
+        if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
+        continue-on-error: true # coverage is informational: it never reds the gate
+        # From apps/api so --all-sources src matches the cwd-relative SF: paths.
+        working-directory: apps/api
+        # Every part by name (--parts): a missing or empty one fails this step and
+        # the comment says "incomplete" instead of a total over the parts that
+        # arrived. Add a part here when a lane or shard is added.
+        run: |
+          ls -l "$RUNNER_TEMP/parts" || true
+          mkdir -p "$RUNNER_TEMP/cov"
+          bun ../../scripts/merge-lcov.ts \
+            --out "$RUNNER_TEMP/cov/merged.info" \
+            --summary "$RUNNER_TEMP/cov/summary.md" \
+            --all-sources src \
+            --parts \
+            "$RUNNER_TEMP/parts/api-unit.info" \
+            "$RUNNER_TEMP/parts/api-int-1.info" \
+            "$RUNNER_TEMP/parts/api-int-2.info" ||
+            { echo "::error::apps/api coverage merge failed (a missing part, or below MIN_COVERAGE; see above)"; cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null; exit 1; }
+          cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: upload merged lcov
+        if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
+        continue-on-error: true # coverage is informational: it never reds the gate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: api-coverage-lcov
+          path: |
+            ${{ runner.temp }}/cov/merged.info
+            ${{ runner.temp }}/cov/summary.md
+          retention-days: 14
+      - name: sticky PR coverage comment
+        if: always() && github.event_name == 'pull_request' && needs.api-unit.result != 'skipped'
+        continue-on-error: true # coverage is informational: it never reds the gate
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          SUMMARY_PATH: ${{ runner.temp }}/cov/summary.md
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pt-ci-coverage -->';
+            let body;
+            try { body = fs.readFileSync(process.env.SUMMARY_PATH, 'utf8'); }
+            catch {
+              // No summary (the merge never ran): still replace the comment, so
+              // it cannot keep showing an earlier head's percentage.
+              core.warning('no coverage summary produced; the comment says incomplete');
+              body = `${marker}\n## apps/api coverage: incomplete\n\nThis run produced no coverage summary, so it has no coverage number.\n`;
+            }
+            try {
+              // paginate: a >100-comment PR must still find the marker, not duplicate
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, body,
+                });
+              }
+            } catch (e) {
+              // Fork PRs get a read-only GITHUB_TOKEN — the comment API 403s.
+              core.warning(`coverage comment skipped: ${e.message}`);
+            }
       - name: check out the reporter (default branch, never the PR's code)
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

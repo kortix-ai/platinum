@@ -318,9 +318,10 @@
         "type": "string",
         "enum": [
           "view",
-          "control"
+          "control",
+          "drive"
         ],
-        "description": "view: watch. control: watch and send mouse, keys and text."
+        "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
       },
       "BrowserHandoffStatus": {
         "type": "string",
@@ -5141,7 +5142,7 @@
       },
       "BrowserPrices": {
         "type": "object",
-        "description": "What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration.",
+        "description": "What a browser bills at now, in US dollars, read from the live pricing configuration.",
         "properties": {
           "residential_gib_usd": {
             "type": "number",
@@ -5150,11 +5151,16 @@
           "egress_gib_usd": {
             "type": "number",
             "description": "Per GiB the browser sends to the internet."
+          },
+          "running_hour_usd": {
+            "type": "number",
+            "description": "One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk."
           }
         },
         "required": [
           "residential_gib_usd",
-          "egress_gib_usd"
+          "egress_gib_usd",
+          "running_hour_usd"
         ]
       },
       "BrowserSize": {
@@ -12198,6 +12204,11 @@
                   "note": {
                     "type": "string",
                     "maxLength": 500
+                  },
+                  "handoff_id": {
+                    "type": "string",
+                    "pattern": "^hnd_[0-9A-HJKMNP-TV-Z]{26}$",
+                    "description": "End only this handoff: 409 no_active_handoff when another one, or none, is active."
                   }
                 }
               }
@@ -12258,10 +12269,11 @@
                     "type": "string",
                     "enum": [
                       "view",
-                      "control"
+                      "control",
+                      "drive"
                     ],
                     "default": "view",
-                    "description": "view: watch. control: watch and send mouse, keys and text."
+                    "description": "view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop)."
                   },
                   "ttl_seconds": {
                     "type": "integer",

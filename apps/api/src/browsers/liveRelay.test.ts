@@ -3,8 +3,11 @@
 // active, the page's own Platinum.* calls, and the guest's events on their way to a link.
 
 import { beforeEach, expect, test } from 'bun:test';
-import { _test, cdpMessage, tagCdpSocket } from './liveRelay';
-import type { HandoffRecord, LiveClaims } from './live';
+import { readFileSync } from 'node:fs';
+import { _test, cdpMessage, retireLiveRelay, tagCdpSocket } from './liveRelay';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import { HANDOFF_SETTLE_MS, type HandoffRecord, type LiveClaims } from './live';
 
 type Sent = { toGuest: string[]; toClient: string[]; closed?: [number, string] };
 function socket(port = 3000, sbx = 'sbx_A') {
@@ -30,6 +33,8 @@ const handoff = (over: Partial<HandoffRecord> = {}): HandoffRecord => ({
   expires_at: new Date(Date.now() + 600_000).toISOString(), ended_at: null, note: null, ...over,
 });
 const msg = (m: object) => JSON.stringify(m);
+/** A handoff every control-plane process has read by now: its control links take input. */
+const settled = (over: Partial<HandoffRecord> = {}) => handoff({ input_at: new Date(Date.now() - 1).toISOString(), ...over });
 /** A live link's client once the relay's own target discovery is answered, as Chromium answers it. */
 function openLive(ws: any, s: Sent) {
   const client = ws.data.wrapClient(ws);
@@ -92,7 +97,7 @@ test('an agent on the CDP port: untouched without a handoff; while one is active
 test('a live link is never held by the handoff: it is the person', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
-  _test.gates.set('sbx_A', handoff());
+  _test.gates.set('sbx_A', settled());
   openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
   expect(s.toGuest.length).toBe(1);
@@ -145,8 +150,11 @@ test('the guest\'s events reach a link through the filter: tunnelled messages ar
   await tagCdpSocket(ws.data, link());
   const client = openLive(ws, s);
   expect(client.send(msg({ method: 'Target.receivedMessageFromTarget', params: { message: '{}' } }))).toBe(1);
-  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBeGreaterThan(1);
-  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Page.screencastFrame']);
+  // A frame of a session this link never attached is not its to see.
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 1 }, sessionId: 'S' }))).toBe(1);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  expect(client.send(msg({ method: 'Page.screencastFrame', params: { data: 'AAAA', sessionId: 2 }, sessionId: 'S' }))).toBeGreaterThan(1);
+  expect(s.toClient.map((m) => JSON.parse(m).method)).toEqual(['Target.attachedToTarget', 'Page.screencastFrame']);
 });
 
 test('an agent\'s message the gate cannot read is refused while a handoff is active, not forwarded unread', async () => {
@@ -193,7 +201,7 @@ test('an agent\'s events while a handoff is active: Network and Fetch lose bodie
 test('a control link with no handoff binding (the dashboard\'s viewer) is not held either: only the agent\'s CDP URL is', async () => {
   const { ws, s } = socket();
   await tagCdpSocket(ws.data, link({ m: 'control', k: 'lvl_dash' }));
-  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  _test.gates.set('sbx_A', settled({ block: 'all' }));
   openLive(ws, s).send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { type: 'page', url: 'https://a.example/' } } }));
   cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'operator' }, sessionId: 'S' }));
   expect(s.toGuest.map((m) => JSON.parse(m).method)).toEqual(['Input.insertText']);
@@ -422,4 +430,974 @@ test('block "all": an id reused during the handoff does not let the earlier comm
   _test.gates.delete('sbx_A');
   client.send(msg({ id: late, sessionId: 'S', result: {} }));
   expect(JSON.parse(s.toClient.at(-1)!)).toEqual({ id: 8, sessionId: 'S', result: {} });
+});
+
+test('a drive link opens and moves web pages, steps only to history it was shown, and is never held by a handoff', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  // A handoff every process has read (its input open): a drive link acts through it, as the agent cannot.
+  // Before input_at its input waits, as a control link's does (the next test of a handoff's first seconds).
+  _test.gates.set('sbx_A', settled());
+  cdpMessage(ws, msg({ id: 1, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 2, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+  cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'file:///etc/passwd' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  // The history the guest answers, read on its way back: entry 7 may be stepped to after it.
+  cdpMessage(ws, msg({ id: 5, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  client.send(msg({ id: 5, sessionId: 'S', result: { currentIndex: 1, entries: [{ id: 6, url: 'chrome://newtab/' }, { id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(ws, msg({ id: 6, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 7, method: 'Page.navigateToHistoryEntry', params: { entryId: 6 }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1, 2, 5, 6]);
+  const refusedIds = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error).map((m) => m.id);
+  expect(refusedIds).toEqual([3, 4, 7]);
+  // A control link's answers are not read for history: it steps nowhere, whatever it was shown.
+  // (With no handoff: a control link's history read waits for a handoff's input_at, which the tests
+  // of a handoff's first seconds below cover.)
+  _test.gates.delete('sbx_A');
+  const c = socket();
+  await tagCdpSocket(c.ws.data, link({ m: 'control', k: 'lvl_C' }));
+  const cc = openLive(c.ws, c.s);
+  cc.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(c.ws, msg({ id: 1, method: 'Page.getNavigationHistory', params: {}, sessionId: 'S' }));
+  cc.send(msg({ id: 1, sessionId: 'S', result: { currentIndex: 0, entries: [{ id: 7, url: 'https://a.example/' }] } }));
+  cdpMessage(c.ws, msg({ id: 2, method: 'Page.navigateToHistoryEntry', params: { entryId: 7 }, sessionId: 'S' }));
+  expect(c.s.toGuest.map((m) => JSON.parse(m).id)).toEqual([1]);
+});
+
+test('frames of a page a link does not watch are dropped and acked by the relay; the stream goes on when the tab is back', async () => {
+  _test.setHoldMs(0);   // the hold after a return has a test of its own
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const run = async (mode: 'control' | 'drive', url: string) => {
+    const { ws, s } = socket();
+    await tagCdpSocket(ws.data, link({ m: mode, k: `lvl_${mode}` }));
+    const client = openLive(ws, s);
+    client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+    const frame = (n: number) => client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: `F${n}`, sessionId: n, metadata: {} } }));
+    frame(1);
+    // A public page redirects the tab (discovery reports the move); its next frames show where it landed.
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+    frame(2);
+    client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/back' } } }));
+    frame(3);
+    const shown = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrame').map((m) => m.params.data);
+    const acked = s.toGuest.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrameAck').map((m) => m.params.sessionId);
+    return { shown, acked };
+  };
+  // The DevTools port: no link shows it.
+  expect(await run('control', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', `http://127.0.0.1:${port}/json/version`)).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  // A loopback app: a control link watches it (an agent may work there); a drive link, which could send the tab there, does not.
+  expect(await run('control', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F2', 'F3'], acked: [] });
+  expect(await run('drive', 'http://127.0.0.1:3000/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+  expect(await run('drive', 'http://192.168.1.10/')).toEqual({ shown: ['F1', 'F3'], acked: [2] });
+});
+
+test('a link whose mode this process has no policy for takes nothing, not the restricted default', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'owner' as never }));
+  openLive(ws, s);
+  cdpMessage(ws, msg({ id: 4, method: 'Page.navigate', params: { url: 'https://a.example/' } }));
+  cdpMessage(ws, msg({ id: 5, method: 'Runtime.evaluate', params: { expression: '1' } }));
+  expect(s.toGuest).toEqual([]);
+  expect(s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id).map((m) => [m.id, m.error?.code])).toEqual([[4, -32601], [5, -32601]]);
+});
+
+test('a still answers where its tab is now: one asked on a public page and answered after a redirect to loopback is an error', async () => {
+  _test.setHoldMs(0);
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_still' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  cdpMessage(ws, msg({ id: 7, method: 'Page.captureScreenshot', params: { format: 'png' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 8, method: 'Page.captureScreenshot', params: { format: 'png' }, sessionId: 'S' }));
+  expect(s.toGuest.map((m) => JSON.parse(m).id)).toEqual([7, 8]);
+  // The first is answered while the tab is still public; then a redirect to the DevTools port; then the second.
+  client.send(msg({ id: 7, sessionId: 'S', result: { data: 'PUBLIC' } }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: `http://127.0.0.1:${port}/json/version` } } }));
+  client.send(msg({ id: 8, sessionId: 'S', result: { data: 'DEVTOOLS-JSON' } }));
+  const answers = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id);
+  expect(answers.map((a) => [a.id, a.result?.data ?? a.error?.message])).toEqual([[7, 'PUBLIC'], [8, 'the tab is on a page this live link does not show']]);
+});
+
+test('after a tab was on a hidden page, its frames and stills stay held for holdMs: a tab flipping between a public page and loopback shows neither', async () => {
+  _test.setHoldMs(120);
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_flip' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  const at = (url: string) => client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+  let n = 0;
+  const frame = (tag: string) => client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: tag, sessionId: ++n, metadata: {} } }));
+  frame('A0');
+  for (let i = 0; i < 4; i++) {
+    at('http://127.0.0.1:3000/'); frame(`L${i}`);
+    at('https://a.example/'); frame(`back${i}`);   // discovery says public again; this frame may still be of loopback
+    cdpMessage(ws, msg({ id: 100 + i, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+    client.send(msg({ id: 100 + i, sessionId: 'S', result: { data: `still${i}` } }));
+  }
+  await Bun.sleep(160);
+  frame('A1');
+  const shown = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Page.screencastFrame').map((m) => m.params.data);
+  const stills = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id >= 100).map((m) => m.result?.data ?? 'refused');
+  expect(shown).toEqual(['A0', 'A1']);
+  expect(stills).toEqual(['refused', 'refused', 'refused', 'refused']);
+});
+
+test('reusing a still\'s id cannot carry a hidden page\'s picture past the check', async () => {
+  _test.setHoldMs(0);
+  const port = (await import('./liveScope')).filter.DEVTOOLS_PORT;
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_reuse' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  // The review's attack: a still as id 9, then another command under id 9.
+  cdpMessage(ws, msg({ id: 9, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 9, method: 'Browser.getVersion', params: {} }));                    // browser level: another key, goes on
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));  // same session and id: refused while pending
+  expect(s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method])).toEqual([[9, 'Page.captureScreenshot'], [9, 'Browser.getVersion']]);
+  // getVersion's answer comes first and must not clear the still; the tab moves; the still's answer comes.
+  client.send(msg({ id: 9, result: { product: 'Chrome/155' } }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: `http://127.0.0.1:${port}/json/version` } } }));
+  client.send(msg({ id: 9, sessionId: 'S', result: { data: 'DEVTOOLS-JSON' } }));
+  // Any answer that carries picture data is judged by where its tab is, recorded or not.
+  client.send(msg({ id: 4242, sessionId: 'S', result: { data: 'UNASKED' } }));
+  const answers = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id);
+  expect(answers.map((a) => [a.id, a.result?.data ?? a.result?.product ?? a.error?.message])).toEqual([
+    [9, 'id 9 is still waiting for its answer on this session; use another'],
+    [9, 'Chrome/155'],
+    [9, 'the tab is on a page this live link does not show'],
+    [4242, 'the tab is on a page this live link does not show'],
+  ]);
+  // Once answered, the id is free again: the next command under it is judged as any other (here, refused
+  // because the tab is on the DevTools page, not because of its id).
+  cdpMessage(ws, msg({ id: 9, method: 'Page.getLayoutMetrics', params: {}, sessionId: 'S' }));
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('which is not a web page');
+});
+
+test('back from a hidden page, a tab\'s stills wait for its first shown frame after the hold', async () => {
+  _test.setHoldMs(30);
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive', k: 'lvl_wait' }));
+  const client = openLive(ws, s);
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url: 'https://a.example/' } } }));
+  const at = (url: string) => client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url } } }));
+  let id = 300;
+  const still = () => { const i = ++id; cdpMessage(ws, msg({ id: i, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' })); client.send(msg({ id: i, sessionId: 'S', result: { data: `still${i}` } })); };
+  at('http://127.0.0.1:3000/'); at('https://a.example/');
+  await Bun.sleep(50);
+  still();                                                   // the hold is over, but no shown frame yet
+  client.send(msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'A', sessionId: 1, metadata: {} } }));
+  still();                                                   // after the first shown frame
+  const stills = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id > 300).map((m) => m.result?.data ?? 'refused');
+  expect(stills).toEqual(['refused', 'still302']);
+});
+
+// ── a handoff's first seconds: every other process reads it on its next poll ─────────────────
+
+const attached = (client: any, url = 'https://a.example/') =>
+  client.send(msg({ method: 'Target.attachedToTarget', params: { sessionId: 'S', targetInfo: { targetId: 'T', type: 'page', url } } }));
+const guestMethods = (s: Sent) => s.toGuest.map((m) => [JSON.parse(m).id, JSON.parse(m).method]);
+
+test('a control link\'s input waits for the handoff\'s input_at, then goes on in order; watching before it is not held', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 150).toISOString() }));
+  attached(openLive(ws, s));
+  cdpMessage(ws, msg({ id: 2, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 3, method: 'Input.insertText', params: { text: 'bc' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.bringToFront', params: {}, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[2, 'Page.captureScreenshot']]);
+  expect(s.toClient.filter((m) => JSON.parse(m).id)).toEqual([]);
+  await Bun.sleep(200);
+  expect(guestMethods(s)).toEqual([[2, 'Page.captureScreenshot'], [1, 'Input.dispatchKeyEvent'], [3, 'Input.insertText'], [4, 'Page.bringToFront']]);
+  // Past input_at, input goes straight on.
+  cdpMessage(ws, msg({ id: 5, method: 'Input.insertText', params: { text: 'd' }, sessionId: 'S' }));
+  expect(guestMethods(s).at(-1)).toEqual([5, 'Input.insertText']);
+});
+
+test('a drive link\'s input (the dashboard\'s viewer) waits for input_at as a control link\'s does; its tab calls wait only behind held input', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'drive' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 150).toISOString() }));
+  attached(openLive(ws, s));
+  // Opening a tab is not input: it goes at once while nothing is held.
+  cdpMessage(ws, msg({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget']]);
+  // The person's keys wait, and the address bar's navigation after them waits behind them, in order.
+  cdpMessage(ws, msg({ id: 2, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 3, method: 'Page.navigate', params: { url: 'https://b.example/' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget']]);
+  await Bun.sleep(200);
+  expect(guestMethods(s)).toEqual([[1, 'Target.createTarget'], [2, 'Input.dispatchKeyEvent'], [3, 'Page.navigate']]);
+  // Past input_at, input goes straight on.
+  cdpMessage(ws, msg({ id: 4, method: 'Input.insertText', params: { text: 'd' }, sessionId: 'S' }));
+  expect(guestMethods(s).at(-1)).toEqual([4, 'Input.insertText']);
+});
+
+test('held input is judged as it goes: a tab that moved to chrome://newtab meanwhile refuses it', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 100).toISOString() }));
+  const client = openLive(ws, s);
+  attached(client);
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  client.send(msg({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: 'T', type: 'page', url: 'chrome://newtab/' } } }));
+  await Bun.sleep(150);
+  expect(s.toGuest).toEqual([]);
+  expect(JSON.parse(s.toClient.at(-1)!)).toMatchObject({ id: 1, error: { message: expect.stringContaining('which is not a web page') } });
+});
+
+test('a record without input_at holds input until HANDOFF_SETTLE_MS after its start; no handoff, or a view link, holds nothing', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  attached(openLive(ws, s));
+  // No handoff: straight on.
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+  // Started HANDOFF_SETTLE_MS - 100 ms ago: held for about 100 ms more.
+  _test.gates.set('sbx_A', handoff({ started_at: new Date(Date.now() - HANDOFF_SETTLE_MS + 100).toISOString() }));
+  cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: 'b' }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+  await Bun.sleep(150);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText'], [2, 'Input.insertText']]);
+  // A view link's input is refused at once, never held.
+  const v = socket();
+  await tagCdpSocket(v.ws.data, link());
+  attached(openLive(v.ws, v.s));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 60_000).toISOString() }));
+  cdpMessage(v.ws, msg({ id: 3, method: 'Input.insertText', params: { text: 'c' }, sessionId: 'S' }));
+  expect(JSON.parse(v.s.toClient.at(-1)!).error.message).toContain('this live link is view only');
+});
+
+test('held input dies with its connection; too much held is refused with when input opens', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const at = new Date(Date.now() + 100).toISOString();
+  _test.gates.set('sbx_A', handoff({ input_at: at }));
+  attached(openLive(ws, s));
+  for (let i = 1; i <= 1025; i++) cdpMessage(ws, msg({ id: i, method: 'Input.dispatchKeyEvent', params: { type: i % 2 ? 'keyDown' : 'keyUp', key: 'a' }, sessionId: 'S' }));
+  const refused = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error);
+  expect(refused.map((m) => m.id)).toEqual([1025]);
+  expect(refused[0].error.message).toContain(`a handoff is taking control of this browser, input waits until ${at}`);
+  ws.close(1000, 'gone');
+  await Bun.sleep(150);
+  expect(s.toGuest).toEqual([]);
+});
+
+test('the page learns when its input opens: Platinum.getLiveInfo and handoffStarted carry input_at', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', h: 'hnd_A' }));
+  openLive(ws, s);
+  const started = new Date(Date.now() - 1000).toISOString();
+  _test.started(handoff({ started_at: started }));
+  const pushed = JSON.parse(s.toClient.at(-1)!);
+  expect(pushed.method).toBe('Platinum.handoffStarted');
+  expect(pushed.params.input_at).toBe(new Date(Date.parse(started) + HANDOFF_SETTLE_MS).toISOString());
+  const at = new Date(Date.now() + 2000).toISOString();
+  _test.gates.set('sbx_A', handoff({ input_at: at }));
+  cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
+  expect(JSON.parse(s.toClient.at(-1)!).result.handoff.input_at).toBe(at);
+});
+
+test('block "all": a binary message to the agent is judged as the text it carries, never passed on unread', async () => {
+  const { ws, s } = socket();
+  _test.markFresh();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  const bin = (m: object) => new TextEncoder().encode(msg(m));
+  // No handoff: as it came.
+  const before = bin({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: {}, sessionId: 1 } });
+  client.send(before);
+  expect(s.toClient.at(-1)).toBe(before as any);
+  _test.gates.set('sbx_A', handoff({ block: 'all' }));
+  const n = s.toClient.length;
+  expect(client.send(bin({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: {}, sessionId: 2 } }))).toBe(1);
+  expect(JSON.parse(s.toGuest.at(-1)!)).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 2 } });
+  expect(client.send(bin({ method: 'Runtime.consoleAPICalled', sessionId: 'S', params: { args: [{ value: 'typed: 482913' }] } }))).toBe(1);
+  expect(client.send(new Uint8Array([0xff, 0x00, 0x01]))).toBe(1);
+  expect(s.toClient.length).toBe(n);
+});
+
+test('held input for a handoff that ends before input_at is refused, never sent: at its end, or when another took its place', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const h = handoff({ id: 'hnd_GONE', input_at: new Date(Date.now() + 60_000).toISOString() });
+  _test.started(h);
+  attached(openLive(ws, s));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'otp-1' }, sessionId: 'S' }));
+  _test.ended({ ...h, status: 'done' });
+  const refused = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.id === 1);
+  expect(refused[0].error.message).toContain('the handoff it waited for (hnd_GONE) ended before it took control; it was not sent');
+  // Another handoff took the browser while input waited for the first: at release, refused too.
+  _test.gates.set('sbx_A', handoff({ id: 'hnd_ONE', input_at: new Date(Date.now() + 80).toISOString() }));
+  cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: 'otp-2' }, sessionId: 'S' }));
+  _test.gates.set('sbx_A', handoff({ id: 'hnd_TWO', input_at: new Date(Date.now() - 1).toISOString() }));
+  await Bun.sleep(120);
+  expect(s.toGuest).toEqual([]);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('(hnd_ONE) ended before it took control');
+});
+
+test('held input is capped in bytes as well as messages', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 60_000).toISOString() }));
+  attached(openLive(ws, s));
+  const big = 'x'.repeat(200 << 10);
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: big }, sessionId: 'S' }));
+  cdpMessage(ws, msg({ id: 2, method: 'Input.insertText', params: { text: big }, sessionId: 'S' }));
+  const refused = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error);
+  expect(refused.map((m) => m.id)).toEqual([2]);
+  expect(refused[0].error.message).toContain('too much is waiting');
+});
+
+test('input held for the expiry until input_at is written goes on at the input_at a later read brings', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  const first = handoff({ input_at: new Date(Date.now() + 600_000).toISOString() });
+  _test.started(first);
+  attached(openLive(ws, s));
+  cdpMessage(ws, msg({ id: 1, method: 'Input.insertText', params: { text: 'a' }, sessionId: 'S' }));
+  await Bun.sleep(50);
+  expect(s.toGuest).toEqual([]);
+  // The same handoff read again, its input_at now set: told to the page, and the held input follows it.
+  const at = new Date(Date.now() + 60).toISOString();
+  _test.started({ ...first, input_at: at });
+  expect(s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Platinum.handoffStarted').at(-1).params.input_at).toBe(at);
+  await Bun.sleep(120);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+});
+
+// ── acks and the fence: across processes (the invariant at the top of liveRelay.ts) ──────────
+
+const dialect = new PgDialect();
+type AckKind = 'read' | 'mark' | 'idle';
+/**
+ * The relay's database, routed by each statement's tag, as the real one answers (the database's
+ * clock is Date.now()):
+ *   poll      the active handoffs (`active()`), read_at now, and counts: begun within ACK_GAP_MS of
+ *             the ack time it was given; `pollRow` overrides fields (a standby's answer, say)
+ *   ack       an ack write: `ackBefore` runs before it does (a lock wait, retries), its time is then
+ *             now, `ack` runs after (a slow answer; it may throw)
+ *   acks      the ack check: `waiting(n)` (n: the check's number; an Error throws, 'standby' answers
+ *             from a standby), `due()` (the database's clock past input_at), the row's `times()`
+ *   expire / ended / revoked / ack-gc: what a poll does after its ack (`tidy(tag)` answers them; []);
+ *             the ended check's rows come with the primary's flag (`endedStandby()`, false)
+ * `hold` holds every statement until it resolves; `ms` delays each; `fail` fails each. `log` is
+ * every statement, in order.
+ */
+function fakeDb(o: {
+  active?: () => HandoffRecord[]; pollRow?: () => Record<string, unknown>;
+  ackBefore?: (k: AckKind) => unknown; ack?: (k: AckKind) => unknown;
+  waiting?: (n: number) => number | Error | 'standby'; due?: () => boolean; times?: () => { written_at?: string; input_at?: string };
+  mine?: () => boolean; tidy?: (tag: string) => unknown; endedStandby?: () => unknown; hold?: Promise<void>; ms?: number; fail?: boolean;
+} = {}) {
+  const log: string[] = [];
+  let checks = 0;
+  return {
+    log,
+    checks: () => checks,
+    async execute(q: SQL) {
+      const { sql: text, params } = dialect.sqlToQuery(q);
+      const tag = /\/\* live\.([a-z-]+) \*\//.exec(text)?.[1] ?? 'other';
+      const patch = tag === 'ack' ? JSON.parse(String(params[1])) : null;
+      const kind = patch ? `ack:${patch.idle ? 'idle' : patch.read_at ? 'read' : 'mark'}` : tag;
+      log.push(kind);
+      if (o.hold) await o.hold;
+      if (o.ms) await Bun.sleep(o.ms);
+      if (o.fail) throw new Error('the database did not answer');
+      if (patch) {
+        await o.ackBefore?.(kind.slice(4) as AckKind);
+        const at = new Date().toISOString();
+        await o.ack?.(kind.slice(4) as AckKind);
+        return [{ acked_at: at }];
+      }
+      if (tag === 'poll') {
+        const after = params[0] as string | null;
+        return [{ counts: after !== null && Date.now() - Date.parse(after) < _test.ACK_GAP_MS, read_at: new Date().toISOString(),
+          standby: false, active: o.active?.() ?? [], ...o.pollRow?.() }];
+      }
+      if (tag === 'acks') {
+        const w = o.waiting?.(checks++) ?? 0;
+        if (w instanceof Error) throw w;
+        return [{ standby: w === 'standby', mine: o.mine?.() ?? true, ...o.times?.(), due: o.due?.() ?? false, waiting: w === 'standby' ? 0 : w }];
+      }
+      const rows = await o.tidy?.(tag);
+      if (tag === 'ended') return [{ standby: o.endedStandby ? o.endedStandby() : false, rows: Array.isArray(rows) ? rows : [] }];
+      return Array.isArray(rows) ? rows : [];
+    },
+  };
+}
+/** An agent's socket and its client, on a process with the poll on. */
+async function agentOn(fake: ReturnType<typeof fakeDb>) {
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  const { ws, s } = socket();
+  const t0 = Date.now();
+  await tagCdpSocket(ws.data);
+  return { ws, s, client: ws.data.wrapClient(ws), openedMs: Date.now() - t0 };
+}
+/** A control link on a process with the poll on, its last read and ack just now; the handoff in
+ *  `gates`, written just now (the database's clock), its input_at `inputInMs` away. */
+async function personOn(fake: ReturnType<typeof fakeDb>, id: string, inputInMs = 60_000, over: Partial<HandoffRecord> = {}) {
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.markFresh();
+  _test.setAcked();
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control', h: id }));
+  const h = handoff({ id, written_at: new Date().toISOString(), input_at: new Date(Date.now() + inputInMs).toISOString(), ...over });
+  _test.gates.set('sbx_A', h);
+  attached(openLive(ws, s));
+  return { ws, s, h };
+}
+const type = (ws: any, id: number, text: string) => cdpMessage(ws, msg({ id, method: 'Input.insertText', params: { text }, sessionId: 'S' }));
+const frameMsg = (n: number) => msg({ method: 'Page.screencastFrame', sessionId: 'S', params: { data: 'AAAA', metadata: { timestamp: Date.now() / 1000 }, sessionId: n } });
+const consoleMsg = msg({ method: 'Runtime.consoleAPICalled', sessionId: 'S', params: { type: 'log', args: [{ type: 'string', value: 'typed: 482913' }] } });
+
+test('early open: every other process acked a read after the write, so held input goes on at once, long before input_at', async () => {
+  const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 0 });
+  const { ws, s } = await personOn(fake, 'hnd_EARLY');
+  expect(type(ws, 1, 'a')).toBe(true);
+  type(ws, 2, 'b');
+  // The first check goes out at once; nothing reached the guest before its answer.
+  expect(guestMethods(s)).toEqual([]);
+  await Bun.sleep(30);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText'], [2, 'Input.insertText']]);
+  expect(_test.opened.has('hnd_EARLY')).toBe(true);
+  // Open now: no more holding, no more checks.
+  type(ws, 3, 'c');
+  expect(guestMethods(s).at(-1)).toEqual([3, 'Input.insertText']);
+  expect(fake.log.filter((k) => k === 'acks').length).toBe(1);
+});
+
+test('a lagging ack holds the input: the acks are read every ACK_CHECK_MS until every one is past the write, then it goes on in order', async () => {
+  const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: (n) => (n < 3 ? 1 : 0) });
+  const { ws, s } = await personOn(fake, 'hnd_LAG');
+  type(ws, 1, 'a');
+  await Bun.sleep(220);
+  type(ws, 2, 'b');
+  expect(guestMethods(s)).toEqual([]);
+  expect(fake.checks()).toBeGreaterThanOrEqual(2);
+  await Bun.sleep(400);
+  expect(fake.checks()).toBe(4);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText'], [2, 'Input.insertText']]);
+});
+
+test('an ack that never catches up opens at input_at on the database\'s clock; a failed check or a standby\'s answer opens localSlackMs later on this one; the checks stop', async () => {
+  let T = 0;
+  // [handoff, the check's answer, this process's slack]: with 5 s of slack only the database can open it by 600 ms.
+  const cases: [string, () => number | Error | 'standby', number][] = [
+    ['hnd_STUCK', () => 1, 5000], ['hnd_FAIL', () => new Error('timeout'), 150], ['hnd_STANDBY', () => 'standby', 150],
+  ];
+  for (const [id, waiting, slack] of cases) {
+    _test.reset();
+    _test.setLocalSlackMs(slack);
+    const fake = fakeDb({ active: () => [..._test.gates.values()], waiting, due: () => Date.now() >= T });
+    const { ws, s } = await personOn(fake, id, 400);
+    T = Date.parse(_test.gates.get('sbx_A')!.input_at!);
+    type(ws, 1, id);
+    await Bun.sleep(300);
+    expect(guestMethods(s)).toEqual([]);
+    expect(fake.checks()).toBeGreaterThanOrEqual(2);
+    await Bun.sleep(300);
+    expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+    const n = fake.checks();
+    await Bun.sleep(400);
+    expect(fake.checks()).toBe(n);
+  }
+});
+
+test('the bound is the database\'s clock: a person\'s process whose clock is ahead keeps the input held until the database says input_at has passed', async () => {
+  let due = false;
+  const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, due: () => due });
+  // This process's clock already reads past input_at; the database's does not.
+  const { ws, s } = await personOn(fake, 'hnd_CLOCK', -1000);
+  expect(type(ws, 1, 'a')).toBe(true);
+  await Bun.sleep(320);
+  expect(guestMethods(s)).toEqual([]);
+  due = true;
+  await Bun.sleep(200);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+});
+
+test('a record read before input_at was written, and no poll lands after: the check reads the row\'s own times and opens the input', async () => {
+  const writtenAt = new Date().toISOString(), inputAt = new Date(Date.now() + 8500).toISOString();
+  const fake = fakeDb({ waiting: () => 0, times: () => ({ written_at: writtenAt, input_at: inputAt }) });
+  const { ws, s } = await personOn(fake, 'hnd_LATE', 600_000, { written_at: undefined });
+  // The poll fails from here on: only the check can tell.
+  _test.setPollDb({ execute: (q: SQL) => (/live\.acks/.test(dialect.sqlToQuery(q).sql) ? fake.execute(q) : Promise.reject(new Error('down'))) });
+  type(ws, 1, 'a');
+  await Bun.sleep(40);
+  expect(guestMethods(s)).toEqual([[1, 'Input.insertText']]);
+  expect(fake.checks()).toBe(1);
+  // The page is told the row's input_at.
+  const told = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.method === 'Platinum.handoffStarted').at(-1);
+  expect(told.params.input_at).toBe(inputAt);
+  expect(_test.gates.get('sbx_A')?.written_at).toBe(writtenAt);
+});
+
+test('a poll: an ack write first after a pause, then the read, then its ack; the read counts (lastReadAt) only once its ack commits', async () => {
+  let fail = false;
+  const rec = handoff({ id: 'hnd_POLL' });
+  const fake = fakeDb({ active: () => [rec], ack: (k) => { if (fail && k === 'read') throw new Error('the database did not answer'); } });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  // Never written: the row first; the GC, after the poll, off its path.
+  await _test.pollOnce();
+  await _test.tidied();
+  expect(fake.log).toEqual(['ack:mark', 'poll', 'ack:read', 'ack-gc']);
+  const first = _test.lastReadAt();
+  expect(first).toBeGreaterThan(0);
+  // A second right after: within ACK_GAP_MS of the last ack, no write before the read.
+  fake.log.length = 0;
+  await Bun.sleep(5);
+  await _test.pollOnce();
+  expect(fake.log).toEqual(['poll', 'ack:read']);
+  // The ack write fails: the read's handoffs hold all the same, but the read does not count.
+  _test.gates.clear();
+  fail = true;
+  const before = _test.lastReadAt();
+  await Bun.sleep(5);
+  await _test.pollOnce();
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_POLL');
+  expect(_test.lastReadAt()).toBe(before);
+  // After a pause: the row is written first again.
+  fail = false;
+  fake.log.length = 0;
+  _test.setAckSentAt(Date.now() - _test.ACK_GAP_MS);
+  await _test.pollOnce();
+  expect(fake.log.slice(0, 3)).toEqual(['ack:mark', 'poll', 'ack:read']);
+  expect(_test.lastReadAt()).toBeGreaterThan(before);
+});
+
+test('a read counts on the database\'s clock: an ack write that waits longer than ACK_GAP_MS before it runs (a lock, retries) still lets the read after it count', async () => {
+  const fake = fakeDb({ active: () => [], ackBefore: (k) => (k === 'mark' ? Bun.sleep(_test.ACK_GAP_MS + 500) : undefined) });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  await _test.pollOnce();
+  expect(fake.log.slice(0, 3)).toEqual(['ack:mark', 'poll', 'ack:read']);
+  expect(_test.lastReadAt()).toBeGreaterThan(0);
+  expect(_test.fenced()).toBe(false);
+}, 15_000);
+
+test('a read that begins ACK_GAP_MS or more after the last ack write (its answer was that slow) does not count: its handoffs hold, it is acked', async () => {
+  const rec = handoff({ id: 'hnd_SLOW' });
+  // The write before the read ran at once, but its answer took longer than ACK_GAP_MS to come back.
+  const fake = fakeDb({ active: () => [rec], ack: (k) => (k === 'mark' ? Bun.sleep(_test.ACK_GAP_MS + 100) : undefined) });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.setLastReadAt(1234);
+  await _test.pollOnce();
+  expect(fake.log.slice(0, 3)).toEqual(['ack:mark', 'poll', 'ack:read']);
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_SLOW');
+  expect(_test.lastReadAt()).toBe(1234);
+  // The next one, right after its ack: counts.
+  await _test.pollOnce();
+  expect(_test.lastReadAt()).toBeGreaterThan(1234);
+}, 10_000);
+
+test('an answer that is not strictly the primary\'s (a standby, or an unreadable flag) is a failed poll', async () => {
+  for (const standby of [true, 'f', null, undefined]) {
+    _test.reset();
+    _test.setPolling(true);
+    _test.setPollDb(fakeDb({ active: () => [handoff({ id: 'hnd_STBY' })], pollRow: () => ({ standby }) }));
+    _test.setLastReadAt(1234);
+    await _test.pollOnce();
+    expect(_test.lastReadAt()).toBe(1234);
+    expect(_test.gates.size).toBe(0);
+  }
+});
+
+test('what a poll does after its ack is off its path: expiry, ends and revokes that never answer hold up no poll, and come one round at a time', async () => {
+  const fake = fakeDb({ active: () => [handoff({ id: 'hnd_OLD', sandbox_id: 'sbx_X', expires_at: new Date(Date.now() - 1000).toISOString() })], tidy: () => new Promise(() => {}) });
+  const { ws } = await personOn(fake, 'hnd_GONE');
+  void ws;
+  _test.setAcked();
+  // hnd_GONE is in `gates` but not read active (ended elsewhere); hnd_OLD is past its timeout.
+  for (let i = 0; i < 3; i++) {
+    const before = _test.lastReadAt();
+    await Bun.sleep(2);
+    await Promise.race([_test.pollOnce(), Bun.sleep(500).then(() => { throw new Error('the poll waited for what comes after it'); })]);
+    expect(_test.lastReadAt()).toBeGreaterThan(before);
+  }
+  // One round, stuck on its first statement: one expiry for every handoff, nothing more.
+  expect(fake.log.filter((k) => k === 'expire')).toEqual(['expire']);
+  expect(fake.log.filter((k) => k === 'ended' || k === 'revoked').length).toBe(0);
+});
+
+test('expiry and the ended check are one statement each, however many handoffs', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => handoff({ id: `hnd_M${i}`, sandbox_id: `sbx_M${i}` }));
+  const expired = Array.from({ length: 300 }, (_, i) => handoff({ id: `hnd_E${i}`, sandbox_id: `sbx_E${i}`, expires_at: new Date(Date.now() - 1000).toISOString() }));
+  // Every one of the 300 in `gates` reads as completed.
+  const fake = fakeDb({ active: () => expired,
+    tidy: (tag) => (tag === 'ended' ? many.map((h) => ({ key: `browser.handoff.${h.sandbox_id}`, value: { ...h, status: 'done' } })) : []) });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  for (const h of many) _test.gates.set(h.sandbox_id, h);
+  await _test.pollOnce();
+  await _test.tidied();
+  expect(fake.log.filter((k) => k === 'expire').length).toBe(1);
+  expect(fake.log.filter((k) => k === 'ended').length).toBe(1);
+  expect(_test.gates.size).toBe(0);
+});
+
+test('the watchdog: a statement that never settles (a silent socket) drops its client; the next poll opens a new one, and the ack check never waits on the poll\'s', async () => {
+  _test.setWatchdogMs(200);
+  const made: string[] = [];
+  const ended: string[] = [];
+  const good = fakeDb({ waiting: () => 0 });
+  _test.setRawDb((role) => {
+    const n = made.push(role);
+    // The first client of the poll's goes silent.
+    const silent = role === 'poll' && made.filter((r) => r === 'poll').length === 1;
+    return { db: silent ? { execute: () => new Promise(() => {}) } : good, end: () => { ended.push(`${role}#${n}`); } };
+  });
+  _test.setPolling(true);
+  const t0 = Date.now();
+  await _test.pollOnce();
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(190);
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(ended).toEqual(['poll#1']);
+  expect(_test.lastReadAt()).toBe(0);
+  // The queue is free and the next poll has a client of its own.
+  await _test.pollOnce();
+  expect(_test.lastReadAt()).toBeGreaterThan(0);
+  expect(made.slice(0, 2)).toEqual(['poll', 'poll']);
+  // A silent poll client does not hold up the ack check: it is on the other one.
+  _test.setRawDb((role) => ({ db: role === 'poll' ? { execute: () => new Promise(() => {}) } : good, end: () => {} }));
+  _test.setWatchdogMs(5000);
+  void _test.pollOnce();
+  const t1 = Date.now();
+  expect((await _test.acksAllow('sbx_A', 'hnd_A')).allow).toBe(true);
+  expect(Date.now() - t1).toBeLessThan(100);
+});
+
+test('idle: no CDP connection left clears lastReadAt and says idle; the next poll writes the row again before it reads', async () => {
+  const fake = fakeDb();
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.markFresh();
+  _test.setAcked();
+  await _test.goIdle();
+  expect(fake.log).toEqual(['ack:idle']);
+  expect(_test.lastReadAt()).toBe(0);
+  expect(_test.fenced()).toBe(true);
+  expect(_test.ackedAt()).toBe(null);
+  fake.log.length = 0;
+  await _test.pollOnce();
+  expect(fake.log.slice(0, 3)).toEqual(['ack:mark', 'poll', 'ack:read']);
+  expect(_test.fenced()).toBe(false);
+});
+
+test('the fence: a cold process whose database does not answer opens the agent held, until a read lands', async () => {
+  let release: () => void = () => {};
+  const fake = fakeDb({ hold: new Promise<void>((r) => { release = r; }) });
+  const { ws, s, client, openedMs } = await agentOn(fake);
+  // ensureFresh waited for a read, then let the connection open: held, not refused.
+  expect(openedMs).toBeGreaterThanOrEqual(1900);
+  expect(_test.fenced()).toBe(true);
+  expect(client.send(frameMsg(1))).toBe(1);
+  expect(JSON.parse(s.toGuest.at(-1)!)).toMatchObject({ method: 'Page.screencastFrameAck', params: { sessionId: 1 } });
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient).toEqual([]);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has control of this '
+    + 'browser: it has no read of the handoffs yet (its database is not answering), so it holds every agent until a read lands; retry in a few seconds');
+  // The stalled poll lands at last: its ack write ran when the database answered, and the read
+  // right after it counts. The agent is let go.
+  release();
+  await _test.pollOnce();
+  expect(_test.fenced()).toBe(false);
+  client.send(frameMsg(2));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(2);
+});
+
+test('no fence before FENCE_AFTER_MS (8 s): a process whose reads stop landing keeps its agents for 8 s after the last one was sent, then holds them', async () => {
+  expect(_test.FENCE_AFTER_MS).toBe(8000);
+  const { s, client } = await agentOn(fakeDb());
+  expect(_test.fenced()).toBe(false);
+  // A hiccup: the last read that landed was sent 7.9 s ago. Free.
+  _test.setLastReadAt(Date.now() - 7900);
+  client.send(frameMsg(1));
+  expect(JSON.parse(s.toClient.at(-1)!).method).toBe('Page.screencastFrame');
+  client.send(consoleMsg);
+  expect(JSON.parse(s.toClient.at(-1)!).method).toBe('Runtime.consoleAPICalled');
+  await Bun.sleep(150);
+  // An outage: past 8 s, held, whatever this process knows of handoffs (none).
+  const n = s.toClient.length;
+  expect(client.send(frameMsg(2))).toBe(1);
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient.length).toBe(n);
+  // A failed read changes nothing; one that lands lifts it.
+  _test.setPollDb(fakeDb({ fail: true }));
+  await _test.pollOnce();
+  expect(_test.fenced()).toBe(true);
+  _test.setPollDb(fakeDb());
+  await _test.pollOnce();
+  expect(_test.fenced()).toBe(false);
+  client.send(frameMsg(3));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(3);
+});
+
+test('the fence: a read counts from when it was sent, not when it landed; a handoff in it holds as itself', async () => {
+  const rec = handoff({ id: 'hnd_READ', block: 'all' });
+  _test.setAcked();
+  const sent = Date.now();
+  const { ws, s } = await agentOn(fakeDb({ active: () => [rec], ms: 300 }));
+  expect(_test.lastReadAt()).toBeGreaterThanOrEqual(sent);
+  expect(_test.lastReadAt()).toBeLessThan(sent + 100);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toContain('a person has control of this browser (handoff hnd_READ)');
+});
+
+// ── held input: order, a moving pointer, a replaced handoff ──────────────────────────────────
+
+test('once input is held, every later command waits behind it (a detach cannot overtake the keys), but the screencast\'s acks', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 100).toISOString() }));
+  attached(openLive(ws, s));
+  // Watching before any input is not held.
+  cdpMessage(ws, msg({ id: 1, method: 'Page.captureScreenshot', params: {}, sessionId: 'S' }));
+  type(ws, 2, 'secret');
+  cdpMessage(ws, msg({ id: 3, method: 'Target.detachFromTarget', params: { sessionId: 'S' } }));
+  cdpMessage(ws, msg({ id: 4, method: 'Page.screencastFrameAck', params: { sessionId: 7 }, sessionId: 'S' }));
+  expect(guestMethods(s)).toEqual([[1, 'Page.captureScreenshot'], [4, 'Page.screencastFrameAck']]);
+  await Bun.sleep(150);
+  expect(guestMethods(s)).toEqual([[1, 'Page.captureScreenshot'], [4, 'Page.screencastFrameAck'], [2, 'Input.insertText'], [3, 'Target.detachFromTarget']]);
+});
+
+test('a moving pointer while input is held: consecutive mouse moves are one (the last), answered as done, and never fill the queue', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 200).toISOString() }));
+  attached(openLive(ws, s));
+  const move = (id: number, x: number) => cdpMessage(ws, msg({ id, method: 'Input.dispatchMouseEvent', params: { type: 'mouseMoved', x, y: 1 }, sessionId: 'S' }));
+  let id = 0;
+  // 8.5 s of a 120 Hz pointer around two keys: over a thousand moves.
+  for (let i = 0; i < 600; i++) move(++id, i);
+  cdpMessage(ws, msg({ id: ++id, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a' }, sessionId: 'S' }));
+  const key1 = id;
+  for (let i = 0; i < 600; i++) move(++id, 1000 + i);
+  type(ws, ++id, 'b');
+  const key2 = id;
+  const errors = s.toClient.map((m) => JSON.parse(m)).filter((m) => m.error);
+  expect(errors).toEqual([]);
+  // Every move that was replaced is answered as done.
+  expect(s.toClient.map((m) => JSON.parse(m)).filter((m) => m.result && !m.error).length).toBe(1198);
+  await Bun.sleep(260);
+  const sent = s.toGuest.map((m) => JSON.parse(m));
+  expect(sent.map((m) => [m.id, m.method, m.params.x ?? m.params.key ?? m.params.text])).toEqual([
+    [600, 'Input.dispatchMouseEvent', 599], [key1, 'Input.dispatchKeyEvent', 'a'], [key1 + 600, 'Input.dispatchMouseEvent', 1599], [key2, 'Input.insertText', 'b'],
+  ]);
+});
+
+test('a handoff replaced by another, its end missed (between reads): its pages are told it ended, its own link closes, its held input is refused', async () => {
+  const own = socket(), viewer = socket();
+  await tagCdpSocket(own.ws.data, link({ m: 'control', k: 'lvl_H', h: 'hnd_FIRST' }));
+  await tagCdpSocket(viewer.ws.data, link({ m: 'control', k: 'lvl_V' }));
+  attached(openLive(own.ws, own.s));
+  attached(openLive(viewer.ws, viewer.s));
+  _test.started(handoff({ id: 'hnd_FIRST', input_at: new Date(Date.now() + 60_000).toISOString() }));
+  type(viewer.ws, 1, 'held');
+  _test.started(handoff({ id: 'hnd_SECOND', input_at: new Date(Date.now() + 60_000).toISOString() }));
+  const told = viewer.s.toClient.map((m) => JSON.parse(m));
+  const endedAt = told.findIndex((m) => m.method === 'Platinum.handoffEnded' && m.params.id === 'hnd_FIRST');
+  const startedAt = told.findIndex((m) => m.method === 'Platinum.handoffStarted' && m.params.id === 'hnd_SECOND');
+  expect(endedAt).toBeGreaterThan(-1);
+  expect(startedAt).toBeGreaterThan(endedAt);
+  expect(told.find((m) => m.id === 1).error.message).toContain('the handoff it waited for (hnd_FIRST) ended before it took control');
+  expect(own.s.closed).toEqual([1000, 'handoff done']);
+  expect(viewer.s.closed).toBeUndefined();
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_SECOND');
+});
+
+// ── follow-ups: a lagging ended check, a dropped connection, a replaced handoff, a drag, a gone row ──
+
+test('the ended check answered by anything but the primary ends nothing: the round is skipped', async () => {
+  for (const standby of [true, null]) {
+    _test.reset();
+    const fake = fakeDb({ active: () => [], endedStandby: () => standby,
+      tidy: (tag) => (tag === 'ended' ? [{ key: 'browser.handoff.sbx_A', value: { ...handoff({ id: 'hnd_LAGEND' }), status: 'done' } }] : []) });
+    _test.setPolling(true);
+    _test.setPollDb(fake);
+    _test.gates.set('sbx_A', handoff({ id: 'hnd_LAGEND' }));
+    await _test.pollOnce();
+    await _test.tidied();
+    expect(fake.log).toContain('ended');
+    expect(_test.gates.get('sbx_A')?.id).toBe('hnd_LAGEND');
+  }
+});
+
+test('the ended check never ends a handoff a later poll read active', async () => {
+  const h = handoff({ id: 'hnd_LATER' });
+  let reads = 0;
+  let answer: () => void = () => {};
+  const late = new Promise<void>((r) => { answer = r; });
+  // The first poll's read misses it (a lagging read); its ended check answers only after the next poll read it active.
+  const fake = fakeDb({ active: () => (reads++ === 0 ? [] : [h]),
+    tidy: async (tag) => { if (tag !== 'ended') return []; await late; return [{ key: 'browser.handoff.sbx_A', value: { ...h, status: 'done' } }]; } });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.gates.set('sbx_A', h);
+  await _test.pollOnce();
+  await Bun.sleep(5);
+  await _test.pollOnce();
+  answer();
+  await _test.tidied();
+  expect(_test.gates.get('sbx_A')?.id).toBe('hnd_LATER');
+});
+
+test('the watchdog dropped the poll\'s connection: the next poll goes at once, on a new one, not at the next tick', async () => {
+  _test.setWatchdogMs(150);
+  let polls = 0;
+  const good = fakeDb();
+  _test.setRawDb((role) => ({ db: role === 'poll' && ++polls === 1 ? { execute: () => new Promise(() => {}) } : good, end: () => {} }));
+  _test.setPolling(true);
+  const t0 = Date.now();
+  await _test.pollOnce();
+  expect(_test.lastReadAt()).toBe(0);
+  // Nobody asks for another poll: it runs by itself.
+  for (let i = 0; i < 50 && !_test.lastReadAt(); i++) await Bun.sleep(5);
+  expect(_test.lastReadAt()).toBeGreaterThan(0);
+  expect(Date.now() - t0).toBeLessThan(500);
+  expect(polls).toBe(2);
+});
+
+test('a replaced handoff is reported as it really ended: the new row keeps it (previous)', async () => {
+  const viewer = socket();
+  await tagCdpSocket(viewer.ws.data, link({ m: 'control', k: 'lvl_V' }));
+  attached(openLive(viewer.ws, viewer.s));
+  _test.started(handoff({ id: 'hnd_FAILED' }));
+  _test.started(handoff({ id: 'hnd_NEXT', previous: { id: 'hnd_FAILED', status: 'failed', note: 'could not log in', ended_at: '2026-12-04T10:00:00.000Z' } }));
+  const end = viewer.s.toClient.map((m) => JSON.parse(m)).find((m) => m.method === 'Platinum.handoffEnded');
+  expect(end.params).toEqual({ id: 'hnd_FAILED', status: 'failed', note: 'could not log in' });
+});
+
+test('a drag while input is held keeps every point: mouse moves with a button down are never merged', async () => {
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data, link({ m: 'control' }));
+  _test.gates.set('sbx_A', handoff({ input_at: new Date(Date.now() + 100).toISOString() }));
+  attached(openLive(ws, s));
+  const mouse = (id: number, type: string, x: number, extra: object) =>
+    cdpMessage(ws, msg({ id, method: 'Input.dispatchMouseEvent', params: { type, x, y: 1, ...extra }, sessionId: 'S' }));
+  mouse(1, 'mousePressed', 0, { button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 5; i++) mouse(1 + i, 'mouseMoved', i * 10, { button: 'none', buttons: 1 });
+  mouse(7, 'mouseReleased', 60, { button: 'left', buttons: 0, clickCount: 1 });
+  await Bun.sleep(150);
+  expect(s.toGuest.map((m) => [JSON.parse(m).params.type, JSON.parse(m).params.x])).toEqual([
+    ['mousePressed', 0], ['mouseMoved', 10], ['mouseMoved', 20], ['mouseMoved', 30], ['mouseMoved', 40], ['mouseMoved', 50], ['mouseReleased', 60],
+  ]);
+});
+
+test('the check says the row is no longer this handoff\'s: what waited is refused, and this process\'s clock never lets it go', async () => {
+  _test.setLocalSlackMs(100);
+  const fake = fakeDb({ active: () => [..._test.gates.values()], waiting: () => 1, mine: () => false });
+  const { ws, s } = await personOn(fake, 'hnd_TAKEN', 200);
+  type(ws, 1, 'secret');
+  await Bun.sleep(500);
+  expect(s.toGuest).toEqual([]);
+  const refused = s.toClient.map((m) => JSON.parse(m)).find((m) => m.id === 1);
+  expect(refused.error.message).toContain('the handoff it waited for (hnd_TAKEN) ended before it took control; it was not sent');
+});
+
+// ── shutdown: gracefulShutdown retires the relay (server.ts) ─────────────────────────────────
+
+test('shutdown: retireLiveRelay holds every agent from that moment, for good; the row says idle, after a poll in flight', async () => {
+  let release: () => void = () => {};
+  const fake = fakeDb({ hold: new Promise<void>((r) => { release = r; }) });
+  _test.setPolling(true);
+  _test.setPollDb(fake);
+  _test.markFresh();
+  _test.setAcked();
+  const { ws, s } = socket();
+  await tagCdpSocket(ws.data);
+  const client = ws.data.wrapClient(ws);
+  client.send(frameMsg(1));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(1);
+  // A poll in flight (its statements held), then the shutdown.
+  const inflight = _test.pollOnce();
+  const retired = retireLiveRelay(5_000);
+  const n = s.toClient.length;
+  expect(client.send(frameMsg(2))).toBe(1);
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient.length).toBe(n);
+  expect(cdpMessage(ws, msg({ id: 1, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: 'S' }))).toBe(true);
+  expect(JSON.parse(s.toClient.at(-1)!).error.message).toBe('Runtime.evaluate is refused: this control plane cannot rule out that a person has '
+    + 'control of this browser: it is shutting down and no longer reads the handoffs, so it holds every agent; retry in a few seconds');
+  // The poll lands, its read sent in time: it does not count. The idle note goes after its ack.
+  release();
+  await inflight;
+  expect(await retired).toBe(true);
+  expect(fake.log.filter((k) => k === 'ack:idle').length).toBe(1);
+  expect(fake.log.indexOf('ack:idle')).toBeGreaterThan(fake.log.indexOf('ack:read'));
+  expect(_test.fenced()).toBe(true);
+  // No more reads: not from a poll, nor a new connection (which opens held).
+  await _test.tidied();
+  const before = fake.log.length;
+  await _test.pollOnce();
+  const other = socket();
+  await tagCdpSocket(other.ws.data);
+  other.ws.data.wrapClient(other.ws);
+  expect(fake.log.length).toBe(before);
+  expect(client.send(frameMsg(3))).toBe(1);
+  expect(_test.fenced()).toBe(true);
+});
+
+test('shutdown on a database that does not answer: retireLiveRelay gives up at its bound and never throws; with no row it writes nothing', async () => {
+  _test.setPolling(true);
+  _test.setPollDb(fakeDb({ hold: new Promise<void>(() => {}) }));
+  _test.setAcked();
+  const t0 = Date.now();
+  expect(await retireLiveRelay(200)).toBe(false);
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(190);
+  expect(Date.now() - t0).toBeLessThan(700);
+  expect(_test.fenced()).toBe(true);
+  // A write that fails: false, at once.
+  _test.reset();
+  _test.setPolling(true);
+  _test.setPollDb(fakeDb({ fail: true }));
+  _test.setAcked();
+  const t1 = Date.now();
+  expect(await retireLiveRelay(5_000)).toBe(false);
+  expect(Date.now() - t1).toBeLessThan(500);
+  // A process that never polled has no row: nothing to write, nothing waits for it.
+  _test.reset();
+  _test.setPolling(true);
+  expect(await retireLiveRelay(200)).toBe(true);
+  expect(_test.fenced()).toBe(true);
+});
+
+test('fenced, a handoff known here holds as block "all": it may have ended, and a stricter one started, since the last read', async () => {
+  const { s, client } = await agentOn(fakeDb());
+  _test.gates.set('sbx_A', handoff({ id: 'hnd_OLD', block: 'input' }));
+  // Not fenced: block "input" lets frames and console messages through.
+  client.send(frameMsg(1));
+  expect(JSON.parse(s.toClient.at(-1)!).params.sessionId).toBe(1);
+  _test.setLastReadAt(Date.now() - _test.FENCE_AFTER_MS - 100);
+  const n = s.toClient.length;
+  expect(client.send(frameMsg(2))).toBe(1);
+  expect(client.send(consoleMsg)).toBe(1);
+  expect(s.toClient.length).toBe(n);
+});
+
+test('gracefulShutdown retires the relay before it closes the live WebSockets, and waits for it (bounded) before the pools close', () => {
+  const src = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  const fn = src.slice(src.indexOf('async function gracefulShutdown('), src.indexOf("process.on('SIGTERM'"));
+  const retire = fn.indexOf('const liveRetired = retireLiveRelay(1_000);');
+  const close = fn.indexOf("for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }");
+  const wait = fn.indexOf('await liveRetired;');
+  const pools = fn.indexOf('sql.end(');
+  expect(retire, 'gracefulShutdown does not retire the live relay').toBeGreaterThan(-1);
+  expect(close).toBeGreaterThan(retire);
+  expect(wait).toBeGreaterThan(close);
+  expect(pools).toBeGreaterThan(wait);
+  // One shutdown path: SIGTERM and SIGINT both reach it through gracefulShutdown, nothing else retires.
+  expect(src).toMatch(/import \{[^}]*retireLiveRelay[^}]*\} from '\.\/browsers\/liveRelay';/);
+  expect(src.match(/retireLiveRelay\(/g)?.length).toBe(1);
+  expect(src).toContain("process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));");
 });
