@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+- `Volume.retention`: a block volume's own history retention, `{"mode": "never_expire"}` (optional `max_stored_bytes`)
+  or `{"mode": "window", "days": D, "keep_last": K}`, `None` for the default policy. `volumes.create(name, retention=...)`
+  and `volumes.open(name, retention=...)` set it on a new volume (an open of an existing volume with another one is a
+  409 `retention_mismatch`); `volumes.set_retention(name_or_id, retention)` changes it, `None` included. The same on
+  `AsyncPlatinum`. A `403 quota_exceeded` with `limit: "stored_bytes"` on a `never_expire` volume names the way out;
+  when its `max_stored_bytes` holds the budget down and the budget without it takes the write, the error body's
+  `max_without_max_stored_bytes` is that budget.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.
@@ -51,13 +60,6 @@ The async client (`platinum.aio`) has each of these too.
   hands the browser to a person and holds the agent's input until it ends. The async client has the same.
 - `browsers.create(headful=True)` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
   desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
-- `Volume.retention`: a block volume's own history retention, `{"mode": "never_expire"}` (optional `max_stored_bytes`)
-  or `{"mode": "window", "days": D, "keep_last": K}`, `None` for the default policy. `volumes.create(name, retention=...)`
-  and `volumes.open(name, retention=...)` set it on a new volume (an open of an existing volume with another one is a
-  409 `retention_mismatch`); `volumes.set_retention(name_or_id, retention)` changes it, `None` included. The same on
-  `AsyncPlatinum`. A `403 quota_exceeded` with `limit: "stored_bytes"` on a `never_expire` volume names the way out;
-  when its `max_stored_bytes` holds the budget down and the budget without it takes the write, the error body's
-  `max_without_max_stored_bytes` is that budget.
 - `browsers.create(metadata=...)` and `browsers.profiles.create(name, metadata=...)` tag a browser or a saved profile with
   string pairs that reads return; `browsers.list(metadata=...)` and `browsers.profiles.list(metadata=...)` keep the rows that
   carry every pair. A browser and a profile carry `metadata`.

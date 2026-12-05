@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+- `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
+  `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
+  and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
+  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
+  `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
+  down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
+  `max_without_max_stored_bytes`) is that budget.
+
 ## 0.11.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
@@ -61,13 +70,6 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
 - `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload, copy, move,
   removal, new folder or restore was made for and why, as the request named them (null otherwise). The SDK's own file
   and restore calls do not send them yet.
-- `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
-  `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
-  and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
-  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
-  `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
-  down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
-  `max_without_max_stored_bytes`) is that budget.
 - `browsers.create({ metadata })` and `browsers.profiles.create(name, { metadata })` tag a browser or a saved profile with
   string pairs that reads return; `browsers.list({ metadata })` and `browsers.profiles.list({ metadata })` keep the rows that
   carry every pair. A browser and a profile carry `metadata`.
