@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- `client.sandboxes.from_snapshot(snapshot_id, wait_for_running=True)`: a new sandbox from one of your organization's
+  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
+  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
+  snapshot by its id alone, in `platinum` and `platinum.aio`. Needs an API with these routes.
+
 ## 0.9.0
 
 The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.0 lacked everything below.

@@ -494,6 +494,8 @@ class Platinum:
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
         self.browsers = _Browsers(self)
+        #: Snapshots by id: find or delete one after its sandbox is gone. See :class:`_Snapshots`.
+        self.snapshots = _Snapshots(self)
         self.secrets = _Secrets(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -621,6 +623,25 @@ _TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no 
                     "The parameter will be removed in the next minor release.")
 _SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
                              "The parameter will be removed in the next minor release.")
+
+
+class _Snapshots:
+    """Snapshots by their id alone. A durable snapshot (an organization
+    setting) outlives its sandbox; these find and delete it after the sandbox
+    is gone. Boot a new sandbox from one with ``sandboxes.from_snapshot()``."""
+
+    def __init__(self, c: "Platinum"):
+        self._c = c
+
+    def get(self, snapshot_id: str) -> dict[str, Any]:
+        """GET /v1/sandboxes/snapshots/:id. ``sandbox_deleted`` says whether its sandbox is gone."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+    def delete(self, snapshot_id: str) -> dict[str, Any]:
+        """DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
 
 
 class _Sandboxes:
@@ -778,6 +799,29 @@ class _Sandboxes:
         s = self.get(sandbox_id)
         return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
+
+    def from_snapshot(self, snapshot_id: str, *, wait_for_running: bool = False,
+                      wait_timeout_ms: Optional[int] = None) -> "Sandbox":
+        """A new sandbox from one of your organization's snapshots (POST
+        /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+        snapshots on for the organization, this also works after the
+        snapshot's sandbox was deleted. Waits like create(): with
+        ``wait_for_running=True`` (or ``wait_timeout_ms``) it returns only once
+        the sandbox is running, or raises."""
+        query = None
+        rpc_timeout = None
+        effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+        if wait_for_running or wait_timeout_ms is not None:
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
+            rpc_timeout = effective_wait / 1000.0 + 30.0
+        started = time.time()
+        r = self._c.request("POST", "/v1/sandboxes/from-snapshot", json={"snapshot_id": snapshot_id},
+                            query=query, timeout=rpc_timeout)
+        sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"))
+        if query is not None and r.get("state") != "running":
+            sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                            poll_past_deadline=False, last=r)
+        return sbx
 
     def list(self, *, limit: int = 50, offset: int = 0,
              state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
