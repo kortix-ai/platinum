@@ -46,7 +46,7 @@
 // Every one fires after its write committed and never blocks the request:
 // fireWebhook is fire-and-forget, and so is everything here.
 
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes, snapshots } from './db/schema';
 import { fireWebhook, webhookSubscribed } from './webhookEmitter';
@@ -102,8 +102,10 @@ export function fireSnapshotRemoved(orgId: string, snapshotId: string, sandboxId
 export function fireSandboxSnapshotsRemoved(orgId: string, sandboxId: string): void {
   (async () => {
     if (!await webhookSubscribed(orgId, 'snapshot.removed')) return;
+    // A durable snapshot outlives its sandbox (snapshotsDurable.ts): it is not
+    // removed, and announces its removal when it is deleted itself.
     const rows = await db.select({ id: snapshots.id }).from(snapshots)
-      .where(eq(snapshots.sandboxId, sandboxId)).orderBy(asc(snapshots.createdAt));
+      .where(and(eq(snapshots.sandboxId, sandboxId), eq(snapshots.durable, false))).orderBy(asc(snapshots.createdAt));
     for (const r of rows) fireSnapshotRemoved(orgId, r.id, sandboxId, 'sandbox_deleted');
   })().catch(() => {});
 }

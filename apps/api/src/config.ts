@@ -214,7 +214,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs']);
+// durableSnapshots: one org's user snapshots outlive their sandbox (durableSnapshotsEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers', 'runnerForkPrs', 'durableSnapshots']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -258,6 +259,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
   'runnerMaxJobMinutes', 'runnerForkPrs',
+  // User snapshots that outlive their sandbox, for one org: flags.durable_snapshots, durableSnapshotsEnabled().
+  'durableSnapshots',
   // Volume caches (/v1/caches) for one org, and their budget: volumeCacheMaxBytes().
   'cacheMaxGiB',
   // Browsers: one org's default idle timeout, browserIdleTimeoutDefault().
@@ -1054,6 +1057,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'browsers.default_idle_timeout_minutes': { type: 'number', default: 0, min: 0, max: 43200, category: 'limits', description: 'Browsers: the idle_timeout_minutes a POST /v1/browsers gets when it names none (browsers/limits.ts). 0 (the default) = never paused for idleness, as before. One org (or its tier) gets its own with limits.org_overrides[org].browserIdleTimeoutMinutes or limits.tiers[tier].browserIdleTimeoutMinutes, 0 included. A create that names one always keeps it. Idle means no preview request and no CDP frame in either direction.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
+  'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
@@ -1565,6 +1569,7 @@ export const K = {
   BROWSERS_ENABLED: 'flags.browsers_enabled',
   BROWSERS_DEFAULT_IDLE_TIMEOUT: 'browsers.default_idle_timeout_minutes',
   INFERENCE_ENABLED: 'flags.inference_enabled',
+  DURABLE_SNAPSHOTS: 'flags.durable_snapshots',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
   VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
@@ -2444,6 +2449,21 @@ export function inferenceEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.INFERENCE_ENABLED);
+}
+
+/**
+ * Durable snapshots for one org (snapshotsDurable.ts): its user snapshots outlive
+ * their sandbox. The org's own `durableSnapshots` wins either way, else
+ * flags.durable_snapshots (off). Decided when a snapshot is taken, and stored on
+ * its row, so turning the setting off later never deletes a kept snapshot.
+ */
+export function durableSnapshotsEnabled(orgId: string): boolean {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { durableSnapshots?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.durableSnapshots; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.DURABLE_SNAPSHOTS);
 }
 
 /**

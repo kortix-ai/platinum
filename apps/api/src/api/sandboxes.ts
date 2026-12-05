@@ -101,7 +101,8 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, durableSnapshotsEnabled } from '../config';
+import { snapshotPlacementFields } from '../snapshotsDurable';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -2378,6 +2379,162 @@ async function growRootDiskLive(c: any, auth: AuthCtx, sbx: SandboxRow, newDisk:
   }
   await audit(auth, 'sandbox.resize', `${id} disk ${sbx.diskGb}g -> ${newDisk}g live (pending)`, c);
   return c.json({ ...base, applies_at: 'pending', message: 'the host has not finished the grow yet; it is sent again until it lands' }, 202);
+}
+
+/** One of the caller's org's snapshots (an operator: any org's), with its sandbox, deleted or not. */
+async function loadOrgSnapshot(auth: AuthCtx, snapId: string) {
+  const [r] = await db.select({ snap: snapshots, sbx: sandboxes }).from(snapshots)
+    .innerJoin(sandboxes, eq(sandboxes.id, snapshots.sandboxId))
+    .where(and(eq(snapshots.id, snapId), orgScope(auth, sandboxes))).limit(1);
+  return r ?? null;
+}
+
+/**
+ * Delete one snapshot: settle its storage bill and remove its row in one
+ * transaction, then tell the host holding it to remove the dir. Shared by
+ * DELETE /:id/snapshots/:snapId and DELETE /snapshots/:snapId.
+ */
+async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, snap: typeof snapshots.$inferSelect): Promise<Response> {
+  const id = sbx.id;
+  const snapId = snap.id;
+  // A user snapshot is billed up to the moment it goes: its tail settles in
+  // the transaction that removes the row, so there is no unbilled gap and no
+  // row left for the sweep to find. That runs BEFORE the host is told to
+  // remove the blob: a settle that cannot run (an enforcement lookup throws
+  // rather than forgive the debit) leaves the row, the blob and the bill as
+  // they were, and the caller retries. The other order removed the blob of a
+  // snapshot the API still listed. A crash after the commit leaves only the
+  // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
+  const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+  const { shipKeys } = await import('../billingSettlementShip');
+  let keys: string[];
+  // Whether THIS request's DELETE removed the row (RETURNING gave it back).
+  // Two concurrent deletes both find the row above; only one removes it.
+  let removed = false;
+  try {
+    const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
+    keys = await db.transaction(async (tx) => {
+      const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
+      const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
+      removed = gone.length > 0;
+      return owed;
+    });
+  } catch (e: any) {
+    console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
+    return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
+  }
+  // The host that holds it: recorded on the row (a sandbox that resumed on
+  // another host left its snapshots behind), else the sandbox's own.
+  const holder = snap.hostId ?? sbx.hostId;
+  if (holder) {
+    await enqueueHostCommand({
+      hostId: holder,
+      sandboxId: id,
+      op: 'snapshot.delete',
+      payload: { sandboxId: id, snapshotId: snapId },
+    });
+  }
+  if (keys.length) await shipKeys(keys);
+  // snapshot.removed, once, by the request whose DELETE removed the row. Not
+  // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
+  // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
+  // A durable snapshot of a deleted sandbox announces its removal now: the
+  // sandbox's delete did not (snapshotsDurable.ts).
+  if (removed && (!sbx.deletedAt || snap.durable)) {
+    import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
+      fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
+  }
+  await audit(auth, 'snapshot.delete', snapId, c);
+  return c.json({ id: snapId, deleted: true });
+}
+
+/**
+ * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
+ * the shared tail of POST /:id/clone and POST /from-snapshot
+ * (snapshotsDurable.ts). Reserves capacity on that host, then writes the child
+ * row, its sandbox.clone command and its billing anchor in one transaction.
+ * The source may be deleted (a durable snapshot): nothing here reads it beyond
+ * its row, and the host restores from the snapshot's own dir.
+ */
+async function restoreSnapshotAsNewSandbox(
+  c: any, auth: AuthCtx, sbx: SandboxRow, snapId: string, hostId: string, meta: Record<string, unknown>,
+): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
+  const newId = `sbx_${ulid()}`;
+  // A `sandbox:<id>` key's clone is born a child of its scope root, as its
+  // create would be — otherwise the key cannot read or delete what it just
+  // made (confinedCopyParent). Null for every unconfined caller: no change.
+  const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
+  // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
+  // clone (or a fork loop) can't overcommit the source host into OOM.
+  const ok = await reserveCapacity(hostId, {
+    cpu: sbx.cpu,
+    ramMb: sbx.ramMb,
+    diskGb: sbx.diskGb,
+    newPlacement: true,
+  });
+  if (!ok) return { ok: false, res: c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503) };
+  const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+  if (!tpl2) {
+    await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    return { ok: false, res: c.json({ error: 'template missing' }, 500) };
+  }
+  // Re-roll the vsock cid if a concurrent same-host placement grabbed it
+  // between allocation and write. The child row and host command are one
+  // transaction per attempt: no billed orphan child can escape if the
+  // enqueue fails.
+  let newCid: number;
+  await regionSupply();   // lockedPoolRecheck: warm before the lock
+  try {
+    newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
+      await lockedPoolRecheck(tx, sbx);
+      await tx.insert(sandboxes).values({
+        id: newId,
+        // Operators may act across orgs. The child always belongs to its
+        // source sandbox's org.
+        orgId: sbx.orgId,
+        createdBy: auth.userId ?? null,
+        templateId: sbx.templateId,
+        // The host that holds the snapshot: the source's own for a clone, the
+        // snapshot's recorded host for a create from a durable snapshot.
+        hostId,
+        region: childRegion(sbx),
+        state: 'resuming',
+        lifecycleClaimedAt: sqlExpr`NOW()`,
+        cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+        vsockCid: cid,
+        ...copiedLifecycle(sbx),
+        ...(cloneParent ? { parentId: cloneParent } : {}),
+        metadata: { ...meta, ...inheritedNetworkMetadata(sbx) },
+      });
+      await enqueueHostCommand({
+        hostId,
+        sandboxId: newId,
+        op: 'sandbox.clone',
+        payload: { sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
+                   kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
+      }, tx);
+      // The billing anchor, in the SAME transaction as the child row — the
+      // pattern POST /v1/sandboxes was already moved to. After the commit it
+      // was a window: the sampler INNER JOINs this table, so a crash or a DB
+      // blip between the commit and the call minted a RUNNING clone billing $0
+      // until the reconciler's repair sweep adopted it at now(), forfeiting
+      // everything it had run. The error was swallowed by a .catch, so nothing
+      // even said so.
+      await ensureWatermark(newId, new Date(), tx);
+    }));
+  } catch (error: any) {
+    await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    if (error instanceof PoolRefusedError) return { ok: false, res: c.json(poolExceededBody(error.refusal), 429) };
+    return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
+  }
+  wakeHost(hostId);
+  await audit(auth, 'sandbox.clone', newId, c);
+  // Clone and fork used to write NO billing anchor: no sandbox.create row and
+  // no watermark, so the sampler fell back to created_at for them and the
+  // "emitCreate always writes a row" comment in billing.ts was false for two
+  // production paths.
+  fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+  return { ok: true, id: newId };
 }
 
 /**
@@ -10962,6 +11119,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
+    // Decided once, here: both inserts of the row (below and hosts.ts) read it,
+    // the other from the command payload, so a setting flipped mid-snapshot
+    // cannot give one snapshot two answers (snapshotsDurable.ts).
+    const capturedDurable = durableSnapshotsEnabled(sbx.orgId);
     let capture: { cmdId: string; hostId: string };
     try {
       capture = await db.transaction(async (tx) => {
@@ -10986,6 +11147,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // path enqueues the same op without it, so the completion handler
             // (hosts.ts), which also inserts the row, can tell the two apart.
             snapshotKind: 'user',
+            durable: capturedDurable ? true : undefined,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
@@ -11034,6 +11196,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         ...snapshotMeterFields(r, true),
+        ...snapshotPlacementFields(capture.hostId, capturedDurable),
       }).onConflictDoNothing().returning({ id: snapshots.id });
       if (inserted.length) {
         import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
@@ -11083,50 +11246,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       eq(snapshots.sandboxId, id),
     )).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
-    // A user snapshot is billed up to the moment it goes: its tail settles in
-    // the transaction that removes the row, so there is no unbilled gap and no
-    // row left for the sweep to find. That runs BEFORE the host is told to
-    // remove the blob: a settle that cannot run (an enforcement lookup throws
-    // rather than forgive the debit) leaves the row, the blob and the bill as
-    // they were, and the caller retries. The other order removed the blob of a
-    // snapshot the API still listed. A crash after the commit leaves only the
-    // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
-    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
-    const { shipKeys } = await import('../billingSettlementShip');
-    let keys: string[];
-    // Whether THIS request's DELETE removed the row (RETURNING gave it back).
-    // Two concurrent deletes both find the row above; only one removes it.
-    let removed = false;
-    try {
-      const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
-      keys = await db.transaction(async (tx) => {
-        const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
-        const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
-        removed = gone.length > 0;
-        return owed;
-      });
-    } catch (e: any) {
-      console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
-      return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
-    }
-    if (sbx.hostId) {
-      await enqueueHostCommand({
-        hostId: sbx.hostId,
-        sandboxId: id,
-        op: 'snapshot.delete',
-        payload: { sandboxId: id, snapshotId: snapId },
-      });
-    }
-    if (keys.length) await shipKeys(keys);
-    // snapshot.removed, once, by the request whose DELETE removed the row. Not
-    // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
-    // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
-    if (removed && !sbx.deletedAt) {
-      import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
-        fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
-    }
-    await audit(auth, 'snapshot.delete', snapId, c);
-    return c.json({ id: snapId, deleted: true });
+    return deleteSnapshotRow(c, auth, sbx, snap);
   })
 
   .post('/:id/restore', async (c) => {
@@ -11302,83 +11422,72 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
-    // Schedule new sandbox with same shape on same host (later: any host)
-    const newId = `sbx_${ulid()}`;
-    // A `sandbox:<id>` key's clone is born a child of its scope root, as its
-    // create would be — otherwise the key cannot read or delete what it just
-    // made (confinedCopyParent). Null for every unconfined caller: no change.
-    const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
-    // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
-    // clone (or a fork loop) can't overcommit the source host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, {
-      cpu: sbx.cpu,
-      ramMb: sbx.ramMb,
-      diskGb: sbx.diskGb,
-      newPlacement: true,
-    });
-    if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    if (!tpl2) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-      return c.json({ error: 'template missing' }, 500);
-    }
-    // Re-roll the vsock cid if a concurrent same-host placement grabbed it
-    // between allocation and write. The child row and host command are one
-    // transaction per attempt: no billed orphan child can escape if the
-    // enqueue fails.
-    let newCid: number;
-    await regionSupply();   // lockedPoolRecheck: warm before the lock
-    try {
-      newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
-        await lockedPoolRecheck(tx, sbx);
-        await tx.insert(sandboxes).values({
-          id: newId,
-          // Operators may act across orgs. The child always belongs to its
-          // source sandbox's org.
-          orgId: sbx.orgId,
-          createdBy: auth.userId ?? null,
-          templateId: sbx.templateId,
-          hostId: sbx.hostId,
-          region: childRegion(sbx),
-          state: 'resuming',
-          lifecycleClaimedAt: sqlExpr`NOW()`,
-          cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-          vsockCid: cid,
-          ...copiedLifecycle(sbx),
-          ...(cloneParent ? { parentId: cloneParent } : {}),
-          metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
-        });
-        await enqueueHostCommand({
-          hostId: sbx.hostId!,
-          sandboxId: newId,
-          op: 'sandbox.clone',
-          payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-                     kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
-        }, tx);
-        // The billing anchor, in the SAME transaction as the child row — the
-        // pattern POST /v1/sandboxes was already moved to. After the commit it
-        // was a window: the sampler INNER JOINs this table, so a crash or a DB
-        // blip between the commit and the call minted a RUNNING clone billing $0
-        // until the reconciler's repair sweep adopted it at now(), forfeiting
-        // everything it had run. The error was swallowed by a .catch, so nothing
-        // even said so.
-        await ensureWatermark(newId, new Date(), tx);
-      }));
-    } catch (error: any) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-      if (error instanceof PoolRefusedError) return c.json(poolExceededBody(error.refusal), 429);
-      return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
-    }
-    wakeHost(sbx.hostId!);
-    await audit(auth, 'sandbox.clone', newId, c);
-    // Clone and fork used to write NO billing anchor: no sandbox.create row and
-    // no watermark, so the sampler fell back to created_at for them and the
-    // "emitCreate always writes a row" comment in billing.ts was false for two
-    // production paths.
-    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, sbx.hostId!, { clonedFrom: id, snapshotId: snapId });
+    if (!made.ok) return made.res;
+    const newId = made.id;
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
     }, 201);
+  })
+
+  // POST /v1/sandboxes/from-snapshot { snapshot_id } — a new sandbox from one of
+  // the org's user snapshots, on the host that holds it. Also after the
+  // snapshot's sandbox is deleted, when the snapshot is durable
+  // (snapshotsDurable.ts). The same admission as a clone: credit gate, spawn
+  // budget, the org's pool. ?wait_for_state=running waits like a create.
+  .post('/from-snapshot', async (c) => {
+    const auth = c.get('auth');
+    const parsed = z.object({ snapshot_id: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return err(c, 400, 'bad_request', 'snapshot_id is required');
+    const snapId = parsed.data.snapshot_id;
+    const found = await loadOrgSnapshot(auth, snapId);
+    if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    const { snap, sbx } = found;
+    if (sbx.deletedAt && !snap.durable) {
+      return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
+    }
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    const throttled = await spawnThrottled(c, auth);
+    if (throttled) return throttled;
+    {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      if (pv) return c.json(poolExceededBody(pv), 429);
+    }
+    if (await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+      return err(c, 409, 'root_volume', 'a sandbox whose root disk is a volume has no disk snapshots to start from: fork its root volume (POST /v1/volumes/:v/fork) instead');
+    }
+    const hostId = snap.hostId ?? sbx.hostId;
+    const [host] = hostId ? await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : [];
+    if (!hostId || host?.state !== 'ready') {
+      return err(c, 503, 'snapshot_host_unavailable', 'the host that holds this snapshot is not available right now; retry later', { retryable: true });
+    }
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id });
+    if (!made.ok) return made.res;
+    const state = await maybeWait(c, made.id, 'resuming');
+    return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
+  })
+
+  // GET /v1/sandboxes/snapshots/:snapId — one of the org's snapshots by id,
+  // also a durable one whose sandbox is gone.
+  .get('/snapshots/:snapId', async (c) => {
+    const auth = c.get('auth');
+    const found = await loadOrgSnapshot(auth, c.req.param('snapId'));
+    if (!found || (found.sbx.deletedAt && !found.snap.durable)) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    return c.json({ ...publicSnapshot(auth, found.snap), sandbox_deleted: !!found.sbx.deletedAt });
+  })
+
+  // DELETE /v1/sandboxes/snapshots/:snapId — delete a snapshot by its id alone,
+  // also a durable one whose sandbox is gone.
+  .delete('/snapshots/:snapId', async (c) => {
+    const auth = c.get('auth');
+    const found = await loadOrgSnapshot(auth, c.req.param('snapId'));
+    if (!found) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    return deleteSnapshotRow(c, auth, found.sbx, found.snap);
   })
 
   // POST /:id/fork — one-shot snapshot+clone: snapshot the running sandbox, immediately

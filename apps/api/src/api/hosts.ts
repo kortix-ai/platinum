@@ -3869,6 +3869,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const r = (body.result ?? {}) as any;
         const { sign: sigSign } = await import('../snapshotSig');
         const { snapshotMeterFields } = await import('../snapshotMetering');
+        const { snapshotPlacementFields } = await import('../snapshotsDurable');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3887,6 +3888,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Only POST /:id/snapshot marks its command; a fork's source
           // snapshot runs the same op unmarked and is never billed.
           ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
+          // The host that took it holds it; durable as POST decided (snapshotsDurable.ts).
+          ...snapshotPlacementFields(origCmd.hostId, payload.snapshotKind === 'user' && payload.durable === true),
         };
       }
     }
