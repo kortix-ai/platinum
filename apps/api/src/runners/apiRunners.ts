@@ -14,6 +14,7 @@
 //   guards    the runner guard (abuse.ts, apiAbuse.ts) and the egress check
 //             (egressFlows.ts, abuseResponse.ts) treat an API runner VM like
 //             a GitHub one; stopping one deletes the sandbox (deleteApiRunner).
+//   allowance free monthly minutes as a credit (allowance.ts).
 //
 // The tag is the sandbox's own metadata, written with its row at create, so
 // every guard sees it from the first heartbeat on.

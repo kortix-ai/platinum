@@ -899,6 +899,55 @@ def admin_runners_ops(ctx):
         raise Fail(f"POST /internal/admin/runners/maintenance/<unknown> -> {status}, wanted 400")
 
 
+ALLOWANCE_KEY = "runners.api_free_minutes"
+
+
+@check("runners.api_allowance", "admin", kind="correctness", cost="light")
+def runners_api_allowance(ctx):
+    """API runner VMs' free monthly minutes (runners/allowance.ts): runners.api_free_minutes is a
+    config key (default 3000, 0 = off), and the 'api-allowance' maintenance task, run by an operator,
+    answers how many orgs it covered and what it granted, with no failures. Refused to an org key.
+    Not on prod: a pass there writes real grant rows (the leader's timer does the same every 30 min)."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    path = "/internal/admin/runners/maintenance/api-allowance"
+    status, _, _ = _req(ctx, "POST", path, token=ctx.t.key)
+    if status not in (401, 403):
+        raise Fail(f"an org key on POST {path} -> {status}, wanted 401/403")
+    if ctx.t.name == "prod" or ctx.t.api.rstrip("/") == "https://api.platinum.dev":
+        raise Skip("runs the allowance pass, which writes grant rows: never on prod")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusal ran")
+
+    status, cfg, _ = _req(ctx, "GET", "/internal/admin/config.json", token=admin)
+    if status != 200 or not isinstance(cfg, dict):
+        raise Fail(f"GET /internal/admin/config.json -> {status}: {str(cfg)[:200]}")
+    row = next((r for r in cfg.get("config") or [] if isinstance(r, dict) and r.get("key") == ALLOWANCE_KEY), None)
+    if row is None:
+        raise Fail(f"{ALLOWANCE_KEY} is not a config key on this API")
+    if row.get("default") != 3000 or not isinstance(row.get("value"), (int, float)) or row["value"] < 0:
+        raise Fail(f"{ALLOWANCE_KEY}: default {row.get('default')!r}, value {row.get('value')!r}; want default 3000 and a value >= 0")
+    ctx.metric("api_runner_free_minutes", row["value"])
+
+    status, b, ms = _req(ctx, "POST", path, token=admin, timeout=120)
+    if status != 200 or not isinstance(b, dict) or b.get("task") != "api-allowance":
+        raise Fail(f"POST {path} -> {status}: {str(b)[:200]}")
+    r = b.get("result")
+    if isinstance(r, dict) and r.get("skipped") == "already running":
+        raise Skip("the leader's own allowance pass was running")
+    if not isinstance(r, dict) or not all(isinstance(r.get(k), int) and r[k] >= 0 for k in ("orgs", "granted_micros", "failed")):
+        raise Fail(f"the allowance pass answered {str(r)[:200]}, want orgs, granted_micros and failed as counts")
+    if r["failed"] != 0:
+        raise Fail(f"the allowance pass failed for {r['failed']} of {r['orgs']} orgs")
+    ctx.metric("api_allowance_pass_ms", round(ms, 1))
+    ctx.metric("api_allowance_orgs", r["orgs"])
+    ctx.metric("api_allowance_granted_micros", r["granted_micros"])
+
+
 @check("admin.runners_cache_storage", "admin", kind="correctness", cost="light")
 def admin_runners_cache_storage(ctx):
     """The operator's shared runner cache view (/internal/admin/runners/cache-storage*): refused to an
