@@ -28,7 +28,7 @@ import { sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserAgentCompatEnabled, browserCamoWave, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs,
+  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserWarmPoolOrgs, browsersEnabled,
 } from '../config';
 import type { BrowserKind } from './image';
 import type { Metadata } from './metadata';
@@ -236,7 +236,8 @@ export async function keepWarmPoolsOnce(deps?: KeeperDeps, now = Date.now()): Pr
   const size = poolSize();
   const buckets = poolBuckets();
   const current = new Map<string, Map<string, string | null>>();
-  for (const orgId of size > 0 ? browserWarmPoolOrgs() : []) {
+  // An org with Browsers off (flags.browsers_enabled, its override) gets no pool: its pooled ones are retired.
+  for (const orgId of size > 0 ? browserWarmPoolOrgs().filter((o) => browsersEnabled(o, false)) : []) {
     const keys = new Map<string, string | null>();
     for (const b of buckets) keys.set(bucketName(b), await d.keyFor(orgId, b).catch(() => null));
     current.set(orgId, keys);

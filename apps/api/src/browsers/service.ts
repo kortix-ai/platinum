@@ -912,7 +912,7 @@ export async function createBrowser(
     ? poolClass(auth.orgId, bucket, template.id, landingRegionFor(normalizeToPublicRegion(input.region) ?? normalizeToPublicRegion(template.region), PT_REGION))
     : null;
   if (poolKey && !input.pool) {
-    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0);
+    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal);
     if (claimed) return claimed;
   }
   // A fill that cannot carry its pool's key (the current template is not ready) makes nothing: an
@@ -1674,7 +1674,7 @@ async function initializeSteps(
  */
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
-  prior: () => Promise<Row | undefined>, t0: number,
+  prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
 ): Promise<{ status: 200 | 201; body: any } | null> {
   let got: { id: string; sandboxId: string } | null;
   try {
@@ -1703,8 +1703,12 @@ async function claimFromPool(
     const { row, sbx } = await load(auth, id);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
-    return { status: 201, body: { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: 'full' as const, console_events: false } };
+    const body = { ...withCdp(v, await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)), cdp_access: 'full' as const, console_events: false };
+    // As on the regular path: a client gone before the answer (no Idempotency-Key) never gets it, so it goes.
+    if (gone?.aborted) throw new Error(ABANDONED);
+    return { status: 201, body };
   } catch (e) {
+    if (gone?.aborted) { await abandon(auth, id); throw clientGone(); }
     const err = e instanceof BrowserError ? e : notHandedOut(id, (e as Error).message);
     // As on the regular path: with no Idempotency-Key nothing can come back for it, so it goes.
     if (!idemKey) await failAndClean(auth, id, (e as Error).message, true);
