@@ -5,7 +5,8 @@ import '../_landing/landing.css';
 import '../_landing/grid.css';
 import './blog.css';
 import { SiteShell } from '../_site/site-chrome';
-import { blogCoverPath } from '@/lib/blog-routes';
+import { blogCover } from '@/lib/blog-covers';
+import { SandboxMotion } from '@/components/sandbox-motion/scenes';
 import type { BlogFrontmatter } from '@/lib/blog-schema';
 import type { ReactNode } from 'react';
 
@@ -19,20 +20,23 @@ export function BlogShell({ children }: { children: ReactNode }) {
 }
 
 /**
- * A post's cover: its own `image` when it has one,  else the generated voxel cover as a dark and
- * a light PNG (lib/blog-covers.ts picks the piece), of which the theme shows one. The generated cover is decoration beside the title, so its alt is empty.
+ * A post's cover: its own `image` when it has one, else the sandbox scene the post is about (lib/blog-covers.ts),
+ * drawn inline on a drafting grid with the post's topic in the corner. `motion`: `play` loops the scene (the newest
+ * post, the post page), `hover` holds its rest frame until the card under the pointer plays it.
  */
 /* eslint-disable @next/next/no-img-element -- site pages use plain <img> (DESIGN_SYSTEM.md section 6) */
-export function BlogCover({ post, priority = false }: {
+export function BlogCover({ post, priority = false, motion = 'play' }: {
   post: Pick<BlogFrontmatter, 'image' | 'imageAlt' | 'cover' | 'tags'> & { slug: string };
   priority?: boolean;
+  motion?: 'play' | 'hover';
 }) {
   const load = priority ? ({ fetchPriority: 'high' } as const) : ({ loading: 'lazy', decoding: 'async' } as const);
   if (post.image) return <img className="pt-blog-cover-img" src={post.image} alt={post.imageAlt ?? ''} {...load} />;
+  const cover = blogCover(post);
   return (
-    <>
-      <img className="pt-blog-cover-img pt-vox-dark" src={blogCoverPath(post.slug, 'dark')} alt="" width={1200} height={630} {...load} />
-      <img className="pt-blog-cover-img pt-vox-light" src={blogCoverPath(post.slug, 'light')} alt="" width={1200} height={630} loading="lazy" decoding="async" />
-    </>
+    <div className="pt-bl-scene">
+      <span className="pt-bl-topic"><i aria-hidden>{'//'}</i> {cover.label}</span>
+      <SandboxMotion scene={cover.scene} mode={motion} />
+    </div>
   );
 }

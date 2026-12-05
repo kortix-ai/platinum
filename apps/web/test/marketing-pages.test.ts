@@ -10,6 +10,7 @@ import GithubSlugger from 'github-slugger';
 import { CHANGES, changesByWeek, changelogLlmsLines, changelogUpdated, weekLabel, weekOf } from '../lib/changelog';
 import { PRODUCTS, SIGN_IN, START, footerColumns, headerLinks } from '../lib/site-nav';
 import { BLOG_COVERS, blogCover } from '../lib/blog-covers';
+import { SCENES } from '../components/sandbox-motion/scene-names';
 import { blogFrontmatterSchema } from '../lib/blog-schema';
 import { OG_ARTS } from '../lib/og-copy';
 import { isApiProxyPath } from '../lib/api-proxy';
@@ -104,17 +105,18 @@ test('the changelog groups by Monday-started week, newest first, new before impr
   assert.match(src('app/llms.txt/route.ts'), /lines\.push\(\.\.\.changelogLlmsLines\(SITE_ORIGIN\)\);/);
 });
 
-test('every published post has a cover from the voxel set, and `cover:` in front matter overrides the table', () => {
+test('every published post has a share piece from the voxel set and a sandbox scene, and `cover:` in front matter overrides the piece', () => {
   const slugs = readdirSync(join(WEB, 'blog')).filter((f) => f.endsWith('.md') && f !== 'README.md').map((f) => f.replace(/\.md$/, ''));
   for (const slug of slugs) assert.ok(BLOG_COVERS[slug], `blog/${slug}.md has no row in lib/blog-covers.ts`);
   for (const [slug, c] of Object.entries(BLOG_COVERS)) {
     assert.ok((OG_ARTS as readonly string[]).includes(c.art), slug);
     assert.ok(existsSync(join(WEB, `public/brand/voxel/platinum-voxel-${c.art}-dark.svg`)), `${slug}: dark piece`);
     assert.ok(existsSync(join(WEB, `public/brand/voxel/platinum-voxel-${c.art}-light.svg`)), `${slug}: light piece`);
+    assert.ok((SCENES as readonly string[]).includes(c.scene), `${slug}: scene`);
   }
   assert.equal(blogCover({ slug: 'stop-keeps-memory', tags: [] }).art, 'pause');
   assert.equal(blogCover({ slug: 'stop-keeps-memory', tags: [], cover: 'fork' }).art, 'fork', 'front matter wins');
-  assert.deepEqual(blogCover({ slug: 'unknown-post', tags: ['vector-search'] }), { art: 'hallmark', label: 'vector search' });
+  assert.deepEqual(blogCover({ slug: 'unknown-post', tags: ['vector-search'] }), { art: 'hallmark', label: 'vector search', scene: 'create' });
   const base = { title: 'T', description: 'D', date: '2026-11-18', author: 'A', tags: [] };
   assert.ok(blogFrontmatterSchema.safeParse({ ...base, cover: 'fork' }).success);
   assert.equal(blogFrontmatterSchema.safeParse({ ...base, cover: 'photo' }).success, false, 'only a voxel piece');
