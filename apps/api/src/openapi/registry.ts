@@ -1106,6 +1106,17 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['commit_id', 'outcome', 'head_commit_id', 'overwritten', 'skipped'],
   },
+  SharedfsFileWrite: {
+    type: 'object',
+    description: 'A shared volume\'s answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
+    properties: {
+      outcome: { type: 'string', enum: ['created', 'moved', 'removed'] },
+      commit_id: { type: 'string', description: 'The same value as stamp.' },
+      stamp: { type: 'string' },
+      path: { type: 'string', description: 'The folder created, the path moved to, or the path removed.' },
+    },
+    required: ['outcome', 'commit_id', 'stamp', 'path'],
+  },
   VolumeMount: {
     type: 'object',
     properties: {
@@ -1843,6 +1854,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         },
       },
       dirs: { type: 'array', items: { type: 'string' } },
+      removes: {
+        type: 'array', maxItems: 10000, items: { type: 'string' },
+        description: 'Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan\'s base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned.',
+      },
       on_behalf_of: { ...onBehalfOfField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
       message: { ...messageField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
     },
@@ -1850,7 +1865,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     type: 'object',
-    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Send the commit call of one upload one at a time: two calls of one upload at the same time are not supported. A commit call of an upload that an earlier call committed records nothing new: it answers that commit, with the pair that commit was recorded with (outcome fast after fast, queued after queued or merged). After an answer noop the upload has ended: 404 not_found. ${SMALL_BODY}`,
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Two commit calls of one upload, at the same time or one after the other, make at most one commit. A call of an upload that another call committed records nothing new: it answers that commit, with the pair that commit was recorded with, and the outcome as it stands: fast after fast, merged after merged, queued while the merge has not landed, noop after noop. ${SMALL_BODY}`,
     properties: { on_behalf_of: onBehalfOfField, message: messageField },
   },
   'POST /v1/volumes/{v}/files/copy': {
@@ -2657,9 +2672,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' },
         reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
         codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
+        removes: { type: 'integer', description: 'How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them.' },
       },
       required: ['upload_id', 'missing', 'expires_at'],
     },
+    '400': ref('ApiError'),
+    '403': { ...ref('ApiError'), description: 'quota_exceeded, limit names which. bytes: the plan\'s files are larger than the volume, or, without overwrite, what the volume holds less what the plan\'s removes free, plus what it writes, is (used, max, requested; the message says what the removes free, "at least" when the gateway\'s count stopped at a bound: 100,000 paths or 262,144 extents). stored_bytes: the volume\'s or the organization\'s stored-bytes budget (scope). organization_suspended: the organization is suspended. Nothing was planned.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
+    '413': { ...ref('ApiError'), description: 'file_too_large: a file of the plan is larger than the volume (limit file_bytes; path names it). payload_too_large: the request body is over the API\'s cap (max_request_body_bytes in GET /v1/volumes/limits). Nothing was planned.' } as JSON,
+    '429': { ...ref('ApiError'), description: 'rate_limited, with Retry-After. The organization holds every upload in progress its volume gateway allows (reason org_uploads; uploads names them; next_lapse_seconds; upload.max_in_progress in GET /v1/volumes/limits), or it is past its volume file request rate (retry_after; file_requests_per_second) or its write request rate (bucket org_mutation). Nothing was planned.' } as JSON,
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/files/upload': {
@@ -2692,16 +2713,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
       message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
     } }] },
+    '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: 'path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
-  'POST /v1/volumes/{v}/files/move': { '200': ref('CommitResult') },
+  'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved).' } },
   'POST /v1/volumes/{v}/files/folder': {
     '201': {
-      description: 'A block volume\'s answer. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded.',
-      allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }],
+      description: 'A block volume answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A shared volume answers a SharedfsFileWrite (outcome created).',
+      oneOf: [
+        { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }] },
+        ref('SharedfsFileWrite'),
+      ],
     },
   },
-  'DELETE /v1/volumes/{v}/files': { '200': ref('CommitResult') },
+  'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed).' } },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
   'POST /v1/sandboxes/{id}/volumes/{mount}': { '201': ref('VolumeMount'), '202': ref('VolumeMount'), '409': ref('ApiError') },

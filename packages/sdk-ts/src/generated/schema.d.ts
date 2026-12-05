@@ -2839,6 +2839,16 @@ export interface components {
             overwritten_count?: number;
             duration_ms?: number;
         };
+        /** @description A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it. */
+        SharedfsFileWrite: {
+            /** @enum {string} */
+            outcome: "created" | "moved" | "removed";
+            /** @description The same value as stamp. */
+            commit_id: string;
+            stamp: string;
+            /** @description The folder created, the path moved to, or the path removed. */
+            path: string;
+        };
         VolumeMount: {
             /** @description vm_<ulid> */
             id: string;
@@ -4444,7 +4454,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -6846,6 +6856,8 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
+                    removes?: string[];
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -6868,7 +6880,18 @@ export interface operations {
                         reserved_bytes?: number;
                         /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
                         codecs?: string[];
+                        /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
+                        removes?: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6877,6 +6900,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -8738,10 +8797,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"] & {
+                    "application/json": (components["schemas"]["CommitResult"] & {
                         files?: number;
                         path?: string;
-                    };
+                    }) | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8782,7 +8841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8836,6 +8895,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

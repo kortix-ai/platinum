@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
+  folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
+  commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
+  refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled.
 - Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer

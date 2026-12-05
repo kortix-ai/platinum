@@ -36,6 +36,7 @@ from urllib.parse import quote
 
 from . import (
     CommitFailedError,
+    ConflictError,
     NotFoundError,
     PlatinumConnectionError,
     PlatinumError,
@@ -317,6 +318,7 @@ class VolumeUploader:
     def __init__(self) -> None:
         self._files: List[_Planned] = []
         self._dirs: List[str] = []
+        self._removes: List[str] = []
 
     def file(self, src: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview], dst: str, *,
              mode: Optional[int] = None, mtime: Optional[int] = None) -> "VolumeUploader":
@@ -361,6 +363,16 @@ class VolumeUploader:
     def mkdir(self, dst: str) -> "VolumeUploader":
         """Create an empty directory (and its parents) at ``dst``."""
         self._dirs.append(_abs_path(dst, "dst"))
+        return self
+
+    def remove(self, path: str) -> "VolumeUploader":
+        """Remove ``path`` in the same commit as this upload's files and folders.
+        Removes run first, so removing ``/a`` and writing ``/b`` is a rename; a
+        folder is removed with its contents. A path the volume does not hold
+        refuses the whole commit (409 ``path_not_found``) and nothing changes.
+        The removes go with the first 10,000 files: an upload that fits one
+        plan is one commit."""
+        self._removes.append(_abs_path(path, "path"))
         return self
 
 
@@ -427,7 +439,7 @@ _Where = Dict[str, Tuple[_Planned, int, int]]
 
 
 def _plan_body(batch: List[_Planned], hashes: List[List[str]], dirs: List[str],
-               overwrite: bool) -> Tuple[Dict[str, Any], _Where]:
+               overwrite: bool, removes: Optional[List[str]] = None) -> Tuple[Dict[str, Any], _Where]:
     where: _Where = {}
     files = []
     for f, shas in zip(batch, hashes):
@@ -436,7 +448,20 @@ def _plan_body(batch: List[_Planned], hashes: List[List[str]], dirs: List[str],
                 off = i * VOLUME_BLOCK_SIZE
                 where[sha] = (f, off, min(VOLUME_BLOCK_SIZE, f.size - off))
         files.append({"path": f.path, "size": f.size, "mode": f.mode, "mtime": f.mtime, "blocks": shas})
-    return {"overwrite": overwrite, "files": files, "dirs": dirs}, where
+    body: Dict[str, Any] = {"overwrite": overwrite, "files": files, "dirs": dirs}
+    if removes:
+        body["removes"] = removes
+    return body, where
+
+
+def _confirm_removes(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """An API that predates removes plans the files alone and does not count
+    the removes it took: refuse it, so the plan is cancelled, never committed."""
+    n = len(body.get("removes") or [])
+    if n and plan.get("removes") != n:
+        raise ConflictError(409, {"code": "removes_unsupported", "removes": n},
+                            "this API does not take removes in an upload; nothing was planned or changed",
+                            "removes_unsupported")
 
 
 def _missing_from(e: PlatinumError) -> List[str]:
@@ -987,7 +1012,8 @@ class _VolumeFiles:
         try:
             for i, batch in enumerate(_batches(up._files)):
                 hashes = list(pool.map(_hash_blocks, batch))
-                body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite)
+                body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite,
+                                         up._removes if i == 0 else [])
 
                 def put(uid: str, sha: str) -> None:
                     if sha not in where:
@@ -1051,6 +1077,7 @@ class _VolumeFiles:
                     stale = 0 if left < 0 or n_left < left else stale + 1
                     left = n_left
                     try:
+                        _confirm_removes(body, plan)
                         put_all(uid, plan.get("missing") or [])
                         attempt = 0
                         while True:
@@ -1713,7 +1740,8 @@ class _AsyncVolumeFiles:
         width = asyncio.Semaphore(max(1, concurrency))
         for i, batch in enumerate(_batches(up._files)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
-            body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite)
+            body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite,
+                                     up._removes if i == 0 else [])
             failed: List[BaseException] = []
 
             async def put(uid: str, sha: str, where: _Where = where, failed: List[BaseException] = failed) -> None:
@@ -1772,6 +1800,7 @@ class _AsyncVolumeFiles:
                 stale = 0 if left < 0 or n_left < left else stale + 1
                 left = n_left
                 try:
+                    _confirm_removes(body, plan)
                     await put_all(uid, plan.get("missing") or [])
                     attempt = 0
                     while True:

@@ -1138,6 +1138,22 @@ class CommitResult(BaseModel):
     duration_ms: int | None = None
 
 
+class Outcome1(Enum):
+    created = 'created'
+    moved = 'moved'
+    removed = 'removed'
+
+
+class SharedfsFileWrite(BaseModel):
+    """
+    A shared volume's answer to a new folder, a move or a removal: the write is live on every mount, and stamp names the shared volume's version that holds it.
+    """
+    outcome: Outcome1
+    commit_id: str = Field(..., description='The same value as stamp.')
+    stamp: str
+    path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
+
+
 class State3(Enum):
     pending = 'pending'
     mounted = 'mounted'
