@@ -269,7 +269,7 @@ async function personTypes(name: string, env: Record<string, string>, during: Du
     expect(late).toEqual([]);
     expect(leaked).toEqual([]);
     person.close();
-    return { b, sbx, hid, secret, frames, logs, extra, targetId, writtenAt, sentAt, everFenced };
+    return { b, sbx, hid, secret, frames, logs, extra, targetId, writtenAt, sentAt, everFenced, gatedAt };
   } finally {
     await cleanUp(sbx, rec);
     agent.close();
@@ -428,17 +428,29 @@ test.skipIf(!run)('a healthy database: the other process reads and acks the hand
 }, 30_000 * RUNS);
 
 test.skipIf(!run)('region_state locked from just after the write for 3.5 s: the input waits for the other process\'s ack, which lands after the lock; nothing is fenced', async () => {
-  const r = await personTypes('locked 3.5 s', {}, async () => {
-    const lock = await lockRegionState(3500);
-    return { lockedAt: lock.lockedAt, releasedAt: await lock.released };
-  });
-  const x = r.extra as { lockedAt: number; releasedAt: number };
-  console.log(`[live xp] locked 3.5 s: lock from ${x.lockedAt - r.writtenAt} to ${x.releasedAt - r.writtenAt} ms; the input went through ${firstInputAt - x.releasedAt} ms after it`);
-  expect(x.releasedAt - x.lockedAt).toBeGreaterThanOrEqual(3400);
-  expect(firstInputAt).toBeGreaterThan(x.releasedAt);
-  // A stall well under FENCE_AFTER_MS holds no agent: the other process was never fenced.
-  expect(r.everFenced).toBe(false);
-}, 40_000);
+  // The lock is taken just after the write; the other process polls at a random point of its cycle. When
+  // its poll lands in between (CI 12-04: read at 13 ms, lock at 29 ms), it reads and acks before the lock,
+  // and the input rightly opens then: personTypes has checked that every attempt held the agent first and
+  // leaked nothing. That attempt does not test the lock, so the case runs again, at most 4 times.
+  for (let attempt = 1; ; attempt++) {
+    const r = await personTypes('locked 3.5 s', {}, async () => {
+      const lock = await lockRegionState(3500);
+      return { lockedAt: lock.lockedAt, releasedAt: await lock.released };
+    });
+    const x = r.extra as { lockedAt: number; releasedAt: number };
+    // A stall well under FENCE_AFTER_MS holds no agent: the other process was never fenced.
+    expect(r.everFenced).toBe(false);
+    if (r.gatedAt < x.lockedAt && attempt < 4) {
+      console.log(`[live xp] locked 3.5 s, attempt ${attempt}: the other process read the handoff at ${r.gatedAt - r.writtenAt} ms, before the lock at ${x.lockedAt - r.writtenAt} ms; again`);
+      continue;
+    }
+    console.log(`[live xp] locked 3.5 s: lock from ${x.lockedAt - r.writtenAt} to ${x.releasedAt - r.writtenAt} ms; the input went through ${firstInputAt - x.releasedAt} ms after it`);
+    expect(r.gatedAt).toBeGreaterThanOrEqual(x.lockedAt);
+    expect(x.releasedAt - x.lockedAt).toBeGreaterThanOrEqual(3400);
+    expect(firstInputAt).toBeGreaterThan(x.releasedAt);
+    break;
+  }
+}, 160_000);
 
 test.skipIf(!run)('the poll\'s answers landing 2.5 s late from just before the write: the other process holds the agent before the input goes through', async () => {
   await personTypes('slow poll', {}, async () => {}, async (port) => { await fetch(`http://127.0.0.1:${port}/slow?ms=2500`); });
