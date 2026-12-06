@@ -1,7 +1,7 @@
 {
  "schema": "platinum.feature-evidence/v1",
  "feature": "exec-large-output",
- "pr": 4122,
+ "pr": 4066,
  "commit": "65d5b03b2fd24d9a1acfaa69879147998b63775b",
  "claim": "An org with execOutputMaxMiB gets /exec output past 16 MiB, streamed, never held whole; 8 per org at once, more refused at once (500 exec_output_busy); other orgs keep 16 MiB.",
  "metrics": [
