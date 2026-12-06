@@ -33,7 +33,7 @@ import { PT_REGION } from '../cpRegion';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { recordBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
+import { blockRecoveryEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, captchaSolvingEnabled, cfgBool, cfgNumber, K } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
@@ -1586,7 +1586,11 @@ async function initializeSteps(
     // The CAPTCHA agent goes in once the page's identity and proxy are settled, and is proven to run.
     // An auto browser runs it too: its verdict on each page is what moves the egress (auto.ts).
     if (captchaToken && (input.captcha || input.auto)) {
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null); }
+      // First-page block recovery (blockRecovery.ts): the org's grant, never for a saved profile's browser
+      // (its exit is its account's identity), one given saved logins, or auto's own egress ladder.
+      const recover = blockRecoveryEnabled(auth.orgId) && !input.profileId && !input.credentialIds?.length
+        && (!input.auto || input.auto.egress === 'fixed');
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
