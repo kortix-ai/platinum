@@ -320,8 +320,11 @@ export const CDP_FILTER_JS = guestFile('cdp-filter.cjs');
 export const CAPTCHA_AGENT_FILE = `${LAUNCH_DIR}/captcha-agent.cjs`;
 export const CAPTCHA_AGENT_JS = guestFile('captcha-agent.cjs');
 export const CAPTCHA_CONFIG = `${LAUNCH_DIR}/captcha.json`;
-/** What the agent logs once it runs (guest/captcha-agent.cjs main). */
-export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual mode)/;
+/** What the agent logs once it runs (guest/captcha-agent.cjs startLine), in each of its modes:
+ *  CAPTCHAs only, solving only when asked, or (mode "auto") every page on its egress. */
+const AGENT_START_LINES = ['watching for CAPTCHAs', 'manual mode', 'watching pages'] as const;
+const AGENT_READY_ERE = `\\[pt-captcha\\] (${AGENT_START_LINES.join('|')})`;
+export const CAPTCHA_AGENT_READY = new RegExp(AGENT_READY_ERE);
 /**
  * Puts the agent the create wrote beside its file in place (root's, 0644), then proves the
  * supervisor runs it from the log. Exit 3: not moved; 4: not running within `waitS` seconds.
@@ -329,7 +332,7 @@ export const CAPTCHA_AGENT_READY = /\[pt-captcha\] (watching for CAPTCHAs|manual
 export function captchaAgentInstallCmd(waitS: number): string[] {
   const tmp = `${CAPTCHA_AGENT_FILE}.new`;
   return ['sh', '-c', `chown root:root ${tmp} ${CAPTCHA_CONFIG} && chmod 644 ${tmp} && chmod 600 ${CAPTCHA_CONFIG} && mv -f ${tmp} ${CAPTCHA_AGENT_FILE} || exit 3
-i=0; until grep -aqE '\\[pt-captcha\\] (watching for CAPTCHAs|manual mode)' ${APP_LOG}; do
+i=0; until grep -aqE '${AGENT_READY_ERE}' ${APP_LOG}; do
   i=$((i + 1)); [ $i -gt ${waitS * 10} ] && exit 4; sleep 0.1
 done`];
 }

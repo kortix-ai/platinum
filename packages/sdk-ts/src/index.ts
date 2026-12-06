@@ -1337,8 +1337,8 @@ export interface BrowserCreateOptions {
   fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Route the browser through a proxy. Its timezone and languages follow the proxy's `country`,
    *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
-   *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`; a managed
-   *  proxy whose exit answers nothing, 502 `proxy_exit_unreachable`. A managed proxy with a `country`
+   *  (400 `proxy_auth_failed`); one that cannot be reached, 500 `proxy_unreachable`; a managed
+   *  proxy whose exit answers nothing, 500 `proxy_exit_unreachable`. A managed proxy with a `country`
    *  serves only from an exit in it: one elsewhere is replaced, up to three, else 502
    *  `proxy_exit_country_mismatch`; one no lookup can place, 503 `proxy_exit_unverified` (temporary). */
   proxy?: BrowserProxy;

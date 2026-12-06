@@ -906,6 +906,16 @@ function resetChromiumSockets() {
   });
 }
 
+/**
+ * The line the agent logs once it runs, which the create waits for (image.ts CAPTCHA_AGENT_READY and
+ * captchaAgentInstallCmd): solving only when asked; watching for CAPTCHAs; or, in mode "auto", every
+ * page for blocks on its egress.
+ */
+function startLine(cfg, egress) {
+  if (cfg.mode !== 'auto' && !egress) return 'manual mode: solving only when asked';
+  return egress ? `watching pages (egress ${egress}${cfg.mode === 'auto' ? ', solving CAPTCHAs' : ''})` : 'watching for CAPTCHAs';
+}
+
 async function main(argv) {
   const log = (...a) => console.log('[pt-captcha]', ...a);
   const cfg = JSON.parse(fs.readFileSync(argv[0], 'utf8'));
@@ -917,7 +927,7 @@ async function main(argv) {
   // The config names the egress at create; after a change and a restart, the control plane's is the one.
   if (egress) egress = (await cp.state().catch(() => null)) || egress;
   if (!once && cfg.mode !== 'auto' && !egress) {
-    log('manual mode: solving only when asked');
+    log(startLine(cfg, egress));
     setInterval(() => {}, 1 << 30);
     return;
   }
@@ -936,11 +946,11 @@ async function main(argv) {
     agent.stop();
     process.exit(0);
   }
-  log(egress ? `watching pages (egress ${egress}${cfg.mode === 'auto' ? ', solving CAPTCHAs' : ''})` : 'watching for CAPTCHAs');
+  log(startLine(cfg, egress));
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
 }
 
-module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, startLine, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

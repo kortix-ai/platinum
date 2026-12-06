@@ -20,7 +20,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS } from '../image';
+import { CAPTCHA_AGENT_READY, CHROMIUM_FLAGS } from '../image';
 import { autoStart, cleanLoadsToReturn, decideEgress, directOf, nextState, type AutoState } from '../auto';
 const { VERDICT } = require('./captcha-agent.cjs') as { VERDICT: string };
 
@@ -36,6 +36,7 @@ function findChrome(): string | null {
 }
 const chrome = findChrome();
 const procs: { kill: (s?: number) => void }[] = [];
+const agentOut: string[] = [];
 const dirs: string[] = [];
 
 // ── the control plane, deciding with auto.ts; `state` is what the site sees ──
@@ -170,7 +171,10 @@ async function launch(egress: 'direct' | 'residential' | null) {
     // machine it runs on, which is the guest's own and never a test runner's.
     const cfg = join(profile, 'captcha.json');
     writeFileSync(cfg, JSON.stringify({ endpoint: `http://127.0.0.1:${plane.port}`, token: 'ptc_test', mode: 'off', port, egress }));
-    procs.push(Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'ignore', stderr: 'inherit' }));
+    const agent = Bun.spawn(['node', join(import.meta.dir, 'captcha-agent.cjs'), cfg], { stdout: 'pipe', stderr: 'inherit' });
+    procs.push(agent);
+    // What the agent logs: its start line is what the create waits for (image.ts CAPTCHA_AGENT_READY).
+    (async () => { for await (const chunk of agent.stdout) agentOut.push(...new TextDecoder().decode(chunk).split('\n').filter(Boolean)); })().catch(() => {});
   }
   let ws = '';
   for (let i = 0; i < 100 && !ws; i++) {
@@ -225,6 +229,16 @@ suite('mode auto in a real Chromium: the verdict, and the egress moving by itsel
     expect((await c.send('Runtime.evaluate', { expression: VERDICT, returnByValue: true }, cf.sessionId)).result.value.challenge).toBe(true);
     c.close();
   }, 120_000);
+
+  test('an auto browser\'s agent logs the start line the create waits for (Dev 2026-12-06: every auto create failed waiting for it)', async () => {
+    reset();
+    agentOut.length = 0;
+    const c = await launch('direct');
+    for (let i = 0; i < 100 && !agentOut.some((l) => CAPTCHA_AGENT_READY.test(l)); i++) await Bun.sleep(100);
+    expect(agentOut.find((l) => /^\[pt-captcha\] watching/.test(l))).toBe('[pt-captcha] watching pages (egress direct)');
+    expect(agentOut.some((l) => CAPTCHA_AGENT_READY.test(l))).toBe(true);
+    c.close();
+  }, 30_000);
 
   test('a page that needs nothing: the agent reads it once and calls the control plane only to learn its egress at start', async () => {
     reset();
