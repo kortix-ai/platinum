@@ -705,16 +705,16 @@
     },
     {
       "kind": "bench",
-      "commit": "7d53e0a12ab8993d073584bc9ea56a6b50cdb2cf",
+      "commit": "b8d3bb184665152aabe1532da91c9f963df86727",
       "result": "pass",
-      "detail": "#4133: local PG16 with a 10 ms RTT delay proxy; race, round-trip and 63 integration files pass",
+      "detail": "#4133: local PG16 with a 10 ms RTT delay proxy; race, round-trip and 63 integration files pass. Run on the #4133 branch at 7d53e0a12ab8 (branch since deleted); this commit carries that change plus #4136's, whose run is the #4136 entry.",
       "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
     },
     {
       "kind": "bench",
-      "commit": "b9e060cca81b3a6ed2321cd78eb1f1c14215fbc1",
+      "commit": "33db73fa7ee61fe880d0f117672b542a7b21d860",
       "result": "pass",
-      "detail": "#4134: allen-metal rig: keep tests and 30 Sharedfs/VolShare tests pass; TestSharedfsDeadClientRestarts fails identically on origin/main on that host",
+      "detail": "#4134: allen-metal rig: keep tests and 30 Sharedfs/VolShare tests pass; TestSharedfsDeadClientRestarts fails identically on origin/main on that host. Run on the #4134 branch at b9e060cca81b (branch since deleted); this commit carries the same code.",
       "source": "cross-built test binary run as root on allen-metal with the scratch pt-sharedfs client"
     },
     {
@@ -726,9 +726,9 @@
     },
     {
       "kind": "bench",
-      "commit": "322b788424aa04aed3a2bc5b038ec8eb69ff4a72",
+      "commit": "b8d3bb184665152aabe1532da91c9f963df86727",
       "result": "pass",
-      "detail": "#4136: local PG16 with a 10 ms RTT delay proxy; race, round-trip and integration files pass",
+      "detail": "#4136: local PG16 with a 10 ms RTT delay proxy; race, round-trip and integration files pass. Run on the #4136 branch at 322b78842 (branch since deleted); this commit carries the same code.",
       "source": "bench files in the session scratchpad (zzMt2.int.test.ts, delayproxy.ts)"
     },
     {
@@ -768,15 +768,15 @@
     },
     {
       "kind": "bench",
-      "commit": "dee36c42cbdc",
-      "detail": "#4151: TestS3DurablePutThroughput 30/100 ms, widths 128/256, 3 reps each; rig run.sh 3 reps; drill 5,775 acked fsyncs, 0 lost or torn",
+      "commit": "6e1a4f738bc1f527f081d00c84886396e96e6f0d",
+      "detail": "#4151: TestS3DurablePutThroughput 30/100 ms, widths 128/256, 3 reps each; rig run.sh 3 reps; drill 5,775 acked fsyncs, 0 lost or torn. Run on the #4151 branch at dee36c42cbdc (branch since deleted); this commit carries the same code.",
       "source": "allen-metal + em-trusting-jang rig",
       "result": "pass"
     },
     {
       "kind": "bench",
-      "commit": "12e7072b69de",
-      "detail": "#4154: rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096",
+      "commit": "48bc240a360793793e25cd3f9fbcde638b573bda",
+      "detail": "#4154: rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096. Run on the #4154 branch at 12e7072b69de (branch since deleted); this commit carries the same code, on top of #4151's 256 PUT width.",
       "source": "allen-metal + em-trusting-jang rig",
       "result": "pass"
     },
