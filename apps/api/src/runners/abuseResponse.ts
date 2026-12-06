@@ -71,6 +71,18 @@ export function spawnRoom(orgId: string, now = Date.now()): number {
 /** Forget the spawn rate windows, as a new leader's process starts (the controller's reset). */
 export const resetSpawnRate = () => granted.clear();
 
+/**
+ * A granted spawn that started nothing (its sandbox create was paced: no
+ * room, no VM): its grant goes back, so retrying a paced spawn does not use
+ * up the org's minute.
+ */
+export function returnSpawn(orgId: string, now = Date.now()): void {
+  for (const key of [`org:${orgId}`, 'global']) {
+    const xs = recent(key, now);
+    if (xs.length) xs.pop();
+  }
+}
+
 /** Count `n` VMs the controller started for this org. */
 export function grantSpawns(orgId: string, n: number, now = Date.now()): void {
   for (const key of [`org:${orgId}`, 'global']) {

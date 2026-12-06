@@ -1597,6 +1597,13 @@
       "when": 1796500054620,
       "tag": "0237_browser_auto_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796543041663,
+      "tag": "0239_runner_start_trace",
+      "breakpoints": true
     }
   ]
 }

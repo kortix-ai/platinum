@@ -988,6 +988,86 @@ def admin_runners_view(ctx):
             raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")
 
 
+def _trace_aligned(jid, t):
+    """What is wrong with one job's start trace (GET /internal/admin/runners/jobs/:id/trace), or None:
+    every span on the control plane's clock with its offset from the origin, and each segment the
+    gap between two neighbouring spans."""
+    from datetime import datetime
+
+    def ms(s):
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000
+
+    if t.get("traceId") != f"job-{jid}" or str(t.get("jobId")) != str(jid):
+        return f"trace of job {jid} names {t.get('traceId')!r} / {t.get('jobId')!r}"
+    spans, segs = t.get("spans"), t.get("segments")
+    if not isinstance(spans, list) or not isinstance(segs, list) or not isinstance(t.get("clocks"), dict):
+        return f"no spans, segments or clocks: {sorted(t)}"
+    if t.get("job") is not None and not any(s.get("span") == "github.queued" for s in spans):
+        return "a job with a row has no github.queued span"
+    if spans and not t.get("origin"):
+        return "spans without an origin"
+    t_of = {}
+    for s in spans:
+        if not isinstance(s.get("t_ms"), int) or not s.get("aligned") or not s.get("source") or not s.get("clock"):
+            return f"a span without t_ms, aligned, source or clock: {s}"
+        if abs(ms(s["aligned"]) - ms(t["origin"]) - s["t_ms"]) > 1:
+            return f"{s['span']}: t_ms {s['t_ms']} is not aligned - origin"
+        t_of.setdefault(s["span"], s["t_ms"])
+    for g_ in segs:
+        a, b = t_of.get(g_.get("from")), t_of.get(g_.get("to"))
+        if a is None or b is None or abs((b - a) - g_.get("ms", 1e9)) > 1:
+            return f"segment {g_} is not the gap between its spans ({a}, {b})"
+    return None
+
+
+@check("runners.start_trace", "admin", kind="correctness", cost="light")
+def runners_start_trace(ctx):
+    """One trace per job's start (GET /internal/admin/runners/jobs/:id/trace): refused to an org key;
+    with an admin token a job id that is not a number is a 400, an unknown one a 404 not_found, and
+    the trace of every job the live view shows has its spans aligned on one clock and segments that
+    are the gaps between them. Read-only everywhere, prod included."""
+    import gutil as g
+    from checks_card_links import _req
+    from core import Skip
+
+    status, _, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/1/trace", token=ctx.t.key)
+    if status not in (401, 403):
+        raise Fail(f"an org key on GET /internal/admin/runners/jobs/1/trace -> {status}, wanted 401/403")
+    try:
+        admin = g.admin_token(ctx)
+    except Skip:
+        raise Skip("no admin token for this target: only the org-key refusal ran")
+
+    status, b, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/not-a-job/trace", token=admin)
+    if status != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        raise Fail(f"GET jobs/not-a-job/trace -> {status}, wanted 400 bad_request: {str(b)[:200]}")
+    status, b, _ = _req(ctx, "GET", "/internal/admin/runners/jobs/999999999999999/trace", token=admin)
+    if status != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
+        raise Fail(f"GET the trace of an unknown job -> {status}, wanted 404 not_found: {str(b)[:200]}")
+
+    status, live, _ = _req(ctx, "GET", "/internal/admin/runners/live.json", token=admin)
+    if status != 200 or not isinstance(live, dict):
+        raise Fail(f"GET live.json -> {status}: {str(live)[:200]}")
+    ids = []
+    for x in list(live.get("queue") or []) + list((live.get("vms") or {}).get("live") or []):
+        jid = str(x.get("job_id") or "")
+        if jid.isdigit() and jid not in ids:
+            ids.append(jid)
+    traced = 0
+    for jid in ids[:5]:
+        status, t, ms = _req(ctx, "GET", f"/internal/admin/runners/jobs/{jid}/trace", token=admin)
+        if status != 200 or not isinstance(t, dict):
+            raise Fail(f"GET the trace of live job {jid} -> {status}: {str(t)[:200]}")
+        bad = _trace_aligned(jid, t)
+        if bad:
+            raise Fail(f"job {jid}: {bad}")
+        traced += 1
+        ctx.metric("runner_trace_ms", round(ms, 1))
+    ctx.metric("runner_traces_checked", traced)
+    if not traced:
+        ctx.note("no queued or live job on this target: the refusals ran, no trace to align")
+
+
 @check("runners.controller_refusals", "meta", kind="correctness", cost="light")
 def runners_controller_refusals(ctx):
     """The controller never leaves a job waiting silently: a job queued for over a minute on a

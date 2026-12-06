@@ -61,7 +61,7 @@ describe('run-job.sh: the runner', () => {
   test('the docker wait hook replaces the image\'s job-started hook and chains to it', async () => {
     const v = vm();
     v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
-    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; sleep 5`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'level=info msg="API listen on /var/run/docker.sock"'; sleep 5`);
     writeFileSync(join(v.root, 'opt/ci/runner-base.env'), 'ImageOS=ubuntu24\nACTIONS_RUNNER_HOOK_JOB_STARTED=/base/hook.sh\n');
     const r = await runJob(v.root, null);
     expect(r.code).toBe(0);
@@ -70,6 +70,88 @@ describe('run-job.sh: the runner', () => {
     expect(r.runnerEnv).not.toContain('/base/hook.sh');
     expect(readFileSync(hook, 'utf8')).toContain("prev='/base/hook.sh'");
   });
+
+  test('dockerd is waited for by its own "API listen on" line, not by asking it on a timer', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    // Answers 0.3 s in, and says so; the backstop look would come only after 1 s.
+    v.exe('bin/dockerd', `sleep 0.3; touch "${v.root}/dockerd-up"; echo 'level=info msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    const t = r.trace!;
+    expect(t.dockerd_ready! - t.dockerd_spawned!).toBeGreaterThan(0.25);
+    expect(t.dockerd_ready! - t.dockerd_spawned!).toBeLessThan(0.9);
+    // Its whole output still lands in its log.
+    expect(read(v.root, 'var/log/dockerd.log')).toContain('API listen on /var/run/docker.sock');
+  }, 20_000);
+
+  test('no daemon socket: dockerd is started without asking docker first', async () => {
+    const v = vm();
+    v.exe('bin/docker', `echo "$@" >> "${v.root}/docker.calls"; [ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    // One look once it says it listens, none before it was started.
+    expect(read(v.root, 'docker.calls')).toBe('info\n');
+  }, 20_000);
+
+  test('a daemon that exits before it listens stops the runner at once, not after 60 s', async () => {
+    const v = vm();
+    v.exe('bin/docker', 'exit 1');
+    v.exe('bin/dockerd', 'echo "failed to start daemon" >&2; exit 1');
+    v.exe('bin/sudo', 'sleep 120');
+    const t0 = Date.now();
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(3);
+    expect(r.stderr).toContain('dockerd did not come up');
+    expect(r.stderr).toContain('failed to start daemon');
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  }, 30_000);
+
+  test('the job-started hook is woken through ready.fifo, not by looking for ready on a timer', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    expect((await runJob(v.root, '')).code).toBe(0);
+    const dir = join(v.root, 'run/ci-docker');
+    expect(statSync(join(dir, 'ready.fifo')).isFIFO()).toBe(true);
+    // As if the job came before the daemon: no ready yet, then a wake alone
+    // (no ready written) lets the hook go on at once, where a 60 s look would not.
+    rmSync(join(dir, 'ready'));
+    const t0 = Date.now();
+    const hook = Bun.spawn(['bash', join(dir, 'job-started.sh')], { stdout: 'pipe' });
+    await Bun.sleep(300);
+    Bun.spawnSync(['bash', '-c', `printf 'ready\\n' 3<>"$1" >&3`, '_', join(dir, 'ready.fifo')]);
+    const out = await new Response(hook.stdout).text();
+    expect(await hook.exited).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).toContain('the daemon is not answering yet');
+  }, 30_000);
+
+  test('without ready.fifo the job-started hook still waits for ready, looking for it, never letting the first step go early', async () => {
+    const v = vm();
+    v.exe('bin/docker', `[ -e "${v.root}/dockerd-up" ]`);
+    v.exe('bin/dockerd', `touch "${v.root}/dockerd-up"; echo 'msg="API listen on /var/run/docker.sock"'; sleep 5`);
+    rmSync(join(v.root, 'var/run/docker.sock'));
+    expect((await runJob(v.root, '')).code).toBe(0);
+    const dir = join(v.root, 'run/ci-docker');
+    // As if the fifo could not be made: no ready yet, no fifo.
+    rmSync(join(dir, 'ready'));
+    rmSync(join(dir, 'ready.fifo'));
+    const t0 = Date.now();
+    const hook = Bun.spawn(['bash', join(dir, 'job-started.sh')], { stdout: 'pipe' });
+    await Bun.sleep(500);
+    expect(hook.exitCode).toBeNull();
+    writeFileSync(join(dir, 'ready'), '');
+    const out = await new Response(hook.stdout).text();
+    expect(await hook.exited).toBe(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).not.toContain('the daemon is not answering yet');
+  }, 30_000);
 
   test('a daemon that never answers stops the runner and exits 3', async () => {
     const v = vm();
@@ -82,6 +164,42 @@ describe('run-job.sh: the runner', () => {
     expect(r.stderr).toContain('dockerd did not come up');
     expect(Date.now() - t0).toBeLessThan(90_000);
   }, 100_000);
+});
+
+describe('run-job.sh: the start trace', () => {
+  test('each phase is a line in /run/ci-trace on the guest clock, in order; the runner\'s output passes through and marks it listening and taking its job', async () => {
+    const v = vm();
+    v.exe('bin/sudo', 'echo "Current runner version: \'2.338.2\'"; echo "2026-12-04 10:00:00Z: Listening for Jobs"; echo "2026-12-04 10:00:01Z: Running job: build"; exit 0');
+    const t0 = Date.now() / 1000;
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('Listening for Jobs\n');
+    expect(r.stdout).toContain('Running job: build\n');
+    const lines = read(v.root, 'run/ci-trace').trim().split('\n').map((l) => l.split(' '));
+    const names = lines.map((l) => l[0]);
+    for (const n of ['runjob.start', 'runjob.jit', 'runjob.stdin', 'cache_probe', 'hooks', 'tmp', 'sysctl', 'bbr', 'rcvbuf', 'remount',
+      'docker_config', 'sticky', 'dockerd_spawned', 'env', 'runner_exec', 'dockerd_ready', 'ready', 'runner_exit', 'runner.listening', 'runner.job']) {
+      expect(names).toContain(n);
+    }
+    // The script's own phases in the order it runs them.
+    const own = names.filter((n) => !n!.startsWith('runner.'));
+    expect(own.slice(0, 3)).toEqual(['runjob.start', 'runjob.jit', 'runjob.stdin']);
+    expect(own.at(-1)).toBe('runner_exit');
+    expect(names.indexOf('runner.listening')).toBeLessThan(names.indexOf('runner.job'));
+    // Wall-clock seconds with a fraction, never going back.
+    const ts = lines.map((l) => Number(l[1]));
+    for (const t of ts) { expect(t).toBeGreaterThan(t0 - 5); expect(t).toBeLessThan(t0 + 120); }
+    const ownTs = lines.filter((l) => !l[0]!.startsWith('runner.')).map((l) => Number(l[1]));
+    for (let i = 1; i < ownTs.length; i++) expect(ownTs[i]!).toBeGreaterThanOrEqual(ownTs[i - 1]!);
+  });
+
+  test('a trace that cannot be written is no failure and no noise', async () => {
+    const v = vm();
+    rmSync(join(v.root, 'run'), { recursive: true, force: true });
+    const r = await runJob(v.root, '');
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toContain('ci-trace');
+  });
 });
 
 describe('run-job.sh: the host runner cache', () => {
@@ -217,6 +335,50 @@ describe('run-job.sh: the host runner cache', () => {
     expect(r.code).toBe(0);
     expect(r.runnerEnv).not.toContain('RESULTS_URL');
     expect(r.stderr).toContain('is not the runner cache');
+  });
+
+  // Each healthz the cache saw, to tell a skipped probe from a failed one.
+  function countingCache() {
+    let hits = 0;
+    const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => { hits++; return new Response('platinum-runner-cache ok\n'); } });
+    cleanups.push(() => s.stop(true));
+    return { url: `http://127.0.0.1:${s.port}/`, hits: () => hits };
+  }
+
+  test('a port whose SYN is dropped costs one short connect (0.3 s), never the healthz tries', async () => {
+    const c = countingCache();
+    const v = vm();
+    // The connect as a host firewall that drops the SYN answers it: timed out.
+    v.exe('bin/timeout', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/timeout.args"; exit 124');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE_URL: c.url } });
+    expect(r.code).toBe(0);
+    expect(r.runnerEnv).not.toContain('RESULTS_URL');
+    expect(r.stderr).toContain(`no runner cache at ${c.url} (no connect in 0.3 s)`);
+    expect(c.hits()).toBe(0);
+    expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('0.3');
+  });
+
+  test('told there is a cache (CI_RUNNER_CACHE=1): the connect gets 2 s, so a slow first SYN-ACK does not cost the job its cache', async () => {
+    const c = countingCache();
+    const v = vm();
+    v.exe('bin/timeout', 'printf "%s\\n" "$@" > "$RUN_JOB_ROOT/timeout.args"; shift; exec "$@"');
+    const r = await runJob(v.root, '', { env: { CI_RUNNER_CACHE: '1', CI_RUNNER_CACHE_URL: c.url } });
+    expect(r.code).toBe(0);
+    expect(read(v.root, 'timeout.args').split('\n')[0]).toBe('2');
+    expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=${c.url}\n`);
+  });
+
+  test('nothing listening: refused at once, no healthz tries', async () => {
+    const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') });
+    const port = closed.port;
+    closed.stop(true);
+    const { root } = vm();
+    const t0 = Date.now();
+    const r = await runJob(root, '', { env: { CI_RUNNER_CACHE_URL: `http://127.0.0.1:${port}/` } });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('no connect in');
+    expect(r.trace?.cache_probe! - r.trace?.['runjob.stdin']!).toBeLessThan(0.25);
+    expect(Date.now() - t0).toBeLessThan(3_000);
   });
 });
 

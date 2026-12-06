@@ -2946,6 +2946,10 @@ func handle(ctx context.Context, c hostCommand) {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
+		// The create's start trace (createtrace.go), from when the handler got
+		// the command; it rides back on this create's completion.
+		traceCreateBegin(p.SandboxID, t0)
+		defer createTraces.Delete(p.SandboxID)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -2967,6 +2971,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-flight stat check + reflink-clone path see a normal file.
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
+			traceMarkAt(p.SandboxID, "materialize.start", tMat)
 			// A hot template needs a stat and one manifest HEAD, not a heavy-op
 			// slot. Snapshot fetches hold both slots for seconds, and on prod
 			// (one day to 2026-10-14) 91 creates waited there p50 8.6 s, max 32 s,
@@ -2987,6 +2992,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 				log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
 			}
+			traceMark(p.SandboxID, "materialize.end")
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		//
@@ -3070,7 +3076,9 @@ func handle(ctx context.Context, c hostCommand) {
 		setBootRetrying(p.SandboxID, true)
 		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
 			chLogOff := chLogSize(jailDirFor(p.SandboxID))
+			traceMark(p.SandboxID, "launch")
 			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, p.Egress)
+			traceMark(p.SandboxID, "launched")
 			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if err != nil {
 				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
@@ -3091,6 +3099,9 @@ func handle(ctx context.Context, c hostCommand) {
 			bootPressure := bootPressureFields(bootVCPUTotal())
 			tReady := time.Now()
 			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
+			if ready {
+				traceMark(p.SandboxID, "guest.ready")
+			}
 			logWaitGuestReadyPerf(p.SandboxID, time.Since(tReady), time.Since(t0), attempt, guestBootAttempts, bootPressure)
 			if ready {
 				break
@@ -3177,6 +3188,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// routes caches there starts against an empty directory.
 			scratchAfterBoot(p.SandboxID, scratchFresh)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			// The start trace goes back with the completion; nothing reads
+			// a successful create's result otherwise.
+			traceMark(p.SandboxID, "done")
+			if tr := traceCreateEnd(p.SandboxID); tr != nil && result == nil {
+				result = map[string]any{"trace": tr}
+			}
 		} else {
 			volAbortBoot(p.SandboxID)
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
