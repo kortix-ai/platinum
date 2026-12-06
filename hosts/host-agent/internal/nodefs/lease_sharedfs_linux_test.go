@@ -234,9 +234,16 @@ func TestLeasedDirFollowsTheGuestsOwnChanges(t *testing.T) {
 	a := start("a")
 	g := mountGuest(t, newTestHub(), Options{Root: a.mnt})
 	d := leasedDir(t, g, "p")
-	rel, _ := filepath.Rel(g.mnt, d)
-	host := filepath.Join(a.mnt, rel)
 	other := leasedDir(t, g, "p") // a second leased directory, for renames across
+	followOwnChanges(t, g, a.mnt, d, other)
+}
+
+// followOwnChanges makes 400 random changes in d (and across to other),
+// and after each compares every name and d's attributes between the guest
+// and the host (client mount hostMnt).
+func followOwnChanges(t *testing.T, g *guest, hostMnt, d, other string) {
+	rel, _ := filepath.Rel(g.mnt, d)
+	host := filepath.Join(hostMnt, rel)
 	names := []string{"a", "b", "c", "dir1", "dir2", "ln", "sym"}
 	rng := uint64(12345)
 	next := func(n int) int { rng = rng*6364136223846793005 + 1442695040888963407; return int(rng>>33) % n }

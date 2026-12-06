@@ -6,10 +6,13 @@ package nodefsrelay
 //
 // A lease comes with the MKDIR reply of a directory this guest made
 // (NoteGrant, ahead of the reply), so the directory is empty and nobody
-// but this guest has used it. From then on the relay sees every request
-// that changes its names (CREATE, MKNOD, MKDIR, SYMLINK, LINK, UNLINK,
-// RMDIR, RENAME) and applies each reply to its set; while one is out for a
-// name, it answers nothing about that name itself. It answers:
+// but this guest has used it; or (FeatureLeaseNames) ahead of the reply
+// to a LOOKUP, UNLINK or RMDIR in a directory that has names, which the
+// grant lists. The relay follows every request that changes names
+// (CREATE, MKNOD, MKDIR, SYMLINK, LINK, UNLINK, RMDIR, RENAME) in any
+// directory, so one still out when a grant comes is applied to that
+// lease's set when its reply comes; while one is out for a name, it
+// answers nothing about that name itself. It answers:
 //
 //   - a LOOKUP of a name not in the set: ENOENT (not cached by the kernel);
 //   - a GETATTR of the directory: the attributes the server pushed last
@@ -22,6 +25,15 @@ package nodefsrelay
 // blocks) whenever the lease ends: a NoteRevoke (then NoteRevoked goes
 // back), a reply that does not fit the set, an idle lease, a lost
 // connection, or a renewal that did not come back in time.
+//
+// While it holds the lease on a file's directory, it also answers the
+// file's FLUSH (close) itself (FeatureFlushBehind, if the server takes
+// them) and sends it on marked: the server makes every later request that
+// may change anything wait for it, and a recall waits for it too. So the
+// relay tells the server it let go of a lease (NoteRevoked, the IDs of a
+// NoteRenew) only once every such FLUSH is sent, with the last request Seq
+// sent by then (Node). Not for a file it took a lock on, or one renamed or
+// linked into another directory.
 //
 // The lease runs out on its own LeaseTerm after the request it rests on
 // was sent (the MKDIR, then each NoteRenew the server answers), which the
@@ -50,6 +62,8 @@ const (
 	opRmdir   = 11
 	opRename  = 12
 	opLink    = 13
+	opFlush   = 25
+	opGetlk   = 31
 	opCreate  = 35
 	opRename2 = 45
 )
@@ -89,6 +103,12 @@ type rlease struct {
 	names    map[string]struct{}
 	busy     map[string]int
 	kids     map[uint64]struct{}
+
+	// FLUSHes answered from it not sent yet; what waits for them: the
+	// NoteRevoked to send, whether it was given up (dropped).
+	behind    int
+	revoked   []nodefswire.NoteMsg
+	dropAfter bool
 }
 
 func (l *rlease) valid(now time.Time) bool { return now.Before(l.until) }
@@ -97,9 +117,11 @@ func (l *rlease) valid(now time.Time) bool { return now.Before(l.until) }
 type pendOp struct {
 	op           uint32
 	l1, l2       *rlease // the leased parents (rename: old, new)
+	n1, n2       uint64  // the parents' node ids
 	name1, name2 string
 	flags        uint32
-	kid          bool // a GETATTR of a file the kernel may cache long
+	kid          bool      // a GETATTR of a file the kernel may cache long
+	at           time.Time // when it was sent (a lease granted with it starts then)
 }
 
 // leaseState is the relay's leases. Every field is guarded by lmu.
@@ -108,15 +130,23 @@ type leaseState struct {
 	byID    map[uint64]*rlease
 	kidOf   map[uint64]*rlease
 	pend    map[uint64]pendOp
-	mkdirAt map[uint64]time.Time
 	renewAt map[uint64]time.Time
 	cookie  uint64
 	dropped []uint64
+	// behindU: FLUSHes answered here, whose reply from the server is
+	// dropped; locked: files a lock was asked on (their FLUSH goes to
+	// the server).
+	behindU map[uint64]struct{}
+	locked  map[uint64]struct{}
 }
+
+// maxLocked bounds locked; past it no FLUSH is answered here.
+const maxLocked = 1 << 16
 
 func (r *Relay) leaseInit() {
 	r.ls = leaseState{leases: map[uint64]*rlease{}, byID: map[uint64]*rlease{}, kidOf: map[uint64]*rlease{},
-		pend: map[uint64]pendOp{}, mkdirAt: map[uint64]time.Time{}, renewAt: map[uint64]time.Time{}}
+		pend: map[uint64]pendOp{}, renewAt: map[uint64]time.Time{},
+		behindU: map[uint64]struct{}{}, locked: map[uint64]struct{}{}}
 	r.noteOut = make(chan nodefswire.NoteMsg, 256)
 }
 
@@ -221,10 +251,10 @@ func (r *Relay) leaseTrack(msg []byte) {
 	}
 	r.lmu.Lock()
 	defer r.lmu.Unlock()
-	if op == opMkdir {
-		r.ls.mkdirAt[unique] = time.Now() // before it is sent: the lease's start
-	}
-	p := pendOp{op: op, l1: r.ls.leases[node]}
+	// Every one is kept, leased or not: a grant (with names) on its
+	// directory may come before its reply. at is taken before it is sent:
+	// a lease granted with its reply starts then.
+	p := pendOp{op: op, l1: r.ls.leases[node], n1: node, at: time.Now()}
 	var flags uint32
 	var newdir uint64
 	if op == opRename || op == opRename2 {
@@ -233,9 +263,7 @@ func (r *Relay) leaseTrack(msg []byte) {
 			flags = binary.LittleEndian.Uint32(body[8:])
 		}
 		p.l2 = r.ls.leases[newdir]
-	}
-	if p.l1 == nil && p.l2 == nil {
-		return
+		p.n2 = newdir
 	}
 	n1, rest, ok := cstr(body[skip:])
 	if !ok {
@@ -267,7 +295,6 @@ func (r *Relay) leaseReply(p []byte) {
 	errno := syscall.Errno(-int32(binary.LittleEndian.Uint32(p[4:])))
 	r.lmu.Lock()
 	defer r.lmu.Unlock()
-	delete(r.ls.mkdirAt, unique)
 	q, ok := r.ls.pend[unique]
 	if !ok {
 		return
@@ -366,6 +393,12 @@ func (r *Relay) leaseReply(p []byte) {
 			}
 			return
 		}
+		if q.n1 != q.n2 && live(q.l1) {
+			// A file of it may be in another directory now: none of its
+			// FLUSHes is answered here (or its attributes cached long)
+			// until a LOOKUP finds it again.
+			r.unkid(q.l1)
+		}
 		if q.flags&renameExchange != 0 {
 			return // both names are still there
 		}
@@ -406,6 +439,17 @@ func (r *Relay) extend(l *rlease, valid, nsec, attr []byte, nodeid uint64, now t
 	}
 	setValid(valid, nsec, kidTTL)
 	return true
+}
+
+// unkid forgets l's files (their attributes go too). lmu held.
+func (r *Relay) unkid(l *rlease) {
+	for k := range l.kids {
+		if r.ls.kidOf[k] == l {
+			delete(r.ls.kidOf, k)
+		}
+		r.invalAttr(k)
+	}
+	l.kids = map[uint64]struct{}{}
 }
 
 // setValid raises a reply's timeout (seconds at valid, nanoseconds at
@@ -453,14 +497,18 @@ func (r *Relay) endLease(l *rlease) {
 	r.invalAttr(l.node)
 }
 
-// dropLease gives l up by itself; the server hears at the next NoteRenew.
-// lmu held.
+// dropLease gives l up by itself; the server hears at the next NoteRenew,
+// once the FLUSHes answered from it are sent. lmu held.
 func (r *Relay) dropLease(l *rlease) {
 	if r.ls.byID[l.id] != l {
 		return
 	}
 	r.endLease(l)
-	r.ls.dropped = append(r.ls.dropped, l.id)
+	if l.behind > 0 {
+		l.dropAfter = true
+	} else {
+		r.ls.dropped = append(r.ls.dropped, l.id)
+	}
 	r.leaseDrops.Add(1)
 }
 
@@ -487,17 +535,40 @@ func (r *Relay) onNote(p []byte) {
 	defer r.lmu.Unlock()
 	switch m.Kind {
 	case nodefswire.NoteGrant:
-		at, ok := r.ls.mkdirAt[m.Ref]
-		if !ok || len(m.Attr) != nodefswire.AttrLen || len(r.ls.byID) >= maxRelayLeases {
+		q, ok := r.ls.pend[m.Ref]
+		if !ok || len(m.Attr) != nodefswire.AttrLen || len(r.ls.byID) >= maxRelayLeases ||
+			len(m.Names) > leaseNamesMax || (q.op != opMkdir && q.op != opLookup && q.op != opUnlink && q.op != opRmdir) {
+			r.ls.dropped = append(r.ls.dropped, m.Lease) // not taken: the server ends it
 			return
 		}
-		l := &rlease{id: m.Lease, node: m.Node, until: at.Add(nodefswire.LeaseTerm), used: now,
-			attr: m.Attr, names: map[string]struct{}{}, busy: map[string]int{}, kids: map[uint64]struct{}{}}
+		l := &rlease{id: m.Lease, node: m.Node, until: q.at.Add(nodefswire.LeaseTerm), used: now,
+			attr: m.Attr, names: make(map[string]struct{}, len(m.Names)), busy: map[string]int{}, kids: map[uint64]struct{}{}}
 		if !l.valid(now) {
+			r.ls.dropped = append(r.ls.dropped, m.Lease)
 			return
+		}
+		for _, n := range m.Names {
+			l.names[n] = struct{}{}
 		}
 		if old := r.ls.leases[m.Node]; old != nil {
 			r.dropLease(old)
+		}
+		// Requests in the directory still out (sent before the grant)
+		// apply to it when their replies come.
+		for u, p := range r.ls.pend {
+			if p.kid {
+				continue
+			}
+			if p.n1 == m.Node && p.l1 == nil {
+				p.l1 = l
+				l.busy[p.name1]++
+				r.ls.pend[u] = p
+			}
+			if (p.op == opRename || p.op == opRename2) && p.n2 == m.Node && p.l2 == nil {
+				p.l2 = l
+				l.busy[p.name2]++
+				r.ls.pend[u] = p
+			}
 		}
 		r.ls.leases[m.Node] = l
 		r.ls.byID[m.Lease] = l
@@ -507,14 +578,16 @@ func (r *Relay) onNote(p []byte) {
 			l.attr = m.Attr
 		}
 	case nodefswire.NoteRevoke:
+		ans := nodefswire.NoteMsg{Kind: nodefswire.NoteRevoked, Lease: m.Lease, Ref: m.Ref}
 		if l := r.ls.byID[m.Lease]; l != nil {
 			r.endLease(l) // the kernel's copies are gone before the answer
+			if l.behind > 0 {
+				// After the FLUSHes answered from it are sent.
+				l.revoked = append(l.revoked, ans)
+				return
+			}
 		}
-		select {
-		case r.noteOut <- nodefswire.NoteMsg{Kind: nodefswire.NoteRevoked, Lease: m.Lease, Ref: m.Ref}:
-		default:
-			// The server waits for the lease to run out instead.
-		}
+		r.queueNote(ans)
 	case nodefswire.NoteRenewed:
 		at, ok := r.ls.renewAt[m.Ref]
 		if !ok {
@@ -528,6 +601,85 @@ func (r *Relay) onNote(p []byte) {
 			}
 		}
 	}
+}
+
+// queueNote queues m for the leaser to send. A full queue drops it: the
+// server waits for the lease to run out instead.
+func (r *Relay) queueNote(m nodefswire.NoteMsg) {
+	select {
+	case r.noteOut <- m:
+	default:
+	}
+}
+
+// flushBehind answers FLUSH msg itself if a lease covers its file (see
+// above): it sends it on marked, then answers the kernel. It reports
+// whether it did; msg is then the relay's (retained).
+func (r *Relay) flushBehind(msg []byte) bool {
+	if len(msg) < nodefswire.FuseInHeaderLen+24 || binary.LittleEndian.Uint32(msg[4:]) != opFlush ||
+		!r.behindOK.Load() {
+		return false
+	}
+	node := binary.LittleEndian.Uint64(msg[16:])
+	unique := binary.LittleEndian.Uint64(msg[8:])
+	now := time.Now()
+	r.lmu.Lock()
+	l := r.ls.kidOf[node]
+	_, locked := r.ls.locked[node]
+	if l == nil || r.ls.byID[l.id] != l || locked || len(r.ls.locked) >= maxLocked ||
+		now.Add(endEarly).After(l.until) {
+		r.lmu.Unlock()
+		return false
+	}
+	l.behind++
+	l.used = now
+	r.ls.behindU[unique] = struct{}{}
+	r.lmu.Unlock()
+	if h := r.opts.FlushBehindHook; h != nil {
+		h()
+	}
+	binary.LittleEndian.PutUint32(msg[nodefswire.FuseInHeaderLen+8:], nodefswire.FlushBehindMark)
+	r.send(msg)
+	var out [nodefswire.FuseOutHeaderLen]byte
+	binary.LittleEndian.PutUint32(out[0:], uint32(len(out)))
+	binary.LittleEndian.PutUint64(out[8:], unique)
+	r.lmu.Lock()
+	if l.behind--; l.behind == 0 {
+		for _, m := range l.revoked {
+			r.queueNote(m)
+		}
+		l.revoked = nil
+		if l.dropAfter {
+			l.dropAfter = false
+			r.ls.dropped = append(r.ls.dropped, l.id)
+		}
+	}
+	r.lmu.Unlock()
+	r.flushBehinds.Add(1)
+	if writeDev(r.dev, out[:]) == syscall.ENODEV {
+		r.fail(errClosedDev)
+	}
+	return true
+}
+
+// behindReply: reply p answers a FLUSH answered here already; it is
+// dropped.
+func (r *Relay) behindReply(p []byte) bool {
+	u := binary.LittleEndian.Uint64(p[8:])
+	r.lmu.Lock()
+	_, ok := r.ls.behindU[u]
+	delete(r.ls.behindU, u)
+	r.lmu.Unlock()
+	return ok
+}
+
+// noteLock: a lock is asked on node; its FLUSH goes to the server.
+func (r *Relay) noteLock(node uint64) {
+	r.lmu.Lock()
+	if len(r.ls.locked) < maxLocked {
+		r.ls.locked[node] = struct{}{}
+	}
+	r.lmu.Unlock()
 }
 
 var errClosedDev = errors.New("nodefsrelay: fuse connection ended")
@@ -590,6 +742,9 @@ func (r *Relay) sendNote(m nodefswire.NoteMsg) bool {
 		return false
 	}
 	ack := r.recvSeq.Load()
+	if m.Kind == nodefswire.NoteRevoked || m.Kind == nodefswire.NoteRenew {
+		m.Node = r.sendSeq // every FLUSH answered from what it lets go of is at or below
+	}
 	if err := writeFrame(r.conn, nodefswire.Note, 0, ack, m.Encode()); err != nil {
 		r.conn.Close()
 		r.conn = nil
@@ -601,8 +756,8 @@ func (r *Relay) sendNote(m nodefswire.NoteMsg) bool {
 
 // LeaseStats is what the relay's directory leases did.
 type LeaseStats struct {
-	Grants, Drops, LocalAnswers uint64
-	Held                        int
+	Grants, Drops, LocalAnswers, FlushBehinds uint64
+	Held                                      int
 }
 
 // Leases reports the relay's directory leases.
@@ -611,5 +766,5 @@ func (r *Relay) Leases() LeaseStats {
 	held := len(r.ls.byID)
 	r.lmu.Unlock()
 	return LeaseStats{Grants: r.leaseGrants.Load(), Drops: r.leaseDrops.Load(),
-		LocalAnswers: r.localAnswers.Load(), Held: held}
+		LocalAnswers: r.localAnswers.Load(), FlushBehinds: r.flushBehinds.Load(), Held: held}
 }

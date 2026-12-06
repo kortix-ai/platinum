@@ -46,6 +46,9 @@ type node struct {
 	// openedAt: the session's event number when an open that dropped the
 	// guest's cached pages and attributes of this file began (attr_linux.go).
 	openedAt atomic.Uint64
+	// grantAt: not before then (unix ns) is a lease on this directory,
+	// which has names already, tried again (lease_linux.go grantDir).
+	grantAt atomic.Int64
 }
 
 var (
@@ -238,6 +241,9 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		ch, e = n.lookupAt(ctx, dfd, name, out)
 		return e
 	})
+	if errno == syscall.ENOENT {
+		n.s.noteMiss(ctx, n)
+	}
 	return ch, errno
 }
 
@@ -900,10 +906,20 @@ func (n *node) remove(name string, flags int) syscall.Errno {
 	return errno
 }
 
-func (n *node) Unlink(ctx context.Context, name string) syscall.Errno { return n.remove(name, 0) }
+func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
+	errno := n.remove(name, 0)
+	if errno == 0 {
+		n.s.noteMiss(ctx, n)
+	}
+	return errno
+}
 
 func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
-	return n.remove(name, unix.AT_REMOVEDIR)
+	errno := n.remove(name, unix.AT_REMOVEDIR)
+	if errno == 0 {
+		n.s.noteMiss(ctx, n)
+	}
+	return errno
 }
 
 func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {

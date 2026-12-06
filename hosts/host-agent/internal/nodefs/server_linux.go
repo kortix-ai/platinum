@@ -272,15 +272,20 @@ type Session struct {
 	// root's table, this session's leases by id and by FUSE node id, the
 	// directories its MKDIRs made (by cancel channel, for the grant), and
 	// counts.
-	leaseOK       atomic.Bool
-	lt            atomic.Pointer[leaseTable]
-	leaseMu       sync.Mutex
-	leases        map[uint64]*dirLease
-	leaseByNode   map[uint64]*dirLease
-	mkdirs        sync.Map
-	leaseGrants   atomic.Uint64
-	leaseRevokes  atomic.Uint64
-	leaseTimeouts atomic.Uint64
+	leaseOK         atomic.Bool
+	namesOK         atomic.Bool // grants may list names (FeatureLeaseNames)
+	behindOK        atomic.Bool // FLUSHes may be answered by the relay (FeatureFlushBehind)
+	lt              atomic.Pointer[leaseTable]
+	leaseMu         sync.Mutex
+	leases          map[uint64]*dirLease
+	leaseByNode     map[uint64]*dirLease
+	mkdirs          sync.Map
+	misses          sync.Map // LOOKUPs that found nothing, by cancel channel: the directory (grantDir)
+	leaseGrants     atomic.Uint64
+	leaseRevokes    atomic.Uint64
+	leaseTimeouts   atomic.Uint64
+	leaseListed     atomic.Uint64
+	behindPublishes atomic.Uint64
 
 	torn     sync.Once
 	done     chan struct{}
@@ -613,7 +618,39 @@ func (r *rawFS) entry(start uint64, st fuse.Status, out *fuse.EntryOut) fuse.Sta
 
 func (r *rawFS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
 	start := r.s.attrStart()
-	return r.entry(start, r.RawFileSystem.Lookup(cancel, h, name, out), out)
+	st := r.entry(start, r.RawFileSystem.Lookup(cancel, h, name, out), out)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Unlink(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Unlink(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Rmdir(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+// Flush holds a FLUSH the relay answered itself back by
+// testBehindDelay (tests).
+func (r *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
+	if in.Unused == nodefswire.FlushBehindMark {
+		if d := testBehindDelay.Load(); d > 0 {
+			time.Sleep(time.Duration(d))
+		}
+	}
+	return r.RawFileSystem.Flush(cancel, in)
 }
 
 func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {

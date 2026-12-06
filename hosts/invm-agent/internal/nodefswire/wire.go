@@ -18,6 +18,7 @@
 package nodefswire
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -214,6 +215,24 @@ const FeatureOrderedStore uint32 = 2
 // attributes when the lease ends early.
 const FeatureDirLease uint32 = 4
 
+// FeatureLeaseNames: a NoteGrant may lease a directory that already has
+// names, which it lists (NoteMsg.Names), and may answer the request whose
+// unique is its Ref, whatever its opcode. Without it a lease rides a MKDIR
+// reply only, on an empty directory.
+const FeatureLeaseNames uint32 = 8
+
+// FeatureFlushBehind: while the relay holds the lease on a file's
+// directory, it may answer the file's FLUSH itself and send the FLUSH on
+// marked (FlushBehindMark in fuse_flush_in.unused). The server then holds
+// every later request of the session that may change anything until that
+// FLUSH is done, and a recall of the lease waits for it too, so the close
+// is in order with what the guest does next and with every other client.
+const FeatureFlushBehind uint32 = 16
+
+// FlushBehindMark is fuse_flush_in.unused of a FLUSH the relay answered
+// itself (FeatureFlushBehind).
+const FlushBehindMark uint32 = 0x70746662
+
 // LeaseTerm is how long a lease lasts on the relay's clock from the moment
 // it sent the request it rests on: the MKDIR a NoteGrant answers, or the
 // NoteRenew a NoteRenewed answers. The server counts it from when it
@@ -258,15 +277,30 @@ type NoteMsg struct {
 	Ref   uint64
 	Attr  []byte   // NoteGrant, NoteAttr: AttrLen bytes
 	IDs   []uint64 // NoteRenew
+	Names []string // NoteGrant (FeatureLeaseNames): the directory's names
 }
+
+// MaxNoteNames bounds the names of one NoteGrant; MaxNoteNameBytes their
+// size.
+const (
+	MaxNoteNames     = 4096
+	MaxNoteNameBytes = 128 << 10
+)
 
 // Encode returns the payload of a Note frame:
 //
-//	u32 kind | u32 0 | u64 lease | u64 node | u64 ref | u32 attr len | u32 ids | attr | ids
+//	u32 kind | u32 names len | u64 lease | u64 node | u64 ref | u32 attr len | u32 ids | attr | ids | names
+//
+// names is each name followed by a NUL byte (FeatureLeaseNames only; a
+// peer without it sees a malformed note and ignores it).
 func (m NoteMsg) Encode() []byte {
-	b := make([]byte, 0, 40+len(m.Attr)+8*len(m.IDs))
+	nb := 0
+	for _, n := range m.Names {
+		nb += len(n) + 1
+	}
+	b := make([]byte, 0, 40+len(m.Attr)+8*len(m.IDs)+nb)
 	b = binary.LittleEndian.AppendUint32(b, m.Kind)
-	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = binary.LittleEndian.AppendUint32(b, uint32(nb))
 	b = binary.LittleEndian.AppendUint64(b, m.Lease)
 	b = binary.LittleEndian.AppendUint64(b, m.Node)
 	b = binary.LittleEndian.AppendUint64(b, m.Ref)
@@ -275,6 +309,10 @@ func (m NoteMsg) Encode() []byte {
 	b = append(b, m.Attr...)
 	for _, id := range m.IDs {
 		b = binary.LittleEndian.AppendUint64(b, id)
+	}
+	for _, n := range m.Names {
+		b = append(b, n...)
+		b = append(b, 0)
 	}
 	return b
 }
@@ -289,10 +327,25 @@ func DecodeNote(p []byte) (NoteMsg, error) {
 	m.Lease = binary.LittleEndian.Uint64(p[8:])
 	m.Node = binary.LittleEndian.Uint64(p[16:])
 	m.Ref = binary.LittleEndian.Uint64(p[24:])
+	nb := int(binary.LittleEndian.Uint32(p[4:]))
 	na := int(binary.LittleEndian.Uint32(p[32:]))
 	ni := int(binary.LittleEndian.Uint32(p[36:]))
-	if (na != 0 && na != AttrLen) || ni > MaxNoteIDs || len(p) != 40+na+8*ni {
+	if (na != 0 && na != AttrLen) || ni > MaxNoteIDs || nb > MaxNoteNameBytes || len(p) != 40+na+8*ni+nb {
 		return NoteMsg{}, ErrMalformed
+	}
+	if nb > 0 {
+		names := p[40+na+8*ni:]
+		if names[len(names)-1] != 0 {
+			return NoteMsg{}, ErrMalformed
+		}
+		for len(names) > 0 {
+			i := bytes.IndexByte(names, 0)
+			if i <= 0 || i > 255 || len(m.Names) >= MaxNoteNames {
+				return NoteMsg{}, ErrMalformed
+			}
+			m.Names = append(m.Names, string(names[:i]))
+			names = names[i+1:]
+		}
 	}
 	if na > 0 {
 		m.Attr = append([]byte(nil), p[40:40+na]...)
@@ -355,6 +408,9 @@ type WelcomeMsg struct {
 	// Resumed is set when the session existed (its nodes and handles are
 	// the ones the guest kernel knows).
 	Resumed bool
+	// FlushBehind: the server takes FLUSHes marked FlushBehindMark
+	// (FeatureFlushBehind). An older server leaves the bit clear.
+	FlushBehind bool
 }
 
 // Encode returns the payload of a Welcome frame.
@@ -366,6 +422,9 @@ func (m WelcomeMsg) Encode() []byte {
 	var fl uint32
 	if m.Resumed {
 		fl |= 1
+	}
+	if m.FlushBehind {
+		fl |= 2
 	}
 	return binary.LittleEndian.AppendUint32(b, fl)
 }
@@ -380,6 +439,7 @@ func DecodeWelcome(p []byte) (WelcomeMsg, error) {
 	copy(m.Token[:], p[8:24])
 	m.Epoch = binary.LittleEndian.Uint64(p[24:])
 	m.Resumed = binary.LittleEndian.Uint32(p[32:])&1 != 0
+	m.FlushBehind = binary.LittleEndian.Uint32(p[32:])&2 != 0
 	return m, nil
 }
 
@@ -410,6 +470,7 @@ const (
 // FUSE opcodes that have no reply, or that one end treats specially.
 const (
 	OpForget      = 2
+	OpFlush       = 25
 	OpGetxattr    = 22
 	OpInit        = 26
 	OpIoctl       = 39

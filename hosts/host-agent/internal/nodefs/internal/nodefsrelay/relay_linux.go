@@ -86,6 +86,9 @@ type Options struct {
 	// HandshakeTimeout bounds one dial plus HELLO/WELCOME. Zero means 10
 	// seconds.
 	HandshakeTimeout time.Duration
+	// FlushBehindHook, for tests, is called when the relay has taken a
+	// FLUSH to answer itself, before it sends it on.
+	FlushBehindHook func()
 }
 
 // Relay is one mounted node share.
@@ -130,6 +133,8 @@ type Relay struct {
 	leaseGrants  atomic.Uint64
 	leaseDrops   atomic.Uint64
 	localAnswers atomic.Uint64
+	flushBehinds atomic.Uint64
+	behindOK     atomic.Bool // the server takes FLUSHes answered here (WelcomeMsg.FlushBehind)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -242,7 +247,8 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
-		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore | nodefswire.FeatureDirLease}
+		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore | nodefswire.FeatureDirLease |
+			nodefswire.FeatureLeaseNames | nodefswire.FeatureFlushBehind}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -270,6 +276,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	}
 	conn.SetDeadline(time.Time{})
 	conn = nodefswire.Blocking(conn)
+	r.behindOK.Store(w.FlushBehind)
 	// Everything up to h.Ack reached the server.
 	r.trim(h.Ack)
 	return conn, w, nil
@@ -478,7 +485,13 @@ func (r *Relay) toServer() {
 		if len(msg) >= nodefswire.FuseInHeaderLen {
 			if op := binary.LittleEndian.Uint32(msg[4:]); op == opSetlk || op == opSetlkw {
 				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
+				r.noteLock(binary.LittleEndian.Uint64(msg[16:]))
+			} else if op == opGetlk {
+				r.noteLock(binary.LittleEndian.Uint64(msg[16:]))
 			}
+		}
+		if r.flushBehind(msg) {
+			continue // sent: the buffer is retained
 		}
 		if r.leaseAnswer(msg) || r.answerLocally(msg) {
 			bufPool.Put(bp)
@@ -605,6 +618,11 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		}
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
+		}
+		if r.behindReply(p) {
+			r.recvSeq.Store(h.Seq)
+			r.kickAck()
+			continue
 		}
 		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
 			r.lockReply()

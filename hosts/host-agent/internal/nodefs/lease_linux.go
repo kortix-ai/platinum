@@ -7,9 +7,26 @@ package nodefs
 // every create in it, and default_permissions needs them for the next
 // one), a LOOKUP of the new name (which answers ENOENT), CREATE, WRITE and
 // FLUSH. A guest that holds a lease on the directory answers the first two
-// in its relay: it was told the directory was empty when it was made, it
-// follows every change it makes, and nobody else changes the directory or
-// the files in it while it holds the lease.
+// in its relay: it was told the directory was empty when it was made (or
+// sent the list of its names: grantDir, on a LOOKUP that found nothing or
+// an UNLINK or RMDIR there), it follows every change it makes, and nobody
+// else changes the directory or the files in it while it holds the lease.
+//
+// It answers the FLUSH of a file in the directory too, and sends it on
+// marked (nodefswire.FeatureFlushBehind): the guest's close waits on
+// nothing here. The close must still look, to everyone, as if it had
+// waited for the publish the FLUSH makes:
+//
+//   - the guest itself: every later request of its session waits in the
+//     queue until the FLUSH is done (channel behindFence), so a later
+//     rename, fsync or stat comes after the publish, as before;
+//   - other guests of this host read through the same host client, which
+//     has every byte written before the close (WRITEs were answered);
+//   - another host sees the file only through metad, after this host's
+//     client lets its lease go, which waits for the guest leases resting
+//     on it: the end of a lease waits for every FLUSH its relay answered
+//     while holding it (settleBehind, mark), and publishes the session's
+//     open files itself if one is late or the relay never answered.
 //
 // Who could change it, and how each waits for the lease to end first:
 //
@@ -73,6 +90,21 @@ const (
 	subleaseTerm = 2*time.Second - leaseMargin
 	// maxLeases bounds the leases one session holds.
 	maxLeases = 4096
+	// maxGrantNames bounds the names of a directory leased with its list
+	// (grantDir); a bigger one is tried again after bigDirRetry.
+	maxGrantNames = 1024
+	bigDirRetry   = 30 * time.Second
+	// grantRetry spaces the tries on one directory that got no lease (a
+	// try costs one host-local getxattr when the host client holds no
+	// lease there yet).
+	grantRetry = 100 * time.Millisecond
+	// behindWait bounds how long a recall waits, past the lease's own end,
+	// for the FLUSHes the relay answered itself; then it publishes the
+	// session's files itself.
+	behindWait = 2 * time.Second
+	// behindSlack: the publishing is over this long before the host
+	// client's term ends.
+	behindSlack = 500 * time.Millisecond
 	// subleaseXattr is client2.SubleaseXattr.
 	subleaseXattr = "trusted.ptsfs.sublease"
 )
@@ -99,8 +131,13 @@ type dirLease struct {
 	state leaseState
 	until time.Time // the relay stops using it by then, whatever happens
 	ref   uint64    // the outstanding NoteRevoke
+	mark  uint64    // the relay's last request Seq when it let go (NoteRevoked, NoteRenew)
 	acked chan struct{}
 	once  sync.Once
+
+	// moved: a request of l.s itself changed the directory while the
+	// grant was being made (t.mu).
+	moved bool
 }
 
 func (l *dirLease) ack() { l.once.Do(func() { close(l.acked) }) }
@@ -127,6 +164,7 @@ type leaseTable struct {
 	seqs   map[string]uint64 // the latest term the host client gave, by lease
 	gone   map[string]uint64 // the terms let go of, by lease (a grant asked before is void)
 	revoke atomic.Uint64     // NoteRevoke refs
+	epoch  atomic.Uint64     // +1 per lease registered (touchKid)
 }
 
 func (h *Hub) leasesOf(key string) *leaseTable {
@@ -175,6 +213,9 @@ func (s *Session) touch(attrs bool, dirs ...string) (done func()) {
 	}
 	for _, d := range dirs {
 		t.busy[d]++
+		if l := t.byPath[d]; l != nil {
+			l.moved = true // its own grant (grantDir) must start over
+		}
 	}
 	t.mu.Unlock()
 	return func() {
@@ -200,8 +241,20 @@ func (s *Session) touch(attrs bool, dirs ...string) (done func()) {
 // a directory that has files in it, so there is nothing to count when no
 // lease is held at all.
 func (s *Session) touchKid(n *node) (done func()) {
-	if s.leaseTab().n.Load() == 0 {
-		return noop
+	t := s.leaseTab()
+	e := t.epoch.Load()
+	if t.n.Load() == 0 {
+		if h := testKidHook.Load(); h != nil {
+			(*h)()
+		}
+		// A lease registered meanwhile (grantDir reads a directory that
+		// has files) may have let its guest cache this file's attributes
+		// from before the change: recall it once the change is made.
+		return func() {
+			if t.epoch.Load() != e {
+				s.touch(false, parentOf(n.volPath()))()
+			}
+		}
 	}
 	return s.touch(false, parentOf(n.volPath()))
 }
@@ -271,19 +324,83 @@ func (t *leaseTable) recall(l *dirLease) {
 	}
 	until, acked := l.until, l.acked
 	l.mu.Unlock()
+	ok := true
 	if d := time.Until(until); d > 0 {
 		tm := time.NewTimer(d)
 		select {
 		case <-acked:
 		case <-tm.C:
 			l.s.leaseTimeouts.Add(1)
+			ok = false
 		}
 		tm.Stop()
+	} else {
+		select {
+		case <-acked:
+		default:
+			ok = false
+		}
 	}
 	l.mu.Lock()
 	l.state = leaseGone
+	mark := l.mark
 	l.mu.Unlock()
+	// The host client holds its release for the guests only until the
+	// term it gave last runs out: whatever is published for this lease
+	// must be by then.
+	by := until.Add(behindWait)
+	t.mu.Lock()
+	if k := l.key; k != nil {
+		if u := k.until.Add(-behindSlack); u.Before(by) {
+			by = u
+		}
+	}
+	t.mu.Unlock()
+	l.s.settleBehind(ok, mark, by)
 	t.forget(l)
+}
+
+// settleBehind: a lease of s ended. Every FLUSH its relay answered itself
+// while holding it must be done before anyone else may go on, as if the
+// guest had waited for it: the relay sent each before it let go (its
+// request Seq is at most mark), so they are waited for, until by at the
+// latest. If the relay never said (ok false: cut off, stuck) or they are
+// not done by then, every file the session has open for writing is
+// published here: the guest's writes all arrived before it closed, only
+// the FLUSH may not have.
+func (s *Session) settleBehind(ok bool, mark uint64, by time.Time) {
+	if !s.behindOK.Load() {
+		return
+	}
+	if ok && s.ch.waitBehind(mark, by) {
+		return
+	}
+	s.behindPublishes.Add(1)
+	s.publishWriters()
+}
+
+// testBehindDelay, when set (tests), holds each FLUSH the relay answered
+// itself back this long (ns) before it is served.
+var testBehindDelay atomic.Int64
+
+// publishWriters publishes every file s has open for writing (a FLUSH on
+// its host fd), skipping handles that are not open here (dormant).
+func (s *Session) publishWriters() {
+	s.filesMu.Lock()
+	ws := make([]*file, 0, len(s.files))
+	for f := range s.files {
+		if writable(f.flags) {
+			ws = append(ws, f)
+		}
+	}
+	s.filesMu.Unlock()
+	for _, f := range ws {
+		f.io.RLock()
+		if h := f.cur.Load(); h != nil {
+			h.lf.Flush(context.Background())
+		}
+		f.io.RUnlock()
+	}
 }
 
 // forget removes l (ended) from the table. If it was the last guest lease
@@ -463,6 +580,7 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	}
 	t.byPath[g.path] = l
 	t.n.Add(1)
+	t.epoch.Add(1)
 	l.until = time.Now().Add(nodefswire.LeaseTerm + leaseMargin)
 	t.mu.Unlock()
 	s.leaseMu.Lock()
@@ -640,6 +758,7 @@ func (s *Session) onNote(p []byte) {
 		if l != nil {
 			l.mu.Lock()
 			if l.state == leaseRevoking && l.ref == m.Ref {
+				l.mark = m.Node
 				l.ack()
 			}
 			l.mu.Unlock()
@@ -674,6 +793,7 @@ func (s *Session) renew(h time.Time, m nodefswire.NoteMsg) {
 			l.mu.Lock()
 			if l.state == leaseGranted {
 				l.state = leaseRevoking
+				l.mark = m.Node
 				l.ack()
 			}
 			l.mu.Unlock()
@@ -843,10 +963,14 @@ func (s *Session) endLeases() {
 	}
 }
 
-// LeaseStats is what a session's directory leases did.
+// LeaseStats is what a session's directory leases did. Listed: grants
+// on a directory that had names; Behind: FLUSHes the relay answered
+// itself; BehindErrs: those that failed here; BehindPublishes: ends of a
+// lease that published the session's files itself.
 type LeaseStats struct {
-	Grants, Revokes, Timeouts uint64
-	Held                      int
+	Grants, Revokes, Timeouts, Listed   uint64
+	Behind, BehindErrs, BehindPublishes uint64
+	Held                                int
 }
 
 // Leases reports s's directory leases.
@@ -855,5 +979,195 @@ func (s *Session) Leases() LeaseStats {
 	held := len(s.leases)
 	s.leaseMu.Unlock()
 	return LeaseStats{Grants: s.leaseGrants.Load(), Revokes: s.leaseRevokes.Load(),
-		Timeouts: s.leaseTimeouts.Load(), Held: held}
+		Timeouts: s.leaseTimeouts.Load(), Listed: s.leaseListed.Load(),
+		Behind: s.ch.behindN.Load(), BehindErrs: s.ch.behindErr.Load(),
+		BehindPublishes: s.behindPublishes.Load(), Held: held}
+}
+
+// noteMiss records a LOOKUP of s that found no such name in the directory
+// n, or an UNLINK or RMDIR in it, for grantDir (rawFS): a guest about to
+// make files in a directory that has some already, looking for files
+// that are not there (ignore files, import paths), or removing a tree,
+// asks the host nothing more about names the directory lacks, nor about
+// its attributes, while it holds a lease on it.
+func (s *Session) noteMiss(ctx context.Context, n *node) {
+	if !s.namesOK.Load() || time.Now().UnixNano() < n.grantAt.Load() {
+		return
+	}
+	if fc, ok := ctx.(*fuse.Context); ok {
+		s.misses.Store(fc.Cancel, n)
+	}
+}
+
+// grantDir leases the directory n (FUSE node id nodeID), which may have
+// names, to s's relay with the list of its names, ahead of the reply to
+// the LOOKUP, UNLINK or RMDIR unique (the lease's start on the relay's
+// side). As grant,
+// but the names are read after the lease is registered, and any change
+// another session makes from then on recalls it, any change s makes
+// itself voids it (moved), so the list is exact when the grant goes out:
+// a change of s that starts later has its reply sent after the grant, and
+// the relay applies it to the list.
+func (s *Session) grantDir(unique, nodeID uint64, n *node) {
+	if s.moving.Load() != nil || nodeID == 0 || n.IsRoot() {
+		return
+	}
+	retry := func(d time.Duration) { n.grantAt.Store(time.Now().Add(d).UnixNano()) }
+	retry(grantRetry)
+	p := n.volPath()
+	s.leaseMu.Lock()
+	full := len(s.leases) >= maxLeases
+	_, have := s.leaseByNode[nodeID]
+	s.leaseMu.Unlock()
+	t := s.leaseTab()
+	t.mu.Lock()
+	taken := t.byPath[p] != nil
+	var key *subKey
+	if pl := t.byPath[parentOf(p)]; pl != nil && pl.s == s && pl.key != nil &&
+		time.Until(pl.key.until) > nodefswire.LeaseTerm+2*leaseMargin {
+		key = pl.key
+	}
+	t.mu.Unlock()
+	if full || have || taken {
+		return // another guest's lease is not taken from it for this
+	}
+	var name string
+	var asked time.Time
+	var seq uint64
+	if key == nil {
+		asked = time.Now()
+		r, ok := t.ask(n)
+		if !ok || r.state != "ok" {
+			return
+		}
+		name, seq = r.key, r.seq
+	}
+
+	l := &dirLease{id: s.hub.leaseIDs.Add(1), s: s, path: p, n: n, node: nodeID, acked: make(chan struct{})}
+	t.mu.Lock()
+	if t.byPath[p] != nil || t.busy[p] > 0 || t.treeBusy(p) || t.frozen.Load() > 0 ||
+		(name != "" && t.gone[name] >= seq) {
+		t.mu.Unlock()
+		if name != "" {
+			t.settle(s, name)
+		}
+		return
+	}
+	if key == nil {
+		key = t.keys[name]
+		if key == nil {
+			key = &subKey{name: name, leases: map[*dirLease]struct{}{}}
+			t.keys[name] = key
+			s.hub.startKeeper()
+		}
+		if u := asked.Add(subleaseTerm); u.After(key.until) {
+			key.until = u
+		}
+	}
+	l.key = key
+	key.leases[l] = struct{}{}
+	if key.probe == nil {
+		key.probe = l
+	}
+	t.byPath[p] = l
+	t.n.Add(1)
+	t.epoch.Add(1)
+	l.until = time.Now().Add(nodefswire.LeaseTerm + leaseMargin)
+	t.mu.Unlock()
+	s.leaseMu.Lock()
+	s.leases[l.id] = l
+	s.leaseByNode[nodeID] = l
+	s.leaseMu.Unlock()
+
+	// Registered: another session's change from now on recalls it, one of
+	// s's own sets moved. One that started before is still counted busy.
+	names, a, big, ok := n.dirNames(maxGrantNames)
+	if h := testGrantHook.Load(); h != nil {
+		(*h)(1)
+	}
+	t.mu.Lock()
+	if !ok || l.moved || t.busy[p] > 0 || t.treeBusy(p) || t.frozen.Load() > 0 ||
+		time.Until(key.until) < nodefswire.LeaseTerm+2*leaseMargin {
+		t.mu.Unlock()
+		if big {
+			retry(bigDirRetry)
+		}
+		t.recall(l)
+		return
+	}
+	// Under t.mu until the grant is written: no request of s starts a
+	// change here before it is out, so each one's reply follows it.
+	l.mu.Lock()
+	if l.state != leasePending {
+		l.mu.Unlock()
+		t.mu.Unlock()
+		t.recall(l)
+		return
+	}
+	if h := testGrantHook.Load(); h != nil {
+		(*h)(2)
+	}
+	l.state = leaseGranted
+	l.until = time.Now().Add(nodefswire.LeaseTerm + leaseMargin)
+	s.leaseNote(nodefswire.NoteMsg{Kind: nodefswire.NoteGrant, Lease: l.id, Node: nodeID, Ref: unique, Attr: a, Names: names})
+	s.leaseGrants.Add(1)
+	s.leaseListed.Add(1)
+	l.mu.Unlock()
+	t.mu.Unlock()
+}
+
+// testKidHook, when set (tests), is called by touchKid when no lease is
+// held at all, before the change is made.
+var testKidHook atomic.Pointer[func()]
+
+// testGrantHook, when set (tests), is called by grantDir once it has read
+// the names (1) and, under the table's lock, before the grant goes out (2).
+var testGrantHook atomic.Pointer[func(stage int)]
+
+// dirNames reads the names in the directory n (at most max of them, and
+// at most nodefswire.MaxNoteNameBytes) and its attributes. big: it has
+// more.
+func (n *node) dirNames(limit int) (names []string, attr []byte, big, ok bool) {
+	r := n.s.rootGet()
+	defer r.put()
+	errno := n.withFdAt(r, false, func(fd int, st *syscall.Stat_t) syscall.Errno {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			return syscall.ENOTDIR
+		}
+		dfd, err := unix.Openat(unix.AT_FDCWD, procFd(fd), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fs.ToErrno(err)
+		}
+		defer unix.Close(dfd)
+		buf := make([]byte, 32<<10)
+		size := 0
+		for {
+			k, err := unix.Getdents(dfd, buf)
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			if k == 0 {
+				return 0
+			}
+			prev := len(names)
+			_, _, names = unix.ParseDirent(buf[:k], -1, names)
+			for _, nm := range names[prev:] {
+				size += len(nm) + 1
+			}
+			if len(names) > limit || size > nodefswire.MaxNoteNameBytes {
+				big = true
+				return syscall.E2BIG
+			}
+		}
+	})
+	if errno != 0 {
+		return nil, nil, big, false
+	}
+	for _, nm := range names {
+		if len(nm) == 0 || len(nm) > 255 {
+			return nil, nil, false, false
+		}
+	}
+	a, e := n.attrBytes()
+	return names, a, false, e == 0
 }
