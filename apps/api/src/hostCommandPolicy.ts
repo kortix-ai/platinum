@@ -192,6 +192,10 @@ const POLICIES: Record<string, OpPolicy> = {
   // commit. One attempt: a conversion that died is started again by the
   // caller and resumes from what the host stored (volgw/convert.go).
   'volume.gateway.convert':       { visibilityTimeoutS: 14400, maxAttempts: 1 },
+  // A redaction (vol/redact.ts): reads every version made since the oldest
+  // redacted one and scrubs the free units. One attempt: a failed one is
+  // recorded on the redaction, and its caller asks again.
+  'volume.gateway.redact':        { visibilityTimeoutS: 3600, maxAttempts: 1 },
   'volume.gateway.mkrootfs':      { visibilityTimeoutS: 1800, maxAttempts: 2 },
   // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
   // sends another if this one never finishes.
@@ -825,6 +829,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
   'volume.gateway.convert':       'no-tap',
+  'volume.gateway.redact':        'no-tap',
   'volume.gateway.mkrootfs':      'no-tap',
   'volume.flush_l2':              'no-tap',
   'volume.share.attach':          'no-tap',

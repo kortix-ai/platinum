@@ -87,3 +87,14 @@ test('POST /v1/sandboxes/{id}/network and the create network field publish what 
   expect(Object.keys(create.properties.network.properties ?? {}).sort()).toEqual(policy.filter((k) => k !== 'allow_internet_access').sort());
   expect(create.properties.allow_internet_access).toBeTruthy();
 });
+
+test('POST /v1/volumes/{v}/redactions publishes the fields parseRedactBody reads, commits and reason required', () => {
+  const parser = src('vol/redact.ts');
+  const at = parser.indexOf('export function parseRedactBody(');
+  expect(at, 'found parseRedactBody').toBeGreaterThan(-1);
+  const read = [...new Set([...parser.slice(at).matchAll(/body\.(\w+)/g)].map((m) => m[1]!))].sort();
+  expect(read).toEqual(['commits', 'confirm_data_loss', 'dry_run', 'reason']);
+  const { fields, required } = published('POST /v1/volumes/{v}/redactions');
+  expect(fields).toEqual(read);
+  expect(required.sort()).toEqual(['commits', 'reason']);
+});

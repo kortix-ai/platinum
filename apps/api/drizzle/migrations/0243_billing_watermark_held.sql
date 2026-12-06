@@ -5,5 +5,5 @@
 -- lifted at the hand-out. Null for every other sandbox. A nullable column with no default: a
 -- catalog-only ADD COLUMN, null for every existing row. Expand-only.
 --
--- Numbered 0240 behind 0239_browser_warm_pool (#4124), stamped after it.
+-- Numbered 0243 behind 0242_volume_commit_redactions, stamped after it: renumber if another lands first.
 ALTER TABLE "sandbox_billing_watermark" ADD COLUMN IF NOT EXISTS "held" boolean;

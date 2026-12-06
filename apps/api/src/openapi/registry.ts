@@ -1492,11 +1492,41 @@ export const COMPONENTS: Record<string, JSON> = {
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
       tags: { type: 'array', items: { type: 'string' } },
+      redacted_at: { type: ['string', 'null'], description: 'When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.' },
       stats: { type: 'object', additionalProperties: true },
       overwritten: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
       skipped: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
     },
     required: ['id', 'volume_id', 'on_head', 'kind', 'created_at'],
+  },
+  VolumeRedaction: {
+    type: 'object',
+    description: 'One redaction of a block volume\'s versions. Never holds file content: removed_paths are the paths each redacted version added or changed.',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' },
+      state: { type: 'string', enum: ['running', 'cleaning', 'done', 'failed'], description: 'running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.' },
+      dry_run: { type: 'boolean' },
+      commits: { type: 'array', items: { type: 'string' } },
+      reason: { type: 'string' },
+      requested_by: { type: 'object', properties: { api_key_id: { type: ['string', 'null'] }, user_id: { type: ['string', 'null'] } } },
+      created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] },
+      removed_paths: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } } } },
+      plan: {
+        type: 'object',
+        properties: {
+          versions: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, base_id: { type: ['string', 'null'], description: 'The version its content is measured against.' }, sub_path: { type: 'string' } } } },
+          holders: { type: 'array', description: 'Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.', items: { type: 'object', properties: { commit_id: { type: 'string' }, live: { type: 'array', items: { type: 'object', properties: { path: { type: ['string', 'null'] }, owner: { type: 'string', enum: ['file', 'journal', 'metadata'] }, units: { type: 'integer' } } } }, residue_units: { type: 'integer' }, journal_units: { type: 'integer' } } } },
+          scrub: { type: 'array', items: { type: 'string' }, description: 'The holders that get a new image with the units zeroed; every file reads as before.' },
+          units: { type: ['integer', 'null'], description: '4 KiB units of redacted content.' },
+          journal_units: { type: ['integer', 'null'] },
+          forks: { type: 'array', items: { type: 'object', properties: { volume_id: { type: 'string' }, name: { type: 'string' }, commit_id: { type: 'string' } } } },
+          blockers: { type: ['object', 'null'], additionalProperties: true, description: 'mounts, replicas, uploads, merges, unflushed, sub_path_versions.' },
+          refusal: { type: ['object', 'null'], additionalProperties: true, description: 'The refusal the redaction would get (dry run) or got.' },
+        },
+      },
+      error: { type: ['object', 'null'], additionalProperties: true },
+    },
+    required: ['id', 'volume_id', 'state', 'dry_run', 'commits', 'reason', 'created_at', 'plan'],
   },
   CommitResult: {
     type: 'object',
@@ -2452,6 +2482,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
+  'POST /v1/volumes/{v}/redactions': {
+    type: 'object',
+    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A named version whose changed files hold only bytes its base already serves in a file is a 422 nothing_to_redact naming it, its base and added_by (the kept version that added that content). A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made. One redaction checks up to 50,000 kept versions and 64 GiB of distinct data, and the host's answer (a new image.json per kept version) must fit in 112 MiB; past either, a 422 redaction_too_large.`,
+    properties: {
+      commits: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: 'Commit ids of the volume. Never the head.' },
+      reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Why; kept on the record and the audit entry.' },
+      confirm_data_loss: { type: 'boolean', enum: [true], description: 'Required (true) unless dry_run.' },
+      dry_run: { type: 'boolean', description: 'Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing.' },
+    },
+    required: ['commits', 'reason'],
+  },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
   'POST /v1/volumes/{v}/files/upload': {
     type: 'object',
@@ -3413,6 +3454,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
+  'POST /v1/volumes/{v}/redactions': {
+    '200': ref('VolumeRedaction'),
+    '202': { ...ref('VolumeRedaction'), description: 'Still running after 600 s: poll GET …/redactions/{id}.' },
+    '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '422': ref('ApiError'),
+    '502': { ...ref('ApiError'), description: 'redaction_failed: the host could not finish it. Nothing changed; the record is in redaction.' }, '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/redactions/{id}': { '200': ref('VolumeRedaction'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files': {
     '200': {
       type: 'object',

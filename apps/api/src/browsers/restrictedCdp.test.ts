@@ -7,7 +7,7 @@ import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE_BUILD, CDP_ACCESS_ENV, CDP_FILTER_FILE, CDP_FILTER_JS, CHROMIUM_FLAGS, CHROMIUM_START_URL, FINGERPRINT_FLAGS,
   HEADFUL_FINGERPRINT_FLAGS, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_BUILD, LAUNCH_DIR, PROFILE_DIR, RESTRICTED_POLICY_FILE, guestFiles,
   restrictedCdpProbeCmd, restrictedPolicy, CLEAR_CERT_DECISIONS_JS, RESTRICTED_GENERATION, RESTRICTED_LOCK, RESTRICTED_MARK, RESTRICTED_POLICY_JSON,
-  RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, RESTRICTED_UPGRADE_EXIT, RESTRICTED_NET_CHECK, RESTRICTED_NET_CHAIN, RESTRICTED_NET_TRIES, RESTRICTED_PROOF_PORT, restrictedNetScript, restrictedNetCmd, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
+  RESTRICTED_STATE, RESTRICTED_SWEEP_HELD, RESTRICTED_UPGRADE_EXIT, RESTRICTED_NET_CHECK, RESTRICTED_NET_CHAIN, RESTRICTED_NET_LOCK, RESTRICTED_NET_TRIES, RESTRICTED_PROOF_PORT, restrictedNetScript, restrictedNetCmd, restrictedMarkCmd, restrictedStateCmd, restrictedSweepRestartCmd, restrictedUpgradeCmd,
 } from './image';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -109,8 +109,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // only when the CDP proxy passes fastAnswers, which only a browser created with the flag's env does.
 // So does the wave-3 check's fix (still 4, unreleased): no event names a private target or context,
 // one only the discovery session saw included, no command names one, and a deeply nested sessionId
-// is not walked.
-const PINNED = { generation: 4, filter: '9744dde07b9915be5057d9abea5da5519b0a9eb9e67809c6ccceeb260b2ee639', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// is not walked. So does the proof's own port fix: its TLS site waits for PROOF_PORT instead of
+// taking a port the rules refuse, and each proof logs its steps' times; a running browser was already
+// proven and need not get it.
+const PINNED = { generation: 4, filter: 'ab09f661ba5a00f74a8bb49ab116698d9681ffc5223382c6f05d3c5efaf6288a', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
@@ -326,7 +328,7 @@ function fakeNetfilter(d: string) {
   for (const t of ['iptables', 'ip6tables']) {
     writeFileSync(join(bin, t), `#!/bin/sh
 printf '%s %s\\n' ${t} "$*" >>'${log}'
-case "$*" in *' -C OUTPUT '*) [ -f '${d}/jump.${t}' ]; exit $?;; esac
+case "$*" in *' -C OUTPUT '*) [ -f '${d}/slowcheck' ] && /bin/sleep 0.3; [ -f '${d}/jump.${t}' ]; exit $?;; esac
 exit 0
 `);
     writeFileSync(join(bin, `${t}-restore`), `#!/bin/sh
@@ -390,6 +392,25 @@ test('the network rules: the browser user, new connections only, to the guest it
     writeFileSync(join(d, 'fail.iptables'), '');
     expect(run()).toBe(1);
     expect(nf.commits('ip6tables')).toHaveLength(2);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// Dev 2026-12-06: the supervisor's install and the create's own (restrictedNetCmd) start in the same
+// millisecond on a restored guest; both found no jump and both put one in. One install at a time now.
+test('two installs at the same moment, the supervisor\'s and the create\'s, put in one jump, not two', async () => {
+  expect(restrictedNetScript().split('\n').slice(0, 2)).toEqual([`l=${RESTRICTED_NET_LOCK}; [ -w /run ] || l=/tmp/pt-restricted-net.lock`,
+    'exec 8>>"$l" && flock -w 10 8 || exit 1']);
+  const d = tmp();
+  try {
+    const nf = fakeNetfilter(d);
+    // Each one's check takes 300 ms, so without the lock both see no jump before either commits.
+    writeFileSync(join(d, 'slowcheck'), '');
+    const both = [0, 1].map(() => Bun.spawn(['sh', '-c', restrictedNetScript()], { env: nf.env }));
+    expect(await Promise.all(both.map((p) => p.exited))).toEqual([0, 0]);
+    for (const t of ['iptables', 'ip6tables']) {
+      expect(nf.commits(t)).toHaveLength(2);
+      expect(nf.commits(t).filter((c) => c.includes(JUMP))).toHaveLength(1);
+    }
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 

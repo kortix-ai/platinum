@@ -66,7 +66,7 @@ import { factsSql } from './convertSyncMode';
 import { diffCommits, mutateFiles, readFile, statFile, writeFile } from './files';
 import { GatewayError } from './gateway';
 import { hostVolV } from './fastack';
-import { prepareMountSet, volMountPayload, type MountRow } from './mounts';
+import { assertMountedImagesCurrent, mountedImages, prepareMountSet, volMountPayload, type MountRow } from './mounts';
 import { newMountId } from './paths';
 import { volumeFormat, type Author } from './service';
 import { admitSharedfsWriter, fleetMovesAgents, GUEST_SHARE_CAP, GUEST_UPGRADE_CAP, hostSharedfsV, SHAREDFS_V_MOVES_AGENT, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from './sharedfs';
@@ -652,6 +652,11 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
     await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
     return cmd;
   }
+  // The image it was prepared with is still its version's: a redaction may
+  // have scrubbed the head since (mounts.ts mountedImages). This transaction
+  // takes no volume row lock of its own (the row's foreign key takes KEY
+  // SHARE), so the version is read first.
+  await assertMountedImagesCurrent(tx, mountedImages([prepared]));
   const [row] = await tx.insert(volumeMounts).values({ ...base, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId }).returning() as MountRow[];
   const cmd = await enqueue(s.hostId, s.sandboxId, 'volume.mount', {
     sandboxId: s.sandboxId,
@@ -660,6 +665,8 @@ async function attachTx(tx: any, vol: VolumeRecord, s: Slot, kind: 'sharedfs' | 
   await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
   return cmd;
 }
+/** attachTx, for the redaction race test (api/volumes.redact.int.test.ts). */
+export const __attachTxForTests = attachTx;
 
 /** Put block mounts back (a fence that could not finish, or a rollback). Best effort, each on its own. */
 async function reattachBlock(volumeId: string, slots: Slot[]): Promise<string[]> {

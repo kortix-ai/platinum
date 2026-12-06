@@ -275,10 +275,45 @@ export interface VolumeCommit {
   file_count: number;
   overwritten_count: number;
   tags: string[];
+  /** When the version was redacted (`Volume.redact`): its files are deleted and every other read of it is a 410
+   *  `version_redacted`; `message` is the fixed text. Null otherwise; absent from older control planes. */
+  redacted_at?: string | null;
   stats?: {
     changed_paths: number; deleted_paths: number; dirty_blocks: number;
     uploaded_blocks: number; uploaded_bytes: number; duration_ms: number;
   };
+}
+
+/**
+ * One redaction of a block volume's versions (`Volume.redact`). It never holds file content: `removed_paths`
+ * lists the paths each redacted version added or changed.
+ */
+export interface VolumeRedaction {
+  id: string;
+  volume_id: string;
+  /** `running`: the host computes or scrubs. `cleaning`: redacted; the last bucket writes are retried. `failed`: see `error`; nothing changed. */
+  state: 'running' | 'cleaning' | 'done' | 'failed';
+  dry_run: boolean;
+  commits: string[];
+  reason: string;
+  requested_by: { api_key_id: string | null; user_id: string | null };
+  created_at: string;
+  finished_at: string | null;
+  removed_paths: Array<{ commit_id: string; paths: string[] }>;
+  plan: {
+    versions: Array<{ commit_id: string; base_id: string | null; sub_path: string }>;
+    /** Kept versions that hold the content: any `live` entry refuses the redaction; residue and clean-journal units are zeroed. */
+    holders: Array<{ commit_id: string; live: Array<{ path: string | null; owner: 'file' | 'journal' | 'metadata' | string; units: number }>; residue_units: number; journal_units: number }>;
+    /** The versions that get a new image with the units zeroed; every file reads as before. */
+    scrub: string[];
+    units: number | null;
+    journal_units: number | null;
+    forks: Array<{ volume_id: string; name: string; commit_id: string }>;
+    blockers: Record<string, unknown> | null;
+    /** The refusal a real run would get (a dry run) or got. */
+    refusal: Record<string, unknown> | null;
+  };
+  error: Record<string, unknown> | null;
 }
 
 /** `Volume.commit()`: the barrier a reader waits on, and each mount's commit. */
@@ -1160,6 +1195,27 @@ export class Volume {
     const c = await this.client.request<VolumeCommit>('POST', `${this.base}/restore`, { to: ref });
     this._data = { ...this._data, head_commit_id: c.id };
     return c;
+  }
+
+  /**
+   * Remove the content the versions `commits` added or changed, for good. Every other version reads as before.
+   * `dryRun: true` returns the plan and changes nothing; otherwise `confirmDataLoss: true` is required.
+   * Refusals throw with their code: 409 `content_still_live` (a kept version serves the content: its `holders`),
+   * `content_in_fork`, `redaction_blocked`, `redaction_in_progress`, `volume_changed`, 410 `version_redacted`,
+   * 422 `not_redactable`, `nothing_to_redact` (a named version changed only content its base already serves: add its
+   * `added_by` to `commits`), `redaction_too_large`.
+   * A redaction still running after 10 minutes comes back with `state: 'running'`: poll `redaction(id)`.
+   */
+  async redact(commits: string[], opts: { reason: string; dryRun?: boolean; confirmDataLoss?: boolean }): Promise<VolumeRedaction> {
+    return this.client.request<VolumeRedaction>('POST', `${this.base}/redactions`, {
+      commits, reason: opts.reason,
+      ...(opts.dryRun ? { dry_run: true } : {}), ...(opts.confirmDataLoss ? { confirm_data_loss: true } : {}),
+    });
+  }
+
+  /** A redaction of this volume by id. */
+  async redaction(id: string): Promise<VolumeRedaction> {
+    return this.client.request<VolumeRedaction>('GET', `${this.base}/redactions/${encodeURIComponent(id)}`);
   }
 
   /** A new volume starting at `at` (default head). Zero bytes are copied. */

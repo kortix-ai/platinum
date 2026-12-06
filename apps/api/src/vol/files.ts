@@ -81,9 +81,12 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
   const gw = await ensureGateway(vol);
   // An upload commit was budgeted (and its intent opened) when it was
   // planned; this only renews that intent. A write reserves its bytes now.
+  // A write's intent opens on the base image it read (409 base_changed when a
+  // redaction scrubbed it since); an upload's was opened on its plan's, and
+  // submitCommit compares that one (commitUpload).
   const intent = preset
     ? await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id })
-    : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id });
+    : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha });
   const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
@@ -109,7 +112,7 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
   let sub: Awaited<ReturnType<typeof submitCommit>>;
   try {
     sub = await submitCommit({
-      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
+      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, baseImageSha: base.imageSha, intentId: intent.intentId,
       requireActiveIntent: preset?.uploadIntent === true, requireHead: onHead !== undefined,
       imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
       logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
@@ -118,8 +121,11 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
     });
   } catch (e) {
     // Bound to the head: released, and why, in one statement (a call that
-    // waits for this upload to end reads both at once).
+    // waits for this upload to end reads both at once). base_changed: the
+    // build carries the old image, and so would every retry of it; its
+    // intent ends with it.
     if (onHead) await releaseUploadIntent(intent.intentId, null, isHeadMoved(e) ? 'head_moved' : undefined).catch(() => {});
+    else if (e instanceof VolConflict && e.code === 'base_changed') await finishIntent(intent.intentId, 'released').catch(() => {});
     throw e;
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
@@ -624,8 +630,9 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
   // The blocks start arriving before the commit exists; the intent is what
   // keeps the sweep off them. It opens before the gateway plans (reserving
   // nothing yet, but refusing an org already past its budget), and reserves
-  // once the gateway has said which blocks the store lacks.
-  const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, leaseMs: UPLOAD_LEASE_MS });
+  // once the gateway has said which blocks the store lacks. On the base image
+  // read above: one a redaction scrubbed since is refused (base_changed).
+  const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha, leaseMs: UPLOAD_LEASE_MS });
   const body = { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 };
   let hostId = gw.id;
   let r: any;
@@ -844,8 +851,13 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     }
     throw e;
   }
-  const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
-  if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
+  const row = built.base?.commitId ? await commitById(built.base.commitId) : null;
+  if (!row || row.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
+  // The base as the gateway built on it: the image its plan was given. A
+  // redaction that scrubbed the base since gave the row another image, and
+  // submitCommit refuses the commit with 409 base_changed (mutate releases
+  // its intent): the build carries the old image's residue.
+  const base: CommitRecord = { ...row, imageSha: built.base?.imageSha || row.imageSha };
   if (baseId && base.id !== baseId) {
     if (it) await releaseUploadIntent(it.id, null, 'head_moved').catch(() => {});
     throw uploadHeadMoved(vol, (await headOf(vol)).id);

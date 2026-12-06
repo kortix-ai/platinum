@@ -377,6 +377,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.index') return true;
   // A conversion that failed is reported to whoever asked for it, and started again by them.
   if (op === 'volume.gateway.convert') return true;
+  // A redaction that failed is recorded on the redaction and answered to its caller (vol/redact.ts).
+  if (op === 'volume.gateway.redact') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 

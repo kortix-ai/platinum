@@ -2205,7 +2205,8 @@ dbTest('exit race on: the race\'s exit is the check (no lookup in the guest, exi
     guestCalls.length = 0; calls.length = 0;
     exitRaceSeams.race = async () => ({ win: null, tried: 4, seen: ['no answer within 4000 ms after 4000 ms', 'the proxy answered 502 after 900 ms'], ms: EXIT_RACE_BUDGET_MS });
     const dead = await call(orgA, 'POST', '/v1/browsers', { name: 'no-exit', proxy: { type: 'managed', country: 'ME' } });
-    expect([dead.status, dead.body.code]).toEqual([502, 'proxy_exit_unreachable']);
+    // A coded 500, never a 502: the edge swaps a 502's body for its own page (Dev 2026-12-06).
+    expect([dead.status, dead.body.code]).toEqual([500, 'proxy_exit_unreachable']);
     expect(dead.body.error).toContain(`no residential exit in ME answered within ${EXIT_RACE_BUDGET_MS} ms (4 tried`);
     expect(dead.body.error).toContain('the proxy answered 502');
     expect(guestCalls.filter((g) => g.op === 'proxy-probe')).toEqual([]);
@@ -3075,3 +3076,15 @@ dbTest('a resume whose sandbox fails to start answers browser_failed and the bro
     await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
   }
 }, 120_000);
+
+dbTest('the CAPTCHA report of a deleted browser is still read, as its GET is (the docs read it after a trial); a solve on it is not', async () => {
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'captcha-report-after-delete' });
+  expect(r.status).toBe(201);
+  expect((await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`)).status).toBe(200);
+  // Dev 2026-12-06: 404 once deleted, while GET /v1/browsers/:id still answered 200 with its usage.
+  const rep = await call(orgA, 'GET', `/v1/browsers/${r.body.id}/captcha`);
+  expect(rep.status).toBe(200);
+  expect(rep.body.totals).toMatchObject({ solved: 0, failed: 0, spend_usd: 0 });
+  expect((await call(orgB, 'GET', `/v1/browsers/${r.body.id}/captcha`)).status).toBe(404);
+  expect((await call(orgA, 'POST', `/v1/browsers/${r.body.id}/captcha/solve`, {})).status).toBe(404);
+});

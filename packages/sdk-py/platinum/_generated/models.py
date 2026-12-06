@@ -1558,9 +1558,90 @@ class VolumeCommit(BaseModel):
     file_count: int | None = None
     overwritten_count: int | None = None
     tags: list[str] | None = None
+    redacted_at: str | None = Field(None, description='When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.')
     stats: dict[str, Any] | None = None
     overwritten: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
     skipped: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+
+
+class State3(Enum):
+    """
+    running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+    """
+    running = 'running'
+    cleaning = 'cleaning'
+    done = 'done'
+    failed = 'failed'
+
+
+class RequestedBy(BaseModel):
+    api_key_id: str | None = None
+    user_id: str | None = None
+
+
+class RemovedPath(BaseModel):
+    commit_id: str | None = None
+    paths: list[str] | None = None
+
+
+class Version(BaseModel):
+    commit_id: str | None = None
+    base_id: str | None = Field(None, description='The version its content is measured against.')
+    sub_path: str | None = None
+
+
+class Owner(Enum):
+    file = 'file'
+    journal = 'journal'
+    metadata = 'metadata'
+
+
+class LiveItem(BaseModel):
+    path: str | None = None
+    owner: Owner | None = None
+    units: int | None = None
+
+
+class Holder(BaseModel):
+    commit_id: str | None = None
+    live: list[LiveItem] | None = None
+    residue_units: int | None = None
+    journal_units: int | None = None
+
+
+class Fork(BaseModel):
+    volume_id: str | None = None
+    name: str | None = None
+    commit_id: str | None = None
+
+
+class Plan(BaseModel):
+    versions: list[Version] | None = None
+    holders: list[Holder] | None = Field(None, description='Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.')
+    scrub: list[str] | None = Field(None, description='The holders that get a new image with the units zeroed; every file reads as before.')
+    units: int | None = Field(None, description='4 KiB units of redacted content.')
+    journal_units: int | None = None
+    forks: list[Fork] | None = None
+    blockers: dict[str, Any] | None = Field(None, description='mounts, replicas, uploads, merges, unflushed, sub_path_versions.')
+    refusal: dict[str, Any] | None = Field(None, description='The refusal the redaction would get (dry run) or got.')
+
+
+class VolumeRedaction(BaseModel):
+    """
+    One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.
+    """
+    id: str
+    volume_id: str
+    state: State3 = Field(..., description='running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.')
+    dry_run: bool
+    commits: list[str]
+    reason: str
+    requested_by: RequestedBy | None = None
+    created_at: str
+    finished_at: str | None = None
+    removed_paths: list[RemovedPath] | None = None
+    plan: Plan
+    error: dict[str, Any] | None = None
 
 
 class Outcome(Enum):
@@ -1599,7 +1680,7 @@ class SharedfsFileWrite(BaseModel):
     path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
 
 
-class State3(Enum):
+class State4(Enum):
     pending = 'pending'
     mounted = 'mounted'
     pulling = 'pulling'
@@ -1644,7 +1725,7 @@ class VolumeMount(BaseModel):
     mount_path: str
     read_only: bool
     subdir: str | None = Field(None, description='"/" for the whole volume.')
-    state: State3
+    state: State4
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
@@ -1810,7 +1891,7 @@ class VolumeFolderUsage(BaseModel):
     mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
-class State4(Enum):
+class State5(Enum):
     ready = 'ready'
 
 
@@ -1824,11 +1905,11 @@ class TemplatePreparationReady(BaseModel):
     """
     template_id: str
     region: str
-    state: State4
+    state: State5
     status: Status4
 
 
-class State5(Enum):
+class State6(Enum):
     absent = 'absent'
     replicating = 'replicating'
     failed = 'failed'
@@ -1846,7 +1927,7 @@ class TemplatePreparationPending(BaseModel):
     """
     template_id: str
     region: str
-    state: State5
+    state: State6
     status: Status5
     retry_after_ms: conint(ge=1)
 
@@ -1893,7 +1974,7 @@ class Health(BaseModel):
     commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
-class State6(Enum):
+class State7(Enum):
     resuming = 'resuming'
 
 
@@ -1901,14 +1982,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State6
+    state: State7
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State6
+    state: State7
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -1973,7 +2054,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State8(Enum):
+class State9(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1995,10 +2076,10 @@ class AttachedSecret(BaseModel):
     headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State8 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State9 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State9(Enum):
+class State10(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -2031,7 +2112,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State9 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State10 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

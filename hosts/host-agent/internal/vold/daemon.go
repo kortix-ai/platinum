@@ -1126,9 +1126,11 @@ func (d *Daemon) loadImageLazy(ctx context.Context, org, volumeID string, ref Co
 			return nil, nil, ErrStoreDisabled
 		}
 		raw, err = d.cfg.Objects.GetRefFile(ctx, org, volumeID, ref, "image.json")
-		if err != nil && ctx.Err() == nil && ref.SubPath == "" {
+		if (err != nil || sum(raw).String() != ref.ImageSha) && ctx.Err() == nil && ref.SubPath == "" {
 			// A commit acknowledged moments ago whose metadata is not in S3
-			// yet: the control plane still holds it.
+			// yet, or a kept commit a redaction gave a new image.json that S3
+			// does not have yet (it has the old one under the same key): the
+			// control plane still holds it.
 			if b, ferr := d.metaFallback(ctx, MetaImage, org, volumeID, ref.ImageSha); ferr == nil {
 				raw, err = b, nil
 			} else {

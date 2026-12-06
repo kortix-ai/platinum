@@ -788,7 +788,8 @@ export async function installCaptchaAgent(sandboxId: string, token: string, s: C
     const r = await execInvm(sandboxId, captchaAgentInstallCmd(AGENT_READY_WAIT_S), AGENT_READY_WAIT_S * 1000 + 15_000);
     ok = (r?.exit_code ?? 1) === 0;
   } catch { /* reported below */ }
-  if (!ok) throw new CaptchaError(502, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
+  // 500, never 502: the edge swaps a 502's body for its own page (browsers/service.ts initFailed).
+  if (!ok) throw new CaptchaError(500, 'browser_captcha_failed', 'CAPTCHA solving could not be started in the browser');
 }
 
 /** POST /v1/browsers/:id/captcha/solve body. */
@@ -809,7 +810,7 @@ export async function manualSolve(row: { id: string; orgId: string; sandboxId: s
     const line = String(r?.stdout ?? '').trim().split('\n').pop() ?? '';
     let parsed: { captchas?: unknown[] } | null = null;
     try { parsed = JSON.parse(line); } catch { parsed = null; }
-    if (!parsed || !Array.isArray(parsed.captchas)) throw new CaptchaError(502, 'browser_captcha_failed', 'the browser\'s CAPTCHA agent did not answer');
+    if (!parsed || !Array.isArray(parsed.captchas)) throw new CaptchaError(500, 'browser_captcha_failed', 'the browser\'s CAPTCHA agent did not answer');
     return { captchas: parsed.captchas };
   } finally {
     await db.update(browsers).set({ captcha: sql`${browsers.captcha} - 'manual_until'` }).where(eq(browsers.id, row.id)).catch(() => {});

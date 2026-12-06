@@ -730,6 +730,15 @@ class _VolumeBase:
 # ───────────────────────── sync ─────────────────────────
 
 
+def _redact_body(commits: List[str], reason: str, dry_run: bool, confirm_data_loss: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"commits": list(commits), "reason": reason}
+    if dry_run:
+        body["dry_run"] = True
+    if confirm_data_loss:
+        body["confirm_data_loss"] = True
+    return body
+
+
 class Volume(_VolumeBase):
     """A volume handle. Calls address it by id, so a rename never breaks it."""
 
@@ -803,6 +812,24 @@ class Volume(_VolumeBase):
         c = self._c.request("POST", f"{self._base}/restore", json={"to": ref})
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
+
+    def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+               confirm_data_loss: bool = False) -> Dict[str, Any]:
+        """Remove the content the versions ``commits`` added or changed, for good.
+        Every other version reads as before. ``dry_run=True`` returns the plan and
+        changes nothing; otherwise ``confirm_data_loss=True`` is required. Refusals
+        raise with their code: 409 ``content_still_live`` (a kept version serves the
+        content), ``content_in_fork``, ``redaction_blocked``, ``redaction_in_progress``,
+        ``volume_changed``, 410 ``version_redacted``, 422 ``not_redactable``,
+        ``nothing_to_redact`` (a named version changed only content its base already
+        serves: add its ``added_by`` to ``commits``), ``redaction_too_large``. A
+        redaction still running after 10 minutes comes back with
+        ``state == "running"``: poll ``redaction(id)``."""
+        return dict(self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        """A redaction of this volume by id."""
+        return dict(self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
 
     def fork(self, name: str, *, at: Optional[str] = None) -> "Volume":
         """A new volume starting at ``at`` (default head). Zero bytes are copied."""
@@ -1606,6 +1633,13 @@ class AsyncVolume(_VolumeBase):
         c = await self._c.request("POST", f"{self._base}/restore", json={"to": ref})
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
+
+    async def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+                     confirm_data_loss: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    async def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
 
     async def fork(self, name: str, *, at: Optional[str] = None) -> "AsyncVolume":
         _volume_segment(name)

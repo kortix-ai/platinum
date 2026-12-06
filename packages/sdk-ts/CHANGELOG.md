@@ -14,6 +14,12 @@
   write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
   not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
   upload of one plan (10,000 files).
+- `volume.redact(commits, { reason, dryRun?, confirmDataLoss? })` removes, for good, the content block volume versions added
+  or changed; every other version reads as before. `dryRun: true` returns the plan and changes nothing. A kept version that
+  still serves the content is a 409 `content_still_live` naming it and the path. A named version that changed only content
+  its base already serves is a 422 `nothing_to_redact` naming `added_by`, the version to add. `volume.redaction(id)` reads a
+  redaction back (`VolumeRedaction`). `VolumeCommit.redacted_at` marks a redacted version's tombstone; every other read of it is a
+  410 `version_redacted`.
 - `client.sandboxes.fromSnapshot(snapshotId, { waitForRunning })`: a new sandbox from one of your organization's
   snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
   snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a

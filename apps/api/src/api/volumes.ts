@@ -51,7 +51,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, assertMountedImagesCurrent, mountedImages, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -69,6 +69,7 @@ import { readVolumeView } from '../vol/volumeView';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { orgStoredBytes, assertNameFree, createSharedfsVolume, cacheVolumeCount } from '../vol/service';
+import { finishRedaction, parseRedactBody, redactionById, serializeRedaction, startRedaction, type RedactionRow } from '../vol/redact';
 import { canonical, openMatches, parseRetention } from '../vol/retention';
 import { admitSharedfsWriter, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
@@ -308,6 +309,24 @@ function refField(v: unknown, name: string, dflt: string | undefined): string | 
   if (v === undefined || v === null) return dflt;
   if (typeof v !== 'string' || !v) throw new VolConflict(400, 'bad_request', `${name} must be a commit id, a tag or head`);
   return v;
+}
+
+/** How long POST /redactions waits for the host before it answers 202. */
+const REDACT_WAIT_MS = 600_000;
+
+/** A redaction record as the answer: 202 while it runs, its refusal's status when it failed, else 200. */
+function redactionAnswer(c: any, rec: RedactionRow) {
+  const body = serializeRedaction(rec);
+  if (rec.state === 'running' || rec.state === 'cleaning') return c.json(body, 202);
+  const e = rec.error as { code?: string; status?: number; message?: string } | null;
+  if (rec.state === 'failed' && e) {
+    const { code, status, message, ...extra } = e;
+    // A host refusal carries no status: a filesystem feature it does not read
+    // and a scan past the host's cap are a 422, the rest a 502.
+    const refused = code === 'ext4_feature_unsupported' || code === 'redaction_too_large';
+    return err(c, status ?? (refused ? 422 : 502), code ?? 'redaction_failed', message ?? 'the redaction failed', { ...extra, redaction: body });
+  }
+  return c.json(body, 200);
 }
 
 /** Resolve a ref or answer 404 commit_not_found naming it and the volume. */
@@ -967,7 +986,10 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/commits/:ref', wrap(async (c) => {
     const vol = await loadVolume(c);
     if (isSharedfs(vol)) return c.json(await sfsCommitOf(vol, c.req.param('ref')));
-    const commit = await resolveOr404(vol, c.req.param('ref'));
+    // A redacted version reads as its tombstone (redacted_at set) here, and
+    // as a 410 version_redacted everywhere else.
+    const commit = await resolveRef(vol, c.req.param('ref'), db, { redacted: 'tombstone' });
+    if (!commit) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(c.req.param('ref'))}`, { ref: c.req.param('ref') });
     const tags = await tagsFor(vol.id, [commit.id]);
     return c.json(serializeCommit(commit, tags.get(commit.id) ?? [], true));
   }))
@@ -1056,6 +1078,32 @@ export const volumesRoute = new Hono<Env>()
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
+  }))
+
+  // ── redaction: remove versions' content for good (vol/redact.ts) ──
+  // The delete gate (volumes:write), plus confirm_data_loss and a reason. It
+  // waits up to REDACT_WAIT_MS for the host, then answers 202 with the record
+  // to poll; a refusal the host's answer leads to is its own status (409
+  // content_still_live, content_in_fork, redaction_blocked, volume_changed).
+  .post('/:v/redactions', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const input = parseRedactBody(await jsonObjectBody(cappedText(c.req.raw)));
+    // sync: a redaction deletes data for good; the request is on the record before anything runs.
+    await audit(c, 'volume.redact', { resourceType: 'volume', resourceId: vol.id, metadata: { commits: input.commits, reason: input.reason, dry_run: input.dryRun }, sync: true });
+    let rec = await startRedaction(vol, input, { apiKeyId: auth.apiKeyId ?? null, userId: auth.userId ?? null });
+    if (rec.state === 'running' && rec.commandId) {
+      await waitForCommand(rec.commandId, REDACT_WAIT_MS);
+      rec = (await finishRedaction(rec.id)) ?? rec;
+    }
+    return redactionAnswer(c, rec);
+  }))
+
+  .get('/:v/redactions/:id', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const rec = await redactionById(c.req.param('id'), vol.id);
+    if (!rec) return err(c, 404, 'redaction_not_found', `volume ${vol.name} has no redaction ${JSON.stringify(c.req.param('id'))}`);
+    return c.json(serializeRedaction(rec));
   }))
 
   // ── files (no sandbox) ──
@@ -2037,6 +2085,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
       const shareCols = prepared!.sharedfs ? { ...SHAREDFS_SHARE_COLUMNS } : shareColumns(share);
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) throw privateMountRefusal(maxPrivate);
+      // The image it was prepared with is still its version's (a redaction may
+      // have scrubbed it): read behind assertAttachBeside's ownership UPDATE
+      // of the volume row, never ahead of it (mounts.ts mountedImages).
+      await assertMountedImagesCurrent(tx, mountedImages([prepared!]));
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
@@ -2132,6 +2184,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
         } else {
           const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
           if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          // The image it was prepared with is checked by assertSingleWriter
+          // below, behind the volume row lock it takes (mounts.ts mountedImages).
           const [row] = await tx.insert(volumeMounts).values({
             id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
             subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,

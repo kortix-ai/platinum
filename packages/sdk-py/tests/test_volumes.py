@@ -713,6 +713,47 @@ def test_retention():
     ]
 
 
+def test_redact():
+    """redact sends the commits, the reason and only the flags given; redaction reads one back; a refusal raises with its body."""
+    seen = []
+    rec = {"id": "vrd_1", "state": "done", "commits": ["vc_2"], "removed_paths": [{"commit_id": "vc_2", "paths": ["secret.env"]}]}
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/volumes/data":
+            return httpx.Response(200, json=VOL)
+        if body and body["commits"] == ["vc_live"]:
+            return httpx.Response(409, json={"code": "content_still_live", "error": "kept", "holders": [{"commit_id": "vc_3", "paths": ["secret.env"]}]})
+        return httpx.Response(200, json={**rec, "dry_run": bool(body and body.get("dry_run"))})
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    vol = dn.volumes.get("data")
+    assert vol.redact(["vc_2"], reason="r", dry_run=True)["dry_run"] is True
+    assert vol.redact(["vc_2"], reason="r", confirm_data_loss=True)["removed_paths"] == rec["removed_paths"]
+    assert vol.redaction("vrd_1")["id"] == "vrd_1"
+    with pytest.raises(ConflictError) as e:
+        vol.redact(["vc_live"], reason="r", confirm_data_loss=True)
+    assert e.value.code == "content_still_live"
+    assert e.value.body["holders"] == [{"commit_id": "vc_3", "paths": ["secret.env"]}]
+
+    async def run():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
+            av = await an.volumes.get("data")
+            assert (await av.redact(["vc_2"], reason="r", confirm_data_loss=True))["state"] == "done"
+            assert (await av.redaction("vrd_1"))["id"] == "vrd_1"
+    asyncio.run(run())
+    calls = [s for s in seen if s[1] != "/v1/volumes/data"]
+    assert calls == [
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "dry_run": True}),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "confirm_data_loss": True}),
+        ("GET", f"/v1/volumes/{VOL['id']}/redactions/vrd_1", None),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_live"], "reason": "r", "confirm_data_loss": True}),
+        ("POST", f"/v1/volumes/{VOL['id']}/redactions", {"commits": ["vc_2"], "reason": "r", "confirm_data_loss": True}),
+        ("GET", f"/v1/volumes/{VOL['id']}/redactions/vrd_1", None),
+    ]
+
+
 def test_open_type():
     """open sends type in the PUT body as create does, only when given; sync and async alike."""
     seen = []

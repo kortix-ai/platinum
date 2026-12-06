@@ -5,7 +5,7 @@
 // the supervisor script arrives byte for byte and parses; then runs the CDP
 // proxy it writes against a stand-in for Chromium's DevTools endpoint.
 
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ import {
   RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles,
   kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
-  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES,
+  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 import { claimPorts } from '../test/ports';
@@ -1068,4 +1068,32 @@ test('the shipped init script: wave 3 strict, the script every other browser get
   expect(s).toMatch(/function ptStealth3\([^)]*\)\{"use strict";/);
   expect(s).toMatch(/^function ptStealth\(fp,inWorker,workerHost\)\{const g=globalThis/);
   expect(() => strictStealth('function other(){}')).toThrow(/ptStealth3/);
+});
+
+describe('the CAPTCHA agent is seen running in every mode it starts in', () => {
+  // Dev 2026-12-06: every mode "auto" create failed with 502 after 23 s, because the agent of an auto
+  // browser logs "watching pages (egress …)" and the create waited only for the two other lines.
+  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string }, egress: string | null) => string };
+  const grepPattern = /grep -aqE '([^']+)'/.exec(captchaAgentInstallCmd(20)[2]!)![1]!;
+  const modes: Array<[string, { mode: string }, string | null]> = [
+    ['manual (solve: manual)', { mode: 'manual' }, null],
+    ['CAPTCHAs only (solve: auto)', { mode: 'auto' }, null],
+    ['mode "auto" with CAPTCHA solving', { mode: 'auto' }, 'direct'],
+    ['mode "auto" on the exit, CAPTCHAs off', { mode: 'off' }, 'residential'],
+  ];
+  for (const [name, cfg, egress] of modes) {
+    test(`${name}: the start line satisfies both the create's wait and the guest's grep`, () => {
+      const line = `[pt-captcha] ${agent.startLine(cfg, egress)}`;
+      expect(CAPTCHA_AGENT_READY.test(line)).toBe(true);
+      const dir = mkdtempSync(join(tmpdir(), 'pt-agent-start-'));
+      try {
+        const log = join(dir, 'app.log');
+        writeFileSync(log, `chromium up\n${line}\n`);
+        expect(Bun.spawnSync(['grep', '-aqE', grepPattern, log]).exitCode).toBe(0);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  test('the auto start line is the one an auto browser\'s agent logs', () => {
+    expect(agent.startLine({ mode: 'auto' }, 'direct')).toBe('watching pages (egress direct, solving CAPTCHAs)');
+  });
 });

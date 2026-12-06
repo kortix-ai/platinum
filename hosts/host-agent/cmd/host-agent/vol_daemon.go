@@ -1289,12 +1289,14 @@ func volBeatFields(body map[string]any) {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
 		body["volConvertV"] = volConvertV
+		body["volRedactV"] = volRedactV
 		body["volRecipeSpansV"] = vold.VolRecipeSpansV
 	} else {
 		body["volRecipeSpansV"] = 0
 		body["volPrewarmV"] = 0
 		body["volChunkV"] = 0
 		body["volConvertV"] = 0
+		body["volRedactV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp

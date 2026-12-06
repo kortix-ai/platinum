@@ -1855,6 +1855,12 @@ export const volumeCommits = pgTable('volume_commits', {
   metaFlushed: boolean('meta_flushed').notNull().default(true),
   expiredAt: timestamp('expired_at', { withTimezone: true }),
   purgedAt: timestamp('purged_at', { withTimezone: true }),
+  // Set by a redaction (vol/redact.ts, POST /v1/volumes/{v}/redactions) with
+  // expired_at and purged_at: every read of the version answers 410
+  // version_redacted, its files are deleted, and the row stays as the
+  // tombstone the history lists (the purged-commit reaper skips it). NULL for
+  // every row before 0242.
+  redactedAt: timestamp('redacted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   seqUq: uniqueIndex('volume_commits_volume_seq_uq').on(t.volumeId, t.seq).where(sql`${t.seq} is not null`),
@@ -1871,6 +1877,39 @@ export const volumeCommits = pgTable('volume_commits', {
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+// One redaction of a block volume's versions (vol/redact.ts): who asked, why,
+// the plan the gateway host computed, and the outcome. state: running (the
+// host computes or scrubs), cleaning (the versions are redacted in Postgres;
+// the bucket writes and deletes are retried until they land), done, failed.
+// One running or cleaning redaction per volume. Never holds file content:
+// removed_paths are the paths the redacted versions added or changed.
+export const volumeCommitRedactions = pgTable('volume_commit_redactions', {
+  id: text('id').primaryKey(), // vrd_<ulid>
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  state: text('state').notNull().default('running'),
+  dryRun: boolean('dry_run').notNull().default(false),
+  commits: jsonb('commits').$type<string[]>().notNull(),
+  reason: text('reason').notNull(),
+  apiKeyId: text('api_key_id'),
+  userId: text('user_id'),
+  commandId: text('command_id'),
+  hostId: text('host_id'),
+  plan: jsonb('plan').notNull().default({}),
+  removedPaths: jsonb('removed_paths').$type<Array<{ commit_id: string; paths: string[] }>>().notNull().default([]),
+  // While cleaning: the bucket work left (holder image.json bodies to put,
+  // commit and sub_path image objects to delete). Emptied when done.
+  pending: jsonb('pending').notNull().default({}),
+  error: jsonb('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  volumeIdx: index('volume_commit_redactions_volume_idx').on(t.volumeId, t.createdAt),
+  oneOpenUq: uniqueIndex('volume_commit_redactions_one_open_uq').on(t.volumeId).where(sql`${t.state} in ('running','cleaning')`),
+  cleaningIdx: index('volume_commit_redactions_cleaning_idx').on(t.createdAt).where(sql`${t.state} = 'cleaning'`),
+  stateCk: check('volume_commit_redactions_state_ck', sql`${t.state} in ('running','cleaning','done','failed')`),
 }));
 
 // Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit

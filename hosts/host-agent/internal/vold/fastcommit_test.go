@@ -296,6 +296,41 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	}
 }
 
+// A redaction gives a kept commit a new image.json (its residue zeroed) and
+// holds it in the control plane until the flush puts it in S3; until then S3
+// has the old bytes under the commit's key. A host that opens the commit by
+// its new sha takes the held copy, not the old one.
+func TestLoadImageTakesTheHeldCopyOverAStaleOne(t *testing.T) {
+	const size = 8 * BlockSize
+	m, cp, objs := newFastMount(t, size, true)
+	ctx := context.Background()
+	if err := m.writeAt(ctx, bytes.Repeat([]byte("volume bytes "), 1000), 3*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	req := cp.reqs[0]
+	var old []byte
+	for _, o := range req.Meta {
+		if o.Kind == MetaImage {
+			old = o.Body
+		}
+	}
+	// S3 has the commit's old image.json; the control plane holds the new one.
+	objs.put(req.CommitID+"/image.json", old)
+	scrubbed := append(append([]byte(nil), old...), '\n')
+	cp.mu.Lock()
+	cp.meta[MetaImage+"/"+sum(scrubbed).String()] = scrubbed
+	cp.mu.Unlock()
+	other := newTestMount(t, size)
+	other.d.cfg.CP, other.d.cfg.Objects = cp, objs
+	ref := CommitRef{CommitID: req.CommitID, ImageSha: sum(scrubbed).String(), IndexSha: req.IndexSha, SizeBytes: req.SizeBytes}
+	if _, _, err := other.d.loadImage(ctx, "org", "vol_fast", ref); err != nil {
+		t.Fatalf("open by the new sha while S3 has the old image.json: %v", err)
+	}
+}
+
 // Metadata over the inline bounds, or a control plane without the inline
 // commit, goes up in the commit's own wave, and the intent is taken.
 func TestLargeOrOldCommitUploadsMetadata(t *testing.T) {

@@ -166,6 +166,51 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 - A fork, a sandbox mount's commit, a bucket sync and a write through the S3 API record `null` for both.
 - Shared volumes refuse both fields with `422 sharedfs_unsupported`.
 
+## Redact versions
+
+A redaction removes the content that one or more versions of a block volume added or changed, for good. Use it when a version holds data that must not stay, such as a credential written by mistake. Every other version reads as before.
+
+```curl
+# 1. See the plan. Nothing changes.
+curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "dry_run": true}'
+# 2. Redact.
+curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "confirm_data_loss": true}'
+# {"id": "vrd_...", "state": "done", "commits": ["vc_..."], "removed_paths": [{"commit_id": "vc_...", "paths": ["secret.env"]}],
+#  "plan": {"versions": [...], "holders": [...], "scrub": ["vc_..."], ...}, ...}
+```
+```ts
+const plan = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", dryRun: true });
+const done = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", confirmDataLoss: true });
+```
+```python
+plan = vol.redact(["vc_..."], reason="A credential was written by mistake", dry_run=True)
+done = vol.redact(["vc_..."], reason="A credential was written by mistake", confirm_data_loss=True)
+```
+
+- **Who can.** A key with `volumes:write`, the same as a volume delete. The body must carry `"confirm_data_loss": true` (not for a dry run) and a `reason` of 1 to 1,000 characters. The request writes a `volume.redact` audit event before it runs, and the outcome writes another.
+- **What it redacts.** `commits` names 1 to 100 versions of the volume. Each one is measured against the version before it on the head (a side version: its base). Its content is a set of 4 KiB units, aligned to 4 KiB, none all zeros:
+  - each unit of a file it added or changed, unless the base has the same bytes at the same place in one of its own files (an append keeps the old part, a rename keeps every unit). Bytes that the base holds there only as free space or in its journal count: writing a removed file's bytes again is writing them.
+  - each unit that its journal logged, in a complete transaction, for a block of one of its files, or for a block that a base file used and it freed (a removed file), and that differs from the base at the same place. A guest that mounts with `data=journal` logs file data there, a write it overwrote before the version was saved included. Logged filesystem metadata (inodes, bitmaps, folders) is not content, with one exception: the journal does not record what a logged block held, so a folder or extent block logged at a place that one of the version's files uses when it is saved, or that a removed base file used, counts as content too. Such a unit can keep a version from the `nothing_to_redact` refusal below.
+
+  Then every unit whose bytes the base serves in a file, at any place, is left out: a copy of a file the base has is not new. When the version before it was already deleted by retention, an older one is used, so more units count. A version that changed file data, all of which its base already serves in a file, has nothing of its own to remove: the request is refused with `422 nothing_to_redact`, and `versions` names each such version, its base and `added_by`, the oldest kept version that serves the content in a file (the one that added it, or `null`). Add `added_by` to `commits`. A version that changed no file data (a rename, a new folder, only its message) is redacted: its message is replaced. The head is never redactable (`422 not_redactable`): restore an earlier version, or write over the content, then redact. A version with no earlier one (the first version, a fork's or an import's first version) is not redactable either. A folder (`sub_path`) version is redacted only together with the volume version(s) its merge made: a request that names it alone is `422 not_redactable` with `why: "sub_path_merged"`, and `merged_into` names the versions to add.
+- **A redacted version** stays in the history as a tombstone: `redacted_at` is set, `message` is `This version was redacted.`, and `author` and `on_behalf_of` stay. `GET /commits/{id}` returns the tombstone. Its files are deleted, and so are its tags. Every other call that names it answers `410 version_redacted`: a file read, list, stat or usage at it, a diff from or to it, a tag, a restore, a fork and a mount. A diff of the version after it needs an explicit `from`, because the default `from` is the redacted parent.
+- **What it checks.** The content is matched by its bytes, not by its place: every 4 KiB unit, aligned to 4 KiB, of every kept version of the volume (older and newer than the redacted ones, side versions included, folder versions excepted) is hashed and compared with the content's units. A copy at another place in the image (a file copied or moved, a merge of a mount's side version) is found. A unit is found only when its 4 KiB match exactly at a 4 KiB boundary: content shifted inside a unit, compressed, encrypted or otherwise changed is not found. A run reads each distinct stored 1 MiB block of the kept versions once, however many versions share it, up to 64 GiB of distinct data. One redaction checks up to 50,000 kept versions, and the host's answer, which carries a new image for every kept version it may scrub, must fit in 112 MiB: about 2 KB for each 64 GiB version and 23 KB for each 1 TiB version, so about 5,000 kept versions of 1 TiB. Past any of these the request is refused with `422 redaction_too_large` (`retryable: false`) and nothing is skipped: the count and the answer size are checked before the host reads anything.
+- **Kept versions never change what they serve.** A kept version that still serves the content, as a file, as a journal that still needs recovery or as filesystem metadata, refuses the whole request with `409 content_still_live`, which names each version and path. Add those versions to `commits` (a restore of a redacted version is such a version), or write over the content and redact again. Where a kept version holds the content only in free space (a deleted file leaves its bytes behind) or in a clean journal, those units are zeroed: the version gets a new image, and every file in it reads byte for byte as before.
+- **Forks.** A fork made from a redacted version, or from a version that holds the content, is another volume with its own copy of the content. The request is refused with `409 content_in_fork`, which names the forks. A redaction never crosses volumes: delete the fork first.
+- **Blockers.** A mount, a node replica, an upload, a merge or an unflushed save on a version the redaction reads or changes refuses it with `409 redaction_blocked` (`retryable: true`): the body lists them in `blockers`. Detach the mounts, let the rest finish, then retry. Folder (`sub_path`) versions made since the oldest redacted version hold a re-rooted image that the redaction cannot check: they are listed in `blockers.sub_path_versions`, and you add them to `commits` (`retryable: false`).
+- **Work that runs during a redaction.** The final step locks the volume, so that no new version lands, and every version it changes, then checks the mounts, uploads, merges and forks again. A restore, a fork, a tag, a write, an upload or a mount (any way a mount is made, a held optional mount's retry included) that started before that step and ends after it is refused: a restore, fork or tag of a redacted version with `410 version_redacted`, a restore or fork of a kept version whose image was scrubbed with `409 version_changed`, and a write, an upload or a mount built on a scrubbed version's old image with `409 base_changed`. The two `409`s are `retryable: true`: retry, and the call uses the new image. A held optional mount that gets `base_changed` stays held and is retried.
+- **One at a time.** A volume runs one redaction at a time (`409 redaction_in_progress`, retryable). A new version of the volume during the run refuses it with `409 volume_changed` and changes nothing: retry.
+- **The answer.** `200` with the redaction once it is done, or the refusal's own status, with the redaction in `redaction`. After 10 minutes it is `202`: read `GET /v1/volumes/{v}/redactions/{id}` until `state` is `done` or `failed`. `cleaning` means the versions are redacted and the last bucket writes are being retried. Until a scrubbed version's new `image.json` is in the bucket, Platinum keeps it in its database and every reader, the storage sweep included, uses that copy. A redaction record never holds file content: `removed_paths` lists the paths each version added or changed.
+- **A dry run** (`"dry_run": true`) computes the plan and changes nothing: the versions and their bases, the versions that hold the content (`live`, `residue_units`, `journal_units`), the ones it would scrub, the forks, the blockers, and in `refusal` the error a real run would get.
+- **Filesystems it reads.** A version whose filesystem keeps small files inside their inodes (the ext4 `inline_data` feature) is refused with `422 ext4_feature_unsupported`: those bytes are not in units the redaction can find. Volumes that Platinum formats do not use that feature. File data in the journal (a guest that mounts with `data=journal`) is counted as content and found in kept versions as above. A journal transaction that is not complete, or that a later one overwrote in part, is not read for the redacted version's content.
+- **Bytes at rest.** After a redaction, no image of the volume refers to the redacted units, and no mount may open a redacted version. The stored copies go on this schedule:
+  - Format 1 volumes: each unreferenced 1 MiB block is moved to trash by the daily storage sweep once it is 48 hours old, and deleted 48 hours later: within 4 days.
+  - Format 2 volumes: blocks are stored in packs that other blocks share. A pack is deleted when none of its blocks is referenced. A redacted block in a pack that still holds referenced blocks stays until the pack is rewritten, which Platinum does not do yet.
+  - Host block caches keep a copy until it is evicted. No API reads a block that no image refers to.
+  - A copy of the content made elsewhere is not part of the redaction: written to another volume, downloaded, or copied out by a source-bucket sync or a drive sync. A running sync pass is not a blocker: a pass that read the content before the redaction can copy it to its bucket or drive. Pause the sync, or delete the content there too.
+
 ## Limits
 
 | Limit | Value |
@@ -180,3 +225,16 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 | `tag_not_found` | 404 | `untag` named a tag the volume does not have. |
 | `quota_exceeded` | 403 | The volume is at its tag limit (`limit: "tags"`), or the organization at its volume limit (`limit: "volumes"`). |
 | `block_unsupported` | 422 | A block volume restores whole. Leave out `path`. |
+| `version_redacted` | 410 | The version was redacted. Its files are deleted; only `GET /commits/{id}` reads its tombstone. |
+| `content_still_live` | 409 | A redaction found the content in a kept version as live data. `holders` names each version and path. |
+| `content_in_fork` | 409 | A fork in another volume holds the content a redaction removes. `forks` names them. |
+| `redaction_blocked` | 409 | Mounts, uploads, merges or unflushed saves hold versions a redaction changes. `blockers` lists them. |
+| `not_redactable` | 422 | The version is the head, has no earlier version to compare with, or is a folder version named without the version its merge made (`merged_into`). |
+| `nothing_to_redact` | 422 | A named version changed only content its base already serves in a file. `versions` names it, its base and `added_by`, the kept version to redact instead. |
+| `redaction_too_large` | 422 | The kept versions are more than one redaction checks: 50,000 versions, 64 GiB of distinct data, or new images over the 112 MiB host answer. |
+| `ext4_feature_unsupported` | 422 | A version's filesystem keeps file data inside inodes (`inline_data`), which a redaction cannot find. |
+| `redaction_failed` | 502 | The host could not finish the redaction. Nothing changed. `redaction` holds the record. |
+| `redaction_in_progress` | 409 | Another redaction of the volume is running. Retry when it is done. |
+| `volume_changed` | 409 | The volume got a new version, or a kept version changed, while a redaction ran. Nothing changed. Retry. |
+| `version_changed` | 409 | A restore or fork copied a version whose image a redaction replaced meanwhile. Retry. |
+| `base_changed` | 409 | A write or a mount was built on a version's image that a redaction replaced. Retry. |
