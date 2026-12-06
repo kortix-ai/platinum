@@ -242,6 +242,19 @@ type Session struct {
 	// attribute invalidations in order, else 0. Set at every HELLO.
 	fileAttr atomic.Int64
 
+	// What the guest may hold of its files' attributes (attr_linux.go
+	// sentAttrs): the record by FUSE node id, the requests answering with
+	// attributes being served now, whether a READDIRPLUS was answered (its
+	// entries are not recorded, so no open trusts the record after one),
+	// the node id of each OPEN being served (by cancel channel), and how
+	// many opens kept the guest's attributes.
+	sentMu    sync.Mutex
+	sent      map[uint64]sentAttrs
+	attrBusy  atomic.Int64
+	plusSeen  atomic.Bool
+	openID    sync.Map
+	attrSkips atomic.Uint64
+
 	torn     sync.Once
 	done     chan struct{}
 	served   chan struct{}
@@ -549,7 +562,91 @@ func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 		r.s.byPath.Store(cancel, struct{}{})
 		defer r.s.byPath.Delete(cancel)
 	}
-	return r.RawFileSystem.GetAttr(cancel, in, out)
+	defer r.busy()()
+	st := r.RawFileSystem.GetAttr(cancel, in, out)
+	if st == fuse.OK {
+		r.s.noteAttrs(in.NodeId, &out.Attr)
+	}
+	return st
+}
+
+// The requests below answer with a file's attributes: each is counted in
+// attrBusy from before it reads them until its reply is recorded, and the
+// reply recorded before it is sent (attr_linux.go sentAttrs).
+
+func (r *rawFS) busy() func() {
+	r.s.attrBusy.Add(1)
+	return func() { r.s.attrBusy.Add(-1) }
+}
+
+func (r *rawFS) entry(st fuse.Status, out *fuse.EntryOut) fuse.Status {
+	if st == fuse.OK {
+		r.s.noteAttrs(out.NodeId, &out.Attr)
+	}
+	return st
+}
+
+func (r *rawFS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Lookup(cancel, h, name, out), out)
+}
+
+func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Create(cancel, in, name, out), &out.EntryOut)
+}
+
+func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Mknod(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Mkdir(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *fuse.EntryOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Link(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Symlink(cancel <-chan struct{}, h *fuse.InHeader, target, name string, out *fuse.EntryOut) fuse.Status {
+	defer r.busy()()
+	return r.entry(r.RawFileSystem.Symlink(cancel, h, target, name, out), out)
+}
+
+func (r *rawFS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	defer r.busy()()
+	st := r.RawFileSystem.SetAttr(cancel, in, out)
+	if st == fuse.OK {
+		r.s.noteAttrs(in.NodeId, &out.Attr)
+	}
+	return st
+}
+
+func (r *rawFS) Statx(cancel <-chan struct{}, in *fuse.StatxIn, out *fuse.StatxOut) fuse.Status {
+	defer r.busy()()
+	st := r.RawFileSystem.Statx(cancel, in, out)
+	r.s.unknownAttrs(in.NodeId)
+	return st
+}
+
+func (r *rawFS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	r.s.plusSeen.Store(true) // not offered (mountOptions); its entries are not recorded
+	return r.RawFileSystem.ReadDirPlus(cancel, in, out)
+}
+
+func (r *rawFS) Forget(nodeid, nlookup uint64) {
+	r.s.forgetAttrs(nodeid)
+	r.RawFileSystem.Forget(nodeid, nlookup)
+}
+
+// Open makes the open's node id known to the node (openNodeID).
+func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	r.s.openID.Store(cancel, in.NodeId)
+	defer r.s.openID.Delete(cancel)
+	return r.RawFileSystem.Open(cancel, in, out)
 }
 
 // OpenDir sets the reply's open flags to exactly what the node chose: the

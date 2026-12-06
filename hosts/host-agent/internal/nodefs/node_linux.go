@@ -380,6 +380,8 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	seen := n.s.evSeq.Load() // before the file is looked at (coveredByOpen)
 	var fh *file
 	keep := false
+	var cur attrKey // the file's attributes at the open, and whether settled
+	var curSettled bool
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		var again bool
@@ -416,6 +418,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 				return fs.ToErrno(err)
 			}
 			fh = newFile(n, hfd, r, flags)
+			cur, curSettled = keyOfStat(st), !replaced && settled(st)
 			if flags&syscall.O_APPEND == 0 {
 				// The stamp is the file's before an O_TRUNC: the truncation
 				// changes it, and the next open drops what this one cached.
@@ -442,7 +445,12 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if flags&syscall.O_TRUNC != 0 {
 		n.s.changedInode(n.volPath(), nil)
 	}
-	n.s.openedInval(n, seen, keep)
+	// Only a read-only open may leave the guest's attributes: any other
+	// may change them (O_TRUNC) or be followed by changes of its own.
+	id := n.s.openNodeID(ctx)
+	current := flags&(syscall.O_ACCMODE|syscall.O_TRUNC|syscall.O_APPEND) == syscall.O_RDONLY &&
+		n.s.guestHas(id, cur, curSettled)
+	n.s.openedInval(n, seen, keep, id, current)
 	return fh, openReplyFlags(flags, keep), 0
 }
 

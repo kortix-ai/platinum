@@ -1,8 +1,11 @@
 package nodefs
 
 import (
+	"context"
 	"syscall"
 	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs/nodefswire"
 )
@@ -56,8 +59,10 @@ func (s *Session) attrTimeout(mode uint32) time.Duration {
 // openedInval drops the attributes of n that the guest caches, ahead of the
 // OPEN reply being sent (see above). Nothing to do for a guest that does not
 // cache them. seen is the session's event number when the open began; kept
-// says the reply keeps the guest's cached pages.
-func (s *Session) openedInval(n *node, seen uint64, kept bool) {
+// says the reply keeps the guest's cached pages; id is the open's FUSE node
+// id, and current says what the guest holds of the attributes is the
+// file's now (guestHas), so they need not be dropped.
+func (s *Session) openedInval(n *node, seen uint64, kept bool, id uint64, current bool) {
 	if s.fileAttr.Load() == 0 {
 		return
 	}
@@ -69,6 +74,11 @@ func (s *Session) openedInval(n *node, seen uint64, kept bool) {
 			}
 		}
 	}
+	if current {
+		s.attrSkips.Add(1)
+		return
+	}
+	s.forgetAttrs(id) // before the invalidation: what is recorded after it may land after it
 	// A negative offset: attributes only, no pages (the open's KEEP_CACHE
 	// decision is what keeps or drops those).
 	n.NotifyContent(-1, 0)
@@ -84,4 +94,114 @@ func (s *Session) openedInval(n *node, seen uint64, kept bool) {
 // had before the open (TestGrowingFileIsVisibleToThePeerAtOnce).
 func (n *node) coveredByOpen(seq uint64) bool {
 	return n.s.fileAttr.Load() != 0 && seq <= n.openedAt.Load()
+}
+
+// What the guest may hold of a file's attributes, so an open can leave
+// them alone when they are the file's current ones.
+//
+// The invalidation openedInval sends is what makes the guest's first fstat
+// after an open ask the host, and so it costs a GETATTR round trip on every
+// open of every file: in a cold read (LOOKUP, OPEN, fstat, READ) the
+// attributes the LOOKUP just brought are dropped by the OPEN and fetched
+// again, unchanged. The session records the attributes of every reply that
+// carries a file's (LOOKUP, CREATE, MKNOD, LINK, GETATTR, SETATTR), per
+// FUSE node id, until the guest forgets the node or an open invalidates
+// them. A read-only open sends no invalidation when, at the open:
+//
+//   - no request that answers with attributes is being served in the
+//     session (attrBusy, read before the record), so every reply that could
+//     still reach the guest after this open's is in the record;
+//   - every reply recorded since the last invalidation carried the same
+//     attributes, and they are the file's now (size, times, mode, owner,
+//     links);
+//   - that stamp is settled (cache_linux.go): no later change can carry
+//     the same ctime.
+//
+// Whatever the guest then holds of the file's attributes, if anything
+// (they may have expired, and then its fstat asks), is the host's at the
+// open, as if it had asked after it. A reply the guest asked for before
+// one it applied is discarded by its kernel (attr_version), so no older
+// reply can land on top. Anything not known (no record, a STATX or
+// READDIRPLUS reply, a write or truncating open) still invalidates.
+type sentAttrs struct {
+	a     attrKey
+	mixed bool // replies since the last invalidation disagreed
+}
+
+type attrKey struct {
+	size, blocks                     uint64
+	mtime, ctime                     uint64
+	mtimensec, ctimensec             uint32
+	mode, nlink, uid, gid, rdev, ino uint32
+}
+
+func keyOfAttr(a *fuse.Attr) attrKey {
+	return attrKey{size: a.Size, blocks: a.Blocks, mtime: a.Mtime, ctime: a.Ctime,
+		mtimensec: a.Mtimensec, ctimensec: a.Ctimensec, mode: a.Mode, nlink: a.Nlink,
+		uid: a.Uid, gid: a.Gid, rdev: a.Rdev, ino: uint32(a.Ino)}
+}
+
+func keyOfStat(st *syscall.Stat_t) attrKey {
+	var a fuse.Attr
+	a.FromStat(st)
+	return keyOfAttr(&a)
+}
+
+// noteAttrs records that a reply about node id carries a.
+func (s *Session) noteAttrs(id uint64, a *fuse.Attr) {
+	if a.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return // only files are opened for I/O
+	}
+	k := keyOfAttr(a)
+	s.sentMu.Lock()
+	if s.sent == nil {
+		s.sent = make(map[uint64]sentAttrs)
+	}
+	if p, ok := s.sent[id]; !ok {
+		s.sent[id] = sentAttrs{a: k}
+	} else if !p.mixed && p.a != k {
+		s.sent[id] = sentAttrs{a: p.a, mixed: true}
+	}
+	s.sentMu.Unlock()
+}
+
+// unknownAttrs records that a reply about node id carried attributes the
+// record does not follow (STATX).
+func (s *Session) unknownAttrs(id uint64) {
+	s.sentMu.Lock()
+	if s.sent == nil {
+		s.sent = make(map[uint64]sentAttrs)
+	}
+	s.sent[id] = sentAttrs{mixed: true}
+	s.sentMu.Unlock()
+}
+
+// forgetAttrs drops node id's record: the guest forgot the node, or its
+// attributes are being invalidated.
+func (s *Session) forgetAttrs(id uint64) {
+	s.sentMu.Lock()
+	delete(s.sent, id)
+	s.sentMu.Unlock()
+}
+
+// guestHas says whether whatever the guest holds of node id's attributes
+// is cur, settled (see sentAttrs). Called after cur was read.
+func (s *Session) guestHas(id uint64, cur attrKey, settledNow bool) bool {
+	if !settledNow || id == 0 || s.attrBusy.Load() != 0 || s.plusSeen.Load() {
+		return false
+	}
+	s.sentMu.Lock()
+	p, ok := s.sent[id]
+	s.sentMu.Unlock()
+	return ok && !p.mixed && p.a == cur
+}
+
+// openNodeID is the FUSE node id of the OPEN served under ctx (rawFS.Open).
+func (s *Session) openNodeID(ctx context.Context) uint64 {
+	if fc, ok := ctx.(*fuse.Context); ok {
+		if v, ok := s.openID.Load(fc.Cancel); ok {
+			return v.(uint64)
+		}
+	}
+	return 0
 }
