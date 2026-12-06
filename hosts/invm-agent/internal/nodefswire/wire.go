@@ -184,6 +184,16 @@ type HelloMsg struct {
 // attributes briefly: it invalidates them ahead of every OPEN reply.
 const FeatureOrderedAttrInval uint32 = 1
 
+// FeatureOrderedStore: the relay hands the kernel a FUSE_NOTIFY_STORE in
+// line too, after the notifications before it and before any reply that
+// came after it on the wire. The server uses it to put a small file's bytes
+// in the guest's page cache ahead of the OPEN reply, which saves the READ
+// that would follow. Writing a store takes the file's page locks, which a
+// READ or WRITE in flight holds until its reply comes; the server sends one
+// only for a file the guest has no handle open on, so no such request can
+// be waiting behind it.
+const FeatureOrderedStore uint32 = 2
+
 // MaxAttachment bounds an attachment id.
 const MaxAttachment = 1024
 
@@ -303,6 +313,17 @@ const (
 // error field of a notification (unique 0); its body is fuse_notify_inval_inode_out
 // (ino u64, off i64, len i64).
 const NotifyInvalInode = 2
+
+// NotifyStore is the FUSE_NOTIFY_STORE code; its body is
+// fuse_notify_store_out (nodeid u64, offset u64, size u32, padding u32)
+// and the bytes.
+const NotifyStore = 4
+
+// IsStore reports whether notification p is a FUSE_NOTIFY_STORE.
+func IsStore(p []byte) bool {
+	return len(p) >= FuseOutHeaderLen+24 && binary.LittleEndian.Uint64(p[8:]) == 0 &&
+		int32(binary.LittleEndian.Uint32(p[4:])) == NotifyStore
+}
 
 // AttrOnlyInval reports whether notification p (a FUSE message with unique
 // 0) only invalidates an inode's attributes: FUSE_NOTIFY_INVAL_INODE with a

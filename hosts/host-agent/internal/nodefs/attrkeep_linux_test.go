@@ -16,8 +16,9 @@ import (
 )
 
 // The record of what the guest may hold (attr_linux.go sentAttrs): an open
-// trusts it only when every reply since the last invalidation agreed, the
-// stamp is settled, and nothing answering with attributes is in flight.
+// trusts it only when every reply since the last invalidation agreed and
+// the stamp is settled, and a reply that read the attributes before an open
+// left them, and disagrees with them, is stale. That is per node.
 func TestSentAttrsRecord(t *testing.T) {
 	s := &Session{}
 	a := fuse.Attr{Ino: 7, Size: 10, Mode: syscall.S_IFREG | 0o644, Nlink: 1, Ctime: 5}
@@ -25,11 +26,8 @@ func TestSentAttrsRecord(t *testing.T) {
 	if s.guestHas(1, cur, true) {
 		t.Fatal("nothing recorded, but trusted")
 	}
-	s.noteAttrs(1, &a)
-	s.noteAttrs(1, &a)
-	if !s.guestHas(1, cur, true) {
-		t.Fatal("one stamp recorded twice, not trusted")
-	}
+	s.noteAttrs(1, &a, s.attrStart())
+	s.noteAttrs(1, &a, s.attrStart())
 	if s.guestHas(1, cur, false) {
 		t.Fatal("unsettled stamp trusted")
 	}
@@ -38,26 +36,52 @@ func TestSentAttrsRecord(t *testing.T) {
 	if s.guestHas(1, keyOfAttr(&b), true) {
 		t.Fatal("trusted although the file changed since")
 	}
-	s.attrBusy.Add(1)
-	if s.guestHas(1, cur, true) {
-		t.Fatal("trusted while a reply with attributes is being made")
+	// Replies being made while an open leaves the attributes: one about
+	// node 1 that read older ones, one about node 3, one that read the same.
+	early, other, same := s.attrStart(), s.attrStart(), s.attrStart()
+	s.noteAttrs(3, &b, s.attrStart())
+	if !s.guestHas(1, cur, true) {
+		t.Fatal("one stamp recorded twice, not trusted (with replies about it in flight)")
 	}
-	s.attrBusy.Add(-1)
-	s.noteAttrs(1, &b) // a reply that disagrees: the guest may hold either
+	if !s.guestHas(3, keyOfAttr(&b), true) {
+		t.Fatal("node 3 not trusted while replies about node 1 are in flight")
+	}
+	if s.noteAttrs(1, &a, same) {
+		t.Fatal("a reply carrying the attributes the open left is stale")
+	}
+	if s.noteAttrs(3, &b, other) {
+		t.Fatal("node 3's reply stale")
+	}
+	if !s.noteAttrs(1, &b, early) {
+		t.Fatal("a reply that read other attributes before the open left them is not stale")
+	}
+	if s.guestHas(1, cur, true) {
+		t.Fatal("trusted after a stale reply")
+	}
+	if s.noteAttrs(1, &b, s.attrStart()) || !s.guestHas(1, keyOfAttr(&b), true) {
+		t.Fatal("the record did not restart after a stale reply")
+	}
+	late := s.attrStart() // after that open: never stale
+	if s.noteAttrs(1, &a, late) {
+		t.Fatal("a reply begun after the open is stale")
+	}
 	if s.guestHas(1, cur, true) || s.guestHas(1, keyOfAttr(&b), true) {
 		t.Fatal("trusted after two different replies")
 	}
 	s.forgetAttrs(1)
-	s.noteAttrs(1, &b)
+	s.noteAttrs(1, &b, s.attrStart())
 	if !s.guestHas(1, keyOfAttr(&b), true) {
 		t.Fatal("not trusted after the record restarted")
 	}
-	s.unknownAttrs(1)
+	if !s.unknownAttrs(1, late) {
+		t.Fatal("a STATX begun before the open left the attributes is not stale")
+	}
+	s.unknownAttrs(1, s.attrStart())
 	if s.guestHas(1, keyOfAttr(&b), true) {
 		t.Fatal("trusted after a STATX reply")
 	}
 	d := fuse.Attr{Mode: syscall.S_IFDIR | 0o755}
-	s.noteAttrs(2, &d)
+	s.noteAttrs(2, &d, s.attrStart())
 	if s.guestHas(2, keyOfAttr(&d), true) {
 		t.Fatal("a directory is recorded")
 	}
@@ -164,5 +188,52 @@ func TestAnOpenSeesAHostChangeTheGuestWasNotToldOf(t *testing.T) {
 		if st.Size != int64(len(want)) || !bytes.Equal(got, want) {
 			t.Fatalf("round %d: fstat size %d, read %q; want %d bytes %q", i, st.Size, got, len(want), want)
 		}
+	}
+}
+
+// Readers of different files in parallel keep the attributes their lookups
+// brought: what an open checks for in-flight replies is per file, so the
+// lookups of the other readers do not make it invalidate.
+func TestParallelReadersKeepTheirAttributes(t *testing.T) {
+	needFuse(t)
+	root := t.TempDir()
+	const readers, per = 8, 100
+	for r := 0; r < readers; r++ {
+		os.Mkdir(filepath.Join(root, fmt.Sprint(r)), 0o755)
+		for i := 0; i < per; i++ {
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprint(r), fmt.Sprintf("f%d", i)), bytes.Repeat([]byte{'a'}, 100+i), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	time.Sleep(20 * time.Millisecond) // settled
+	g := mountGuest(t, newTestHub(), Options{Root: root})
+	skips := g.sess.attrSkips.Load()
+	var wg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				p := g.path(filepath.Join(fmt.Sprint(r), fmt.Sprintf("f%d", i)))
+				fd, err := openFd(p, unix.O_RDONLY, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				got, err := readAllFd(fd, p)
+				unix.Close(fd)
+				if err != nil || len(got) != 100+i {
+					t.Errorf("%s: read %d bytes, %v", p, len(got), err)
+					return
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+	kept := g.sess.attrSkips.Load() - skips
+	t.Logf("%d parallel cold reads: %d opens kept the attributes", readers*per, kept)
+	if kept < readers*per*9/10 {
+		t.Fatalf("%d of %d opens kept the attributes, want nearly all", kept, readers*per)
 	}
 }

@@ -45,6 +45,7 @@ func (s *Session) setFeatures(f uint32) {
 		t = fileAttrTimeout
 	}
 	s.fileAttr.Store(int64(t))
+	s.storeOK.Store(f&nodefswire.FeatureOrderedStore != 0)
 }
 
 // attrTimeout is how long the guest may cache the attributes of an object
@@ -108,9 +109,6 @@ func (n *node) coveredByOpen(seq uint64) bool {
 // FUSE node id, until the guest forgets the node or an open invalidates
 // them. A read-only open sends no invalidation when, at the open:
 //
-//   - no request that answers with attributes is being served in the
-//     session (attrBusy, read before the record), so every reply that could
-//     still reach the guest after this open's is in the record;
 //   - every reply recorded since the last invalidation carried the same
 //     attributes, and they are the file's now (size, times, mode, owner,
 //     links);
@@ -123,9 +121,21 @@ func (n *node) coveredByOpen(seq uint64) bool {
 // one it applied is discarded by its kernel (attr_version), so no older
 // reply can land on top. Anything not known (no record, a STATX or
 // READDIRPLUS reply, a write or truncating open) still invalidates.
+//
+// What is left is a reply about the node that was being made while the
+// open looked: it read the attributes before the open did (so they may be
+// older than the open's) and is recorded after. Every request answering
+// with attributes takes a number from attrSeq before it reads them, and an
+// open that leaves the attributes notes the number current then
+// (sentAttrs.skip). A reply numbered at or below that whose attributes are
+// not the ones the open left is stale: the host invalidates the node's
+// attributes before the reply is sent, so the guest kernel discards it and
+// asks again. This is per node: readers of other files in parallel keep
+// their opens' savings.
 type sentAttrs struct {
 	a     attrKey
-	mixed bool // replies since the last invalidation disagreed
+	mixed bool   // replies since the last invalidation disagreed
+	skip  uint64 // attrSeq when an open last left the attributes as a
 }
 
 type attrKey struct {
@@ -147,33 +157,53 @@ func keyOfStat(st *syscall.Stat_t) attrKey {
 	return keyOfAttr(&a)
 }
 
-// noteAttrs records that a reply about node id carries a.
-func (s *Session) noteAttrs(id uint64, a *fuse.Attr) {
+// attrStart numbers a request that answers with attributes, before it
+// reads them (see sentAttrs).
+func (s *Session) attrStart() uint64 { return s.attrSeq.Add(1) }
+
+// noteAttrs records that a reply about node id carries a, read by a
+// request numbered start. It says whether the reply is stale (see
+// sentAttrs): the caller must then invalidate the node's attributes before
+// the reply is sent (staleAttrs). The record then restarts.
+func (s *Session) noteAttrs(id uint64, a *fuse.Attr, start uint64) (stale bool) {
 	if a.Mode&syscall.S_IFMT != syscall.S_IFREG {
-		return // only files are opened for I/O
+		return false // only files are opened for I/O
 	}
 	k := keyOfAttr(a)
 	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
 	if s.sent == nil {
 		s.sent = make(map[uint64]sentAttrs)
 	}
-	if p, ok := s.sent[id]; !ok {
+	p, ok := s.sent[id]
+	switch {
+	case !ok:
 		s.sent[id] = sentAttrs{a: k}
-	} else if !p.mixed && p.a != k {
-		s.sent[id] = sentAttrs{a: p.a, mixed: true}
+	case start <= p.skip && p.a != k:
+		delete(s.sent, id)
+		return true
+	case !p.mixed && p.a != k:
+		p.mixed = true
+		s.sent[id] = p
 	}
-	s.sentMu.Unlock()
+	return false
 }
 
 // unknownAttrs records that a reply about node id carried attributes the
-// record does not follow (STATX).
-func (s *Session) unknownAttrs(id uint64) {
+// record does not follow (STATX), read by a request numbered start. It
+// says whether the reply may be stale, as noteAttrs.
+func (s *Session) unknownAttrs(id uint64, start uint64) (stale bool) {
 	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
 	if s.sent == nil {
 		s.sent = make(map[uint64]sentAttrs)
 	}
+	if p, ok := s.sent[id]; ok && start <= p.skip {
+		delete(s.sent, id)
+		return true
+	}
 	s.sent[id] = sentAttrs{mixed: true}
-	s.sentMu.Unlock()
+	return false
 }
 
 // forgetAttrs drops node id's record: the guest forgot the node, or its
@@ -185,15 +215,30 @@ func (s *Session) forgetAttrs(id uint64) {
 }
 
 // guestHas says whether whatever the guest holds of node id's attributes
-// is cur, settled (see sentAttrs). Called after cur was read.
+// is cur, settled (see sentAttrs). Called after cur was read, by an open
+// that then leaves them: a yes is noted as that open's skip.
 func (s *Session) guestHas(id uint64, cur attrKey, settledNow bool) bool {
-	if !settledNow || id == 0 || s.attrBusy.Load() != 0 || s.plusSeen.Load() {
+	if !settledNow || id == 0 || s.plusSeen.Load() {
 		return false
 	}
 	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
 	p, ok := s.sent[id]
-	s.sentMu.Unlock()
-	return ok && !p.mixed && p.a == cur
+	if !ok || p.mixed || p.a != cur {
+		return false
+	}
+	p.skip = s.attrSeq.Load()
+	s.sent[id] = p
+	return true
+}
+
+// staleAttrs invalidates node id's attributes in the guest, ahead of a
+// reply noteAttrs found stale.
+func (s *Session) staleAttrs(id uint64) {
+	s.attrStale.Add(1)
+	if srv := s.server; srv != nil {
+		srv.InodeNotify(id, -1, 0)
+	}
 }
 
 // openNodeID is the FUSE node id of the OPEN served under ctx (rawFS.Open).

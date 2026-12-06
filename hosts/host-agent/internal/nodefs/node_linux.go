@@ -382,6 +382,8 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	keep := false
 	var cur attrKey // the file's attributes at the open, and whether settled
 	var curSettled bool
+	var store bool // send the file's bytes ahead of the reply (store_linux.go)
+	var at syscall.Stat_t
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		var again bool
@@ -423,7 +425,11 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 				// The stamp is the file's before an O_TRUNC: the truncation
 				// changes it, and the next open drops what this one cached.
 				// A replaced file's pages are never the guest's cached ones.
-				fh.hold, keep, _ = n.cache.opened(st, !replaced && flags&syscall.O_TRUNC == 0)
+				fh.hold, keep, _, store = n.cache.openedStore(st, !replaced && flags&syscall.O_TRUNC == 0,
+					n.mayStore(flags, st, replaced))
+				at = *st
+			} else {
+				n.cache.usedBy()
 			}
 			return 0
 		})
@@ -439,6 +445,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	n.s.staleDone(ctx, n.rel())
 	if errno := n.s.addFile(fh); errno != 0 {
+		if store {
+			fh.hold.storeDone(false)
+		}
 		fh.close()
 		return nil, 0, errno
 	}
@@ -451,6 +460,17 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	current := flags&(syscall.O_ACCMODE|syscall.O_TRUNC|syscall.O_APPEND) == syscall.O_RDONLY &&
 		n.s.guestHas(id, cur, curSettled)
 	n.s.openedInval(n, seen, keep, id, current)
+	if store {
+		// Only when the guest's attributes are current: its size is the
+		// file's, so the bytes stored are all it can read (a stale larger
+		// size would expose pages past them, and a size refresh would
+		// drop the stored pages anyway).
+		if current && n.storeAhead(fh, id, &at) {
+			keep = true
+		} else {
+			fh.hold.storeDone(false)
+		}
+	}
 	return fh, openReplyFlags(flags, keep), 0
 }
 
@@ -739,6 +759,8 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		fh = newFile(cn, hfd, r, flags)
 		if flags&syscall.O_APPEND == 0 {
 			fh.hold, _, _ = cn.cache.opened(&st, false)
+		} else {
+			cn.cache.usedBy()
 		}
 		return 0
 	})

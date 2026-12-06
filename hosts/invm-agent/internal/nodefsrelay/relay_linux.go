@@ -25,8 +25,9 @@
 // stdio and Python run on every file they open, is one).
 //
 // Notifications are written to the kernel from a goroutine of their own,
-// except one that only invalidates an inode's attributes, which is written
-// in line, before any reply after it (nodefswire.FeatureOrderedAttrInval).
+// except one that only invalidates an inode's attributes and a store of a
+// file's bytes, which are written in line, before any reply after them
+// (nodefswire.FeatureOrderedAttrInval, FeatureOrderedStore).
 package nodefsrelay
 
 import (
@@ -227,7 +228,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
-		Features: nodefswire.FeatureOrderedAttrInval}
+		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -555,7 +556,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 			return nodefswire.ErrMalformed
 		}
 		if h.Seq == 0 {
-			if nodefswire.AttrOnlyInval(p) {
+			if nodefswire.AttrOnlyInval(p) || nodefswire.IsStore(p) {
 				// In line, so it reaches the kernel before the reply the
 				// server sent after it (FeatureOrderedAttrInval), and after
 				// the notifications the server sent before it: one of
@@ -563,8 +564,11 @@ func (r *Relay) readLoop(conn net.Conn) error {
 				// discard the attributes its first GETATTR after the open
 				// brings (they raced an invalidation), and a read would use
 				// the size from before. Waiting is bounded as for a lock
-				// reply. It cannot block itself: it drops attributes only,
-				// no pages. ENOENT: the kernel no longer has the inode.
+				// reply. An invalidation cannot block itself: it drops
+				// attributes only, no pages. A store takes page locks, and
+				// the server sends one only for a file the guest has no
+				// handle open on (FeatureOrderedStore), so no READ or WRITE
+				// holds them. ENOENT: the kernel no longer has the inode.
 				r.waitNotes()
 				if writeDev(r.dev, p) == unix.ENODEV {
 					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
