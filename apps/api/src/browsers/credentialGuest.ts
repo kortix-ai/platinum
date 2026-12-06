@@ -78,6 +78,13 @@ export const RESTRICTED_MARK = 'pt-private-contexts-v1';
 export const PRIVATE_DIR = '/var/lib/pt-browser-launch/private-contexts';
 /** The most forms one login goes through. */
 export const MAX_STEPS = 5;
+/** The script stops a login at this age (login_timeout), closing its tab as it always does, before the
+ *  control plane's exec timeout kills it (credentials.ts LOGIN_TIMEOUT_MS): a killed script leaves the
+ *  tab to Chromium's dispose with the page's script still on, free to send what was typed as it goes.
+ *  Room below that for close (CLOSE_WAIT_MS twice) and the exit. */
+export const LOGIN_DEADLINE_MS = 100_000;
+/** The longest close() waits on the page's renderers at each step: a page that never yields answers nothing. */
+export const CLOSE_WAIT_MS = 5_000;
 
 export const CREDENTIAL_GUEST_SCRIPT = String.raw`
 'use strict';
@@ -90,6 +97,9 @@ const FILTER_FILE = process.env.PT_CDP_FILTER_FILE || '/var/lib/pt-browser-launc
 const PRIVATE_DIR = process.env.PT_CDP_PRIVATE_DIR || ${JSON.stringify(PRIVATE_DIR)};
 const MARK = ${JSON.stringify(RESTRICTED_MARK)};
 const MAX_STEPS = ${MAX_STEPS};
+/** PT_LOGIN_DEADLINE_MS may only shorten it (tests). */
+const DEADLINE_MS = Math.min(Number(process.env.PT_LOGIN_DEADLINE_MS) || Infinity, ${LOGIN_DEADLINE_MS}), CLOSE_WAIT_MS = ${CLOSE_WAIT_MS};
+const STARTED = Date.now();
 const CALL_MS = 20000, LOAD_MS = 20000, SETTLE_MS = 700, REACT_MS = 2500, AFTER_MS = 10000;
 const WORLD = 'pt-credentials';
 
@@ -353,13 +363,17 @@ async function openTab(cdp, ctx, origins) {
       await done; state.loaded = null;
       await sleep(SETTLE_MS);
     },
-    // The page runs no more script before it is closed: what it would send as it goes (a timer's
-    // tick, a pagehide or unload handler's keepalive request) leaves once the tab's requests are no
-    // longer refused, and a request paused as the session ends goes on. A round trip after it answers
-    // whatever was paused before.
+    // The page runs no more script before it is closed, in none of its frames (sessions: the tab's and
+    // each out-of-process frame's, another renderer the page can hand a value by postMessage): what it
+    // would send as it goes (a timer's tick, a pagehide or unload handler's keepalive request) leaves
+    // once the tab's requests are no longer refused, and a request paused as a session ends goes on.
+    // A round trip to each session's Fetch after it answers whatever was paused before (Fetch.enable
+    // again, as set: the browser answers it, where a renderer call waits out a pending navigation). A
+    // page that never yields answers nothing and runs nothing more: each step waits at most CLOSE_WAIT_MS.
     async close() {
-      await cdp.send('Emulation.setScriptExecutionDisabled', { value: true }, s).catch(() => {});
-      await cdp.send('Page.getFrameTree', {}, s).catch(() => {});
+      const all = (method, params) => Promise.race([Promise.all([...sessions].map((x) => cdp.send(method, params, x).catch(() => {}))), sleep(CLOSE_WAIT_MS)]);
+      await all('Emulation.setScriptExecutionDisabled', { value: true });
+      await all('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
       await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
     },
   };
@@ -650,9 +664,15 @@ async function login(tab, p) {
     nameContext(ctx);
     await untouched(cdp, ctx, null);
     const tab = await openTab(cdp, ctx, p.origins);
-    let r;
-    try { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); r = await login(tab, p); }
-    finally { await tab.close(); }
+    let r, timer;
+    try {
+      // At DEADLINE_MS the login stops where it is, and its tab is closed below as always.
+      const work = (async () => { await proveHidden(tab.targetId, ctx); await untouched(cdp, ctx, tab.targetId); return login(tab, p); })();
+      work.catch(() => {});
+      r = await Promise.race([work, new Promise((_, stop) => {
+        timer = setTimeout(() => stop(new Stop('login_timeout', 'the login did not finish in ' + Math.round(DEADLINE_MS / 1000) + ' s; it was stopped and its tab closed')), DEADLINE_MS - (Date.now() - STARTED));
+      })]);
+    } finally { clearTimeout(timer); await tab.close(); }
     p.password = p.username = ''; p.totp = null;
     if (r.status === 'logged_in') r.cookies = await copyCookies(cdp, ctx);
     out({ ok: true, ...r });
