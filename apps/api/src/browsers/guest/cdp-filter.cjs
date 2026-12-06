@@ -980,16 +980,27 @@ function loopbackListener() {
     s.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${s.address().port}/`, hits: () => hits, close: () => s.close() }));
   });
 }
-/** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, and close. */
-function untrustedSite() {
+/** How long the proof's TLS server waits for PROOF_PORT while something else holds it. */
+const PROOF_BIND_MS = 2000;
+/** A TLS server on 127.0.0.1 with a certificate no one signed (selfSignedCert): its URL, close, and
+ *  how its port was bound ({ port, tries, inUse }). Only PROOF_PORT: it is one of the three ports the
+ *  guest's network rules let Chromium reach (image.ts restrictedNetScript), so any other port would
+ *  be refused to Chromium and fail the proof. While PROOF_PORT is in use (an earlier proof's server
+ *  still closing) the bind is tried again every 50 ms for PROOF_BIND_MS, then fails; never another
+ *  port. PT_PROOF_PORT=0 (a test without the rules) takes the port the kernel picks. */
+function untrustedSite(port = PROOF_PORT, waitMs = PROOF_BIND_MS) {
   return new Promise((resolve, reject) => {
     const s = require('https').createServer(selfSignedCert(), (q, r) => r.end('untrusted'));
     s.on('tlsClientError', () => {});
-    // A port of its own that the guest's network rules let Chromium reach (image.ts restrictedNetScript);
-    // another is taken only when it is in use, as a test that runs several guests in one namespace does.
-    const up = () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close() });
-    s.once('error', (e) => { if (e && e.code === 'EADDRINUSE' && PROOF_PORT) { s.removeAllListeners('error'); s.on('error', reject); s.listen(0, '127.0.0.1', up); } else reject(e); });
-    s.listen(PROOF_PORT, '127.0.0.1', up);
+    const end = Date.now() + waitMs;
+    let tries = 0, inUse = false;
+    const up = () => resolve({ url: `https://127.0.0.1:${s.address().port}/`, close: () => s.close(), bind: { port: s.address().port, tries, inUse } });
+    const bind = () => { tries++; s.listen(port, '127.0.0.1', up); };
+    s.on('error', (e) => {
+      if (e && e.code === 'EADDRINUSE' && port && Date.now() < end) { inUse = true; setTimeout(bind, 50); return; }
+      reject(Object.assign(e || new Error('the proof site could not listen'), { bind: { port, tries, inUse } }));
+    });
+    bind();
   });
 }
 /** On a certificate warning page: whether it offers a way past it ("true"/"false"), as its own
@@ -1013,17 +1024,26 @@ function provePolicy(port, path, opts = {}) {
   return new Promise((resolve) => {
     let ws = null, done = false, id = 0, targetId = null, site = null, local = null;
     const pend = new Map();
+    // Each step's time in ms, and the step a failed proof stopped at, for one log line (opts.log).
+    const t0 = Date.now(), steps = {};
+    let at = t0, step = 'connect', bound = null;
+    const took = (name) => { const now = Date.now(); steps[name] = now - at; at = now; };
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (opts.log) {
+        const b = bound ? ` port=${bound.port} (tries ${bound.tries}, in use: ${bound.inUse ? 'yes' : 'no'})` : '';
+        opts.log(`restricted CDP: policy proof ${ok ? 'passed' : `failed at ${step}`} in ${Date.now() - t0} ms: `
+          + Object.entries(steps).map(([k, v]) => `${k}=${v}`).join(' ') + b);
+      }
       if (site) site.close();
       if (local) local.close();
       try { if (targetId && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Target.closeTarget', params: { targetId } })); } catch { /* closing */ }
       setTimeout(() => { try { ws.close(); } catch { /* closing */ } }, 100);
       resolve(ok);
     };
-    const timer = setTimeout(() => finish(false), PROOF_MS);
+    const timer = setTimeout(() => { steps[`${step}_timeout`] = Date.now() - at; finish(false); }, PROOF_MS);
     const call = (method, params, sessionId) => new Promise((r) => {
       const i = ++id;
       pend.set(i, r);
@@ -1040,33 +1060,48 @@ function provePolicy(port, path, opts = {}) {
     };
     ws.onopen = async () => {
       try {
+        took('connect');
+        step = 'target';
         let t = await call('Target.createTarget', { url: 'about:blank', hidden: true, background: true });
         if (t.error) t = await call('Target.createTarget', { url: 'about:blank', background: true });
         targetId = t.result && t.result.targetId;
+        step = 'attach';
         const a = targetId ? await call('Target.attachToTarget', { targetId, flatten: true }) : null;
         const s = a && a.result && a.result.sessionId;
+        took('target');
         if (!s) return finish(false);
         call('Runtime.runIfWaitingForDebugger', {}, s);
-        for (const url of proofUrls(port)) {
+        for (const [name, url] of [['devtools', proofUrls(port)[0]], ['file', proofUrls(port)[1]]]) {
+          step = name;
           const r = await call('Page.navigate', { url }, s);
+          took(name);
           if (!r.result || r.result.errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return finish(false);
         }
         if (opts.net !== false) {
           // The network rules: refused, the connection never reaches the server (net::ERR_CONNECTION_REFUSED).
+          step = 'loopback';
           local = await loopbackListener();
           const r = await call('Page.navigate', { url: local.url }, s);
+          took('loopback');
           if (local.hits() || !r.result || !r.result.errorText) return finish(false);
         }
-        site = await untrustedSite();
+        step = 'site';
+        site = await untrustedSite().catch((e) => { bound = e && e.bind; throw e; });
+        bound = site.bind;
+        took('site');
+        step = 'tls';
         const r = await call('Page.navigate', { url: site.url }, s);
+        took('tls');
         if (!r.result || r.result.errorText !== 'net::ERR_CERT_AUTHORITY_INVALID') return finish(false);
         // The warning page's script has its settings once it has loaded.
+        step = 'warning';
         let overridable = '';
         for (let i = 0; i < 40 && overridable !== 'true' && overridable !== 'false'; i++) {
           if (i) await new Promise((w) => setTimeout(w, 25));
           const e = await call('Runtime.evaluate', { expression: OVERRIDABLE, returnByValue: true }, s);
           overridable = e.result && e.result.result ? e.result.result.value : '';
         }
+        took('warning');
         finish(overridable === 'false');
       } catch { finish(false); }
     };
@@ -1229,7 +1264,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
     if (!ready()) return;
     try { for (const f of held.splice(0)) f(); } catch (e) { close(e.message); }
   };
-  (opts.prove || policyProven)(opts.port || DEVTOOLS_PORT).then((ok) => ok === true, () => false).then((ok) => { policy = ok; flush(); });
+  (opts.prove || policyProven)(opts.port || DEVTOOLS_PORT, { log }).then((ok) => ok === true, () => false).then((ok) => { policy = ok; flush(); });
   watch = (opts.watch || watchTargets)(opts.port || DEVTOOLS_PORT, () => {
     clearTimeout(watchTimer);
     watching = true;
@@ -1307,7 +1342,7 @@ function relay(client, upstream, head, log = () => {}, opts = {}) {
 module.exports = {
   relay, command, event, answerPassesAsIs, passesUnread, historyAnswer, newState, watchTargets, policyProven, provePolicy, webTarget, webUrl, publicHttpUrl, publicHttp,
   privateContext, METHODS, CHECKS, RESTRICTED, NEVER, NEEDLES, MAX_CLIENT_MESSAGE, DOWNLOAD_DIR, UPLOAD_DIR, DEVTOOLS_PORT, PRIVATE_DIR,
-  selfSignedCert, GENERATION, GENERATION_METHOD,
+  selfSignedCert, untrustedSite, PROOF_BIND_MS, GENERATION, GENERATION_METHOD,
   CONTEXT_PARAMS, CONTEXT_EVENTS, OBJECT_EVENTS, OBJECT_ANSWERS, objectIdsOf,
   PROOF_PORT,
 };

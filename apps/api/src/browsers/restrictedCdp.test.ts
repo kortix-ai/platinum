@@ -109,8 +109,10 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // only when the CDP proxy passes fastAnswers, which only a browser created with the flag's env does.
 // So does the wave-3 check's fix (still 4, unreleased): no event names a private target or context,
 // one only the discovery session saw included, no command names one, and a deeply nested sessionId
-// is not walked.
-const PINNED = { generation: 4, filter: '9744dde07b9915be5057d9abea5da5519b0a9eb9e67809c6ccceeb260b2ee639', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
+// is not walked. So does the proof's own port fix: its TLS site waits for PROOF_PORT instead of
+// taking a port the rules refuse, and each proof logs its steps' times; a running browser was already
+// proven and need not get it.
+const PINNED = { generation: 4, filter: 'ab09f661ba5a00f74a8bb49ab116698d9681ffc5223382c6f05d3c5efaf6288a', policy: 'c7964fa10de6b815cc533daefad86d921158cfefb5821d040b1296831b184740' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 test('the filter generation is pinned to the filter and policy it stands for', () => {
