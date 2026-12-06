@@ -117,7 +117,9 @@ def _full_profile_archive(ctx):
 
 ORIGIN = "https://full-profile.giga.example"
 
-# node -e <this> set|get <origin>: drives Chromium's own DevTools port (127.0.0.1:9222) in the guest.
+# node -e <this> set|get <origin>: drives Chromium's own DevTools port (127.0.0.1:9222) in the guest. A
+# create may answer before Chromium listens there (its CDP URL waits for it; this port does not), so the
+# driver waits for the port, up to 30 s, before it fails.
 _DRIVER = r"""
 const [mode, origin] = process.argv.slice(1);
 const SET = `(async () => {
@@ -135,7 +137,12 @@ const GET = `(async () => {
   return { cookie: document.cookie, localStorage: localStorage.getItem('giga_ls'), indexedDB: idb };
 })()`;
 (async () => {
-  const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
+  const end = Date.now() + 30000;
+  let v;
+  for (;;) {
+    try { v = await (await fetch('http://127.0.0.1:9222/json/version')).json(); break; }
+    catch (e) { if (Date.now() > end) throw e; await new Promise((r) => setTimeout(r, 250)); }
+  }
   const ws = new WebSocket(v.webSocketDebuggerUrl);
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   let id = 0; const pend = new Map(); let onEvent = () => {};
@@ -158,16 +165,20 @@ const GET = `(async () => {
   console.log(JSON.stringify(r.result && r.result.result ? r.result.result.value : r));
   await send('Target.closeTarget', { targetId });
   process.exit(0);
-})().catch((e) => { console.log(JSON.stringify({ error: String(e) })); process.exit(1); });
+})().catch((e) => { console.log(JSON.stringify({ error: String(e) + (e && e.cause ? ` (${e.cause})` : '') })); process.exit(1); });
 """
 
 
 def _drive(ctx, sid, mode):
-    out, _, _ = ctx.exec(sid, ["node", "-e", _DRIVER, mode, ORIGIN], timeout_ms=45000)
+    # check_rc=False: a failed exec's message would be the whole script; the driver's own error says why.
+    out, rc, _ = ctx.exec(sid, ["node", "-e", _DRIVER, mode, ORIGIN], timeout_ms=75000, check_rc=False)
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        got = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise Fail(f"the page driver ({mode}) answered {out[-200:]!r}")
+        got = None
+    if rc != 0 or got is None:
+        raise Fail(f"the page driver ({mode}) exit {rc}: {out[-200:]!r}")
+    return got
 
 
 @check("browsers.full_profile", "browsers", kind="correctness", cost="heavy", serial=True)

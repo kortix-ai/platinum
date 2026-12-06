@@ -4,6 +4,7 @@ import {
   CHROME_FULL_VERSION, PLATFORMS, SUPPORTED_COUNTRIES, chromeBrands, checkFingerprintInput, countryPlace, countryZones, effectiveTypeOf, fingerprintEnv, fingerprintFor, heapLimitFor, siteFigures,
   HEADLESS_FRAME_HEIGHT, VIEWPORT_LIMITS, viewportEnv, viewportError, withViewport,
 } from './fingerprint';
+import { CHROMIUM_FLAGS } from './image';
 import { GL } from './webglProfile';
 
 test('the same seed draws the same machine; another seed, another one', () => {
@@ -158,6 +159,16 @@ test('every generated country draws a zone in that country and leads with its ma
       expect(Intl.getCanonicalLocales(f.languages[0])).toEqual([f.languages[0]]);
     }
   }
+});
+
+test('the frame around a viewport is the toolbar alone while the guest hides Chrome for Testing\'s bar', () => {
+  // The pinned build draws 87 px of tab strip and toolbar (Dev, 2026-12-06: 800x600, 1280x720 and 1920x1080,
+  // with a fingerprint and without). Its "automated testing" bar adds 56 (143) only when shown; with
+  // --disable-infobars it is not, and a frame of 143 made every viewport create read 56 px taller than asked.
+  expect(CHROMIUM_FLAGS).toContain('--disable-infobars');
+  expect(HEADLESS_FRAME_HEIGHT).toBe(87);
+  expect(withViewport(fingerprintFor('brw_vp_frame', { platform: 'linux' }), { width: 1280, height: 720 }).window).toEqual({ width: 1280, height: 807 });
+  expect(viewportEnv({ width: 1280, height: 720 }).PT_BROWSER_WINDOW).toBe('1280,807');
 });
 
 test('a viewport sizes the window around it, on a screen that holds the window in its work area', () => {
