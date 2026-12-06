@@ -120,13 +120,13 @@ type leaseTable struct {
 	mu     sync.Mutex
 	byPath map[string]*dirLease
 	keys   map[string]*subKey
-	busy   map[string]int // directories a request is changing (touch)
-	trees  map[string]int // directories a request is moving or removing (touchTree)
-	n      atomic.Int64   // len(byPath)
-	frozen atomic.Int32   // a Reroot is moving the root: no grants
+	busy   map[string]int    // directories a request is changing (touch)
+	trees  map[string]int    // directories a request is moving or removing (touchTree)
+	n      atomic.Int64      // len(byPath)
+	frozen atomic.Int32      // a Reroot is moving the root: no grants
 	seqs   map[string]uint64 // the latest term the host client gave, by lease
 	gone   map[string]uint64 // the terms let go of, by lease (a grant asked before is void)
-	revoke atomic.Uint64  // NoteRevoke refs
+	revoke atomic.Uint64     // NoteRevoke refs
 }
 
 func (h *Hub) leasesOf(key string) *leaseTable {
