@@ -81,6 +81,37 @@
       "command": "cd apps/api && bun test src/runners/apiCaches.int.test.ts (13 pass) and src/runners/apiRunners.int.test.ts (9 pass), throwaway Postgres",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_oidc.py::auth.oidc_trust_lifecycle",
+      "kind": "giga",
+      "command": "folded from #4042 (4042-oidc-ci-login.json), run on #4042's own lane: GIGA_TARGETS=targets.json (local4042 = http://127.0.0.1:3842, an owner key with scope *) python3 verify/giga/giga.py run --target local4042 --check auth.oidc_trust_lifecycle against a CP from this branch on :3842 (5 of 5 PASS)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With server.ts from feat/runners-compute-split-ttl (no OIDC routes): FAIL, POST /v1/auth/oidc/trusts -> HTTP 404 no such route. With only trustMaker reverted to auth.userId ?? auth.apiKeyId: FAIL, created_by 'usr_giga4042', wanted the key's key_ id."
+    },
+    {
+      "id": "verify/giga/checks_clients.py::clients.sdk_sandbox_ttl",
+      "kind": "giga",
+      "command": "folded from #4041 (4041-runner-oidc-ttl-clients.json), run on #4041's own lane: python3 verify/giga/giga.py run --target local4041 --check clients.sdk_sandbox_ttl (6 of 6 pass against this commit's CP, run locally)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base branch's Python SDK, 6 of 6 runs failed: _Sandboxes.update() got an unexpected keyword argument 'ttl_seconds'."
+    },
+    {
+      "id": "verify/giga/checks_ci_buildkite.py::ci_buildkite.cache_paths_match_api",
+      "kind": "giga",
+      "command": "folded from #4036 (4036-buildkite-scaler.json), run on #4036's own lane: cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api (rig control plane, dev org key, bun 1.4.5 on PATH; without bun or packages/ci-buildkite on the giga box (lane, 70d89d925) it holds only the live API to the 11-refused/4-accepted table over HTTP, metric \u2026",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With src/ and examples from 610cf29f8 the scaler started with all 11 paths the API refused (/var, /root, /usr, /etc, /run, traversal, empty segment, trailing slash) and the example's 2 /var paths; FAIL, rig run 20261204T235531-bfb302"
+    },
+    {
+      "id": "verify/giga/checks_ci_gitlab.py::ci_gitlab.refused_token_gets_no_vm",
+      "kind": "giga",
+      "command": "folded from #4038 (4038-gitlab-executor.json), run on #4038's own lane: cd verify/giga && python3 giga.py run --target stub --check ci_gitlab.refused_token_gets_no_vm (HTTP only, no bun or package files needed; run against a local stub API on 127.0.0.1 that answers 401 to the exchange and to a non-key bearer, not yet against a live control plane: the lane runs it as this PR's named check)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -119,6 +150,10 @@
     {
       "what": "a real runner VM boot through the runner shorthand",
       "why": "Not run on the rig: allen-metal is shared with the other evidence agents and the rig CP runs main, not this branch."
+    },
+    {
+      "what": "the folded tree as a whole on the lane",
+      "why": "Each folded PR's dynamic check passed on that PR's own lane before the fold; the bench runs them all together on this head once."
     }
   ],
   "links": [
