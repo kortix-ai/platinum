@@ -943,7 +943,7 @@ test.skipIf(!chrome)('a frame of another site the login page hands each value to
 
 test.skipIf(!chrome)('a page that floods requests carrying the values gets none out as its tab closes, its queued loads included', async () => {
   // Script off stops new requests; what the page's load queue still held went out after the close
-  // until close() sent each frame to about:blank (#4149 re-check: 10-48 out per close, 0 after).
+  // until close() stopped each frame's loading (Page.stopLoading; #4149 re-check: 10-48 out per close, 0 after).
   const runs: object[] = [];
   for (let i = 0; i < 2; i++) {
     posts.length = 0; gets.length = 0;
