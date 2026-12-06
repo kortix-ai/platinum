@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
                       conint, constr)
@@ -953,7 +953,7 @@ class MountImagePinCommit(BaseModel):
     last_used_at: AwareDatetime
     pinned_until: AwareDatetime
     logical_bytes: int
-    beyond_retention: bool = Field(..., description='True when retention alone would have expired this commit.')
+    beyond_retention: bool = Field(..., description="True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.")
 
 
 class BillingEventResource(BaseModel):
@@ -1280,6 +1280,33 @@ class TemplateInfo(BaseModel):
     name: str
     version: str | None = None
     state: str
+
+
+class VolumeRetention1(BaseModel):
+    """
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['never_expire']
+    max_stored_bytes: conint(ge=1073741824) | None = Field(None, description='A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.')
+
+
+class VolumeRetention2(BaseModel):
+    """
+    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['window']
+    days: conint(ge=1, le=3650) = Field(..., description="Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).")
+    keep_last: conint(ge=1, le=100000) = Field(..., description='The newest this many head commits are kept, however old.')
+
+
+class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
+    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.")
 
 
 class Kind(Enum):
@@ -1698,6 +1725,7 @@ class ApiError(BaseModel):
     max: int | None = Field(None, description='On a refusal of a limit: the limit.')
     used: int | None = Field(None, description='On a refusal of a limit: what is held now, when known.')
     requested: int | None = Field(None, description='On a refusal of a limit: what the call would add, when known.')
+    max_without_max_stored_bytes: int | None = Field(None, description='On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.')
     reason: str | None = Field(None, description='A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.')
 
 
@@ -1706,7 +1734,7 @@ class VolumeLimitsOfVolume(BaseModel):
     The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
     """
     size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
-    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".')
     sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
     max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
     single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
@@ -2177,6 +2205,7 @@ class Volume(BaseModel):
     mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
     mount_summary: MountSummary | None = Field(None, description="GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.")
     source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
+    retention: VolumeRetention | None = Field(None, description="The volume's own history retention (PATCH); null: the default policy.")
     durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
     durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
     durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')

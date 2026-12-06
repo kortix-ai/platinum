@@ -334,6 +334,20 @@ describe('volume errors are typed', () => {
     });
   }
 
+  test('quota_exceeded on a never_expire volume carries maxWithoutMaxStoredBytes, typed; absent otherwise', async () => {
+    const GIB = 1024 ** 3;
+    const body = { code: 'quota_exceeded', limit: 'stored_bytes', scope: 'volume', max: 8 * GIB, retention: 'never_expire', max_without_max_stored_bytes: 400 * GIB };
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, body)) as typeof fetch });
+    const e: QuotaExceededError = await dn.volumes.get('data').catch((x) => x);
+    expect(e).toBeInstanceOf(QuotaExceededError);
+    const without: number | undefined = e.maxWithoutMaxStoredBytes;
+    expect(without).toBe(400 * GIB);
+    expect(e.max).toBe(8 * GIB);
+    const plain = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async () => json(403, { code: 'quota_exceeded', limit: 'volumes', max: 3 })) as typeof fetch });
+    const e2: QuotaExceededError = await plain.volumes.get('data').catch((x) => x);
+    expect(e2.maxWithoutMaxStoredBytes).toBeUndefined();
+  });
+
   test('commit_failed is retried, then thrown', async () => {
     const urls: string[] = [];
     const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (u: any) => {
@@ -592,5 +606,31 @@ describe('volume type', () => {
     expect(seen.map((c) => c.method)).toEqual(['PUT', 'PUT', 'PUT', 'PUT']);
     expect(seen.map((c) => c.path)).toEqual(Array(4).fill('/v1/volumes/data'));
     expect(seen.map((c) => c.body)).toEqual([{}, { type: 'block' }, { type: 'sharedfs' }, { type: 'block', sync_mode: 'git' }]);
+  });
+});
+
+describe('volume retention', () => {
+  test('create and open send retention only when given, setRetention PATCHes it (null too), and it reads back', async () => {
+    const seen: Array<{ method: string; path: string; body: any }> = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      seen.push({ method: init?.method ?? 'GET', path: new URL(String(url)).pathname, body });
+      return json(201, { ...VOL, retention: body && 'retention' in body ? body.retention : null });
+    }) as typeof fetch });
+    const forever = { mode: 'never_expire' as const, max_stored_bytes: 2 * 1024 ** 3 };
+    expect((await pt.volumes.create('data', { retention: forever })).data.retention).toEqual(forever);
+    expect((await pt.volumes.create('data')).data.retention).toBeNull();
+    await pt.volumes.open('cfg', { retention: { mode: 'window', days: 30, keep_last: 200 } });
+    await pt.volumes.open('cfg');
+    expect((await pt.volumes.setRetention('cfg', null)).data.retention).toBeNull();
+    await pt.volumes.setRetention('cfg', { mode: 'never_expire' });
+    expect(seen).toEqual([
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data', retention: forever } },
+      { method: 'POST', path: '/v1/volumes', body: { name: 'data' } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: { retention: { mode: 'window', days: 30, keep_last: 200 } } },
+      { method: 'PUT', path: '/v1/volumes/cfg', body: {} },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: null } },
+      { method: 'PATCH', path: '/v1/volumes/cfg', body: { retention: { mode: 'never_expire' } } },
+    ]);
   });
 });

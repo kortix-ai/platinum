@@ -2734,7 +2734,7 @@
           },
           "beyond_retention": {
             "type": "boolean",
-            "description": "True when retention alone would have expired this commit."
+            "description": "True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire."
           }
         },
         "required": [
@@ -4232,6 +4232,59 @@
           "state"
         ]
       },
+      "VolumeRetention": {
+        "description": "A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "const": "never_expire"
+              },
+              "max_stored_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1073741824,
+                "description": "A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode",
+              "days",
+              "keep_last"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "const": "window"
+              },
+              "days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650,
+                "description": "Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message)."
+              },
+              "keep_last": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "description": "The newest this many head commits are kept, however old."
+              }
+            }
+          }
+        ]
+      },
       "Volume": {
         "type": "object",
         "description": "A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.",
@@ -4409,6 +4462,17 @@
               }
             ],
             "description": "The connected bucket, when one is."
+          },
+          "retention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VolumeRetention"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The volume's own history retention (PATCH); null: the default policy."
           },
           "durability": {
             "type": "string",
@@ -5478,6 +5542,10 @@
             "type": "integer",
             "description": "On a refusal of a limit: what the call would add, when known."
           },
+          "max_without_max_stored_bytes": {
+            "type": "integer",
+            "description": "On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass."
+          },
           "reason": {
             "type": "string",
             "description": "A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting."
@@ -5498,7 +5566,7 @@
           },
           "stored_bytes": {
             "type": "integer",
-            "description": "Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit \"stored_bytes\"."
+            "description": "Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit \"stored_bytes\"."
           },
           "sub_path_max_bytes": {
             "type": "integer",
@@ -8706,7 +8774,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400.",
+                "description": "Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.",
                 "minProperties": 1,
                 "properties": {
                   "name": {
@@ -8728,6 +8796,17 @@
                       "fsync"
                     ],
                     "description": "\"fsync\": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start."
+                  },
+                  "retention": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/VolumeRetention"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise)."
                   }
                 }
               }
@@ -8746,6 +8825,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Volume"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -8782,7 +8871,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has.",
+                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
@@ -8791,6 +8880,17 @@
                       "git"
                     ],
                     "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                  },
+                  "retention": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/VolumeRetention"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "For a create: the volume's own history retention."
                   }
                 }
               }
@@ -8823,8 +8923,28 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -13278,6 +13398,17 @@
                   },
                   "source": {
                     "$ref": "#/components/schemas/VolumeSourceInput"
+                  },
+                  "retention": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/VolumeRetention"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type \"sharedfs\" it is a 400."
                   }
                 }
               }
@@ -13296,6 +13427,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Volume"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }

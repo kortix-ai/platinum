@@ -2924,7 +2924,7 @@ export interface components {
             /** Format: date-time */
             pinned_until: string;
             logical_bytes: number;
-            /** @description True when retention alone would have expired this commit. */
+            /** @description True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire. */
             beyond_retention: boolean;
         };
         /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
@@ -3375,6 +3375,20 @@ export interface components {
             version?: string;
             state: string;
         };
+        /** @description A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume. */
+        VolumeRetention: {
+            /** @constant */
+            mode: "never_expire";
+            /** @description A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it. */
+            max_stored_bytes?: number | null;
+        } | {
+            /** @constant */
+            mode: "window";
+            /** @description Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message). */
+            days: number;
+            /** @description The newest this many head commits are kept, however old. */
+            keep_last: number;
+        };
         /** @description A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed. */
         Volume: {
             /** @description vol_<ulid> */
@@ -3426,6 +3440,8 @@ export interface components {
             };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
+            /** @description The volume's own history retention (PATCH); null: the default policy. */
+            retention?: components["schemas"]["VolumeRetention"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
             durability?: string;
             /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
@@ -3746,6 +3762,8 @@ export interface components {
             used?: number;
             /** @description On a refusal of a limit: what the call would add, when known. */
             requested?: number;
+            /** @description On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass. */
+            max_without_max_stored_bytes?: number;
             /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
             reason?: string;
         };
@@ -3753,7 +3771,7 @@ export interface components {
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
-            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
             /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
@@ -5430,6 +5448,8 @@ export interface operations {
                      * @enum {string}
                      */
                     sync_mode?: "drive" | "git";
+                    /** @description For a create: the volume's own history retention. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -5452,12 +5472,30 @@ export interface operations {
                     "application/json": components["schemas"]["Volume"];
                 };
             };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -5533,6 +5571,8 @@ export interface operations {
                      * @enum {string}
                      */
                     durability?: "async" | "fsync";
+                    /** @description The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise). */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -5544,6 +5584,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -8168,6 +8217,8 @@ export interface operations {
                     /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
                     region?: string;
                     source?: components["schemas"]["VolumeSourceInput"];
+                    /** @description The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -8179,6 +8230,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
