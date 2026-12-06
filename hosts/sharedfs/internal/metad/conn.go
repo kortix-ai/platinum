@@ -562,8 +562,9 @@ func (c *conn) writer(ok *wire2.HelloOK) {
 				if hb, _ := parseStamp(ok.Head); compareStamp(fs, hb) <= 0 {
 					cursor = fs
 					// the log before the trim floor is gone: the client
-					// cannot replay from there and must resync
-					if fl := c.v.logFloor(); fl != nil && compareStamp(fs, fl) < 0 {
+					// cannot replay from there and must resync (unless it
+					// is at the head: it missed nothing)
+					if fl := c.v.logFloor(); fl != nil && logTrimmedPast(fs, hb, fl) {
 						cursor, resync = hb, true
 					}
 				}
