@@ -48,6 +48,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -185,6 +186,35 @@ func (m *Mount) noteDrain(n int64, d time.Duration) {
 	}
 	ewma(&m.drainBps)
 	ewma(&hostDrainBps)
+}
+
+// noteFixed records the part of a landed commit that does not scale with
+// its bytes (its freeze, journal replay, compose, index and head CAS): an
+// EWMA like noteDrain's.
+//
+// The projection was the oldest write's age plus the dirty bytes over the
+// drain, as if a commit were all upload. A commit whose fixed part is tens
+// of seconds (a crash cut replaying a full ext4 journal, a large index)
+// then let the guest write until the projection said half the target, and
+// the next commit carried both its fixed part and that upload: rig
+// 2026-12-07, a 2M-file tree under churn, journal replays of 10-56 s and
+// writes unsaved for up to 138 s with the brake mostly light.
+func (m *Mount) noteFixed(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	v := int64(d)
+	if old := m.fixedNs.Load(); old > 0 {
+		v = (3*old + v) / 4
+	}
+	m.fixedNs.Store(v)
+}
+
+// fixedCost is the fixed part of this mount's commits the projection adds,
+// at most half the target: on its own it brings the brake to its
+// proportional range, never to its hard end, which only the bytes do.
+func (m *Mount) fixedCost(target time.Duration) time.Duration {
+	return min(time.Duration(m.fixedNs.Load()), target/2)
 }
 
 // SetRpoTarget replaces the mount's bounded RPO target live, without a
@@ -461,7 +491,9 @@ func (m *Mount) rpoCheck(now time.Time) {
 	if p.rpoTarget() > 0 {
 		target := time.Duration(p.rpoTarget()) * time.Second
 		var proj time.Duration
-		rate, proj = rpoRate(age, dirty, m.drain(), usable, target)
+		// The oldest unsaved write lands once a commit has run its fixed
+		// part and uploaded the bytes before it: both are in the projection.
+		rate, proj = rpoRate(age+m.fixedCost(target), dirty, m.drain(), usable, target)
 		if lo := rpoLo(m.drain(), usable); p.BackpressureBytes > 0 && dirty > p.BackpressureBytes && (rate == 0 || rate > lo) {
 			rate = lo // more dirty than the host should hold, whatever the age
 		}
@@ -499,6 +531,37 @@ func (m *Mount) rpoCheck(now time.Time) {
 		// One message that does not change with the duration, so the
 		// alerts group instead of paging per mount per minute.
 		m.alertOnce(&m.rpoAlert, now, "vold.rpo_breach", fmt.Errorf("a volume mount has writes older than its RPO that are not saved: %s", why()), worst)
+	}
+}
+
+// rpoCheckDuring runs rpoCheck every rpoCheckEvery until the returned func
+// is called. The commit loop calls rpoCheck itself between commits; while it
+// waits on one (a large save takes tens of seconds) nothing else did, so the
+// throttle kept the rate it had when the commit began: usually none, and a
+// guest writing at device speed filled the next epoch unbraked for the whole
+// upload (rig 2026-12-07: the brake engaged only once the commit landed, at
+// 22 s unsaved and 4.3 GB dirty). The loop does not run rpoCheck while this
+// one does, so the two never overlap.
+func (m *Mount) rpoCheckDuring() func() {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(rpoCheckEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				m.rpoCheck(now)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
 	}
 }
 

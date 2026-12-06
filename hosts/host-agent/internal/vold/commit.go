@@ -2106,7 +2106,8 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// A commit id an earlier try may have landed is looked up before this
 	// try writes the commit's files (lookupLanded).
 	var recorded *CommitRef
-	if e.tried.Swap(true) && !e.carrier {
+	retried := e.tried.Swap(true)
+	if retried && !e.carrier {
 		r, err := m.lookupLanded(ctx, st, e.commitID)
 		if err != nil {
 			return fail(err)
@@ -3015,6 +3016,13 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load(), demoted, tPins.Round(time.Millisecond))
 	res.Ref = &ref
 	landed = true
+	if !retried {
+		// What this save cost besides its upload (the freeze, a journal
+		// replay, compose, the index, the head CAS): the RPO's projection
+		// counts it once per commit (backpressure.go noteFixed). A retry's
+		// time includes its backoff, not the commit's own cost.
+		m.noteFixed(e.pause + time.Since(t0) - uploadTime(chunked, tWave, tIndex))
+	}
 	m.adoptSettled(adoptSent, idx.Adopted)
 	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
 		if len(req.PendingBlocks) > 0 {
@@ -4812,7 +4820,9 @@ func (m *Mount) loop() {
 		scope := retryScope{stop: stop, waited: len(batch) > 0, yield: len(batch) == 0}
 		ctx, cancel := m.d.commitCtx(withRetryScope(m.d.lane(m.d.ctx, "c/"+m.key()), scope))
 		unwatch := m.watchTry(now)
+		checking := m.rpoCheckDuring()
 		res, err := m.runCommit(ctx, o)
+		checking()
 		unwatch()
 		err = commitCause(ctx, err)
 		cancel()
