@@ -96,7 +96,7 @@ describe('runner cache binding', () => {
     const r = await ask(vm.ip);
     expect(r.status).toBe(200);
     expect(r.body.binding).toEqual({
-      sandboxId: vm.id, orgId: ORG, repoId: 11, ownerId: 900, repo: 'acme/api', runnerName: vm.runnerName, enriched: true,
+      sandboxId: vm.id, orgId: ORG, repoId: 11, ownerId: 900, repo: 'acme/api', runnerName: vm.runnerName, repoOnly: true, enriched: true,
       jobId: 5001, runId: 6001, event: 'push', headRepoId: null, sha: 'abc123', ref: 'refs/heads/main', defaultBranch: 'main',
       eslintCache: null,
     });
@@ -123,6 +123,25 @@ describe('runner cache binding', () => {
     expect((await ask(vm.ip)).body.binding).toMatchObject({
       repo: 'acme/web', repoId: 12, defaultBranch: 'trunk', event: 'pull_request', ref: 'refs/pull/17/merge', enriched: true,
     });
+  });
+
+  dbTest('repoOnly: the scope the VM\'s runner registered with, from the repository it was started for', async () => {
+    try {
+      // An organization's repositories: their runners take any of the org's jobs.
+      await pg!`UPDATE runner_repos SET owner_type = 'Organization' WHERE org_id = ${ORG}`;
+      const idle = await runnerVm({ vmState: 'idle' });
+      expect((await ask(idle.ip)).body.binding).toMatchObject({ repoId: 11, repoOnly: false, jobId: null });
+      // Its job is another repository's: that repository, still an organization runner.
+      const vm = await runnerVm({ repo: 'acme/api' });
+      await job(ORG, 5020, 6020, vm.runnerName, 'acme/web');
+      await pg!`UPDATE runner_repos SET sticky_disk = true WHERE org_id = ${ORG} AND repo_id = 12`;
+      expect((await ask(vm.ip)).body.binding).toMatchObject({ repoId: 12, repoOnly: false, jobId: 5020 });
+      // A repository with a sticky disk registers its own runners.
+      const sticky = await runnerVm({ repo: 'acme/web', vmState: 'idle' });
+      expect((await ask(sticky.ip)).body.binding).toMatchObject({ repoId: 12, repoOnly: true });
+    } finally {
+      await pg!`UPDATE runner_repos SET owner_type = 'User', sticky_disk = false WHERE org_id = ${ORG}`;
+    }
   });
 
   dbTest('the job\'s repository by GitHub\'s id: a job recorded under an old name keeps its cache; one of another repository that had the name gets no binding', async () => {

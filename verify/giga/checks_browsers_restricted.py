@@ -126,6 +126,8 @@ def _refused(answer):
 
 @check("browsers.restricted_cdp", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_restricted_cdp(ctx):
+    """A restricted browser: page work through the proxy on a public site (checks_browsers._public_site, which
+    skips where the target cannot reach its own previews), and nothing of the guest reachable."""
     with browsers_on(ctx), failure_metric(ctx):
         made = _create(ctx)
         bid, sid = made["id"], made["sandbox_id"]

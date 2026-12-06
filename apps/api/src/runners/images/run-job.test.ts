@@ -114,6 +114,25 @@ describe('run-job.sh: the host runner cache', () => {
     }
   }, 30_000);
 
+  test('CI_RUNNER_CACHE from the controller on stdin: 0 skips the probe with one line, 1 and unset probe as before', async () => {
+    const c = fakeCache();
+    const url = `http://127.0.0.1:${c.port}/`;
+    for (const [sent, used] of [['CI_RUNNER_CACHE=0', false], ['CI_RUNNER_CACHE=1', true], ['', true]] as const) {
+      const { root } = vm();
+      const r = await runJob(root, '', { jit: `ENCODED-JIT\n${sent}`, env: { CI_RUNNER_CACHE_URL: url } });
+      expect(r.code).toBe(0);
+      expect(r.jit).toBe('ENCODED-JIT');
+      if (used) {
+        expect(r.runnerEnv).toContain(`CUSTOM_ACTIONS_RESULTS_URL=${url}\n`);
+        expect(r.stderr).not.toContain('no runner cache probe');
+      } else {
+        expect(r.runnerEnv).not.toContain('RESULTS_URL');
+        expect(r.stderr.match(/CI_RUNNER_CACHE=0: no runner cache probe/g)?.length).toBe(1);
+        expect(r.stderr).not.toContain('runner cache at');
+      }
+    }
+  }, 30_000);
+
   test('nothing listening costs no retries; a cache that accepts and never answers, two tries', async () => {
     // A port nothing listens on: refused, an answer at once.
     const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') });

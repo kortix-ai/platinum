@@ -21,6 +21,7 @@ import {
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
+import { claimPorts } from '../test/ports';
 import { FONT_SETS, windowsFontConfig } from './fontPersona';
 
 // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
@@ -217,10 +218,10 @@ let proxy: ReturnType<typeof Bun.spawn> | null = null;
 afterAll(() => { proxy?.kill(); chromium?.close(); });
 
 // Ports of our own here: the program's 3000 and 9222 may be taken on the machine running the test.
-// Below Linux's ephemeral range (32768-60999): an outgoing connection from a test running beside
-// this one takes its local port from that range, and held a port picked there (EADDRINUSE on CI).
-const PROXY = 21000 + Math.floor(Math.random() * 500);
-const CHROME = PROXY + 600;
+// Claimed across the parallel test files (test/ports.ts), below Linux's ephemeral range: the
+// browser e2e files beside this one start proxies and Chromiums on ports of their own.
+const PROXY = await claimPorts(2);
+const CHROME = await claimPorts(2);
 
 async function upgrade(path: string, headers: Record<string, string>): Promise<string> {
   return new Promise((resolve, reject) => {
