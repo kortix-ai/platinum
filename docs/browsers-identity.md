@@ -390,8 +390,8 @@ A failed create leaves no browser behind.
 | `browser_init_failed` | 500 | The CAPTCHA solver could not be set up in the browser. Create it again. |
 | `proxy_unreachable` | 500 | Your proxy could not be reached, or refused the connection. |
 | `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request, reaches neither DNS over HTTPS resolver, or was not confirmed within 10 seconds. Create the browser again. Browsers from one saved profile share its exit until the provider replaces it: create one again later, or without `profile_id`. |
-| `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
+| `proxy_exit_country_mismatch` | 500 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
 | `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. Retry after the `Retry-After` seconds. |
 | `residential_targeting_unsupported` | 400 | Targeting is off for your organization, or no residential provider of the deployment serves the combination. The message says which. |
-| `proxy_exit_asn_mismatch` | 502 | The managed proxy found no exit in the network of the `asn` you asked for after three exits. Create the browser again. |
-| `proxy_exit_outside_target` | 502 | With `strict_target`, no exit inside the `state` or `city` was found after three exits. Create the browser again, or leave `strict_target` off. |
+| `proxy_exit_asn_mismatch` | 500 | The managed proxy found no exit in the network of the `asn` you asked for after three exits. Create the browser again. |
+| `proxy_exit_outside_target` | 500 | With `strict_target`, no exit inside the `state` or `city` was found after three exits. Create the browser again, or leave `strict_target` off. |

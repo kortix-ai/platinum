@@ -179,7 +179,7 @@ dbTest('a recorder that does not start fails the create, cleaned up; no object s
   reset();
   readyExit = 1;
   const r = await call('POST', '/v1/browsers', { record: true });
-  expect(r.status).toBe(502);
+  expect(r.status).toBe(500);
   expect(r.body.code).toBe('browser_recording_failed');
   const [b] = await pg`SELECT b.failed_at, s.state FROM browsers b JOIN sandboxes s ON s.id = b.sandbox_id WHERE b.org_id = ${org} ORDER BY b.created_at DESC LIMIT 1`;
   expect(b.failed_at).not.toBeNull();

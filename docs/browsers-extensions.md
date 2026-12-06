@@ -161,4 +161,4 @@ With no extension attached, a browser is unchanged. An attached extension shows 
 | `extension_limit` | 409 | Your organization holds 50 extensions. Delete one first. |
 | `payload_too_large` | 413 | The upload is over 10 MiB. |
 | `extension_upload_busy` | 429 | Another extension upload of your organization is in progress. Retry after `Retry-After`. |
-| `browser_extension_load_failed` | 502 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). No browser is left behind. |
+| `browser_extension_load_failed` | 500 | The extensions could not be put into the browser, or Chromium did not load one (the message gives its reason). No browser is left behind. |

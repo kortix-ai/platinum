@@ -1339,7 +1339,7 @@ export interface BrowserCreateOptions {
    *  else the exit's country, and WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
    *  (400 `proxy_auth_failed`); one that cannot be reached, 500 `proxy_unreachable`; a managed
    *  proxy whose exit answers nothing, 500 `proxy_exit_unreachable`. A managed proxy with a `country`
-   *  serves only from an exit in it: one elsewhere is replaced, up to three, else 502
+   *  serves only from an exit in it: one elsewhere is replaced, up to three, else 500
    *  `proxy_exit_country_mismatch`; one no lookup can place, 503 `proxy_exit_unverified` (temporary). */
   proxy?: BrowserProxy;
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font

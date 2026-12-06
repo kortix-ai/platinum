@@ -572,5 +572,5 @@ A saved profile is a credential. Its session cookies can sign in without a passw
 | `credential_refused` | 409 | The site refused the last 3 logins. Update the login to try again. |
 | `rate_limited` | 429 | Over 10 logins in 10 minutes with one login. Wait `Retry-After` seconds. |
 | `credential_unreadable` | 500 | The stored login does not match its origins. Set its password again. |
-| `login_not_hidden` | 502 | The browser could not prove the login hidden from CDP clients. Nothing was typed. |
-| `browser_login_failed` | 502 | The login step failed in the browser. |
+| `login_not_hidden` | 500 | The browser could not prove the login hidden from CDP clients. Nothing was typed. |
+| `browser_login_failed` | 500 | The login step failed in the browser. |
