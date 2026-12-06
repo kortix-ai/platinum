@@ -133,7 +133,7 @@ func TestStoredBytesGiveWayToAChange(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			if err := os.WriteFile(b.path(name), next, 0o644); err != nil {
+			if err := writeFile(b.path(name), next, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
