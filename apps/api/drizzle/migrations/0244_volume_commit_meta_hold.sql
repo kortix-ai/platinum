@@ -6,13 +6,11 @@
 -- the verifier reads each stored object back and rehashes it about 1 h and 24 h after the flush, writes the
 -- held bytes back when the object is missing or wrong (lost_at), and drops the row 48 h after the flush.
 --
--- Four nullable or constant-default columns (catalog-only) and two partial indexes that hold only the rows a
--- check is due for and the rows a check found lost. The table is a queue of seconds-old rows until the code
--- that keeps them ships (a few rows on prod 2026-12-07), so a plain CREATE INDEX holds its lock for
--- milliseconds. Expand-only and idempotent; apply before the code that reads the columns.
+-- Four nullable or constant-default columns (catalog-only). The two partial indexes on them (the rows a check
+-- is due for, the rows a check found lost) are recorded in this migration's snapshot but built CONCURRENTLY by
+-- the hand migration apps/api/migrations/2026-12-07-volume-commit-meta-hold-indexes.sql, applied after
+-- db:migrate. Expand-only and idempotent; apply both before the code that reads the columns.
 ALTER TABLE "volume_commit_meta" ADD COLUMN IF NOT EXISTS "flushed_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "volume_commit_meta" ADD COLUMN IF NOT EXISTS "check_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "volume_commit_meta" ADD COLUMN IF NOT EXISTS "checks" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
-ALTER TABLE "volume_commit_meta" ADD COLUMN IF NOT EXISTS "lost_at" timestamp with time zone;--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "volume_commit_meta_check_idx" ON "volume_commit_meta" USING btree ("check_at") WHERE "volume_commit_meta"."check_at" is not null;--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "volume_commit_meta_lost_idx" ON "volume_commit_meta" USING btree ("lost_at") WHERE "volume_commit_meta"."lost_at" is not null;
+ALTER TABLE "volume_commit_meta" ADD COLUMN IF NOT EXISTS "lost_at" timestamp with time zone;
