@@ -657,6 +657,8 @@ const HeartbeatBody = z.object({
   // The agent honours sandbox.stop keepForkMemory (host stop_discard_memory.go). Sent on every
   // beat, so absent = an older agent; verify/giga browsers.pause_keeps_tabs reads it.
   forkKeepMemoryV: z.number().int().min(0).max(1000).optional(),
+  // sandbox.delete keeps durable snapshots (snapshotsDurable.ts); absent = an older agent.
+  durableSnapshotsV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
@@ -2096,6 +2098,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Able to go down like volPrewarmV: an agent rolled back past keepForkMemory omits it.
       if (body.forkKeepMemoryV !== undefined) md.forkKeepMemoryV = body.forkKeepMemoryV;
       else if (body.volV !== undefined) delete md.forkKeepMemoryV;
+      // The same rule: an agent rolled back past durable snapshots omits it, and must stop getting them.
+      if (body.durableSnapshotsV !== undefined) md.durableSnapshotsV = body.durableSnapshotsV;
+      else if (body.volV !== undefined) delete md.durableSnapshotsV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       // Heartbeat-owned and able to go down, like volPrewarmV: the seed baker
       // re-bakes a browser snapshot lacking the page-cache mark only on a host
@@ -2674,7 +2679,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            WHERE sandbox_id = ANY(${arrLit}::text[])
         `);
         const hasSnapshotRows = new Set((snapRows as any[]).map(r => r.id));
-        reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
+        // Filtered BEFORE the batch, not after: a dir kept for its rows (a durable
+        // snapshot of a deleted sandbox, snapshotsDurable.ts, is reapable as a
+        // jaildir for as long as it lives) would otherwise hold a batch slot on
+        // every beat, and five of them at the head would stop the sweep for good.
+        reapSnapshots = reapBatch(reapable.filter(d => !hasSnapshotRows.has(d)));
       }
     }
     // Scratch disks (scratchDisk.ts): record what this host holds and offer it
@@ -3881,6 +3890,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const r = (body.result ?? {}) as any;
         const { sign: sigSign } = await import('../snapshotSig');
         const { snapshotMeterFields } = await import('../snapshotMetering');
+        const { snapshotPlacementFields } = await import('../snapshotsDurable');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3899,6 +3909,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Only POST /:id/snapshot marks its command; a fork's source
           // snapshot runs the same op unmarked and is never billed.
           ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
+          // The host that took it holds it; durable as POST decided (snapshotsDurable.ts).
+          ...snapshotPlacementFields(origCmd.hostId, payload.snapshotKind === 'user' && payload.durable === true),
         };
       }
     }
@@ -4805,6 +4817,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (snapshotInserted && snapshotRow && origCmd) {
       const created = {
         snapshotId: snapshotRow.id, sandboxId: snapshotRow.sandboxId, sizeBytes: snapshotRow.sizeBytes,
+        durable: snapshotRow.durable === true,
       };
       const payload = origCmd.payload;
       import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>

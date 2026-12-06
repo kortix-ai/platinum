@@ -417,7 +417,7 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     // The caches beside actions/cache this VM uses (runners/caches.ts), on
     // the same stdin: run-job.sh keeps them for itself, never the job's.
     // A failure to decide is no caches, never a failed spawn.
-    const caches = await cacheSwitches({ orgId: vm.orgId, repoId: vm.repoId ?? repo.repoId, ownerId: repo.ownerId, repoOnly: repo.scope.kind === 'repo' })
+    const caches = await cacheSwitches({ orgId: vm.orgId, repoId: vm.repoId ?? repo.repoId, ownerId: repo.ownerId, repoOnly: repo.scope.kind === 'repo', sandboxId: id })
       .catch((e) => { console.warn(`[runners] ${vm.runnerName}: cache switches not decided (${String(e?.message ?? e).slice(0, 200)}); none`); return {}; });
     // Not retried: a second start is a second runner process.
     const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);

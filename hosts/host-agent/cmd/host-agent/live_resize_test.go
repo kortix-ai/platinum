@@ -173,7 +173,7 @@ func TestStartVMBuildsItsFlagsThroughTheLiveResizeBuilders(t *testing.T) {
 	for _, want := range []string{
 		`"--cpus", chCPUsArg(cpu, liveBoot)`,
 		`"--memory", chMemoryArg(ramMb, liveBoot)`,
-		`guestKernelCmdline(netCmdline)+liveResizeCmdline(liveBoot)`,
+		`guestKernelCmdline(netCmdline, rateLimits)+liveResizeCmdline(liveBoot)`,
 		`liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)`,
 		`case "sandbox.resize_live":`,
 		`"liveResizeV":    liveResizeWireVersion`,

@@ -742,7 +742,7 @@ function volGate(v: VolRequirement) {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -768,6 +768,9 @@ function allocationStatement(
   memoryImageCpuFeatures: CpuFeatures | null = null,
   admitted: SQL = sql`TRUE`,
   rememberHost = false,
+  // The burst-spread pick's reservation (reserveSpread): only this host, the one
+  // its pick chose. null = any candidate, as always.
+  onlyHostId: string | null = null,
 ): SQL {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -775,75 +778,7 @@ function allocationStatement(
   return sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
-      WHERE state = 'ready' AND ${admitted}
-        -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
-        -- request passes 'general' and so never sees a dedicated host.
-        AND ${hosts.pool} = ${pool}
-        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
-        -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
-        -- pinned to an existing host and MUST NOT be blocked here, or /start and
-        -- /resume of an already-stopped box would fail on a host packed above the
-        -- reserve line). ram_allocated_mb counts DECLARED guest RAM only; the slice
-        -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
-        -- its virtio-fs page cache, so the real slice footprint runs above the
-        -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
-        AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
-        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-        AND (gpu_total - gpu_allocated) >= ${gpus}
-        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
-        AND ${volGate(vol)}
-        -- Guest-kernel gate: a template boots only on a host whose guest kernel
-        -- is the one it was built with (its rootfs carries only that kernel's
-        -- vsock/virtiofs modules). Inert for a template with no recorded kernel;
-        -- a host that reports none stays eligible. See guestKernel.ts.
-        AND ${guestKernelGate(guestKernel)}
-        -- Runner-kind gate: a host may only be offered work it can execute.
-        -- Inert while every host runs microVMs (see hostRunnerKindGate).
-        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
-        AND ${datacenters ? sql`region = ANY(${textArrayParam(datacenters)})` : sql`true`}
-        AND ${exclude ? sql`id <> ALL(${textArrayParam(exclude)})` : sql`true`}
-        -- Some placements have no source-host fallback: a stopped sandbox on a
-        -- dead/conflicting host can only restore its memory image by pulling CAS
-        -- refs from S3. Filter that capability BEFORE the atomic allocation so a
-        -- non-S3 host is never booked and then abandoned by the caller.
-        AND ${requireS3Configured ? sql`COALESCE(metadata->>'s3Configured', 'false') = 'true'` : sql`true`}
-        -- A memory snapshot resumes with its original vsock CID. Unlike a cold
-        -- create, relocation cannot silently pick a new one without rewriting
-        -- the snapshot/stop-meta and breaking CP↔guest routing. Refuse targets
-        -- where that per-host CID is already occupied.
-        AND ${requiredVsockCid != null ? sql`NOT EXISTS (
-          SELECT 1 FROM ${sandboxes} cid_owner
-           WHERE cid_owner.host_id = ${hosts}.id
-             AND cid_owner.vsock_cid = ${requiredVsockCid}
-             AND cid_owner.deleted_at IS NULL
-        )` : sql`true`}
-        -- Snapshot-compatibility gate. When the caller pins a family
-        -- (auto-migrate from a stopped sandbox), refuse hosts in any
-        -- other family — CH /restore would fail at VCPU init. An empty
-        -- family means "I haven't been classified" → exclude rather
-        -- than match every empty-family host, because a misclassified
-        -- target is the worst outcome here (we'd ship 8 GiB of bytes
-        -- for nothing). The auto-migrate caller in /resume passes
-        -- src.family ?? null; legacy sandboxes whose source host has
-        -- empty family pass null and skip this clause entirely.
-        AND ${family ? sql`family = ${family}` : sql`true`}
-        -- ...and family is not enough: the same CPU under a different kernel
-        -- can offer a different CPUID, and CH refuses a restore that needs a
-        -- feature the host lacks (cpuFeatures.ts, rig 2026-11-02: RDSEED).
-        AND ${cpuFeaturesGate(memoryImageCpuFeatures, sql`metadata`)}
-        AND extract(epoch from now() - last_heartbeat) < 30
-        -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
-        -- cpu_used_pct in its last heartbeat is treated as saturated.
-        -- Old/broken agents stop winning bids until they're upgraded — the
-        -- 30 s heartbeat-age check above already requires a fresh heartbeat,
-        -- so this only excludes hosts whose agent literally omits the field.
-        AND ${hostHealthGate()}
-        -- Over-provision guard (NEW placement only — resume/scheduleOnHost/
-        -- reserveCapacity are pinned to an existing host and MUST NOT be
-        -- blocked here). Refuses committing another thin-provisioned rootfs
-        -- onto a host whose projected worst-case footprint would exceed a safe
-        -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
-        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}
+      WHERE ${candidateHostsWhere(req, gpus, datacenters, exclude, family, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, pool, guestKernel, memoryImageCpuFeatures, admitted)}${onlyHostId ? sql` AND id = ${onlyHostId}` : sql``}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -1062,7 +997,175 @@ function allocationStatement(
        -- An operator moving the host between pools mid-placement loses the race
        -- here rather than landing an unpooled box on a just-dedicated host.
        AND ${hosts.pool} = ${pool}
-     RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}
+     RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}${req.returnHostFacts ? HOST_FACTS_RETURNING : sql``}
+  `;
+}
+
+/**
+ * The placed host's facts a create reads in its spawn transaction (api/sandboxes.ts
+ * placedReads), returned by the reservation itself when a create asks for them
+ * (ScheduleRequest.returnHostFacts): the same columns and the same metadata subset,
+ * from the row the reservation just locked and updated. RETURNING sees the row as
+ * the UPDATE left it, and the UPDATE changes only the *_allocated counters.
+ */
+const HOST_FACTS_RETURNING = sql`, region AS facts_region,
+       jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates') AS facts_metadata,
+       secret_policy_v AS facts_secret_policy_v, pool AS facts_pool`;
+
+/** A placed host's facts, in placedReads' shape (api/sandboxes.ts). */
+export type ReservedHostFacts = { region: string | null; metadata: any; secretPolicyV: number | null; pool: string | null };
+const reservedFacts = (r: any): ReservedHostFacts => ({
+  region: r.facts_region ?? null, metadata: r.facts_metadata ?? null,
+  secretPolicyV: r.facts_secret_policy_v == null ? null : Number(r.facts_secret_policy_v), pool: r.facts_pool ?? null,
+});
+
+/**
+ * allocationStatement's candidate WHERE: every host that may take this placement.
+ * Its text is unchanged, only moved here so the burst-spread ranking
+ * (spreadRankStatement) reads exactly the same candidates; the two can never
+ * disagree on eligibility.
+ */
+function candidateHostsWhere(
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  gpus: number,
+  datacenters: string[] | null,
+  exclude: string[] | null,
+  family: string | null,
+  requireS3Configured: boolean,
+  requiredVsockCid: number | null,
+  minSecretPolicyV: number,
+  vol: VolRequirement,
+  pool: string,
+  guestKernel: string | null,
+  memoryImageCpuFeatures: CpuFeatures | null,
+  admitted: SQL,
+): SQL {
+  return sql`state = 'ready' AND ${admitted}
+        -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
+        -- request passes 'general' and so never sees a dedicated host.
+        AND ${hosts.pool} = ${pool}
+        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
+        -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
+        -- pinned to an existing host and MUST NOT be blocked here, or /start and
+        -- /resume of an already-stopped box would fail on a host packed above the
+        -- reserve line). ram_allocated_mb counts DECLARED guest RAM only; the slice
+        -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
+        -- its virtio-fs page cache, so the real slice footprint runs above the
+        -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
+        AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
+        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
+        AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${volGate(vol)}
+        -- Guest-kernel gate: a template boots only on a host whose guest kernel
+        -- is the one it was built with (its rootfs carries only that kernel's
+        -- vsock/virtiofs modules). Inert for a template with no recorded kernel;
+        -- a host that reports none stays eligible. See guestKernel.ts.
+        AND ${guestKernelGate(guestKernel)}
+        -- Runner-kind gate: a host may only be offered work it can execute.
+        -- Inert while every host runs microVMs (see hostRunnerKindGate).
+        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+        AND ${datacenters ? sql`region = ANY(${textArrayParam(datacenters)})` : sql`true`}
+        AND ${exclude ? sql`id <> ALL(${textArrayParam(exclude)})` : sql`true`}
+        -- Some placements have no source-host fallback: a stopped sandbox on a
+        -- dead/conflicting host can only restore its memory image by pulling CAS
+        -- refs from S3. Filter that capability BEFORE the atomic allocation so a
+        -- non-S3 host is never booked and then abandoned by the caller.
+        AND ${requireS3Configured ? sql`COALESCE(metadata->>'s3Configured', 'false') = 'true'` : sql`true`}
+        -- A memory snapshot resumes with its original vsock CID. Unlike a cold
+        -- create, relocation cannot silently pick a new one without rewriting
+        -- the snapshot/stop-meta and breaking CP↔guest routing. Refuse targets
+        -- where that per-host CID is already occupied.
+        AND ${requiredVsockCid != null ? sql`NOT EXISTS (
+          SELECT 1 FROM ${sandboxes} cid_owner
+           WHERE cid_owner.host_id = ${hosts}.id
+             AND cid_owner.vsock_cid = ${requiredVsockCid}
+             AND cid_owner.deleted_at IS NULL
+        )` : sql`true`}
+        -- Snapshot-compatibility gate. When the caller pins a family
+        -- (auto-migrate from a stopped sandbox), refuse hosts in any
+        -- other family — CH /restore would fail at VCPU init. An empty
+        -- family means "I haven't been classified" → exclude rather
+        -- than match every empty-family host, because a misclassified
+        -- target is the worst outcome here (we'd ship 8 GiB of bytes
+        -- for nothing). The auto-migrate caller in /resume passes
+        -- src.family ?? null; legacy sandboxes whose source host has
+        -- empty family pass null and skip this clause entirely.
+        AND ${family ? sql`family = ${family}` : sql`true`}
+        -- ...and family is not enough: the same CPU under a different kernel
+        -- can offer a different CPUID, and CH refuses a restore that needs a
+        -- feature the host lacks (cpuFeatures.ts, rig 2026-11-02: RDSEED).
+        AND ${cpuFeaturesGate(memoryImageCpuFeatures, sql`metadata`)}
+        AND extract(epoch from now() - last_heartbeat) < 30
+        -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
+        -- cpu_used_pct in its last heartbeat is treated as saturated.
+        -- Old/broken agents stop winning bids until they're upgraded — the
+        -- 30 s heartbeat-age check above already requires a fresh heartbeat,
+        -- so this only excludes hosts whose agent literally omits the field.
+        AND ${hostHealthGate()}
+        -- Over-provision guard (NEW placement only — resume/scheduleOnHost/
+        -- reserveCapacity are pinned to an existing host and MUST NOT be
+        -- blocked here). Refuses committing another thin-provisioned rootfs
+        -- onto a host whose projected worst-case footprint would exceed a safe
+        -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
+        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}`;
+}
+
+/**
+ * THE BURST-SPREAD PICK, PHASE 1 (reserveSpread). Every host allocationStatement
+ * could place this request on, each with the keys allocationStatement's ORDER BY
+ * ranks it by, in the same order: warm-snapshot locality, rootfs locality, volume
+ * affinity, currently polling, committed in-flight depth, and the weighted
+ * lottery draw. A read: nothing is locked or reserved. Each key is the ORDER BY's
+ * own text (scheduler.burstSpread.test.ts renders both and holds them equal), so
+ * with no uncommitted placement of this process anywhere the pick is the one
+ * allocationStatement would make.
+ */
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null }, a: PlacementArgs, pool: string): SQL {
+  const prefer = a.preferHosts.length ? a.preferHosts : null;
+  const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
+  return sql`
+    SELECT id,
+      ${a.preferSnap
+        ? sql`(
+              CASE WHEN EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+                 WHERE s->>'name' = ${a.preferSnap}
+              ) THEN 1 ELSE 0 END
+            )`
+        : sql`0`} AS k_snapshot,
+      ${a.preferTpl || a.preferTplId
+        ? sql`(
+              CASE WHEN
+                ${a.preferTpl ? sql`EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(
+                           COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                         ) p
+                   WHERE p->>'name' = ${a.preferTpl}
+                     AND COALESCE((p->>'hasRootfs')::boolean, false)
+                )` : sql`false`}
+                OR ${a.preferTplId
+                  ? recentTemplateMaterialization(a.preferTplId)
+                  : sql`false`}
+              THEN 1 ELSE 0 END
+            )`
+        : sql`0`} AS k_template,
+      ${prefer ? sql`(id = ANY(${textArrayParam(prefer)})${a.preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${a.preferRamLine}::float8`})::int` : sql`0`} AS k_prefer,
+      ${polling ? sql`(id = ANY(${textArrayParam(polling)}))::int` : sql`0`} AS k_polling,
+      ${hostInFlightDepth()}::int AS depth,
+      (
+            power(GREATEST(
+              (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) * 100.0
+                / GREATEST(ram_total_mb * ${ramAllocRatioSql()}, 1),
+              1)::float, 2)
+          * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
+          * (GREATEST(100.0 - COALESCE((metadata->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
+          * random()
+      )::float8 AS score
+      FROM ${hosts}
+     WHERE ${candidateHostsWhere(req, a.gpus, a.datacenters, a.exclude, a.family, a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, pool, a.guestKernel, a.memoryImageCpuFeatures, sql`TRUE`)}
   `;
 }
 
@@ -1094,6 +1197,15 @@ export async function templateLocalityFor(templateId: string | null | undefined)
 type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
+    // THE BURST-SPREAD PICK (reserveSpread): a customer create of an org with
+    // schedBurstSpread on passes its BurstSpread here, and is placed by the
+    // two-phase pick that counts this process's uncommitted placements in each
+    // host's depth. Absent or null = allocationStatement's pick, unchanged.
+    burstSpread?: BurstSpread | null;
+    // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
+    // create need not read the row again in its transaction. Only reserveHost's
+    // answer changes; which host is picked and what is reserved do not.
+    returnHostFacts?: boolean;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -1193,8 +1305,9 @@ type ScheduleRequest = {
  * placed on the same host waits for it. See the create path's
  * placement.reserve_before_spawn_tx for why that difference matters.
  */
-/** Shared placement normalization and SQL, including every ranking and recheck. */
-export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false): Array<{ pool: string; statement: SQL }> {
+/** A placement request, normalized once: what allocationStatement and spreadRankStatement are built from. */
+type PlacementArgs = ReturnType<typeof placementArgs>;
+function placementArgs(req: ScheduleRequest) {
   const gpus = req.gpus ?? 0;
   // Resolve the requested region (public region like 'eu-west', or a legacy raw
   // DC code) to the set of datacenters to place on. Public region → all its DCs
@@ -1217,27 +1330,201 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
   // placement only reorders on it). Flag default off → null → inert. See the
   // ORDER BY key and placement.prefer_polling_hosts in config.ts.
   const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds() : null;
+  const preferRamLine = req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null;
+  return {
+    gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured,
+    requiredVsockCid, minSecretPolicyV, vol, preferHosts, guestKernel, pollingHostIds, preferRamLine,
+    memoryImageCpuFeatures: req.memoryImageCpuFeatures ?? null,
+  };
+}
+
+/** allocationStatement for one pool tier of a normalized request. */
+function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, admitted?: SQL, rememberHost = false, onlyHostId: string | null = null): SQL {
+  return allocationStatement(
+    req, a.gpus, a.datacenters, a.preferTpl, a.preferTplId, a.exclude, a.family, a.preferSnap,
+    a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, a.preferHosts,
+    a.pollingHostIds, pool, a.guestKernel, a.preferRamLine, a.memoryImageCpuFeatures, admitted, rememberHost, onlyHostId,
+  );
+}
+
+/** Shared placement normalization and SQL, including every ranking and recheck. */
+export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false): Array<{ pool: string; statement: SQL }> {
+  const a = placementArgs(req);
 
   // The pools to try, in order. Each tier is a full placement attempt with
   // every other gate unchanged; the first tier with room wins. Locality and the
   // lottery rank WITHIN a tier, never across: a template-local general host
   // must not out-rank an empty fast host for a request that asked for fast.
-
-  return poolTiers(req).map(pool => ({ pool, statement: allocationStatement(
-    req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap,
-    requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts,
-    pollingHostIds, pool, guestKernel,
-    req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
-    req.memoryImageCpuFeatures ?? null, admitted, rememberHost,
-  ) }));
+  return poolTiers(req).map(pool => ({ pool, statement: allocationFor(req, a, pool, admitted, rememberHost) }));
 }
 
-export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
+// ── THE BURST-SPREAD PICK (org setting schedBurstSpread; off by default) ──────
+//
+// WHY. With placement.reserve_before_spawn_tx (on in prod) a create reserves its
+// host by an autocommitted UPDATE before its spawn transaction, and the
+// host_commands row the depth key counts appears only when that transaction
+// commits (~231 ms on prod, create-timing total, 6 h, n=3,487). A burst that
+// arrives inside that window reads depth 0 on every host, and the lottery's
+// weights (heartbeat RAM and CPU) do not move within a second. Dev 2026-12-04:
+// 20 creates at once of one stateful template on three hosts, 19 landed on the
+// 251 GB host, and their restores contended (create p50 1,187 ms against 468 ms
+// alone).
+//
+// WHY TWO PHASES. Handing the statement this process's own uncommitted
+// placements is not enough: every create of a burst builds its statement before
+// any of them has an answer, so they all carry the same (empty) list, and a burst
+// that really is simultaneous still lands on the lottery. So the choice moves into
+// this process:
+//   1. one read returns every candidate with allocationStatement's ranking keys
+//      (spreadRankStatement);
+//   2. once it answers, the pick adds this process's uncommitted placements to
+//      each candidate's depth, chooses, and notes its choice, with no await in
+//      between: the next create's pick, whenever its own read answers, counts it;
+//   3. allocationStatement pinned to that host reserves it, with every gate and
+//      the atomic capacity re-check. A host that filled up since the read is
+//      skipped for the next best candidate.
+// The depth key still ranks below the locality keys and above the lottery, as in
+// allocationStatement; only what it counts grows.
+//
+// A note lives until its create settles (settleBurstSpread): dropped when nothing
+// was committed; when the spawn transaction committed, kept only for a read sent
+// before that commit (which cannot see the host command yet). SPAWN_NOTE_MAX_MS
+// bounds a note no request settles. A read's send time is taken before it waits
+// for a connection, so a commit in that wait is counted twice for it, never
+// missed. Only the pick's own placements are noted: one made by another path
+// (scheduleOnHost, an org without the setting) or by another control-plane
+// process counts once its host command commits. A burst split over several
+// processes spreads within each of them.
+
+/** One placement made by the burst-spread pick whose host command is not committed yet. */
+export type SpawnNote = { hostId: string; at: number; committedAt: number | null };
+/** One create's placements under the burst-spread pick (ScheduleRequest.burstSpread), settled when it ends. */
+export type BurstSpread = { notes: SpawnNote[] };
+export const newBurstSpread = (): BurstSpread => ({ notes: [] });
+
+/** A note no create settled (a request that died) stops counting after this. */
+export const SPAWN_NOTE_MAX_MS = 30_000;
+/** A committed note counts for reads sent before its commit; none of those is still waiting after this. */
+const COMMITTED_NOTE_GRACE_MS = 5_000;
+const spawnNotes = new Set<SpawnNote>();
+
+function noteSpawn(spread: BurstSpread, hostId: string, now = performance.now()): SpawnNote {
+  const n: SpawnNote = { hostId, at: now, committedAt: null };
+  spawnNotes.add(n);
+  spread.notes.push(n);
+  return n;
+}
+
+function forgetSpawn(spread: BurstSpread, n: SpawnNote): void {
+  spawnNotes.delete(n);
+  const i = spread.notes.indexOf(n);
+  if (i >= 0) spread.notes.splice(i, 1);
+}
+
+/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. */
+export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<string, number> {
+  const by = new Map<string, number>();
+  for (const n of spawnNotes) {
+    if (now - n.at >= SPAWN_NOTE_MAX_MS || (n.committedAt !== null && now - n.committedAt >= COMMITTED_NOTE_GRACE_MS)) {
+      spawnNotes.delete(n);
+      continue;
+    }
+    // Committed before the read was sent: the read counts its host command itself.
+    if (n.committedAt !== null && n.committedAt <= sentAt) continue;
+    by.set(n.hostId, (by.get(n.hostId) ?? 0) + 1);
+  }
+  return by;
+}
+
+/**
+ * The create these placements were for has ended. `committedHostId` is the host
+ * its spawn transaction committed a sandbox (and so a host command) to: that
+ * note keeps counting only for reads sent before now. Every other note is
+ * dropped, since nothing was committed for it. A caller that cannot tell whether
+ * its transaction committed passes its last placement's host
+ * (lastSpreadHost): a read sent from now on sees that host command if, and only
+ * if, it was committed.
+ */
+export function settleBurstSpread(spread: BurstSpread | null | undefined, committedHostId: string | null, now = performance.now()): void {
+  if (!spread) return;
+  let kept = false;
+  for (const n of spread.notes) {
+    if (!kept && committedHostId !== null && n.hostId === committedHostId) { n.committedAt = now; kept = true; }
+    else spawnNotes.delete(n);
+  }
+  spread.notes.length = 0;
+}
+
+/** The host of this create's latest burst-spread placement, if any. */
+export const lastSpreadHost = (spread: BurstSpread | null | undefined): string | null =>
+  spread?.notes.length ? spread.notes[spread.notes.length - 1]!.hostId : null;
+
+/** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
+export type SpreadCandidate = {
+  id: string; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
+};
+const spreadCandidate = (r: any): SpreadCandidate => ({
+  id: String(r.id), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
+  kPolling: Number(r.k_polling), depth: Number(r.depth), score: Number(r.score),
+});
+
+/**
+ * allocationStatement's ORDER BY, key for key, with each candidate's depth
+ * raised by this process's uncommitted placements on it. Synchronous on purpose.
+ */
+export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>): SpreadCandidate | null {
+  let best: SpreadCandidate | null = null;
+  let bestDepth = 0;
+  for (const c of cands) {
+    const d = c.depth + (uncommitted.get(c.id) ?? 0);
+    const above = best === null ? true
+      : c.kSnapshot !== best.kSnapshot ? c.kSnapshot > best.kSnapshot
+      : c.kTemplate !== best.kTemplate ? c.kTemplate > best.kTemplate
+      : c.kPrefer !== best.kPrefer ? c.kPrefer > best.kPrefer
+      : c.kPolling !== best.kPolling ? c.kPolling > best.kPolling
+      : d !== bestDepth ? d < bestDepth
+      : c.score > best.score;
+    if (above) { best = c; bestDepth = d; }
+  }
+  return best;
+}
+
+/**
+ * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
+ * the pick. Outside a transaction a pick that lost its race moves on to the next
+ * best candidate. Inside one it moves on to the next pool tier, as
+ * allocationStatement's path does: Postgres keeps the row lock of a host whose
+ * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ */
+async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> {
+  const a = placementArgs(req);
+  for (const pool of poolTiers(req)) {
+    const sentAt = performance.now();
+    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool)) as any[]).map(spreadCandidate);
+    while (left.length) {
+      // From the pick to its note nothing awaits, so no other pick of this process runs in between.
+      const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
+      const note = noteSpawn(spread, pick.id);
+      let r: any;
+      try { [r] = await dbOrTx.execute(allocationFor(req, a, pool, undefined, false, pick.id)) as any[]; }
+      catch (e) { forgetSpawn(spread, note); throw e; }
+      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
+      // It filled up, or stopped being a candidate, since the read: nothing was placed there.
+      forgetSpawn(spread, note);
+      if (inTx) break;
+      left.splice(left.indexOf(pick), 1);
+    }
+  }
+  return undefined;
+}
+
+export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | null> {
   const dbOrTx = tx ?? db;
-  const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
+  const tryTiers = async (): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> => {
+    if (req.burstSpread) return reserveSpread(req, req.burstSpread, dbOrTx, tx !== undefined);
     for (const { pool, statement } of reserveHostStatements(req)) {
       const [r] = await dbOrTx.execute(statement) as any[];
-      if (r) return { id: r.id, pool };
+      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
     }
     return undefined;
   };
@@ -1624,10 +1911,14 @@ export function isVsockCidCollision(e: any): boolean {
 export async function writeWithVsockCid(
   hostId: string,
   write: (cid: number) => Promise<unknown>,
+  // The first attempt draws its cid without the probe's round trip (org setting
+  // spawnFewerRoundTrips): sandboxes_host_vsock_cid_uniq arbitrates, as it does
+  // for the race the probe cannot close, and a collision re-rolls with the probe.
+  opts: { firstUnprobed?: boolean } = {},
 ): Promise<number> {
   let lastErr: any;
   for (let i = 0; i < 5; i++) {
-    const cid = await allocVsockCid(hostId);
+    const cid = i === 0 && opts.firstUnprobed ? 100 + Math.floor(Math.random() * 1000000) : await allocVsockCid(hostId);
     try {
       await write(cid);
       return cid;

@@ -3,6 +3,44 @@
 ## Unreleased
 
 ### Added
+- `client.sandboxes.fromSnapshot(snapshotId, { waitForRunning })`: a new sandbox from one of your organization's
+  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
+  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
+  snapshot by its id alone. Needs an API with these routes.
+
+### Fixed
+- `sbx.files.write()` writes a file of any size. A body over 64 MiB (`FILE_WRITE_PART_BYTES`) failed on the hosted API
+  with an HTML 413 from the edge, which refuses a request over 100 MB, and a body over a control plane's own per-write
+  limit failed with a JSON 413. Such a body now goes up in parts, up to four at a time, to hidden files next to the path,
+  and one exec joins them: in place for a plain write (the file keeps its inode and mode), or into a temp file that is
+  flushed and renamed for `atomic: true`. The parts are removed on failure.
+- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `{ waitTimeoutMs }` to change it), as
+  `pause()` returns once it is `stopped`. It used to return as soon as the API accepted the resume, so a command sent
+  right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take longer than 30 s: pass a
+  larger `{ waitTimeoutMs }`.
+
+## 0.12.0
+
+The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.11.0 lacked everything below: it drops `start_url`, `captcha` and the `saveProfile` options without a word.
+
+### Added
+- `browsers.create({ captcha: { solve: 'auto' | 'manual' | 'off', max_solves, max_spend_usd } })`: the browser solves
+  CAPTCHAs (each success billed, failures free); `browsers.captcha.solve(id, { type, action })` solves what is open now and
+  `browsers.captcha.get(id)` reports what it solved, passed and spent. Granted per organization. `solve_captchas: true`
+  clicks Cloudflare Turnstile checkboxes.
+- `browsers.create({ mode: 'auto' })`: the browser picks what the create leaves out (its egress, CAPTCHA solving) and
+  moves to the residential exit when a site blocks it; a browser carries `mode` and `auto`. Granted per organization.
+- The managed proxy takes a `state`, `city`, `asn`, `network: 'residential' | 'mobile'` and `strict_target`; a browser's
+  `proxy` reads `exit_city`, `exit_region`, `exit_asn` and `exit_in_target`.
+- `browsers.credentials.create|list|get|update|delete` (write-only usernames, passwords and TOTP secrets),
+  `browsers.create({ credentials })`, `browsers.login(id, { credential })`, `browsers.attachCredentials(id, names)` and
+  `browsers.detachCredential(id, credential)`.
+- `browsers.extensions.upload|list|get|delete` (a CRX or a zip, manifest_version 3) and `browsers.create({ extensions })`.
+- `browsers.liveUrl(id, { mode: 'drive' })` also opens, closes and moves tabs; `allowed_origins` and `allow_subdomains`
+  keep the pages on those origins while the link is connected.
+- `browsers.events(id)` and `browsers.allEvents()`: browser lifecycle events of the last 7 days.
+- Full profiles: `browsers.profiles.versions(id)`, `rollback`, `releaseLease`, the archive download and upload, and
+  `saveProfile(id, profileId, { format: 'full', serviceWorkerCache })`, which saves the whole profile directory.
 - `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
   delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
   `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,

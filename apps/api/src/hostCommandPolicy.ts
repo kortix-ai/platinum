@@ -843,6 +843,11 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+
+/** Every op that brings a sandbox's VM up, the host agent's vmLifecycleOps
+ *  (recovery_pending.go): each carries the org's own disk limits when it has
+ *  them (withDiskLimits), so every disk of every boot and restore gets them. */
+export const DISK_LIMIT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone']);
 /** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
  *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
 export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
@@ -874,6 +879,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
+import { anyOrgDiskLimits, orgDiskLimits } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -982,7 +988,7 @@ export interface EnqueueArgs {
   // start).
   createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
   terminalMountPlan?: import('./vol/terminalCreateMounts').TerminalCreateMountPlan;
-  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
+  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null; orgId?: string | null };
   // Told how long each read and the INSERT took (ms), so the create path can
   // break its enqueue down in [create-timing] (createPhaseClock charge()):
   // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
@@ -1039,7 +1045,7 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean; orgId?: string }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
@@ -1048,7 +1054,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   // boot op learns whether to build volMounts without a query of its own. A
   // caller that holds the answers (args.replayKnown) skips the read.
   const rows = lateReplay ? (lateReplay.row ? [lateReplay.row] : []) : args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
-    SELECT s.metadata,
+    SELECT s.metadata, s.org_id AS "orgId",
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
              SELECT 1 FROM sandbox_secret_bindings b
@@ -1065,16 +1071,18 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
   `);
   const target = (rows as any[])[0];
   const volMounts = target?.hasVolMounts === true;
+  // The sandbox's org rides on the same row (withDiskLimits); undefined from a hint that has none.
+  const orgId = typeof target?.orgId === 'string' && target.orgId ? target.orgId as string : undefined;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
       `refusing ${args.op} for ${args.sandboxId} on host ${args.hostId}: `
       + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
     );
   }
-  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts }; // caller was explicit
+  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts, orgId }; // caller was explicit
   const meta = target?.metadata;
   const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
-  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts };
+  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts, orgId };
 }
 
 /**
@@ -1269,6 +1277,26 @@ export async function enqueueSpawnAndCommit(
 }
 
 /**
+ * The sandbox.clone command's INSERT for a clone or fork whose insert transaction
+ * sends its writes and COMMIT as one batch (api/sandboxes.ts copyInsertPipelined,
+ * org setting spawnFewerRoundTrips). The same row enqueueHostCommand would insert
+ * in that transaction, built without its egress-replay read: the caller states
+ * the answers (replayKnown) for the row it inserts in the same batch, a new
+ * sandbox that cannot have secret bindings or volume mounts yet, and the read
+ * would only have returned that row. The caller sends the statement, and wakes
+ * the host after COMMIT as every transactional enqueue does.
+ */
+export async function cloneCommandInsert(argsIn: EnqueueIn<'sandbox.clone'>, tx: any) {
+  const args = argsIn as EnqueueArgs;
+  if (args.op !== 'sandbox.clone' || !args.replayKnown || args.replayKnown.hasLiveSecrets || args.replayKnown.hasVolMounts
+    || !tx) throw new Error('invalid pipelined clone command');
+  const command = await commandRow(args, tx);
+  // Wrapped: a builder is a thenable, and an async function returning one would
+  // run it here instead of handing it to the caller's batch.
+  return { insert: tx.insert(hostCommands).values(command) };
+}
+
+/**
  * enqueueHostCommand in two halves, for a caller with a write of its own to make
  * first: the reads that build the row (the egress replay, the size read, the
  * mounts) go out NOW, beside that write, and the INSERT waits for insert().
@@ -1310,7 +1338,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       undefined, ctx, plan => { heldStart = plan; });
     const replay = await withEgressReplay(db, buildArgs);
     return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true },
+      payload: withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
@@ -1417,6 +1445,32 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
 
 type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: string; payload: unknown; status: string; visibilityTimeoutS: number; maxAttempts: number };
 
+/**
+ * The org's own disk limits on a command that brings a VM up (DISK_LIMIT_OPS),
+ * as `diskLimits: {mbps?, iops?}` (host-agent vm_disklimits.go), and on no other
+ * payload. Recomputed on every enqueue, so a retry that copies an older payload
+ * follows the org's current setting. It reads nothing: the org is the
+ * payload's (create, restore_clone) or the one the replay read already
+ * returned (withEgressReplay, the resident and mounted start rows). An org it
+ * cannot name, or any failure here, sends the command without limits (the
+ * host's), never fails it.
+ */
+function withDiskLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | undefined): unknown {
+  if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const p = payload as Record<string, unknown>;
+  const { diskLimits: _previous, ...rest } = p;
+  const unchanged = 'diskLimits' in p ? rest : payload;
+  try {
+    if (!anyOrgDiskLimits()) return unchanged;
+    const orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : rowOrgId;
+    const limits = orgDiskLimits(orgId);
+    return limits ? { ...rest, diskLimits: limits } : unchanged;
+  } catch {
+    return unchanged;
+  }
+}
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
 async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
@@ -1516,6 +1570,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
+  payload = withDiskLimits(args, payload, replay.orgId);
   return {
     id,
     hostId: args.hostId,
