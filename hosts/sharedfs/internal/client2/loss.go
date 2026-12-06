@@ -149,8 +149,8 @@ func (c *Client) leaseLost(l *lease, why string, fromFlusher bool) {
 	l.j = nil
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	_ = ups             // the uploads finish on their own (unreferenced chunks)
-	c.endDeleg(l, true) // the locks served under it are lost (dlocks.go)
+	_ = ups                    // the uploads finish on their own (unreferenced chunks)
+	c.endDeleg(l, true, false) // the locks served under it are lost (dlocks.go)
 
 	for _, e := range ents {
 		switch e.op.Op {

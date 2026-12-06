@@ -1696,7 +1696,7 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 	l.mu.Unlock()
 	// the locks served under it move to metad while it is still active:
 	// what was written under them goes in its queue (dlocks.go)
-	c.endDeleg(l, false)
+	c.endDeleg(l, false, why == "recall")
 	l.mu.Lock()
 	if l.finished || l.lost {
 		l.mu.Unlock()

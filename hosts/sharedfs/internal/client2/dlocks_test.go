@@ -3,8 +3,11 @@ package client2
 import (
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 )
 
 var (
@@ -96,5 +99,57 @@ func TestServedLocksLostWithTheirLease(t *testing.T) {
 	}
 	if e := a.setlk(bg, ino, 2, wrB0, 0, false); e != 0 {
 		t.Fatalf("another owner's lock after the loss: %v", e) // at metad now
+	}
+}
+
+// A file whose delegation ended with a recall of its lease cools: under the
+// lease taken again it is not served (its locks go to metad), so another
+// mount locking it does not cost the holder its lease again.
+func TestRecalledServedFileCools(t *testing.T) {
+	a, b, _ := realPair(t, func(c *metad.Config) { c.Cool = time.Millisecond })
+	d := sharedMkdir(t, a, 1, "d")
+	a.requestLease(d, "test")
+	waitLease(t, a, d)
+	ino, errno := a.LibCreateFile(d, "db", []byte("x"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	if e := a.setlk(bg, ino, 1, wrB0, 0, false); e != 0 {
+		t.Fatal(e)
+	}
+	if e := a.setlk(bg, ino, 1, unB0, 0, false); e != 0 {
+		t.Fatal(e)
+	}
+	if a.stats.dlockFiles.Load() != 1 {
+		t.Fatal("not served")
+	}
+	if e := b.setlk(bg, ino, 7, wrB0, 0, false); e != 0 { // recalls a's lease
+		t.Fatal(e)
+	}
+	waitFor(t, func() bool { return a.leaseFor(d) == nil })
+	if e := b.setlk(bg, ino, 7, unB0, 0, false); e != 0 {
+		t.Fatal(e)
+	}
+	waitFor(t, func() bool { // past the directory's own cool-downs (client and metad)
+		a.dl.lmu.Lock()
+		delete(a.dl.hot, d)
+		delete(a.dl.backoff, d)
+		a.dl.lmu.Unlock()
+		a.requestLease(d, "test")
+		time.Sleep(20 * time.Millisecond)
+		return a.leaseFor(d) != nil
+	})
+	if e := a.setlk(bg, ino, 1, wrB0, 0, false); e != 0 {
+		t.Fatal(e)
+	}
+	if n := a.stats.dlockFiles.Load(); n != 1 {
+		t.Fatalf("the recalled file was served again (%d delegations)", n)
+	}
+	recalls := a.stats.recalls.Load()
+	if e := b.setlk(bg, ino, 7, rdB0, 0, false); e != syscall.EAGAIN {
+		t.Fatalf("b over a's write lock at metad: %v, want EAGAIN", e)
+	}
+	if a.leaseFor(d) == nil || a.stats.recalls.Load() != recalls {
+		t.Fatal("b's lock on a file not served recalled a's lease")
 	}
 }
