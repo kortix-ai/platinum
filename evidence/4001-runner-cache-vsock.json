@@ -134,6 +134,46 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Recorded by the review-fix verifier: with the firewall gate removed from rcRelayEnsure, it failed with 'relay served although the host input chain denies guests the cache'."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.apt_proxy_settings",
+      "kind": "giga",
+      "command": "folded from #4017 (4017-runner-apt-proxy.json), run on #4017's own lane: GIGA_TARGETS=targets.json (one local target) python3 verify/giga/giga.py run --target local --check runners.apt_proxy_settings, against a control plane started from this branch (bun src/server.ts) on a throwaway Postgres: PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the rig control plane on main 9ae94c6053f7 (run 20261204T235424-a60c26): FAIL, PUT runners.caches with aptProxy='https://10.42.0.1:3142' -> 400 'unknown key \"aptProxy\"', not a refusal naming aptProxy."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.apt_proxy_detect",
+      "kind": "giga",
+      "command": "folded from #4017 (4017-runner-apt-proxy.json), run on #4017's own lane: The check's APT_PROXY_PROBE and assertions run under unshare -rm with this branch's run-job.sh bind-mounted at /opt/ci (no fleet here): PASS, proxy named for archive and security.ubuntu.com, apt.llvm.org DIRECT, DIRECT in 14 ms once stopped",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the first commit's run-job.sh (d113a039e): FAIL, apt.llvm.org was sent through the proxy. origin/main's run-job.sh has no ci_apt_proxy, so the probe answers absent: lane 6a00c44f9 reported SKIP; the check now fails on it (see test_runners_apt_proxy_detect.py)."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.image_scripts_stripped",
+      "kind": "giga",
+      "command": "folded from #4039 (4039-runner-image-spec-room.json), run on #4039's own lane: python3 verify/giga/giga.py run --check runners.image_scripts_stripped on this PR head's bench lane (builds runner_image_2404.json's template if the target lacks it)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Its SCRIPTS_PROBE run locally on the 2404 bundle extracted from merge base 96821b5db's recipe printed comments=564, over SHIPPED_COMMENT_MAX 60, so the check fails; on this branch's bundle it printed comments=20 with every script passing bash -n."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.start_trace",
+      "kind": "giga",
+      "command": "folded from #4049 (4049-runner-start-trace.json), run on #4049's own lane: python3 verify/giga/giga.py run --target local4049 --check runners.start_trace (local CP from this branch, run 20261205T003141-dbbede: pass, 1 seeded trace aligned)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a CP from origin/main 6c92c418d on the same database (run 20261205T003207-ed5c2f): FAIL, GET jobs/not-a-job/trace answered 404 'no such route' instead of 400 bad_request."
+    },
+    {
+      "id": "verify/giga/checks_network.py::network.flood_guard_status",
+      "kind": "giga",
+      "command": "folded from #4025 (4025-net-flood-guard.json), run on #4025's own lane: GIGA_TARGETS=ltargets.json python3 verify/giga/giga.py run --target local --check network.flood_guard_status, against this branch's CP (apps/api, 0cf33472f7ac) on a throwaway Postgres, after a host heartbeat with the floodStatus block: PASS (off, and drop log-only); a stale-table block FAILs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the rig (CP and both hosts on main 9ae94c6053f7) the check failed: both ready hosts have no floodGuard status in their heartbeat metadata. With origin/main's hosts.ts on the local CP the same heartbeat was dropped and the check failed the same way."
     }
   ],
   "eval": [
@@ -179,6 +219,14 @@
     {
       "what": "the check's relayed branch (rc=0) through the API's exec on a host that relays",
       "why": "Both rig hosts run main's host-agent and offer guests no :7470, so the rig runs took the fallback branch; the relayed branch is covered by test_runners_cache_vsock_probe.py with a stand-in socat only."
+    },
+    {
+      "what": "dynamic test verify/giga/checks_runners.py::runners.action_archives_baked (folded from #4169)",
+      "why": "Not yet run on any lane: #4169 was folded before its lane run. The bench runs it on this head with every check above."
+    },
+    {
+      "what": "the folded tree as a whole on the lane",
+      "why": "Each folded PR's dynamic check passed on that PR's own lane before the fold; the bench runs them all together on this head once."
     }
   ],
   "links": [
