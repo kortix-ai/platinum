@@ -60,10 +60,27 @@ export async function lookupGlobalReadyTemplate(name: string) {
 export async function lookupTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, false);
 }
+/** lookupTemplate for a create of an org with spawnFewerRoundTrips (the route passes the setting it read): see REFRESH-AHEAD. */
+export async function lookupTemplateAhead(key: string, auth: AuthCtx, refreshAhead: boolean) {
+  return lookupTemplateRow(key, auth, false, false, refreshAhead && !isCrossOrgActor(auth));
+}
 export async function lookupFreshTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, true);
 }
-async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean) {
+
+// REFRESH-AHEAD (lookupTemplateAhead: a create of an org with spawnFewerRoundTrips,
+// the setting read once by the route; off by default). A create
+// that misses this cache pays a ~20 ms round trip on prod before anything else
+// can start (prod 2026-12-05 [create-timing]: p_template 19-50 ms on about half
+// of one org's steady creates, the other half hit). For an org with the setting,
+// a hit on an entry at least half its TTL old also sends the same read in the
+// background, which replaces the entry when it answers. Nothing else changes:
+// the hit returns the row it always did, an entry is never served past its TTL,
+// and a read that fails leaves the entry to expire as before. Under steady
+// traffic the entry is then always younger than the TTL and the miss is gone.
+const refreshing = new Set<string>();
+
+async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean, refresh = false, refreshAhead = false) {
   const asked = performance.now();
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
@@ -76,7 +93,13 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean)
   const scopeKey = crossOrg ? '*' : auth.orgId;
   const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
-  if (!freshCaps && hit && hit.expires > Date.now()) return hit.row;
+  if (!freshCaps && !refresh && hit && hit.expires > Date.now()) {
+    if (refreshAhead && hit.expires - Date.now() <= TPL_CACHE_TTL_MS / 2 && !refreshing.has(cacheKey)) {
+      refreshing.add(cacheKey);
+      lookupTemplateRow(key, auth, false, true).catch(() => {}).finally(() => refreshing.delete(cacheKey));
+    }
+    return hit.row;
+  }
   // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
   // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
   // different org's same-named row — names are per-org unique, so ordering by

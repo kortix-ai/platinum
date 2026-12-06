@@ -87,6 +87,39 @@ describe('spawnAdmit', () => {
     expect(denials).toBeGreaterThan(0);
   });
 
+  test('an org with its own IP bucket neither drains nor resizes the shared one', () => {
+    const ip = 'shared-ip-own-bucket';
+    // The configured org: its own per-IP bucket, burst 200 (orgSpawnLimits().ipOwnBucket).
+    let own = 0;
+    for (let i = 0; i < 150; i++) if (spawnAdmit('org-own-ip', `${ip}@org-own-ip`, 1000, 10_000, 50, 200, 9_000).ok) own++;
+    expect(own).toBe(150);
+    // A neighbour behind the same address still has the full shared burst of 20, at 20.
+    let shared = 0;
+    let denial: any = null;
+    for (let i = 0; i < 25; i++) {
+      const r = spawnAdmit('org-neighbour', ip, 1000, 10_000, 5, 20, 9_000);
+      if (r.ok) shared++;
+      else if (!denial) denial = r;
+    }
+    expect(shared).toBe(20);
+    expect(denial.burst).toBe(20);
+  });
+
+  test('a denial names the bucket key that refused it', () => {
+    let orgDenial: any = null;
+    for (let i = 0; i < 3 && !orgDenial; i++) {
+      const r = spawnAdmit('org-keyname', `keyname-ip-${i}`, 1, 2, 0, 0, 10_000);
+      if (!r.ok) orgDenial = r;
+    }
+    expect(orgDenial.key).toBe('spawn-org:org-keyname');
+    let ipDenial: any = null;
+    for (let i = 0; i < 3 && !ipDenial; i++) {
+      const r = spawnAdmit('org-keyname-ip', 'keyname-ip@org-keyname-ip', 0, 1, 1, 2, 10_000);
+      if (!r.ok) ipDenial = r;
+    }
+    expect(ipDenial.key).toBe('spawn:keyname-ip@org-keyname-ip');
+  });
+
   test('a drained org bucket refills over time', () => {
     const org = 'org-refill';
     for (let i = 0; i < 6; i++) spawnAdmit(org, 'refill-ip', 1, 5, 0, 0, 8_000);
