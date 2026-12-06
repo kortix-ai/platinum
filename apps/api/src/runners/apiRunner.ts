@@ -367,6 +367,7 @@ export async function replayIsLive(auth: AuthCtx, key: string): Promise<boolean>
  */
 async function failClosed(auth: AuthCtx, id: string, why: string): Promise<boolean> {
   try {
+    // DESTROY(api-runner-over-cap): the sandbox this owner's own create just made, deleted before that create answers.
     const r = await __finishTest.dispatch(auth, 'DELETE', `/${id}`);
     if (r.status < 300 || r.status === 404) return true;
     console.error(`[runners] ${id}: delete after ${why} refused: ${r.status} ${r.body?.code ?? ''}`);
@@ -539,6 +540,7 @@ export async function runnerFinish(c: any): Promise<Response> {
   let deleted = false;
   let answer: { status: number; body: any } = { status: 0, body: null };
   try {
+    // DESTROY(api-runner-finish): the owner's POST /v1/sandboxes/:id/runner/finish deletes the runner it names.
     answer = await __finishTest.dispatch(auth, 'DELETE', `/${id}`);
     deleted = answer.status < 300 || answer.status === 404;
   } catch (e: any) {

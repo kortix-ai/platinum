@@ -205,6 +205,17 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  'api-runner-finish': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '
+       + 'are promoted or discarded first, then the sandbox goes through DELETE /v1/sandboxes/:id in-process as the same caller.',
+  },
+  'api-runner-over-cap': {
+    file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
+    why: 'inside the owner\'s own POST /v1/sandboxes { runner } request: the sandbox that request created seconds earlier put '
+       + 'the org over a runner cap on the recheck, so it is deleted through DELETE /v1/sandboxes/:id as the same caller before '
+       + 'the create answers with the refusal (and deleted: true); its id is never handed out as a created runner.',
+  },
   'sandbox-ttl-expiry': {
     file: 'sandboxTtl.ts', sites: 1, safety: 'user-requested',
     why: 'the expiry sweep: DELETE /v1/sandboxes/:id in-process for a sandbox whose owner gave it a hard lifetime at create '
