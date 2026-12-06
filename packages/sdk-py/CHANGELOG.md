@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- `client.sandboxes.from_snapshot(snapshot_id, wait_for_running=True)`: a new sandbox from one of your organization's
+  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
+  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
+  snapshot by its id alone, in `platinum` and `platinum.aio`. Needs an API with these routes.
+
 ## 0.10.0
 
 The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below: it raises TypeError on `start_url`, `captcha` and the `save_profile` options.
@@ -50,11 +56,6 @@ The client for the API as main serves it from b1cc11a2c (2026-12-06), the releas
   the same.
 - `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
   at most 10 MiB), and `browsers.create(extensions=[id])` loads up to 5 into a browser. The async client has the same.
-
-- `client.sandboxes.from_snapshot(snapshot_id, wait_for_running=True)`: a new sandbox from one of your organization's
-  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
-  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
-  snapshot by its id alone, in `platinum` and `platinum.aio`. Needs an API with these routes.
 
 ## 0.9.0
 
