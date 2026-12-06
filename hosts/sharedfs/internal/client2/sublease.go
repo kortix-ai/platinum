@@ -26,29 +26,106 @@ package client2
 //     subtree to anyone else (renewedAt + TTL), so a lease lost without a
 //     release (a partition) never leaves a guest relying on it.
 //
-// The server asks again every few tens of milliseconds while a guest holds
-// a lease on the subtree, so a recall waits for it about that long.
+// The server learns of a recall at once: it keeps a getxattr(any dir,
+// SubleaseWaitXattr + ".<n>") outstanding, which returns the moment a
+// lease it got a term on stops being active (a recall, a release, a loss),
+// or after subWaitMax; it answers the count of such events, and the server
+// passes the count it last saw back in the name, so one that happens
+// between two calls is not missed. The server then asks each of its leases
+// again. A server whose client predates the name (ENODATA) asks every few
+// tens of milliseconds instead, and a recall waits for it about that long.
 //
 // Only root may use the name (the trusted namespace), and the guests' file
 // server passes only user.* names through: a guest cannot take one.
 
 import (
+	"context"
 	"fmt"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 // SubleaseXattr is the name the host's guest file server asks with.
 const SubleaseXattr = "trusted.ptsfs.sublease"
 
+// SubleaseWaitXattr: getxattr(dir, SubleaseWaitXattr+".<n>") waits for a
+// recall (subWait).
+const SubleaseWaitXattr = "trusted.ptsfs.subwait"
+
 // subleaseTerm is how long one "ok" holds the lease here.
 const subleaseTerm = 2 * time.Second
+
+// subWaitMax bounds one SubleaseWaitXattr call.
+const subWaitMax = time.Second
+
+// subWake counts the moments a lease a guest got a term on stopped being
+// active; ch closes at each.
+type subWake struct {
+	mu  sync.Mutex
+	n   uint64
+	ch  chan struct{}
+	set bool
+}
+
+// subRecalled wakes the server's SubleaseWaitXattr call: l (which gave a
+// term) is no longer active. l.mu held.
+func (l *lease) subRecalled() {
+	if l.subSeq == 0 {
+		return
+	}
+	w := &l.c.sw
+	w.mu.Lock()
+	w.init()
+	w.n++
+	close(w.ch)
+	w.ch = make(chan struct{})
+	w.mu.Unlock()
+}
+
+func (w *subWake) init() {
+	if !w.set {
+		w.n, w.ch, w.set = 1, make(chan struct{}), true
+	}
+}
+
+// subWait answers getxattr(SubleaseWaitXattr+"."+arg): the count of
+// recalls, once it differs from arg (at once if it already does), or after
+// subWaitMax.
+func (c *Client) subWait(ctx context.Context, arg string) []byte {
+	seen, err := strconv.ParseUint(arg, 10, 64)
+	w := &c.sw
+	w.mu.Lock()
+	w.init()
+	n, ch := w.n, w.ch
+	w.mu.Unlock()
+	if err == nil && n == seen {
+		t := time.NewTimer(subWaitMax)
+		select {
+		case <-ch:
+		case <-t.C:
+		case <-ctx.Done():
+		case <-c.stop:
+		}
+		t.Stop()
+		w.mu.Lock()
+		n = w.n
+		w.mu.Unlock()
+	}
+	return []byte(strconv.FormatUint(n, 10))
+}
 
 func (l *lease) subKey() string { return fmt.Sprintf("%d.%d", l.dir, l.gen) }
 
 // sublease answers getxattr(ino, SubleaseXattr).
 func (c *Client) sublease(ino uint64) ([]byte, syscall.Errno) {
 	l := c.leaseFor(ino)
+	if l == nil && c.awaitCovering(ino) {
+		l = c.leaseFor(ino)
+	}
 	if l == nil {
 		return nil, syscall.ENODATA
 	}
@@ -72,6 +149,41 @@ func (c *Client) sublease(ino uint64) ([]byte, syscall.Errno) {
 		return []byte(fmt.Sprintf("ok %s %d", l.subKey(), l.subSeq)), 0
 	}
 	return nil, syscall.ENODATA
+}
+
+// subGrantWait bounds how long a sublease waits for a lease request in
+// flight on dir or an ancestor (awaitCovering).
+const subGrantWait = 200 * time.Millisecond
+
+// awaitCovering: a lease request on dir or one of its ancestors is in
+// flight (a directory just made asks for one at once): wait for its
+// answer, at most subGrantWait. The server asks right after a guest's
+// MKDIR, before it answers it; the guest's first create in the new
+// directory would wait for the same grant here anyway (awaitGrant), and
+// with a term it is answered by the guest's relay. Reports whether it
+// waited.
+func (c *Client) awaitCovering(dir uint64) bool {
+	d := c.dl
+	var ch chan struct{}
+	d.lmu.RLock()
+	for cur, steps := dir, 0; cur != 0 && steps < 512; steps++ {
+		if ch = d.pending[cur]; ch != nil || cur == wire2.RootIno {
+			break
+		}
+		cur = d.parent[cur]
+	}
+	d.lmu.RUnlock()
+	if ch == nil {
+		return false
+	}
+	t := time.NewTimer(subGrantWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	case <-c.stop:
+	}
+	return true
 }
 
 // subleaseRelease answers setxattr(ino, SubleaseXattr, "release <key>"):

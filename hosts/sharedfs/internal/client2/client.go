@@ -286,6 +286,7 @@ type Client struct {
 	stats  stats
 	q      quota // quota.go
 	stop   chan struct{}
+	sw     subWake // recalls of subleased leases (sublease.go)
 	gmu    sync.Mutex
 	gone   goneState // the volume was deleted (gone.go)
 

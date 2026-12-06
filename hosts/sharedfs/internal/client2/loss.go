@@ -131,6 +131,9 @@ func (c *Client) leaseLost(l *lease, why string, fromFlusher bool) {
 			ents = append(ents, lostEntry{l.seqs[i], op})
 		}
 	}
+	if l.active {
+		l.subRecalled()
+	}
 	l.lost, l.active = true, false
 	l.inflight, l.inflightSeq = nil, nil
 	l.ops, l.seqs, l.bytes = nil, nil, 0

@@ -41,9 +41,12 @@ package nodefs
 //     only on a directory inside a subtree the host's client holds a lease
 //     on at metad, and the client promises (client2 sublease.go) not to
 //     release it before the term it gave last ran out, unless the hub
-//     lets go first. The hub's keeper asks every keeperEvery while a guest
-//     holds a lease there; once the client says "recall", the keeper
-//     recalls every guest lease resting on it and then lets go. A relay's
+//     lets go first. The hub hears of a recall as it happens (waiter: a
+//     getxattr the client answers when one of its leases stops being
+//     active), or, from a client without that, from the keeper, which asks
+//     every keeperEvery while a guest holds a lease there; once the client
+//     says "recall", the hub recalls every guest lease resting on it and
+//     then lets go. A relay's
 //     lease never outlives the client's term: grants and renewals need
 //     the term to last past the lease's own end;
 //   - the host itself (Hub.Changed, a Reroot onto another client): they
@@ -111,6 +114,11 @@ const (
 	behindOff = 30 * time.Second
 	// subleaseXattr is client2.SubleaseXattr.
 	subleaseXattr = "trusted.ptsfs.sublease"
+	// subleaseWaitXattr is client2.SubleaseWaitXattr.
+	subleaseWaitXattr = "trusted.ptsfs.subwait"
+	// renewAhead: with recalls pushed (waiter), the keeper renews a term
+	// with less than this left (about every 400 ms).
+	renewAhead = subleaseTerm - 400*time.Millisecond
 )
 
 type leaseState uint8
@@ -169,6 +177,11 @@ type leaseTable struct {
 	gone   map[string]uint64 // the terms let go of, by lease (a grant asked before is void)
 	revoke atomic.Uint64     // NoteRevoke refs
 	epoch  atomic.Uint64     // +1 per lease registered (touchKid)
+
+	keepMu  sync.Mutex  // one keep at a time (keeper, waiter)
+	waiting atomic.Bool // the waiter runs
+	push    atomic.Bool // the waiter hears of recalls as they happen
+	noPush  atomic.Bool // the host client has no SubleaseWaitXattr
 }
 
 func (h *Hub) leasesOf(key string) *leaseTable {
@@ -564,6 +577,9 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 		key = pl.key
 	}
 	t.mu.Unlock()
+	if h := testGrantKeyHook.Load(); h != nil && key != nil {
+		(*h)(g.path, key.name)
+	}
 	var name string
 	var asked time.Time
 	var seq uint64
@@ -579,7 +595,7 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 	l := &dirLease{id: s.hub.leaseIDs.Add(1), s: s, path: g.path, n: g.n, node: nodeID, acked: make(chan struct{})}
 	t.mu.Lock()
 	if t.byPath[g.path] != nil || t.busy[g.path] > 0 || t.treeBusy(g.path) || t.frozen.Load() > 0 ||
-		(name != "" && t.gone[name] >= seq) {
+		(name != "" && t.gone[name] >= seq) || (key != nil && t.keys[key.name] != key) {
 		t.mu.Unlock()
 		if name != "" {
 			t.settle(s, name) // asked for nothing
@@ -592,6 +608,7 @@ func (s *Session) grant(unique, nodeID uint64, g mkdirGrant) {
 			key = &subKey{name: name, leases: map[*dirLease]struct{}{}}
 			t.keys[name] = key
 			s.hub.startKeeper()
+			t.startWaiter()
 		}
 		if u := asked.Add(subleaseTerm); u.After(key.until) {
 			key.until = u
@@ -861,7 +878,9 @@ func (h *Hub) startKeeper() {
 
 // keeper asks the host client, every keeperEvery, about each lease of its
 // that guest leases rest on: "ok" extends what the hub counts on, anything
-// else recalls the guest leases and then lets the client go on.
+// else recalls the guest leases and then lets the client go on. While the
+// table's waiter hears of recalls as they happen (push), it asks only to
+// renew a term that has less than renewAhead left.
 func (h *Hub) keeper() {
 	tk := time.NewTicker(keeperEvery)
 	defer tk.Stop()
@@ -884,17 +903,22 @@ func (h *Hub) keeper() {
 			}
 			t.mu.Unlock()
 			for _, k := range keys {
-				t.keep(k)
+				t.keep(k, false)
 			}
 		}
 	}
 }
 
-func (t *leaseTable) keep(k *subKey) {
+// keep asks about k: always if force, else only if the term needs it or
+// recalls are not pushed.
+func (t *leaseTable) keep(k *subKey, force bool) {
+	t.keepMu.Lock()
+	defer t.keepMu.Unlock()
 	t.mu.Lock()
 	probe := k.probe
+	fresh := time.Until(k.until) > renewAhead
 	t.mu.Unlock()
-	if probe == nil {
+	if probe == nil || (fresh && !force && (t.push.Load() || testKeeperRenewOnly.Load())) {
 		return
 	}
 	asked := time.Now()
@@ -939,6 +963,114 @@ func (t *leaseTable) keep(k *subKey) {
 	// Through the session's root: the client finds the lease by key, and
 	// the directory asked through may be gone.
 	t.letGo(probe.s, k.name)
+}
+
+// testKeeperRenewOnly, when set (tests), keeps the keeper from asking
+// about a fresh term, as when recalls are pushed: only the waiter hears of
+// a recall before the next renewal.
+var testKeeperRenewOnly atomic.Bool
+
+// testGrantKeyHook, when set (tests), runs in grant once it chose the
+// parent's host client lease (path, its key).
+var testGrantKeyHook atomic.Pointer[func(path, key string)]
+
+// startWaiter starts t's waiter if it is not running.
+func (t *leaseTable) startWaiter() {
+	if t.noPush.Load() || !t.waiting.CompareAndSwap(false, true) {
+		return
+	}
+	go t.waiter()
+}
+
+// waiter keeps a SubleaseWaitXattr call outstanding at the host client
+// while guest leases rest on one of its leases, and asks about every such
+// lease (keep) the moment the client says one stopped being active: a
+// recall reaches the guests at once, not at the keeper's next round. A
+// client that does not know the name (ENODATA) leaves the keeper polling.
+func (t *leaseTable) waiter() {
+	var seen uint64
+	for {
+		s := t.anySession()
+		if s == nil {
+			t.push.Store(false)
+			t.waiting.Store(false)
+			// A key added meanwhile found the waiter still running.
+			if t.anySession() == nil || !t.waiting.CompareAndSwap(false, true) {
+				return
+			}
+			continue
+		}
+		n, errno := s.subWait(seen)
+		switch {
+		case errno == syscall.ENODATA || errno == syscall.EOPNOTSUPP:
+			t.noPush.Store(true)
+			t.push.Store(false)
+			t.waiting.Store(false)
+			return
+		case errno != 0:
+			// The root is moving or the session ended: poll until it works.
+			t.push.Store(false)
+			time.Sleep(keeperEvery)
+			continue
+		}
+		t.push.Store(true)
+		if n != seen && seen != 0 {
+			t.keepAll()
+		}
+		seen = n
+	}
+}
+
+// anySession is a session holding a lease of t, nil if none does.
+func (t *leaseTable) anySession() *Session {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, k := range t.keys {
+		if k.probe != nil {
+			return k.probe.s
+		}
+	}
+	return nil
+}
+
+// keepAll asks the host client about every lease guest leases rest on.
+func (t *leaseTable) keepAll() {
+	t.mu.Lock()
+	keys := make([]*subKey, 0, len(t.keys))
+	for _, k := range t.keys {
+		keys = append(keys, k)
+	}
+	t.mu.Unlock()
+	for _, k := range keys {
+		t.keep(k, true)
+	}
+}
+
+// subWait calls SubleaseWaitXattr on s's root with the count of recalls
+// last seen: it returns at the next recall, or within a second.
+func (s *Session) subWait(seen uint64) (uint64, syscall.Errno) {
+	r := s.rootGet()
+	if r == deadRoot {
+		r.put()
+		return 0, syscall.ENOENT
+	}
+	// Not holding the root: a Reroot waits for the ops on the old one.
+	fd, err := unix.Dup(r.fd)
+	r.put()
+	if err != nil {
+		return 0, fs.ToErrno(err)
+	}
+	defer unix.Close(fd)
+	buf := make([]byte, 32)
+	sz, err := unix.Getxattr(procFd(fd), subleaseWaitXattr+"."+strconv.FormatUint(seen, 10), buf)
+	if err != nil {
+		return 0, fs.ToErrno(err)
+	}
+	n, err := strconv.ParseUint(string(buf[:sz]), 10, 64)
+	if err != nil {
+		return 0, syscall.EINVAL
+	}
+	return n, 0
 }
 
 // endLeases recalls every lease of the root key (a Reroot, Hub.Changed of
@@ -1070,7 +1202,7 @@ func (s *Session) grantDir(unique, nodeID uint64, n *node) {
 	l := &dirLease{id: s.hub.leaseIDs.Add(1), s: s, path: p, n: n, node: nodeID, acked: make(chan struct{})}
 	t.mu.Lock()
 	if t.byPath[p] != nil || t.busy[p] > 0 || t.treeBusy(p) || t.frozen.Load() > 0 ||
-		(name != "" && t.gone[name] >= seq) {
+		(name != "" && t.gone[name] >= seq) || (key != nil && t.keys[key.name] != key) {
 		t.mu.Unlock()
 		if name != "" {
 			t.settle(s, name)
@@ -1083,6 +1215,7 @@ func (s *Session) grantDir(unique, nodeID uint64, n *node) {
 			key = &subKey{name: name, leases: map[*dirLease]struct{}{}}
 			t.keys[name] = key
 			s.hub.startKeeper()
+			t.startWaiter()
 		}
 		if u := asked.Add(subleaseTerm); u.After(key.until) {
 			key.until = u

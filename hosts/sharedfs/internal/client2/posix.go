@@ -456,6 +456,9 @@ func (n *node) Getxattr(ctx context.Context, attr string, dest []byte) (uint32, 
 		}
 		return xattrOut(v, dest)
 	}
+	if arg, ok := strings.CutPrefix(attr, SubleaseWaitXattr+"."); ok {
+		return xattrOut(n.c.subWait(ctx, arg), dest)
+	}
 	n.c.revalOther(ctx, "getxattr", n.ino)
 	defer track("getxattr").done()
 	if errno := n.c.may(ctx, n, mayRead); errno != 0 {

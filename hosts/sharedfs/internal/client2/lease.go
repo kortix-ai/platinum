@@ -1690,6 +1690,9 @@ func (c *Client) release(l *lease, why string, deadline time.Time) syscall.Errno
 	}
 	first := l.active
 	l.active = false
+	if first {
+		l.subRecalled()
+	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
 	errno := c.syncLeaseBy(l, deadline, false)
