@@ -45,7 +45,7 @@ sbx.delete()
 | Input | A pinned Docker image | A base image plus steps: `pip`, `apt`, `copy`, … | The same steps, passed as `image` |
 | Result | A named template | A named template | A cached template, reused for the same steps |
 | Surfaces | dashboard, SDK, CLI, API | SDK, API | SDK, API |
-| Where | This page | [Declarative builder](declarative-builder.md) | [Declarative builder](declarative-builder.md#build-inline-at-sandbox-create) |
+| Where | This page | [Build from steps](build-from-steps.md) | [Build from steps](build-from-steps.md#build-inline-at-sandbox-create) |
 
 Build **from an image** when the image already holds what the sandbox needs. Use **steps in code** to add packages and files on top of a base image.
 
@@ -240,7 +240,7 @@ A template build bills its run time. Time in the build queue and builds that fai
 
 ## See also
 
-- [Declarative builder](declarative-builder.md): build an image from steps in code
+- [Build from steps](build-from-steps.md): build an image from steps in code
 - [Sandboxes](sandboxes.md): create a sandbox from a template
 - [Snapshots](snapshots.md): capture a running sandbox
 - [CLI](cli.md): every `pt template` command

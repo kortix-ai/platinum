@@ -74,6 +74,7 @@ const nextConfig: NextConfig = {
       { source: "/docs/claude-code", destination: "/docs/agents", permanent: true },
       { source: "/docs/codex", destination: "/docs/agents", permanent: true },
       { source: "/docs/dev-sandbox", destination: "/docs/sandboxes", permanent: true },
+      { source: "/docs/declarative-builder", destination: "/docs/build-from-steps", permanent: true },
       // The Docker tutorial was retired; dockerd runs as a managed process.
       { source: "/docs/docker", destination: "/docs/processes", permanent: true },
       // The agent-framework pages moved to their own tab (2026-12-04).

@@ -1,6 +1,6 @@
 ---
 icon: Hammer
-title: Declarative builder
+title: Build from steps
 description: Define a template as a chain of steps in code, and build it once or inline at sandbox create.
 ---
 

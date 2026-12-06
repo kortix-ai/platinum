@@ -317,7 +317,7 @@ You can also pass `image` to `sandboxes.create` without a build. Raise `waitTime
 | `get(id)` | One template with its build fields |
 | `delete(id)` | Nothing. Refused while a sandbox uses it |
 
-See [Templates](../templates.md) and [Declarative builder](../declarative-builder.md).
+See [Templates](../templates.md) and [Build from steps](../build-from-steps.md).
 
 ## Spend a secret without holding it
 

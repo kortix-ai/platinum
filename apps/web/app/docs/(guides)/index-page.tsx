@@ -52,7 +52,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     label: 'Templates & builds',
     items: [
       { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
-      { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define a template image as code and build it from the SDK.' },
+      { href: '/docs/build-from-steps', title: 'Build from steps', desc: 'Add packages and files to a base image in code.' },
     ],
   },
   {
