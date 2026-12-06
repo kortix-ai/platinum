@@ -32,8 +32,11 @@ type Config struct {
 	// quarter of it is backpressure's usable floor when that is more than
 	// 64 MiB/s (backpressure.go bpUsable).
 	GuestDiskBps int64
-	L1Dir        string // /var/platinum/data/vol-blocks
-	L1MaxBytes   int64
+	// GuestDiskBpsFor, when set, is one sandbox's guest disk rate in place of
+	// GuestDiskBps (an org with its own disk limits): 0 is unknown.
+	GuestDiskBpsFor func(sandboxID string) int64
+	L1Dir           string // /var/platinum/data/vol-blocks
+	L1MaxBytes      int64
 	// L1MaxFn, when set, derives the L1 limit instead of L1MaxBytes: it is
 	// asked every 30 s, once the start scan has run, with the cache's current
 	// size (first: this is the first answer). Until then the cache is unbounded.
@@ -1123,9 +1126,11 @@ func (d *Daemon) loadImageLazy(ctx context.Context, org, volumeID string, ref Co
 			return nil, nil, ErrStoreDisabled
 		}
 		raw, err = d.cfg.Objects.GetRefFile(ctx, org, volumeID, ref, "image.json")
-		if err != nil && ctx.Err() == nil && ref.SubPath == "" {
+		if (err != nil || sum(raw).String() != ref.ImageSha) && ctx.Err() == nil && ref.SubPath == "" {
 			// A commit acknowledged moments ago whose metadata is not in S3
-			// yet: the control plane still holds it.
+			// yet, or a kept commit a redaction gave a new image.json that S3
+			// does not have yet (it has the old one under the same key): the
+			// control plane still holds it.
 			if b, ferr := d.metaFallback(ctx, MetaImage, org, volumeID, ref.ImageSha); ferr == nil {
 				raw, err = b, nil
 			} else {

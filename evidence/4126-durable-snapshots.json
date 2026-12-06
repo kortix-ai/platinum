@@ -1,0 +1,119 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "durable-snapshots",
+ "pr": 4126,
+ "commit": "a2c574186a104d0956ed5dcb94c01bd3809c2006",
+ "claim": "An org with durableSnapshots keeps user snapshots after their sandbox is deleted and can boot new sandboxes from them (POST /v1/sandboxes/from-snapshot).",
+ "rollback": "Unset durableSnapshots for the organization (snapshots taken before stay durable until deleted). Reverting the code is safe: migration 0238 only adds two columns, and an older host agent ignores the payload field and deletes snapshots with their sandbox as before.",
+ "metrics": [
+  {
+   "name": "sandboxes booted from a snapshot after its sandbox was deleted",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "dev",
+   "source": "before: Dev at main de7a4fd7e, 2026-12-05T20:41Z: snapshot snap_01M93Z0NX2F6D8GA2F54NK618S of sbx_01M93Z0MYWTNPD4KG89PE7YVPW, DELETE the sandbox, then POST /v1/sandboxes/sbx_01M93Z0MYWTNPD4KG89PE7YVPW/clone {snapshot_id} -> 404 sandbox_not_found, POST /v1/sandboxes/from-snapshot -> 404 no such route. after: apps/api/src/api/sandboxes.durable-snapshots.int.test.ts, 'a durable snapshot of a deleted sandbox boots a new sandbox on the host that holds the snapshot' -> 201, child on the snapshot's host, sandbox.clone with the deleted source as sourceSandboxId."
+  },
+  {
+   "name": "durable snapshot rows left after the soft-delete purge of a sandbox deleted 40 days ago",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55497/platinum_test bun test src/api/sandboxes.durable-snapshots.int.test.ts, test 'the soft-delete purge keeps a sandbox row past retention while it anchors a durable snapshot'; before = what an independent review measured on the first commit ffc00d6e9 (purgeSoftDeletedSandboxes cascaded the row: 0 left)."
+  },
+  {
+   "name": "storage billed for a durable snapshot whose sandbox was deleted 30 minutes earlier, of one hour",
+   "unit": "min",
+   "before": 30,
+   "after": 60,
+   "n": 1,
+   "where": "local",
+   "source": "same file, test 'a durable snapshot is billed past its sandbox's delete; one that is not stops with it': settleSnapshotTx moves billed_through to now for the durable snapshot and to the sandbox's deleted_at for the other one (before = the non-durable snapshot in the same test, as every snapshot was)."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.durable-snapshots.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55497/platinum_test /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/api/sandboxes.durable-snapshots.int.test.ts (13 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With sandboxes.ts, hosts.ts, config.ts, snapshotMetering.ts, snapshotLimits.ts, snapshotWebhooks.ts and publicShape.ts back at ffc00d6e9^ (schema kept), 8 of the first 9 tests fail (the route, GET and DELETE by id are 404, the snapshot is not durable, billing stops at the sandbox's delete, the org count drops it); the 'without the setting nothing changes' test passes either way, as it must."
+  },
+  {
+   "id": "apps/api/src/snapshotsDurable.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/snapshotsDurable.test.ts (4 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/hosts.heartbeatNarrowMetadata.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55497/platinum_test /opt/pt/mise/installs/bun/1.4.2/bin/bun test src/hosts.heartbeatNarrowMetadata.int.test.ts (4 pass; the new test stores durableSnapshotsV and a rolled-back agent retracts it)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/snapshot_durable_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run 'Durable|SandboxDelete|BeatAdvertises' -count=1 (5 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With removeSandboxLocalArtifacts back to RemoveAll of the sandbox's snapshots dir, TestSandboxDeleteKeepsDurableSnapshotsAndRemovesTheRest fails: the durable snapshot's disk and meta are gone."
+  },
+  {
+   "id": "verify/giga/test_snapshots_durable.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_snapshots_durable (4 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts/test/unit.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/unit.test.ts (111 pass; 3 new: sandboxes.fromSnapshot waits for running within one budget, one request without waiting, snapshots.get/delete by id and the id check)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With packages/sdk-ts/src/index.ts at main de7a4fd7e, the 3 new tests fail: sandboxes.fromSnapshot and snapshots do not exist."
+  },
+  {
+   "id": "packages/sdk-py/tests/test_unit.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python3 -m pytest -q tests/test_unit.py (160 passed; 3 new: from_snapshot sync, async from_snapshot + snapshots by id, the id check raises ValidationError before any request)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With platinum/__init__.py and platinum/aio.py at main de7a4fd7e, the 3 new tests fail (3 failed, 157 deselected)."
+  },
+  {
+   "id": "verify/giga/checks_snapshots_durable.py::snapshot.durable_outlives_sandbox",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge). NOT run when this file was committed: it needs this code on a control plane and the new host agent. Registration: cd verify/giga && python3 -c 'import checks_snapshots_durable, core; print(\"snapshot.durable_outlives_sandbox\" in core.REGISTRY)' -> True",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the sandbox's snapshot cannot boot after the sandbox's delete: clone answers 404 sandbox_not_found and /from-snapshot does not exist (Dev measurement above)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the lane's result of snapshot.durable_outlives_sandbox on this head",
+   "why": "The lane runs it on this PR's head before merge; it needs this code on a control plane and the new host agent, so it could not run before this file was committed."
+  },
+  {
+   "what": "from-snapshot time to running on Dev",
+   "why": "Needs this branch deployed and a host roll (the host agent keeps durable dirs and advertises durableSnapshotsV); the giga check records from_snapshot_to_running on the lane."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "de7a4fd7e3074a86e2337bdbe9c78899d44c5038",
+   "result": "pass",
+   "detail": "Before side on Dev at main: a snapshot cannot boot after its sandbox is deleted (clone 404 sandbox_not_found; no from-snapshot route), while GET /:id/snapshots still lists it although the host removed its dir.",
+   "source": "python3 probe with the Dev key against https://api-dev.platinum.dev, 2026-12-05T20:41Z (sandbox sbx_01M93Z0MYWTNPD4KG89PE7YVPW, snapshot snap_01M93Z0NX2F6D8GA2F54NK618S)."
+  }
+ ]
+}

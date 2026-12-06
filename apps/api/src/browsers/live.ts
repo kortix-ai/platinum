@@ -134,7 +134,7 @@ export const livePageUrl = (cdp: string) => `${publicAppOrigin().replace(/\/+$/,
 type BrowserRow = typeof browsers.$inferSelect;
 /** The caller's browser row, not deleted and with its sandbox; 404 otherwise. */
 export async function getBrowserRow(auth: AuthCtx, id: string): Promise<BrowserRow> {
-  const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt))).limit(1);
+  const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers), isNull(browsers.deletedAt), isNull(browsers.poolKey))).limit(1);
   if (!row || !row.sandboxId) throw new BrowserError(404, 'not_found', 'browser not found');
   return row;
 }

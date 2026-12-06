@@ -16,11 +16,13 @@
 // handoff_ended (with status). They carry no link and no page content.
 
 import { useEffect, useRef, useState } from 'react';
+import { Globe, Info, LockSimple } from '@phosphor-icons/react';
 import { useLiveView } from '../dashboard/use-live';
 import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
+import { isSecure } from '../dashboard/browser-view';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
@@ -206,17 +208,23 @@ function Viewer({ url }: { url: string }) {
       </nav>
       <div className="lv-bar">
         <span className={'lv-dot ' + (isLive ? 'on' : live.state === 'closed' ? 'off' : 'wait')} aria-hidden />
-        {drive ? (
-          <form className="lv-go" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void live.navigate(address).then((ok) => { if (ok) setAddress(''); }); }}>
-            <input className="lv-address" value={address} onChange={(e) => setAddress(e.target.value)} disabled={!isLive}
-              placeholder={cur ? (urlLabel(cur.url) || tabName(cur)) : 'Type an address'} aria-label="Address" spellCheck={false} autoComplete="off" />
-          </form>
-        ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}
+        {/* The address bar, as Chrome's: a lock for https, the shown tab's address (typed into on a drive link). */}
+        <div className="lv-omni">
+          <span className="lv-omni-ic" aria-hidden>
+            {cur && isSecure(cur.url) ? <LockSimple size={15} /> : cur?.url && cur.url !== 'about:blank' ? <Info size={15} /> : <Globe size={15} />}
+          </span>
+          {drive ? (
+            <form className="lv-go" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void live.navigate(address).then((ok) => { if (ok) setAddress(''); }); }}>
+              <input className="lv-address" value={address} onChange={(e) => setAddress(e.target.value)} disabled={!isLive}
+                placeholder={cur ? (urlLabel(cur.url) || tabName(cur)) : 'Type an address'} aria-label="Address" spellCheck={false} autoComplete="off" />
+            </form>
+          ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}
+        </div>
         <button className={'lv-btn lv-seg' + (live.follow ? ' on' : '')} aria-pressed={live.follow} title="Show whichever tab the agent is using"
           onClick={() => live.setFollow(!live.follow)}>Follow agent</button>
         {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
         {control && (
-          <button className={'lv-btn lv-seg' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
+          <button className={'lv-btn lv-seg lv-take' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
             title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
         )}
       </div>

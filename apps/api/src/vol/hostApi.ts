@@ -1287,7 +1287,7 @@ export function volUnflushedList(raw: unknown[], prev?: unknown, now: Date = new
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.convert', 'volume.unmount'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.convert', 'volume.gateway.redact', 'volume.unmount'];
 
 /**
  * How many times a detach whose agent died under it is sent again. Each one is
@@ -1643,6 +1643,12 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // The format flip rests on the host's verified result (vol/convert.ts).
         const { onConvertCommandComplete } = await import('./convert');
         await onConvertCommandComplete(cmd, body.status, r, body.errorMessage ?? null);
+        return;
+      }
+      case 'volume.gateway.redact': {
+        // A redaction applies the host's answer, or records why it failed (vol/redact.ts).
+        const { onRedactCommandComplete } = await import('./redact');
+        await onRedactCommandComplete(cmd);
         return;
       }
       case 'volume.gateway.subimage':

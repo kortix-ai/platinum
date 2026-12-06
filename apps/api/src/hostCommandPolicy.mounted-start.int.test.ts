@@ -79,7 +79,7 @@ dbTest('late replay and boot facts share one statement and the passed transactio
   const f = await fixture(); let count = 0;
   const ex = { execute: (q: any) => { count++; return db.execute(q); } } as any;
   const ctx = await mounts.mountedStartContext(ex, f.id, host);
-  expect(count).toBe(1); expect(ctx.data.startReplay).toEqual({ metadata: meta, secretPolicyV: 3, hasLiveSecrets: false, hasVolMounts: true });
+  expect(count).toBe(1); expect(ctx.data.startReplay).toEqual({ metadata: meta, secretPolicyV: 3, hasLiveSecrets: false, hasVolMounts: true, orgId: org }); // orgId: the org's disk limits ride on this read (withDiskLimits), never in the payload
   expect(ctx.data.rows.map((r) => r.id)).toEqual([f.mount]);
   await db.transaction(async (tx) => {
     await tx.execute(sql`UPDATE hosts SET secret_policy_v = 91 WHERE id = ${host}`);

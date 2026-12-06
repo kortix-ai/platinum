@@ -1284,8 +1284,37 @@ def _public_site(ctx, sid, port, wait_s=30):
                               " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
                          timeout_ms=(wait_s + 15) * 1000, check_rc=False)
     if out.split()[-1:] != ["200"]:
-        raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {out.strip()[-80:]!r}")
+        guest = out.strip()[-80:]
+        # A target whose network gives a guest no route back to its own public address (no hairpin: the PR
+        # lane and the preprod gate's load lane, 2026-12-06) says so (core.Target.preview_route): there this
+        # cannot run from inside the guest. Anywhere else it is a failure. The runner's own GET of the same
+        # URL goes in either message: what the preview answered from outside.
+        _, runner = _runner_gets_200(f"{url}/")
+        if not ctx.t.preview_route():
+            raise Skip(f"{ctx.t.name} declares no route from a guest to its own public preview ({url}: guest {guest!r}, runner {runner})")
+        raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {guest!r}; the runner's GET: {runner}")
     return url
+
+
+def _runner_gets_200(url, timeout=5, wait_s=20):
+    """(ok, detail): whether the giga runner's own GET of url answers 200 within wait_s (tried again
+    every second), and what the last try got: a status, or the error. A User-Agent, since the edge
+    refuses Python's default."""
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                detail = f"HTTP {r.status}"
+                if r.status == 200:
+                    return True, detail
+        except urllib.error.HTTPError as e:
+            detail = f"HTTP {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            detail = f"{type(e).__name__}: {str(getattr(e, 'reason', e))[:120]}"
+        if time.monotonic() >= end:
+            return False, detail
+        time.sleep(1)
 
 
 def _one_pid(ctx, sid, which, wait_s=30):

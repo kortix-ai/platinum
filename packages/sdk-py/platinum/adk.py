@@ -803,10 +803,12 @@ class PlatinumEnvironment(BaseEnvironment):
 
     async def _write(self, handle: AsyncSandbox, path: str, data: bytes) -> None:
         """One PUT (it creates parents); past one request's limit, parts joined in the guest."""
+        # One request per part, never files.write(): that splits a large body itself, and this
+        # method already sizes its parts (to the limit a 413 states) and joins them under /tmp.
         part_size = _MAX_UPLOAD_PART_BYTES
         if len(data) <= part_size:
             try:
-                await handle.files.write(path, data, timeout=self._file_transfer_timeout)
+                await handle.files._put_once(path, data, self._file_transfer_timeout, False)
                 return
             except PlatinumError as e:
                 limit = _write_limit(e)
@@ -819,7 +821,7 @@ class PlatinumEnvironment(BaseEnvironment):
             while offset < len(data):
                 chunk = data[offset : offset + part_size]
                 try:
-                    await handle.files.write(f"{parts_dir}/part-{index:06d}", chunk, timeout=self._file_transfer_timeout)
+                    await handle.files._put_once(f"{parts_dir}/part-{index:06d}", chunk, self._file_transfer_timeout, False)
                 except PlatinumError as e:
                     limit = _write_limit(e)  # a deployment with a lower per-write cap says so
                     if limit is None or limit >= len(chunk):

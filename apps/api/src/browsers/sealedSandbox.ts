@@ -147,6 +147,14 @@ export async function browserSandboxSealed(sandboxId: string, metadata?: unknown
   return false;
 }
 
+/** A warm-pool browser's sandbox (browsers/warmPool.ts), by its row's metadata: no caller's until a
+ *  create claims it (the claim takes the mark off). Every route that reaches its guest, takes a volume
+ *  or opens a terminal answers it 404, as for a sandbox that is not there. */
+export function pooledBrowserSandbox(metadata: unknown): boolean {
+  const m = metadata as Record<string, unknown> | null | undefined;
+  return !!m && typeof m === 'object' && m.pool === true && typeof m.browser_id === 'string';
+}
+
 /** A browser was just marked sealed: this process refuses its sandbox's routes at once. */
 export function noteSealedSandbox(sandboxId: string | null | undefined): void {
   if (sandboxId) { sealedSandboxes.add(sandboxId); unsealedUntil.delete(sandboxId); }

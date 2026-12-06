@@ -1088,3 +1088,53 @@ test('relay: an auto-attach to a private target is released and detached through
   const back = r.framesAtClient().map((f) => JSON.parse(f.payload.toString()));
   expect(back).toEqual([{ method: 'Target.targetCreated', params: { targetInfo: info('T1', DEFAULT_CTX) } }]);
 });
+
+// ── the policy proof's TLS site: its own port, never one the guest's network rules refuse ─────
+// Dev 2026-12-06: the site bound another port whenever PROOF_PORT was in use, and the restricted
+// network rules refuse Chromium every loopback port but three, so that proof could only fail.
+
+type ProofSite = { url: string; close(): void; bind: { port: number; tries: number; inUse: boolean } };
+const proofSite = require('./cdp-filter.cjs') as { untrustedSite(port?: number, waitMs?: number): Promise<ProofSite>; PROOF_BIND_MS: number };
+const freePort = () => new Promise<number>((resolve) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
+const hold = (port: number) => new Promise<ReturnType<typeof createServer>>((resolve) => { const s = createServer(); s.listen(port, '127.0.0.1', () => resolve(s)); });
+
+test('the proof site listens on its own port', async () => {
+  const port = await freePort();
+  const site = await proofSite.untrustedSite(port);
+  expect(site.url).toBe(`https://127.0.0.1:${port}/`);
+  expect(site.bind).toEqual({ port, tries: 1, inUse: false });
+  site.close();
+});
+
+test('a proof site whose port is held for a moment waits for that port, never another', async () => {
+  const port = await freePort();
+  const holder = await hold(port);
+  const t0 = Date.now();
+  setTimeout(() => holder.close(), 200);
+  const site = await proofSite.untrustedSite(port);
+  expect(site.url).toBe(`https://127.0.0.1:${port}/`);
+  expect(site.bind.port).toBe(port);
+  expect(site.bind.inUse).toBe(true);
+  expect(site.bind.tries).toBeGreaterThan(1);
+  expect(Date.now() - t0).toBeLessThan(1000);
+  site.close();
+});
+
+test('a proof site whose port stays held fails, rather than listening where Chromium is refused', async () => {
+  const port = await freePort();
+  const holder = await hold(port);
+  try {
+    const err = await proofSite.untrustedSite(port, 300).then(() => null, (e: Error & { code?: string; bind?: ProofSite['bind'] }) => e);
+    expect(err?.code).toBe('EADDRINUSE');
+    expect(err?.bind).toMatchObject({ port, inUse: true });
+    expect(err!.bind!.tries).toBeGreaterThan(1);
+  } finally { holder.close(); }
+  expect(proofSite.PROOF_BIND_MS).toBe(2000);
+});
+
+test('port 0, a test without the network rules, takes the port the kernel picks', async () => {
+  const site = await proofSite.untrustedSite(0);
+  expect(site.bind.port).toBeGreaterThan(0);
+  expect(site.url).toBe(`https://127.0.0.1:${site.bind.port}/`);
+  site.close();
+});

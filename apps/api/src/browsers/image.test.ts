@@ -5,20 +5,20 @@
 // the supervisor script arrives byte for byte and parses; then runs the CDP
 // proxy it writes against a stand-in for Chromium's DevTools endpoint.
 
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { KILL_CHROMIUM } from './image';
+import { KILL_CHROMIUM, NO_DAD } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
   RESTART_CHROMIUM_CMD, RESTART_NOW_FILE, RESTRICTED_POLICY_FILE, SCREEN_BRIDGE, SCREEN_POLICY_FILE, SCREEN_SOCKET, cdpProbeCmd, cdpProbeOk, guestFiles,
   kindOfTemplate, proxyListeningCmd, restrictedPolicy, screenPolicy, UNBLOCK_PERMISSIONS, HUMAN_ENV, WM_READY, ZOOM_RESET,
   CAMO_ENV, CHROMIUM_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3, strictStealth,
-  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES,
+  DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
 import { claimPorts } from '../test/ports';
@@ -57,6 +57,28 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_EXPANDED]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
+});
+
+test('a restored browser does no IPv6 DAD whatever its host agent runs: the supervisor turns it off before the capture hold', () => {
+  // In the template's memory image before the capture, so the restore's link bounce re-adds the
+  // link-local address final, not tentative. After the supervisor's head (cdpWaitCmd knows it by it).
+  for (const [sup, exp] of [[BROWSER_SUPERVISOR, BROWSER_EXPANDED], [HEADFUL_SUPERVISOR, HEADFUL_EXPANDED]]) {
+    expect(sup.split('\n')[2]).toBe(NO_DAD);
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('if [ -n "$PT_BROWSER_CAPTURE" ]; then'));
+    expect(exp.indexOf(NO_DAD)).toBeLessThan(exp.indexOf('/usr/bin/chromium'));
+  }
+  // What it does: every interface's accept_dad, `all` and `default` included, set to 0; with no
+  // IPv6 at all (no such directory) it changes nothing and the supervisor goes on.
+  const conf = mkdtempSync(join(tmpdir(), 'nodad-'));
+  for (const i of ['all', 'default', 'eth0', 'lo']) { mkdirSync(join(conf, i)); writeFileSync(join(conf, i, 'accept_dad'), '1\n'); }
+  const run = (root: string) => Bun.spawnSync(['sh', '-c', `${NO_DAD.replace('/proc/sys/net/ipv6/conf', root)}; echo next`]);
+  const ran = run(conf);
+  expect(ran.exitCode).toBe(0);
+  expect(ran.stdout.toString()).toBe('next\n');
+  for (const i of ['all', 'default', 'eth0', 'lo']) expect(readFileSync(join(conf, i, 'accept_dad'), 'utf8').trim()).toBe('0');
+  const none = run(join(conf, 'missing'));
+  expect([none.exitCode, none.stdout.toString(), none.stderr.toString()]).toEqual([0, 'next\n', '']);
+  rmSync(conf, { recursive: true, force: true });
 });
 
 test('every Chromium starts on about:blank, never its New Tab page, whatever the browser\'s CDP access', () => {
@@ -1068,4 +1090,32 @@ test('the shipped init script: wave 3 strict, the script every other browser get
   expect(s).toMatch(/function ptStealth3\([^)]*\)\{"use strict";/);
   expect(s).toMatch(/^function ptStealth\(fp,inWorker,workerHost\)\{const g=globalThis/);
   expect(() => strictStealth('function other(){}')).toThrow(/ptStealth3/);
+});
+
+describe('the CAPTCHA agent is seen running in every mode it starts in', () => {
+  // Dev 2026-12-06: every mode "auto" create failed with 502 after 23 s, because the agent of an auto
+  // browser logs "watching pages (egress …)" and the create waited only for the two other lines.
+  const agent = require('./guest/captcha-agent.cjs') as { startLine: (cfg: { mode: string }, egress: string | null) => string };
+  const grepPattern = /grep -aqE '([^']+)'/.exec(captchaAgentInstallCmd(20)[2]!)![1]!;
+  const modes: Array<[string, { mode: string }, string | null]> = [
+    ['manual (solve: manual)', { mode: 'manual' }, null],
+    ['CAPTCHAs only (solve: auto)', { mode: 'auto' }, null],
+    ['mode "auto" with CAPTCHA solving', { mode: 'auto' }, 'direct'],
+    ['mode "auto" on the exit, CAPTCHAs off', { mode: 'off' }, 'residential'],
+  ];
+  for (const [name, cfg, egress] of modes) {
+    test(`${name}: the start line satisfies both the create's wait and the guest's grep`, () => {
+      const line = `[pt-captcha] ${agent.startLine(cfg, egress)}`;
+      expect(CAPTCHA_AGENT_READY.test(line)).toBe(true);
+      const dir = mkdtempSync(join(tmpdir(), 'pt-agent-start-'));
+      try {
+        const log = join(dir, 'app.log');
+        writeFileSync(log, `chromium up\n${line}\n`);
+        expect(Bun.spawnSync(['grep', '-aqE', grepPattern, log]).exitCode).toBe(0);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  test('the auto start line is the one an auto browser\'s agent logs', () => {
+    expect(agent.startLine({ mode: 'auto' }, 'direct')).toBe('watching pages (egress direct, solving CAPTCHAs)');
+  });
 });

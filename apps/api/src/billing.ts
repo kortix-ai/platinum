@@ -942,6 +942,11 @@ export async function sampleUptime(
                    <= now() - ${sql.raw(`interval '${archivedSecs} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A browser's sandbox until the browser is handed out (billingHold.ts): its hand-out
+         -- moves the watermark to that instant, and a create that fails bills nothing of its start.
+         -- On the watermark, not the sandbox: the walk stays an index-only scan of
+         -- sandboxes_billable_cover_idx (hotPathIndexes.int.test.ts).
+         AND w.held IS NOT TRUE
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
          --
          -- cpu=0, ram_mb=0, disk_gb=0 rows are filtered out again a few lines

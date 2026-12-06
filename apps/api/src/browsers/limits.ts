@@ -170,8 +170,9 @@ export function browserPrices(): { residential_gib_usd: number; egress_gib_usd: 
 export async function runningBrowsers(orgId: string): Promise<number> {
   const [{ n }] = await db.select({ n: count() }).from(browsers)
     .innerJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    // A pooled browser (warmPool.ts) is not one of the org's running browsers until a create claims it.
     .where(and(eq(browsers.orgId, orgId), isNull(browsers.deletedAt), isNull(browsers.failedAt), isNotNull(browsers.readyAt),
-      isNull(sandboxes.deletedAt), eq(sandboxes.state, 'running')));
+      isNull(browsers.poolKey), isNull(sandboxes.deletedAt), eq(sandboxes.state, 'running')));
   return Number(n);
 }
 

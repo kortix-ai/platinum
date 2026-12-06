@@ -36,10 +36,14 @@
 //            (cacheBinding.ts), so a VM whose job turns out to be another
 //            repository's gets no lint results it is not opted in for.
 //   docker   the Docker Hub mirror the templates were built with, when set.
+//
+// And whether run-job.sh looks for the runner cache at all (CI_RUNNER_CACHE,
+// hostRunnerCache below): 0 when the VM's host certainly drops a guest's
+// connection to it, so the probe would only wait out its timeouts.
 
 import { and, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { K, RUNNER_CACHES_DEFAULT, cfgJson, validateRunnerCaches, type RunnerCacheMode, type RunnerCaches } from '../config';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerVms } from './schema';
 import { repoReadToken } from './github';
@@ -151,11 +155,17 @@ export async function orgMayMirror(orgId: string, c: RunnerCaches = runnerCaches
 /**
  * The CI_* lines run-job.sh reads after the JIT config, for one VM of
  * repository `r`. `repoOnly`: the VM's runner takes this repository's jobs
- * alone (its registration scope is the repository). Empty when every cache is off.
+ * alone (its registration scope is the repository). `sandboxId`: the VM, for
+ * CI_RUNNER_CACHE from its host (hostRunnerCache). Empty when every cache is
+ * off and the host is not known.
  */
-export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise<Record<string, string>> {
+export async function cacheSwitches(r: RepoIds & { repoOnly: boolean; sandboxId?: string }): Promise<Record<string, string>> {
   const c = runnerCaches();
   const out: Record<string, string> = {};
+  if (r.sandboxId) {
+    const v = await hostRunnerCache(r.sandboxId);
+    if (v) out.CI_RUNNER_CACHE = v;
+  }
   if (c.git.on) {
     if (c.git.autoMinJobs > 0) await refreshGitBusy();
     if (r.repoOnly ? gitMirrorMode(r, c) : await orgMayMirror(r.orgId, c)) out.CI_GIT_MIRROR = r.repoOnly ? '1' : 'job';
@@ -169,6 +179,50 @@ export async function cacheSwitches(r: RepoIds & { repoOnly: boolean }): Promise
   if (mode) out.CI_ESLINT_CACHE = mode;
   if (c.dockerMirror) out.CI_DOCKER_MIRROR = c.dockerMirror;
   return out;
+}
+
+// ── the runner cache itself ────────────────────────────────────────────────
+
+/** The port run-job.sh probes on the VM's gateway (CI_RUNNER_CACHE_PORT, which the controller never sends). */
+export const RUNNER_CACHE_PORT = 7470;
+/** A guest input report older than this says nothing about the host now. */
+export const GUEST_INPUT_FRESH_MS = 10 * 60_000;
+
+/**
+ * CI_RUNNER_CACHE for a VM on a host whose heartbeat metadata is `md`
+ * (hosts.ts keeps the agent's guestInput there, host-agent guestinput.go):
+ * '1' when the host's guest input chain lets guests reach RUNNER_CACHE_PORT
+ * (PT_GUEST_HOST_TCP_PORTS, which install-runner-cache.sh sets), '0' when the
+ * chain is enforcing, healthy and does not (its last rule drops the SYN, so
+ * the probe could only time out), null when the report is missing, stale,
+ * in audit mode or failed: then nothing is sent and run-job.sh probes as before.
+ */
+export function runnerCacheSwitch(md: unknown, now = Date.now()): '0' | '1' | null {
+  const m = (md ?? {}) as { guestInput?: { mode?: unknown; extraTcp?: unknown; error?: unknown } | null; guestInputAt?: unknown };
+  const gi = m.guestInput;
+  const at = Date.parse(String(m.guestInputAt ?? ''));
+  if (!gi || typeof gi !== 'object' || !(now - at <= GUEST_INPUT_FRESH_MS)) return null;
+  const extra = gi.extraTcp ?? [];
+  if (!Array.isArray(extra)) return null;
+  const open = extra.some((p) => {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(String(p));
+    return !!m && Number(m[1]) <= RUNNER_CACHE_PORT && RUNNER_CACHE_PORT <= Number(m[2] ?? m[1]);
+  });
+  if (open) return '1';
+  return gi.mode === 'enforce' && !gi.error ? '0' : null;
+}
+
+/** runnerCacheSwitch for the host sandbox `sandboxId` runs on; null when that is not known. Never throws. */
+export async function hostRunnerCache(sandboxId: string, now = Date.now()): Promise<'0' | '1' | null> {
+  try {
+    // Only the guest input report, never the whole (large) metadata.
+    const [h] = await db.select({ guestInput: sql<unknown>`${hosts.metadata}->'guestInput'`, guestInputAt: sql<unknown>`${hosts.metadata}->>'guestInputAt'` })
+      .from(sandboxes).innerJoin(hosts, eq(hosts.id, sandboxes.hostId)).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return h ? runnerCacheSwitch(h, now) : null;
+  } catch (e) {
+    console.warn(`[runners] ${sandboxId}: its host's runner cache not looked up (${String((e as Error)?.message ?? e).slice(0, 200)}); the VM probes for it`);
+    return null;
+  }
 }
 
 // ── the host cache's git source ────────────────────────────────────────────

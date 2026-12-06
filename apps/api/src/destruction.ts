@@ -321,6 +321,14 @@ export const DESTROY_SITES = {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
   },
+  'browser-pool-retire': {
+    file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
+    why: 'retirePoolBrowser, from the region leader\'s warm-pool keeper (browsers/warmPool.ts): deletes a browser its org\'s warm pool '
+       + 'made ahead and no create claimed (it waited past browsers.warm_pool_ttl_minutes, its org lost the grant or changed the '
+       + 'settings its pool is keyed on, its sandbox stopped running, or its fill did not finish), and its sandbox. The mark is one '
+       + 'UPDATE that requires pool_key still set: the claim clears it in the transaction that hands the browser to a caller, and '
+       + 'mints its first CDP URL only after, so a retired browser was never anyone\'s and holds nothing a caller made.',
+  },
   'browser-stranded-start': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
     why: 'reapStrandedStarts (region leader, every 5 min) deletes the sandbox of a browser still starting 5 min after its create '
