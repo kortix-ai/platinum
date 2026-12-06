@@ -1576,6 +1576,27 @@
       "when": 1796496450684,
       "tag": "0234_browser_captcha_solving",
       "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1796496538462,
+      "tag": "0235_browser_profile_persist",
+      "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1796496538463,
+      "tag": "0236_browser_pristine",
+      "breakpoints": true
+    },
+    {
+      "idx": 237,
+      "version": "7",
+      "when": 1796500054620,
+      "tag": "0237_browser_auto_mode",
+      "breakpoints": true
     }
   ]
 }

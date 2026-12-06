@@ -153,6 +153,54 @@ The managed proxy is billed per GiB, like [the residential proxy for sandboxes](
 
 > **Tip:** Name the [region](regions.md) nearest your proxy's exit country with `region`, if your organization has one. Every page request travels from the browser to the exit and back, so a browser far from its exit pays the distance on each round trip. Measured on Dev: from eu-west, the first navigation took 1.9 s through a US exit and 0.55 s through a French one.
 
+### Target a state, city or network
+
+Narrow the exit beyond its country by adding `state`, `city`, `asn` or `network` to the managed proxy.
+
+```ts
+const browser = await client.browsers.create({
+  proxy: { type: "managed", state: "US-CA", city: "Los Angeles" },
+});
+console.log(browser.proxy?.exit_city, browser.proxy?.exit_in_target); // Los Angeles true
+```
+```python
+browser = client.browsers.create(proxy={"type": "managed", "country": "US", "asn": 7922})
+print(browser["proxy"]["exit_asn"], browser["proxy"]["exit_in_target"])  # 7922 True
+```
+```bash
+pt api POST /v1/browsers -d '{"proxy": {"type": "managed", "state": "US-CA", "city": "Los Angeles"}}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"proxy": {"type": "managed", "state": "US-CA", "city": "Los Angeles"}}'
+```
+
+In the dashboard, the **State**, **City**, **ASN** and **Exit pool** fields appear under **Residential** once targeting is on for your organization.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | ISO 3166-2 state or region, such as `US-CA`, or `CA` with `country: "US"`. Without `country`, the state gives it. US, Canadian and Australian codes are checked against the full list. |
+| `city` | The city as commonly spelled in English, such as `New York`. Needs a `country` or a `state`. Letters, digits, spaces, `'`, `-` and `.`, in one script. A name in another script, such as Moscow in Cyrillic, is refused: write `Moscow`. |
+| `asn` | Autonomous system number of the exit's network, such as `7922` or `"AS7922"`. |
+| `network` | `residential` (the default) or `mobile`, for exits on mobile carriers. |
+| `strict_target` | `true` fails the create when the exit lands outside the `state` or `city`, instead of reporting it. Needs a `state` or a `city`. |
+
+- Targeting is off until the deployment turns it on, for everyone or for your organization. Until then, a `state`, `city`, `asn` or `network: "mobile"` is refused with `residential_targeting_unsupported`. A `country` alone, and `network: "residential"`, always work.
+- Which combinations work depends on the deployment's residential providers. One that none of them serves is refused with `residential_targeting_unsupported`, and the message says what each provider lacks. A filter you asked for is never dropped on the way to a provider.
+- Each combination is its own exit. A [saved profile](browsers-profiles.md) used with two cities has two exit addresses.
+
+**Check where the exit landed.** At create, the browser looks its exit up through the proxy. The `asn` is enforced: an exit in another network is replaced by another exit, up to three, and the create fails with `proxy_exit_asn_mismatch` when none is in it. A `state` and a `city` are best effort, because the provider and the lookup place addresses with different geo databases. A miss is reported, and with `strict_target` the exit is replaced the same way, then the create fails with `proxy_exit_outside_target`. The check is the one lookup the country already needs, and the whole exit check, the replacements included, ends within 10 seconds. The mobile pool is not checked.
+
+The browser records the exit it ended on: `proxy.exit_ip`, and with it `exit_city`, `exit_region` and `exit_asn` when the lookup said. A saved profile keeps one exit per country, state, city, ASN and pool, so a browser asking for Los Angeles never moves the exit a Chicago browser of the same profile starts on.
+
+| Read field | Meaning |
+| --- | --- |
+| `exit_city`, `exit_region`, `exit_asn` | Where the lookup placed the exit. `null` when it did not say. |
+| `exit_in_target` | `true` when the exit is in the `state`, `city` and `asn` you asked for, `false` when it is not, `null` when the lookup did not say. |
+
+**Timezone.** A `state` alone in the US, Canada or Australia sets the browser's timezone from the start, such as `America/Los_Angeles` for `US-CA`. With a `city`, the [fingerprint](#set-the-fingerprint) follows the exit's timezone. The state's zone is only the fallback.
+
 ## Sign requests with Web Bot Auth
 
 Sign every http(s) request a browser sends by passing `web_bot_auth` at create. The signatures follow [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/), an [HTTP Message Signature](https://www.rfc-editor.org/rfc/rfc9421) profile. Sites whose bot manager verifies signed agents, such as Cloudflare, then recognise the browser.
@@ -344,3 +392,6 @@ A failed create leaves no browser behind.
 | `proxy_exit_unreachable` | 500 | The managed proxy's exit answers no request, reaches neither DNS over HTTPS resolver, or was not confirmed within 10 seconds. Create the browser again. Browsers from one saved profile share its exit until the provider replaces it: create one again later, or without `profile_id`. |
 | `proxy_exit_country_mismatch` | 502 | The managed proxy found no exit in the requested `country` after three exits. Create the browser again, or ask for another country. |
 | `proxy_exit_unverified` | 503 | The lookups could not place the managed proxy's exit, asked twice. Retry after the `Retry-After` seconds. |
+| `residential_targeting_unsupported` | 400 | Targeting is off for your organization, or no residential provider of the deployment serves the combination. The message says which. |
+| `proxy_exit_asn_mismatch` | 502 | The managed proxy found no exit in the network of the `asn` you asked for after three exits. Create the browser again. |
+| `proxy_exit_outside_target` | 502 | With `strict_target`, no exit inside the `state` or `city` was found after three exits. Create the browser again, or leave `strict_target` off. |

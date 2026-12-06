@@ -325,6 +325,19 @@ jobs:
           if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
             echo "::error::restricted-policy.e2e did not run: no Chromium, or no user namespace on this runner"; exit 1
           fi
+      - name: restricted CDP network-layer e2e (real Chromium, a private network namespace)
+        working-directory: apps/api
+        # restricted-net.e2e.test.ts runs the production iptables rules (image.ts restrictedNetScript)
+        # against a real Chromium, so a client cannot read a loopback service of the guest by
+        # navigating to it. Own user, mount and network namespace, no root on the runner; a run that
+        # skips fails the step.
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/restricted-net-e2e.log"
+          unshare -Urmn sh -c 'ip link set lo up && mount -t tmpfs tmpfs /etc/opt && mkdir -p /etc/opt/chrome_for_testing/policies/managed && PT_TEST_NETNS=1 PT_TEST_POLICY_DIR=/etc/opt/chrome_for_testing/policies/managed exec bun test src/browsers/guest/restricted-net.e2e.test.ts' 2>&1 | tee "$log"
+          if grep -Eq '^ *[0-9]+ skip$' "$log" || ! grep -Eq '^ *[1-9][0-9]* pass$' "$log"; then
+            echo "::error::restricted-net.e2e did not run: no Chromium, iptables or namespace on this runner"; exit 1
+          fi
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

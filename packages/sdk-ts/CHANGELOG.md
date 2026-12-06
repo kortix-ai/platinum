@@ -2,7 +2,32 @@
 
 ## Unreleased
 
+## 0.12.0
+
+The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.11.0 lacked everything below: it drops `start_url`, `captcha` and the `saveProfile` options without a word.
+
 ### Added
+- `browsers.create({ captcha: { solve: 'auto' | 'manual' | 'off', max_solves, max_spend_usd } })`: the browser solves
+  CAPTCHAs (each success billed, failures free); `browsers.captcha.solve(id, { type, action })` solves what is open now and
+  `browsers.captcha.get(id)` reports what it solved, passed and spent. Granted per organization. `solve_captchas: true`
+  clicks Cloudflare Turnstile checkboxes.
+- `browsers.create({ mode: 'auto' })`: the browser picks what the create leaves out (its egress, CAPTCHA solving) and
+  moves to the residential exit when a site blocks it; a browser carries `mode` and `auto`. Granted per organization.
+- The managed proxy takes a `state`, `city`, `asn`, `network: 'residential' | 'mobile'` and `strict_target`; a browser's
+  `proxy` reads `exit_city`, `exit_region`, `exit_asn` and `exit_in_target`.
+- `browsers.credentials.create|list|get|update|delete` (write-only usernames, passwords and TOTP secrets),
+  `browsers.create({ credentials })`, `browsers.login(id, { credential })`, `browsers.attachCredentials(id, names)` and
+  `browsers.detachCredential(id, credential)`.
+- `browsers.extensions.upload|list|get|delete` (a CRX or a zip, manifest_version 3) and `browsers.create({ extensions })`.
+- `browsers.liveUrl(id, { mode: 'drive' })` also opens, closes and moves tabs; `allowed_origins` and `allow_subdomains`
+  keep the pages on those origins while the link is connected.
+- `browsers.events(id)` and `browsers.allEvents()`: browser lifecycle events of the last 7 days.
+- Full profiles: `browsers.profiles.versions(id)`, `rollback`, `releaseLease`, the archive download and upload, and
+  `saveProfile(id, profileId, { format: 'full', serviceWorkerCache })`, which saves the whole profile directory.
+- `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
+  `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,
+  replacing what it stores. `browsers.delete` waits as long as `pause`, since a persist browser saves first.
 - `browsers.profiles.create(name | null, { external_id })`: your own id for a profile, unique in the organization. A create
   that names one the organization already has returns that profile as it is (`created: false`), so a retry never makes a
   second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
@@ -48,6 +73,11 @@ The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
   `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
   carries `console_events`.
+- `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
+  state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
+  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region`,
+  `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `strict_target: true` fails one outside the state or city (502 `proxy_exit_outside_target`).
 - `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
   profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
   `BrowserStatus` gains `unresponsive`.

@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+from checks_deep_network import _expose
 from core import Fail, Skip, check, clock
 
 
@@ -1271,6 +1272,22 @@ def _create_running(ctx, extra=None):
     return made["id"], sid, made.get("cdp_url") or ""
 
 
+def _public_site(ctx, sid, port, wait_s=30):
+    """The https origin (no trailing slash) of a site the check serves in a browser's guest on `port`,
+    reached the way any site on the web is: the sandbox's public preview URL, through the edge. A
+    restricted browser's Chromium may not open a connection to its guest's own loopback or addresses
+    (restrictedNetScript in apps/api/src/browsers/image.ts), so a check's site is never a name mapped
+    to 127.0.0.1. Returns once a request from the guest through that URL gets the site's 200."""
+    url = _expose(ctx, sid, port, public=True)["url"].split("?", 1)[0].rstrip("/")
+    out, _, _ = ctx.exec(sid, f"end=$(($(date +%s) + {wait_s})); while :; do"
+                              f" c=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' '{url}/');"
+                              " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
+                         timeout_ms=(wait_s + 15) * 1000, check_rc=False)
+    if out.split()[-1:] != ["200"]:
+        raise Fail(f"the guest's site on {port} did not answer 200 through its public preview {url} in {wait_s} s: {out.strip()[-80:]!r}")
+    return url
+
+
 def _one_pid(ctx, sid, which, wait_s=30):
     """The one process of that kind; a server that just restarted gets wait_s to settle on one."""
     end = clock() + wait_s
@@ -1470,13 +1487,11 @@ def _large_screenshot(ctx):
 # ── files: a page's downloads, and files put in for a page to upload ─────────
 
 FILES_PORT = 18126
-FILES_HOST = "giga-files.test"
-FILES_SITE = f"http://{FILES_HOST}:{FILES_PORT}"
 FILES_BYTES = 300_000
 UPLOAD_DIR = "/var/lib/pt-browser-files/uploads"
 
 # The form page's read(): the chosen file's name, size and bytes (base64), for the check to hash. Not
-# crypto.subtle: FILES_SITE is a name over http, not a secure context, so the page has no crypto.subtle
+# crypto.subtle: a page that is not a secure context (a site over plain http) has no crypto.subtle
 # (a digest there threw, the promise never settled, and Runtime.evaluate's awaitPromise never answered).
 # Whatever goes wrong answers {"error": ...}: a pending promise would only read as a timeout.
 _FILES_FORM_READ = (
@@ -1499,7 +1514,7 @@ http.createServer((q, r) => {
   if (q.url === '/again') { r.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="again.crdownload"' }); return r.end('again'); }
   if (q.url === '/form') { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(%s); }
   r.writeHead(200, { 'content-type': 'text/html' }); r.end('<a id=d href=/file>get</a><a id=a href=/again>again</a>');
-}).listen(%d, '127.0.0.1', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
+}).listen(%d, '0.0.0.0', () => require('fs').writeFileSync('/tmp/giga-files.ready', ''));
 setTimeout(() => process.exit(0), 600000);
 """ % (FILES_BYTES, json.dumps(_FILES_FORM_PAGE), FILES_PORT)
 
@@ -1549,16 +1564,16 @@ def _files(ctx):
         tag, seed = os.urandom(4).hex(), int.from_bytes(os.urandom(1), "big")
         name, want = f"giga-{tag} report.bin", _files_bytes(seed)
         script = base64.b64encode(_FILES_SERVER.encode()).decode()
-        # setsid: the server outlives the exec session that starts it; a restricted client may not
-        # send the browser to the guest's loopback, so the site is a name /etc/hosts maps to it.
+        # setsid: the server outlives the exec session that starts it. A restricted browser's Chromium
+        # cannot reach its guest's own loopback, so the site is reached on its public preview URL.
         out, _, _ = ctx.exec(sid, f"rm -f /tmp/giga-files.ready && echo {script} | base64 -d > /tmp/giga-files.js"
-                             f" && (grep -q ' {FILES_HOST}$' /etc/hosts || echo '127.0.0.1 {FILES_HOST}' >> /etc/hosts)"
                              f" && (setsid node /tmp/giga-files.js {seed} '{name}' </dev/null >/tmp/giga-files.out 2>&1 &)"
                              " && i=0; until [ -f /tmp/giga-files.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done;"
                              " [ -f /tmp/giga-files.ready ] && echo up || (echo down; tail -c 400 /tmp/giga-files.out)",
                              timeout_ms=30000, check_rc=False)
         if "up" not in str(out).split():
             raise Fail(f"the guest's site is not listening on {FILES_PORT}: {str(out)[:300]}")
+        site = _public_site(ctx, sid, FILES_PORT)
 
         # The agent: a page on the site, a click on its download link. It sets no download behavior.
         c = _Cdp(cdp_url)
@@ -1567,7 +1582,7 @@ def _files(ctx):
         if not s:
             raise Fail("no page session through the restricted CDP URL")
         c.call("Runtime.enable", session=s)
-        c.call("Page.navigate", {"url": f"{FILES_SITE}/"}, session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
         time.sleep(1.5)
         t0 = clock()
         c.call("Runtime.evaluate", {"expression": "document.getElementById('d').click()"}, session=s)
@@ -1600,7 +1615,7 @@ def _files(ctx):
         if code != 201 or not isinstance(up, dict) or up.get("path") != f"{UPLOAD_DIR}/giga-{tag}.txt" \
                 or up.get("sha256") != hashlib.sha256(up_bytes).hexdigest():
             raise Fail(f"POST uploads -> {code}: {str(up)[:200]}")
-        c.call("Page.navigate", {"url": f"{FILES_SITE}/form"}, session=s)
+        c.call("Page.navigate", {"url": f"{site}/form"}, session=s)
         time.sleep(1.5)
         root = ((c.call("DOM.getDocument", {"depth": 0}, session=s) or {}).get("root") or {}).get("nodeId")
         node = (c.call("DOM.querySelector", {"nodeId": root, "selector": "#f"}, session=s) or {}).get("nodeId")
@@ -1635,7 +1650,7 @@ def _files(ctx):
         target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
         s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
         c.call("Runtime.enable", session=s)
-        c.call("Page.navigate", {"url": f"{FILES_SITE}/"}, session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
         time.sleep(1.5)
         c.call("Runtime.evaluate", {"expression": "document.getElementById('a').click()"}, session=s)
         t0, names = clock(), []

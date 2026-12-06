@@ -164,7 +164,14 @@ beforeAll(async () => {
     // The guest's managed policy for this Chromium's DevTools port, written before it starts, as
     // its supervisor writes it (image.ts restrictedPolicy). Every Chromium on the machine reads the
     // directory, so run only the restricted-guest tests this way (-t 'restricted browser').
-    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: FILTER }, mapped, 'about:blank',
+    // The filter's real proof, all but its network step: this machine has none of the guest's
+    // network rules (restricted-net.e2e.test.ts runs them, with that step).
+    const noNet = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-no-net.cjs');
+    dirs.push(dirname(noNet));
+    writeFileSync(noNet, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
+    guests.restricted.port = await startGuest({ ...restricted, PT_CDP_FILTER_FILE: noNet }, mapped, 'about:blank',
       (devtools) => writeFileSync(join(POLICY_DIR, 'pt-restricted-cdp.json'), JSON.stringify(restrictedPolicy(devtools))));
   } else {
     const only = join(mkdtempSync(join(tmpdir(), 'pt-live-e2e-f-')), 'filter-only.cjs');

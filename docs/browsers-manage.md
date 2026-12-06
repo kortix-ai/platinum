@@ -249,11 +249,52 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
 | --- | --- |
 | `url` | The page to show or embed. |
 | `cdp_url` | The same link as a CDP WebSocket URL, for a viewer of your own. |
-| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link, and while display streaming is off for your organization. |
+| `screen_url` | A headful browser's [display stream](#stream-a-headful-browsers-display) for the same link. `null` for a headless browser, for a `drive` link or a [limited link](#limit-a-link-to-origins), and while display streaming is off for your organization. |
 | `expires_at` | After this, the link opens no new connection. A connection already open stays open. |
 | `id` | The link's id, to revoke it. |
 
 `mode` defaults to `view`. The other modes are `control` and `drive`. `ttl_seconds` is 60 to 86400, default 3600. Mint one link per viewer.
+
+### Limit a link to origins
+
+A `control` or `drive` link can be limited to the sites a person needs, for example the sign-in page of one account. Pass `allowed_origins`. While the link is connected, every top-level page in the browser stays on those origins.
+
+```ts
+const link = await client.browsers.liveUrl(browser.id, {
+  mode: "drive",
+  allowedOrigins: ["https://www.linkedin.com"],
+  allowSubdomains: true,
+});
+```
+```python
+link = client.browsers.live_url(browser["id"], mode="drive",
+                                allowed_origins=["https://www.linkedin.com"], allow_subdomains=True)
+```
+```bash
+pt browser live-url brw_01... --mode drive --allowed-origins https://www.linkedin.com --allow-subdomains
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/live-url" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "drive", "allowed_origins": ["https://www.linkedin.com"], "allow_subdomains": true}'
+```
+
+- `allowed_origins` takes 1 to 20 `http` or `https` origins on the public web, with no path, such as `https://www.linkedin.com`. Each one allows that scheme, host and port.
+- `allow_subdomains: true` allows each origin's site and every host under it, with the same scheme and port. `https://www.linkedin.com` then allows `https://*.linkedin.com`. Use it for sign-ins that move between hosts of one site.
+- A sign-in that sends the person to another site needs that site listed too, for example `https://accounts.google.com` for single sign-on with Google. Listing more origins widens what the person can open.
+- The answer also carries `allowed_origins`, `allow_subdomains` and `origin_rules`. `origin_rules` is what the browser enforces.
+
+What is stopped: a link click, a form post, every hop of a redirect, a script or `meta` refresh that changes the page, `window.open` and `target="_blank"` with or without an opener, a history step, and an address typed into the live page. The tab stays where it was, and the live page says the address was blocked. A new tab that a page opened only to go elsewhere is closed. A page that opens with no request to hold, such as one the allowed page had the browser prefetch or prerender, or a service worker's answer, is sent back as it opens, and the live page shows nothing of it.
+
+What is not limited:
+
+- Frames inside an allowed page, such as a captcha or a sign-in widget, and the requests an allowed page makes, including a prefetch of another site's page. A prefetch carries no cookies.
+- A service worker that another origin installed earlier still checks that origin for its own update. That is a request, not a page.
+- The agent's own page opens. A `Page.navigate`, a new tab with a URL, a reload or a history step sent on the agent's CDP connection goes anywhere, as Playwright's `goto` and `newPage` do. The limited link shows a tab that is off its origins no frames and sends it no input. It has no display stream either: its `screen_url` is `null`, because the display would show every tab and the address bar.
+
+While a limited link is connected, a navigation that a page starts, such as a link click, a form or a script, is held to the link's origins whoever caused it, the agent's clicks included. The browser cannot tell which connection's input started it. Navigate the agent with `goto`, or close the link first.
+
+The limit is enforced inside the browser, not by the live page. While a limited link is connected, the browser holds each top-level page request and lets only allowed ones through. `data:`, `blob:`, `javascript:`, `file:` and `chrome:` pages cannot be opened. A browser created before limited links existed cannot enforce one. Its link closes on connect, so create a new browser.
 
 ### Embed the live page
 
@@ -266,7 +307,7 @@ Use the `url` as an iframe's `src`. Any site may frame it.
   allow="clipboard-read; clipboard-write"></iframe>
 ```
 
-The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
+The page shows the browser's tabs and follows the tab the agent uses. A `control` link sends your mouse and keyboard after you press **Take control**. A `drive` link also has an address bar. A [limited link](#limit-a-link-to-origins) names its origins and says when a page was blocked. The link rides in the URL fragment, which no server receives. Whoever holds the URL holds the link, so treat it as a secret.
 
 The page posts `{ type: "platinum.live", event }` to its parent window. `event` is `connected`, `disconnected` or `handoff_ended`.
 
@@ -314,8 +355,8 @@ rfb.scaleViewport = true;
 
 The control plane reads every message of the stream, both ways:
 
-- The stream carries the screen only for a `view` link and a `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
-- A `drive` link has no stream: its `screen_url` is `null`, and its token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
+- The stream carries the screen only for a `view` link and an unlimited `control` link. Keys and pointer events sent on it never reach the browser. A `control` link sends input over its `cdp_url`, under the rules above.
+- A `drive` link and a [limited link](#limit-a-link-to-origins) have no stream: the `screen_url` is `null`, and the token is refused on the stream's path. A `drive` link can send a tab to a private address, and the link then shows that tab nothing. The display shows whatever tab is in front, so it would show that tab. To watch a headful browser that a person drives, mint a `view` link beside the `drive` link and draw its `screen_url`. The dashboard does that.
 - A display stream shows the whole screen. Anyone with a `view` link sees every window. That includes a tab on a private address that a `drive` link's CDP view hides. Mint a `view` link only for people who may see everything the browser shows.
 - The clipboard never crosses, either way. The screen size never changes.
 - A message outside the protocol's allowed set closes the stream.
@@ -495,6 +536,7 @@ An idle pause, a resume on connect, and a Chromium restart send no browser event
 | `browser_not_running` | 409 | `pause` and rotate need a `running` browser. Minting fails on a `starting`, `failed` or `deleted` browser, and on a paused [restricted](browsers.md#restricted-cdp) browser created under earlier rules: resume it first. |
 | `browser_not_paused` | 409 | `resume` needs a `paused` browser. |
 | `handoff_active` | 409 | The browser already has an active handoff. |
+| `bad_request` | 400 | For `allowed_origins`: a `view` link, a value that is not an `http` or `https` origin on the public web, more than 20, or `allow_subdomains` on a public suffix such as `github.io`. |
 | `no_active_handoff` | 409 | There is no active handoff to complete. |
 | `browser_recording_hold_failed` | 502 | A handoff with `block: "all"` on a [recorded](browsers-recordings.md) browser, and the recording could not be paused. The handoff was not started. |
 | `sandbox_deleting` | 409 | The browser is being deleted at the end of its `max_duration_minutes`. |

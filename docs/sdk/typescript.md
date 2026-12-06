@@ -274,7 +274,7 @@ await client.browsers.delete(browser.id);
 | `pause(id)` | The browser. Every CDP connection closes |
 | `resume(id)` | The browser with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | `{ cdp_url, expires_at }`. `rotate` stops every earlier URL and live link |
-| `liveUrl(id, { mode?, ttlSeconds? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }` / `{ id, revoked: true }` |
+| `liveUrl(id, { mode?, ttlSeconds?, allowedOrigins?, allowSubdomains? })` / `revokeLiveUrl(id, linkId)` | A [live link](../browsers-manage.md#share-a-live-view) `{ id, url, cdp_url, expires_at }`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowedOrigins` / `{ id, revoked: true }` |
 | `handoff.start(id, { instructions?, timeoutSeconds?, block? })` / `handoff.get(id)` / `handoff.complete(id, { result?, note? })` | A control link with its `handoff` / `{ handoff }`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `recordings.list(id, { limit?, before? })` / `recordings.get(id, recordingId)` / `recordings.delete(id, recordingId)` | `{ rows, has_more }`, newest first / the recording with its MP4 `url` / `{ id, deleted }`. See [Record sessions](../browsers-recordings.md) |
 | `delete(id)` | `{ id, status: "deleted" }`. The profile goes too |

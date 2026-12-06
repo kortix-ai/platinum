@@ -379,7 +379,9 @@ export function openLiveSession(url: string, deps: SessionDeps): LiveSession {
   // browser's own reason.
   const failed = (what: string, m: Msg | null, err?: unknown) => {
     const kind = m ? refusal(m, linkMode) : null;
-    const why = kind === 'params' ? `${what} is not on the public web: this view opens only public web pages`
+    const why = kind === 'params' && /allowed origins/.test(String(m?.error?.message))
+      ? `${what} was blocked: this link opens only its allowed sites`
+      : kind === 'params' ? `${what} is not on the public web: this view opens only public web pages`
       : kind === 'tab' ? `${what}: this tab is on a page the live view does not act in; open a new tab`
       : `could not open ${what}: ${m?.error?.message || m?.result?.errorText || (err as Error)?.message || err || 'refused'}`;
     deps.onChange({ note: why, navError: why });

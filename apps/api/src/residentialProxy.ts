@@ -12,7 +12,8 @@
 //
 // ── Providers ───────────────────────────────────────────────────────────────
 // A provider is handed a provider-neutral ResidentialSession (a sticky session
-// key and a country) and maps it into its own syntax. Adding a provider is
+// key, a country, and any state, city, ASN or mobile pool: residentialTargeting.ts)
+// and maps it into its own syntax. Adding a provider is
 // adding one entry to PROVIDERS; the host does not change, because every
 // provider here is an HTTP CONNECT proxy with Basic credentials, which is all
 // upstream.go speaks (it refuses any other scheme).
@@ -30,6 +31,7 @@
 // imported by modules whose tests mock the db client; a transitive config import
 // would load the real client first. The kill switch is read in residentialGrants.ts.
 import { createHash } from 'node:crypto';
+import { PROVIDER_TARGETING, providerTargetingProblem, describeTarget, type ResidentialTarget } from './residentialTargeting';
 
 interface ResidentialOptions {
   /** ISO 3166-1 alpha-2, lowercase. null = the provider's pool, any country. */
@@ -50,7 +52,13 @@ export interface ResidentialSession {
   key: string;
   /** ISO 3166-1 alpha-2, lowercase. null = any country. */
   country: string | null;
+  /** A state, city, ASN or the mobile pool (residentialTargeting.ts), in no provider's
+   *  syntax; its country is `country` above. Absent: the country alone. */
+  target?: ResidentialTarget;
 }
+
+/** The session's targeting, country included, as residentialTargeting.ts reads it. */
+const targetOfSession = (s: ResidentialSession): ResidentialTarget => ({ ...s.target, country: s.country });
 
 export interface ResidentialProvider {
   /** Every env key the provider needs is set (and not blank). */
@@ -123,10 +131,10 @@ export const PROVIDERS: Readonly<Record<string, ResidentialProvider>> = {
   // pairs. Session: exactly 8 alphanumerics; lifetime: one unit, 1s..7d.
   iproyal: {
     configured: () => allSet('IPROYAL_PROXY_USERNAME', 'IPROYAL_PROXY_PASSWORD'),
-    proxyUrl: ({ key, country }) => {
+    proxyUrl: (s) => {
       const pass = env('IPROYAL_PROXY_PASSWORD')
-        + (country ? `_country-${country}` : '')
-        + `_session-${key.slice(0, 8)}_lifetime-7d`;
+        + PROVIDER_TARGETING.iproyal!.options(targetOfSession(s))
+        + `_session-${s.key.slice(0, 8)}_lifetime-7d`;
       return `http://${enc(env('IPROYAL_PROXY_USERNAME'))}:${enc(pass)}@geo.iproyal.com:12321`;
     },
   },
@@ -148,10 +156,10 @@ export const PROVIDERS: Readonly<Record<string, ResidentialProvider>> = {
   //   leave from different IPs under one key.
   brightdata: {
     configured: () => allSet('BRIGHTDATA_CUSTOMER_ID', 'BRIGHTDATA_ZONE', 'BRIGHTDATA_ZONE_PASSWORD'),
-    proxyUrl: ({ key, country }) => {
+    proxyUrl: (s) => {
       const user = `brd-customer-${env('BRIGHTDATA_CUSTOMER_ID')}-zone-${env('BRIGHTDATA_ZONE')}`
-        + (country ? `-country-${country}` : '')
-        + `-session-glob_${key}`;
+        + PROVIDER_TARGETING.brightdata!.options(targetOfSession(s))
+        + `-session-glob_${s.key}`;
       return `http://${enc(user)}:${enc(env('BRIGHTDATA_ZONE_PASSWORD'))}@brd.superproxy.io:44445`;
     },
   },
@@ -171,10 +179,10 @@ export const PROVIDERS: Readonly<Record<string, ResidentialProvider>> = {
   //   (https://docs.joinmassive.com/residential/sticky-sessions.md).
   massive: {
     configured: () => allSet('MASSIVE_PROXY_USERNAME', 'MASSIVE_API_KEY'),
-    proxyUrl: ({ key, country }) => {
+    proxyUrl: (s) => {
       const user = env('MASSIVE_PROXY_USERNAME')
-        + (country ? `-country-${country.toUpperCase()}` : '')
-        + `-session-${key}-sessionttl-1440-sessionmode-flex`;
+        + PROVIDER_TARGETING.massive!.options(targetOfSession(s))
+        + `-session-${s.key}-sessionttl-1440-sessionmode-flex`;
       return `http://${enc(user)}:${enc(env('MASSIVE_API_KEY'))}@network.joinmassive.com:65534`;
     },
   },
@@ -228,7 +236,7 @@ export const RESIDENTIAL_MOVE_HOLD_MS = 10 * 60_000;
 /** The refusal codes a residential grant can carry (OPS.md 6c). The host is told
  *  nothing but "no grant"; the code is in the control plane's log and page, and
  *  the API answers it to a new request where it applies. */
-export type ResidentialRefusalCode = 'residential_proxy_budget_exhausted' | 'residential_provider_exhausted';
+export type ResidentialRefusalCode = 'residential_proxy_budget_exhausted' | 'residential_provider_exhausted' | 'residential_targeting_unsupported';
 
 export type ResidentialProviderDecision =
   | { provider: string; moved: boolean }
@@ -288,8 +296,17 @@ export function chooseResidentialProvider(c: ResidentialProviderChoice): Residen
 }
 
 export class ResidentialProxyUnavailable extends Error {
-  readonly code = 'residential_proxy_unavailable';
+  readonly code: string = 'residential_proxy_unavailable';
   constructor() { super('residential proxies are not available on this deployment'); }
+}
+
+/** The targeting asked for (a state, city, ASN, the mobile pool) is one no configured
+ *  provider serves (residentialTargeting.ts targetingRefusal). Answered 400, like the
+ *  proxy being unavailable, under its own code. The message names provider names and
+ *  their documented limits, never a credential. */
+export class ResidentialTargetingUnsupported extends ResidentialProxyUnavailable {
+  override readonly code: string = 'residential_targeting_unsupported';
+  constructor(message: string) { super(); this.message = message; }
 }
 
 /** The org has not paid real money yet (residentialGrants.ts residentialProxyPaidFor). Answered 402. */
@@ -319,6 +336,9 @@ export function residentialProxyConfigured(): boolean {
  *  (whose message names nothing) when it is not a configured, listed provider. */
 export function residentialProviderUrl(provider: string, session: ResidentialSession): string {
   if (!configuredResidentialProviders().includes(provider)) throw new ResidentialProxyUnavailable();
+  // Fail closed: a URL without a filter the session asked for is an exit it did not ask for.
+  const why = providerTargetingProblem(provider, targetOfSession(session));
+  if (why) throw new ResidentialTargetingUnsupported(`residential provider ${provider} cannot target ${describeTarget(targetOfSession(session))}: ${why}`);
   return PROVIDERS[provider]!.proxyUrl(session);
 }
 

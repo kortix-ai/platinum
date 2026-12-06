@@ -2,7 +2,28 @@
 
 ## Unreleased
 
+## 0.10.0
+
+The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below: it raises TypeError on `start_url`, `captcha` and the `save_profile` options.
+
 ### Added
+- `browsers.create(captcha={"solve": "auto" | "manual" | "off", "max_solves": n, "max_spend_usd": x})`: the browser
+  solves CAPTCHAs (each success billed, failures free); `browsers.captcha_solve(browser_id)` solves what is open now and
+  `browsers.captcha(browser_id)` reports what it solved, passed and spent. Granted per organization.
+  `solve_captchas=True` clicks Cloudflare Turnstile checkboxes.
+- `browsers.create(mode="auto")`: the browser picks what the create leaves out (its egress, CAPTCHA solving) and moves to
+  the residential exit when a site blocks it. Granted per organization.
+- The managed proxy takes a `state`, `city`, `asn`, `network` (`residential` or `mobile`) and `strict_target`.
+- `browsers.credentials.create|list|get|update|delete`, `browsers.create(credentials=[...])`, `browsers.login`,
+  `browsers.attach_credentials` and `browsers.detach_credential`.
+- `browsers.extensions.upload|list|get|delete` and `browsers.create(extensions=[...])`.
+- `browsers.events(browser_id)` and `browsers.all_events()`: browser lifecycle events of the last 7 days.
+- Full profiles: `browsers.profiles.versions`, `rollback`, `release_lease`, `download_archive` and `upload_archive`.
+  The async client has all of these.
+- `browsers.create(profile_id=..., persist=True)` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. `browsers.load_profile(browser_id,
+  profile_id)` loads a profile into a running browser, replacing what it stores. `browsers.delete` waits as long as
+  `pause`, since a persist browser saves first. The async client has the same.
 - `browsers.profiles.create(external_id=...)`: your own id for a profile, unique in the organization. A create that names
   one the organization already has returns that profile as it is (`created: False`), so a retry never makes a second one;
   `name` is then optional. `profiles.list(external_id=...)`, `profiles.find_by_external_id(id)` and
@@ -52,6 +73,12 @@ The async client (`platinum.aio`) has each of these too.
   uncaught errors no longer reach Playwright's and Puppeteer's `page.on("console")` and `page.on("pageerror")`.
   `browsers.create(console_events=True)` turns them on; pages can then tell a client is attached. The async client takes it
   too.
+- `browsers.create(proxy={"type": "managed", "state": ..., "city": ..., "asn": ..., "network": "mobile"})` targets the
+  residential exit by ISO 3166-2 state, city, autonomous system number, or the mobile pool, where the deployment's
+  providers serve it (400 `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`,
+  `exit_region`, `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `"strict_target": True` fails one outside the state or city (502
+  `proxy_exit_outside_target`). The async client takes it too.
 - `browsers.create(fingerprint=..., proxy=...)`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or
   `False` for none); `proxy` is your own (`{"server": ..., "username": ..., "password": ...}`) or the managed residential
   one (`{"type": "managed", "country": "US"}`). A browser carries `proxy` (exit IP, country, timezone, locale; never the

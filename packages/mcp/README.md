@@ -52,7 +52,8 @@ write: `browser_upload` (and, with `selector` and exec granted too, onto a file 
 exec: `browser_downloads`, `browser_download_read` (text, or base64 for a binary file, paged), `browser_navigate`, `browser_read_page` (text / links / html, paged), `browser_screenshot` (JPEG ≤ 1 MB),
 `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`,
 `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`,
-`browser_captcha_detect`; manage: `browser_create`, `browser_delete`; solve (opt-in): `browser_captcha_solve`
+`browser_captcha_detect`; manage: `browser_create`, `browser_delete`, `browser_load_profile`, `browser_live_url` (a link for a person, optionally
+limited to `allowed_origins`); solve (opt-in): `browser_captcha_solve`
 
 ### Browsers: CAPTCHAs
 

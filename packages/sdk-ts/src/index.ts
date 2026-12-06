@@ -246,6 +246,16 @@ export interface NetworkConfig {
 export interface ResidentialProxyConfig {
   /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
   country?: string;
+  /** ISO 3166-2 exit state or region, e.g. `'US-CA'`. Targeting: off until the deployment turns it on. */
+  state?: string;
+  /** Exit city as commonly spelled in English, e.g. `'New York'`. Needs a country or a state. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `'AS7922'`. */
+  asn?: number | string;
+  /** `'residential'` (the default) or `'mobile'`. */
+  network?: 'residential' | 'mobile';
+  /** `true`: refuse an exit the lookup places outside the state or city (502 `proxy_exit_outside_target`). */
+  strict_target?: boolean;
   /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
   bypass?: string[];
 }
@@ -1017,8 +1027,22 @@ export interface Browser {
   solve_captchas?: boolean;
   /** The organization signing key it signs with (`web_bot_auth: { key_id }`); null for the platform key. */
   web_bot_auth_key_id?: string | null;
+  /** The saved profile it was created from; null without one. */
+  profile_id?: string | null;
+  /** Created with `persist: true`: every stop saves it into `profile_id` first. */
+  persist?: boolean;
+  /** When the last save at a stop succeeded; null before the first. */
+  last_persist_at?: string | null;
+  /** Why the latest save at a stop failed (the stop happened anyway); null once one succeeds. */
+  last_persist_error?: { code: string; message: string; at: string } | null;
   /** CAPTCHA solving: `{ solve: 'off' }`, or the mode and the caps in force. */
   captcha?: BrowserCaptcha;
+  /** `'auto'` for a browser created with `mode: 'auto'`, else null. */
+  mode?: 'auto' | null;
+  /** `mode: 'auto'` only: its egress now (`residential` once a site moved it to the exit; `fixed` when
+   *  created with `proxy`), the exit's country, the hosts it reaches directly while on the exit, and
+   *  the egress changes it made. */
+  auto?: { egress: 'direct' | 'residential' | 'fixed'; country: string; direct: string[]; changes: number } | null;
   /** The login credentials (`bcr_…`) it may sign in with (`browsers.login`). Ids only, never a value. */
   credential_ids?: string[];
   /** Set when `status` is `failed` or `unresponsive`. */
@@ -1101,8 +1125,24 @@ export interface BrowserCustomProxy {
  *  available once the organization has bought credits. */
 export interface BrowserManagedProxy {
   type: 'managed';
-  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country. */
+  /** ISO 3166-1 alpha-2, e.g. `US`. Omitted: any country (or the state's). */
   country?: string;
+  /** ISO 3166-2 state or region, e.g. `US-CA` (or `CA` with country `US`). Sets the browser's
+   *  timezone where the state names one (US, CA, AU). */
+  state?: string;
+  /** City as commonly spelled in English, e.g. `New York`. Needs a country or a state; the
+   *  fingerprint follows the exit the lookup finds. */
+  city?: string;
+  /** Autonomous system number of the exit's network, e.g. `7922` or `"AS7922"`. */
+  asn?: number | string;
+  /** `residential` (the default) or `mobile`: exits on mobile carriers. */
+  network?: 'residential' | 'mobile';
+  /** `true`: fail the create (502 `proxy_exit_outside_target`) when the exit lookup places the
+   *  exit outside the `state` or `city`, instead of reporting it. Needs a state or a city. */
+  strict_target?: boolean;
+  // A combination no residential provider of the deployment serves is refused with
+  // 400 residential_targeting_unsupported, naming each provider's limit. An exit in another
+  // network than `asn` fails the create with 502 proxy_exit_asn_mismatch.
 }
 export type BrowserProxy = BrowserCustomProxy | BrowserManagedProxy;
 
@@ -1120,6 +1160,22 @@ export interface BrowserProxyView {
   timezone: string | null;
   /** BCP 47 locale the browser runs in, e.g. `de-DE`. */
   locale: string | null;
+  /** A managed proxy with targeting only: what was asked for. */
+  state?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  network?: 'residential' | 'mobile';
+  /** Present (true) only when the create asked for it. */
+  strict_target?: true;
+  /** A managed proxy with targeting only: where an exit-IP lookup placed the exit. */
+  exit_city?: string | null;
+  exit_region?: string | null;
+  /** The autonomous system number of the exit's network, as the lookup named it. */
+  exit_asn?: number | null;
+  /** True when the lookup placed the exit in the state, city and ASN asked for, false when not,
+   *  null when it did not say. An ASN outside fails the create; a state or city outside only
+   *  with `strict_target`. */
+  exit_in_target?: boolean | null;
 }
 
 /** A live link: the browser's screen for someone who must not hold its CDP URL. The control
@@ -1140,6 +1196,12 @@ export interface BrowserLiveUrl {
   screen_url: string | null;
   /** New connections are refused after this; an open one stays until closed, revoked or rotated. */
   expires_at: string;
+  /** Only on a link limited to origins: the origins as named, each written as its origin. */
+  allowed_origins?: string[];
+  /** Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+  allow_subdomains?: boolean;
+  /** Only on a link limited to origins: what the browser enforces (`https://*.example.com`: the site and every host under it). */
+  origin_rules?: string[];
 }
 
 export interface BrowserLiveUrlOptions {
@@ -1147,6 +1209,12 @@ export interface BrowserLiveUrlOptions {
   mode?: 'view' | 'control' | 'drive';
   /** 60..86400 seconds (server default 3600). */
   ttlSeconds?: number;
+  /** `control` or `drive` only: while this link is connected, every top-level page in the browser stays on these
+   *  http(s) origins (e.g. `https://www.linkedin.com`). Clicks, redirects, form posts, scripts, new tabs and the
+   *  link's own address bar that would leave them are stopped in the browser. The agent's CDP connection is not limited. */
+  allowedOrigins?: string[];
+  /** With `allowedOrigins`: allow each origin's site and every host under it (sign-ins that hop between hosts of one site). */
+  allowSubdomains?: boolean;
 }
 
 /** A person has, or had, the browser. While `active`, connections made with the browser's CDP URL
@@ -1253,6 +1321,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** With `profile_id`: every stop (pause, delete, the idle timeout, `max_duration_minutes`) saves
+   *  the browser into the profile first, and the browser holds the profile as `exclusive` does
+   *  (without the grant) until it is deleted. */
+  persist?: boolean;
   /** With `profile_id`: this browser holds the profile until it is deleted, and every other create
    *  from it answers 409 `profile_in_use` with the holder's `browser_id`. Needs the organization's
    *  browserAccounts grant (403 `browser_accounts_not_enabled` without it). */
@@ -1287,6 +1359,12 @@ export interface BrowserCreateOptions {
   web_bot_auth?: boolean | { key_id: string };
   /** Solve CAPTCHAs (granted per organization). `{ solve: 'auto' }` and the client never sees one. */
   captcha?: BrowserCaptchaOptions;
+  /** `'auto'` (granted per organization), for a browser without `profile_id`: the browser chooses
+   *  what you leave out. It starts on its datacenter address, moves to a checked residential exit in
+   *  `fingerprint.country` (US when none) when a site blocks it, keeps hosts that load directly off the
+   *  exit, goes back after clean loads, solves CAPTCHAs when your organization may, and remembers per
+   *  host what worked. `proxy`, `captcha` and `headful` given beside it are kept as given. */
+  mode?: 'auto';
   /** `restricted`: a CDP client can drive pages but cannot read cookies (httpOnly included),
    *  request bodies or the browser's files. Page scripts still read what the page can. Default `full`. */
   cdp_access?: 'full' | 'restricted';
@@ -1414,7 +1492,7 @@ export interface BrowserProfile {
   metadata: Record<string, string>;
   /** Your own id for the profile; null when none was given. */
   external_id: string | null;
-  /** The browser holding the profile (created with `exclusive: true`); null when none. */
+  /** The browser holding the profile (created with `persist: true` or `exclusive: true`); null when none. */
   exclusive_browser_id: string | null;
   /** Only on a create that named an external_id: whether this create made the profile. */
   created?: boolean;
@@ -2138,6 +2216,7 @@ export class Platinum {
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
       if (opts?.on_expire !== undefined) body.on_expire = opts.on_expire;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.persist !== undefined) body.persist = opts.persist;
       if (opts?.exclusive !== undefined) body.exclusive = opts.exclusive;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
@@ -2179,15 +2258,18 @@ export class Platinum {
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
-    /** DELETE /v1/browsers/:id — deletes the profile permanently. */
+    /** DELETE /v1/browsers/:id — deletes the profile permanently. A `persist` browser saves into its
+     *  profile first. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
-      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+      this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`, undefined, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/live-url — a link to the browser's screen: `url` to show or embed,
      *  `cdp_url` for a viewer of your own. Rotating the CDP URL revokes every link. */
     liveUrl: async (id: string, opts?: BrowserLiveUrlOptions): Promise<BrowserLiveUrl> => {
       const body: Record<string, unknown> = {};
       if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+      if (opts?.allowedOrigins !== undefined) body.allowed_origins = opts.allowedOrigins;
+      if (opts?.allowSubdomains !== undefined) body.allow_subdomains = opts.allowSubdomains;
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url`, body);
     },
     /** DELETE /v1/browsers/:id/live-url/:link — new connections are refused and open ones close. */
@@ -2266,6 +2348,13 @@ export class Platinum {
       return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/save-profile`, body,
         { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) });
     },
+    /** POST /v1/browsers/:id/load-profile — load a profile into this running browser, replacing what
+     *  it stores: a state replaces its cookies and localStorage; a full profile its whole profile
+     *  directory, which restarts its Chromium (`chromium_restarted: true`: open tabs close, CDP
+     *  connections drop). A `persist` browser loads only its own profile. */
+    loadProfile: async (id: string, profileId: string): Promise<BrowserProfile & { chromium_restarted: boolean }> =>
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/load-profile`, { profile_id: profileId },
+        { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** What the browser's pages downloaded. The browser sets this up itself: every file a page
      *  downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
      *  directory and stays there through pause and resume until deleted. At most 256 MiB a file,
@@ -2382,6 +2471,10 @@ export class Platinum {
       /** POST /v1/browsers/profiles/:id/rollback — make a kept version the one browsers load. */
       rollback: async (id: string, version: number): Promise<BrowserProfile> =>
         this.request('POST', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/rollback`, { version }),
+      /** DELETE /v1/browsers/profiles/:id/lease — take the profile back from the browser that holds it
+       *  (`exclusive_browser_id`); that browser saves nothing more into it. */
+      releaseLease: async (id: string): Promise<BrowserProfile> =>
+        this.request('DELETE', `/v1/browsers/profiles/${resourceIdSegment(id, 'profile id')}/lease`),
       /** GET /v1/browsers/profiles/:id/usage — what the browsers started from it sent, through the residential
        *  proxy too: this region's, deleted ones included. Needs the organization's browserAccounts grant
        *  (403 `browser_accounts_not_enabled` without it). */

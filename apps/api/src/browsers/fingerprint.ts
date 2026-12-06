@@ -620,11 +620,14 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
 // ── a viewport the caller chose ─────────────────────────────────────────────
 
 /** What the pinned build's headless Chromium draws around the page: its window is this much taller
- *  than the page's viewport (window.innerHeight), and as wide. Moves with CHROME_FULL_VERSION.
- *  Measured on Dev 2026-12-04 with the guest's own switches: windows 1920x1080, 1920x1048 and
- *  1600x868 gave viewports 1920x937, 1920x905 and 1600x725 (Chromium 159 draws 200, not 143).
+ *  than the page's viewport (window.innerHeight), and as wide. Moves with CHROME_FULL_VERSION and
+ *  with the bars CHROMIUM_FLAGS leave: Chrome's tab strip and toolbar, 87 px. Measured on Dev
+ *  2026-12-06 with the guest's own switches: viewports 800x600, 1280x720 and 1920x1080, with a
+ *  fingerprint and without, recording or not, all read a window 87 px taller. The 143 measured
+ *  before (2026-12-04) held Chrome for Testing's 56 px "automated testing" bar too, which
+ *  --disable-infobars (image.ts) takes away: with 143 every viewport read 56 px taller than asked.
  *  giga browsers.recording_viewport checks it on a real guest. */
-export const HEADLESS_FRAME_HEIGHT = 143;
+export const HEADLESS_FRAME_HEIGHT = 87;
 /** A viewport a create may ask for. Headless Chromium draws no window narrower than 500 px; the
  *  largest is 1920x1080, the page the software renderer draws per frame being the cost. */
 export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;

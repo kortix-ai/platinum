@@ -39,9 +39,19 @@
 //       widgets keep being solved within the caps.
 // Anything that fails leaves the page as it was: the agent never blocks a client and never
 // clicks; a solver that is down or out of balance is reported, and the page stays untouched.
+//
+// Mode "auto" (browsers/auto.ts; config.egress names the browser's egress at start): each top
+// document also gets a verdict (VERDICT) once it settles. A page the site blocked (a 403 or 429, an
+// AWS WAF challenge, a known block page, an empty page) is reported to the control plane, which
+// moves the browser's egress (the datacenter address to the residential exit, or one host back)
+// before it answers; the agent then resets Chromium's connections (a connection pooled before the
+// change never reaches the new egress: on Dev the next load hung until its timeout) and loads the
+// page again. The page after a change that passes is reported once, and the control plane
+// remembers the host. A clean page costs one isolated-world read and no control-plane call.
 'use strict';
 
 const fs = require('fs');
+const { execFile } = require('child_process');
 
 /** What one scan of a frame finds: run in an isolated world of that frame, so it reads the DOM
  *  (and open shadow roots) only. Every CAPTCHA is { type, url, sitekey?, ..., solved }. */
@@ -114,6 +124,55 @@ const DETECT = `(() => {
         solved: filled('input[name="pass_token"]') });
     }
   }
+  return out;
+})()`;
+
+/**
+ * The verdict on a top document, read in an isolated world once it settles: { url, status, ready,
+ * signal, challenge }. `signal` is a block an egress change may get past (auto.ts BLOCK_SIGNALS), null
+ * for a page that loaded; `challenge` marks a CAPTCHA page, which is the CAPTCHA ladder's. Each signal
+ * is the main document's HTTP status and URL, its title, and a bot manager's own markers where that
+ * bot manager puts them (its script or iframe by host and path, its element ids). Never text anywhere
+ * in the page: a forum post quoting a block message is not a block, nor is a bare 403 (a sign-in wall).
+ * A page is empty only when its body holds no element at all, so content in a shadow root counts.
+ * The markers are the ones the site matrix measured (USAGE-GUIDE 2026-12-05, Dev calibration).
+ */
+const VERDICT = `(() => {
+  const nav = performance.getEntriesByType('navigation')[0];
+  const status = nav && typeof nav.responseStatus === 'number' ? nav.responseStatus : 0;
+  const href = location.href, title = (document.title || '').trim().toLowerCase();
+  const out = { url: href, status, ready: document.readyState, signal: null, challenge: false };
+  let u; try { u = new URL(href); } catch (e) { return out; }
+  if (!/^https?:$/.test(u.protocol) || !/html/.test(document.contentType || '')) return out;
+  const q = (sel) => { try { return document.querySelector(sel); } catch (e) { return null; } };
+  const srcs = (sel) => Array.from(document.querySelectorAll(sel)).map((e) => { try { return new URL(e.getAttribute('src') || '', href); } catch (x) { return null; } }).filter(Boolean);
+  const scripts = srcs('script[src]'), frames = srcs('iframe[src]');
+  const from = (list, host, path) => list.some((x) => host.test(x.hostname) && (!path || path.test(x.pathname)));
+  out.signal = (() => {
+    if (/^(just a moment|attention required|un instant|einen moment|un momento)/.test(title) && q('#challenge-form, #challenge-stage, #challenge-error-text')) { out.challenge = true; return null; }
+    if (title === 'reddit - prove your humanity') { out.challenge = true; return null; }
+    // Each block needs the bot manager's response (the status, or the URL it answers on) and its own
+    // script or frame together: an element id alone (a docs heading "PX Captcha" gets id="px-captcha")
+    // is never a block.
+    const small = (document.body ? Array.from(document.body.children).filter((e) => !/^(SCRIPT|STYLE|NOSCRIPT|LINK|META)$/.test(e.tagName)).length : 0) <= 6;
+    if (q('#cf-error-details, .cf-error-details') && status === 403) return 'cloudflare_block';
+    if (from(frames, /(^|\\.)captcha-delivery\\.com$/) && status >= 400) return 'datadome';
+    // walmart.com answers its block with 200 on /blocked (Dev, 2026-12-05); elsewhere PerimeterX answers 403.
+    if (q('#px-captcha') && (status === 403 || u.pathname === '/blocked')
+      && (from(scripts.concat(frames), /(^|\\.)(px-cloud\\.net|px-cdn\\.net|perimeterx\\.net|pxchk\\.net)$/) || from(scripts, /./, /^\\/(px\\/)?PX[A-Za-z0-9]+\\//))) return 'perimeterx';
+    if (status === 403 && title === 'access denied' && (q('h1') || {}).textContent === 'Access Denied' && small && /errors\\.edgesuite\\.net/.test((document.body && document.body.textContent) || '')) return 'akamai';
+    if (/(^|\\.)google\\.[a-z.]+$/.test(u.hostname) && u.pathname.startsWith('/sorry/')) return 'google_sorry';
+    if (/(^|\\.)amazon\\.[a-z.]+$/.test(u.hostname) && (q('form[action*="validateCaptcha"]') || /^\\/errors\\/validatecaptcha/i.test(u.pathname))) return 'amazon_captcha';
+    // Imperva's script rides every page of a site it protects; its block is the page that is only its frame.
+    if (from(frames, /./, /\\/_Incapsula_Resource/) && small) return 'imperva';
+    if (from(scripts, /(^|\\.)awswaf\\.com$/, /challenge(\\.compact)?\\.js$/) && (status === 202 || u.searchParams.has('chal_t'))) return 'aws_waf_challenge';
+    // A store that answers the datacenter's country, not the browser's (bestbuy.com from Paris), by its title.
+    if (/select your (country|region)|choose (a|your) (country|region)/.test(title)) return 'geo_wall';
+    const body = document.body;
+    const tags = body ? Array.from(body.children).filter((e) => !/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|LINK|META)$/.test(e.tagName)) : [];
+    if (document.readyState === 'complete' && (!body || (!tags.length && !(body.textContent || '').trim()))) return 'empty';
+    return null;
+  })();
   return out;
 })()`;
 
@@ -278,6 +337,60 @@ async function sameDocument(c, sessionId, cap) {
   return !!f && f.loaderId === cap.loaderId;
 }
 
+/** The top document's verdict (VERDICT), or null when it cannot be read (a page going away). */
+async function readVerdict(c, sessionId) {
+  try {
+    const tree = await c.send('Page.getFrameTree', {}, sessionId);
+    const w = await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD, grantUniveralAccess: false }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression: VERDICT, contextId: w.executionContextId, returnByValue: true, silent: true }, sessionId);
+    return (r.result && r.result.value) || null;
+  } catch { return null; }
+}
+
+/**
+ * Bot-management cookies: the token a site's anti-bot layer gave the old address (PerimeterX,
+ * DataDome, Akamai Bot Manager, AWS WAF, Imperva, Cloudflare). Dropped with the old egress, so the
+ * page from the new one is judged afresh rather than by a token minted for an address the site
+ * blocked. None of them is a sign-in. (On Dev, walmart.com loaded after a move once the page its
+ * block page names was loaded instead of the block page, retryUrl; the drop is a precaution.)
+ */
+const ANTI_BOT_COOKIE = /^(_px\w*|pxcts|_pxff_\w+|datadome|_abck|bm_\w+|ak_bmsc|aws-waf-token|incap_ses_\w+|visid_incap_\w+|nlbi_\w+|reese84|__cf_bm|cf_clearance)$/;
+
+/** Deletes the blocked page's bot-management cookies (those Chromium would send to `url`). Returns how many. */
+async function dropAntiBotCookies(c, sessionId, url) {
+  const r = await c.send('Network.getCookies', { urls: [url] }, sessionId).catch(() => null);
+  const gone = ((r && r.cookies) || []).filter((k) => ANTI_BOT_COOKIE.test(k.name));
+  for (const k of gone) await c.send('Network.deleteCookies', { name: k.name, domain: k.domain, path: k.path }, sessionId).catch(() => {});
+  return gone.length;
+}
+
+/**
+ * Where to load again after an egress change: the page a block page names as the one it stands in
+ * for, else null (the page itself is loaded again). Google's /sorry/ carries it in `continue`;
+ * PerimeterX's /blocked in `url`, as a path in base64 (walmart.com/blocked?url=L3NlYXJjaD9x...): a
+ * reload of the block page itself stays blocked. Only a page on the same host is taken.
+ */
+function retryUrl(url) {
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  for (const key of ['continue', 'url']) {
+    const raw = u.searchParams.get(key);
+    if (!raw) continue;
+    // As given (an absolute URL, or a path), else a path in base64.
+    for (const cand of [/^(https?:\/\/|\/)/i.test(raw) ? raw : null, b64(raw)]) {
+      if (!cand) continue;
+      let t;
+      try { t = new URL(cand, u.origin); } catch { continue; }
+      if (t.protocol === 'https:' || t.protocol === 'http:') { if (t.hostname === u.hostname && t.href !== u.href) return t.href; }
+    }
+  }
+  return null;
+}
+const b64 = (s) => {
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(s)) return null;
+  try { const d = Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); return /^\/[\x20-\x7e]*$/.test(d) ? d : null; } catch { return null; }
+};
+
 /** Runs fn(...args) in the page's own world with `this` = the frame's document. */
 async function inMainWorld(c, sessionId, frameId, fn, args) {
   const w = await c.send('Page.createIsolatedWorld', { frameId, worldName: WORLD, grantUniveralAccess: false }, sessionId);
@@ -333,6 +446,24 @@ const REPEAT_HOLD_MS = 10 * 60_000;
 const SCAN_EVERY_MS = 2000;
 const SCAN_FAST_FOR_MS = 60_000;
 const SCAN_SLOW_EVERY_MS = 15_000;
+/** How long a top document settles before its verdict (redirects, a challenge's own script). */
+const VERDICT_SETTLE_MS = 1500;
+/** An empty page counts only after this long (a single-page app renders after load). */
+const EMPTY_AFTER_MS = 4000;
+/** Hosts kept as loaded on the datacenter address, the newest. */
+const DIRECT_OK_MAX = 100;
+/** Block reports per host on one egress (the control plane wants auto.ts EVIDENCE_TO_DIRECT on the exit). */
+const REPORTS_PER_HOST = 2;
+/** Egress changes one tab's pages may cause: a chain of hostile pages in one tab cannot spend the
+ *  browser's changes (the control plane also keeps the last two for moves and the return). */
+const CHANGES_PER_TAB = 2;
+/** How often an agent on the exit asks the control plane for the egress: a browser past its
+ *  residential budget is taken back to the datacenter address there (auto.ts egressNow). */
+const STATE_EVERY_MS = 30_000;
+/** Clean loads on the exit that make one ask to go back to the datacenter address (auto.ts RETURN_AFTER). */
+const CLEAN_TO_ASK = 5;
+/** Chromium's connections are ended at most this often: a page cannot make the guest reset them in a loop. */
+const RESET_EVERY_MS = 15_000;
 
 /**
  * The agent: one CDP connection to the browser, every page watched. `solve(cap)` answers
@@ -340,8 +471,30 @@ const SCAN_SLOW_EVERY_MS = 15_000;
  * the guest, the harness's in tests). `once`: one pass over the pages, the result returned.
  */
 class Agent {
-  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action }) {
+  constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+    // `solving`: CAPTCHAs are worked on by this agent (captcha auto, or a manual pass).
+    // `egress`: mode "auto"'s egress now ('direct' | 'residential'), null when the browser's egress is
+    // fixed; then reportBlock(body) → the control plane's answer, reportWorked(body), resetSockets().
+    this.solving = solving;
+    this.egress = egress;
+    // The egress before the last change, and when that change was in force (its connections reset):
+    // a document committed before then was fetched on the old one (a block page that navigates by
+    // itself, PerimeterX's, commits again on its own).
+    this.prevEgress = egress;
+    this.changedAt = 0;
+    this.lastReset = 0; // when Chromium's connections were last ended (resets are rate-limited)
+    this.blockedDirect = new Set(); // hosts blocked on the datacenter address: their loads never count toward going back
+    this.cleanOnExit = []; // clean loads on the exit since the last ask, for the way back to direct
+    this.reportClean = null; // (body) → the control plane's answer to clean loads on the exit
+    this.reportBlock = reportBlock || null;
+    this.reportWorked = reportWorked || (() => Promise.resolve());
+    this.reportCleanFn = reportClean || null;
+    this.readEgress = readEgress || null; // () → the control plane's egress now (GET /egress)
+    this.resetSockets = resetSockets || (() => Promise.resolve());
+    this.directOk = new Set(); // hosts whose top document loaded on the datacenter address
+    this.asked = new Map(); // host|egress → reports: at most REPORTS_PER_HOST per host on each egress
+    this.changed = new Map(); // host → signal: the egress changed for it, its next clean page is reported
     this.wait = { ...DEFAULT_WAIT, ...(wait || {}) };
     this.targets = new Map(); // sessionId → { targetId, type, url, navAt, nav, done, timer }
     this.busy = new Set(); // keys of CAPTCHAs being worked on
@@ -367,7 +520,7 @@ class Agent {
       const t = p.targetInfo || {};
       if (t.type !== 'page' && t.type !== 'iframe') return;
       // `done`: the CAPTCHAs worked on in this document; a navigation (a reload included) starts afresh.
-      const s = { targetId: t.targetId, type: t.type, url: t.url, navAt: Date.now(), nav: 0, done: new Set(), timer: 0 };
+      const s = { targetId: t.targetId, type: t.type, url: t.url, navAt: Date.now(), nav: 0, done: new Set(), timer: 0, judged: -1 };
       this.targets.set(p.sessionId, s);
       const q = (method, params) => this.c.send(method, params, p.sessionId).catch(() => null);
       // Page events on this session only (a client's sessions do not see them), and this target's
@@ -395,12 +548,17 @@ class Agent {
     if (!s || this.stopped) return;
     try { await this.pass(sessionId); } catch (e) { this.log('captcha scan:', e.message); }
     if (!this.targets.has(sessionId)) return;
+    // Nothing more to look at on this document: an agent that does not solve stops once it judged.
+    if (!this.solving && (s.type !== 'page' || !this.egress || s.judged === s.nav)) return;
     const fast = Date.now() - s.navAt < SCAN_FAST_FOR_MS;
     this.schedule(sessionId, fast ? SCAN_EVERY_MS : SCAN_SLOW_EVERY_MS);
   }
 
-  /** One look at a target: each open CAPTCHA found is worked on (once at a time). */
+  /** One look at a target: its top document's verdict (mode "auto"), then each open CAPTCHA found
+   *  is worked on (once at a time). */
   async pass(sessionId, opts = {}) {
+    if (!opts.manual && this.egress && await this.judge(sessionId)) return [];
+    if (!opts.manual && !this.solving) return [];
     const caps = await scanTarget(this.c, sessionId);
     const t = this.targets.get(sessionId);
     const results = [];
@@ -431,6 +589,105 @@ class Agent {
     list.push(now);
     this.hard.set(site, list);
     return list.length;
+  }
+
+  /**
+   * Mode "auto": the verdict on a page target's top document, once per document. A block goes to
+   * the control plane (once per host on each egress); a "reload" answer means the egress changed:
+   * Chromium's connections are reset and the page is loaded again. True when it reloaded.
+   */
+  async judge(sessionId) {
+    const t = this.targets.get(sessionId);
+    if (!t || t.type !== 'page' || t.judged === t.nav || Date.now() - t.navAt < VERDICT_SETTLE_MS) return false;
+    const nav = t.nav;
+    const v = await readVerdict(this.c, sessionId);
+    if (!v || this.targets.get(sessionId) !== t || t.nav !== nav) return false;
+    // Only a web page has a host an egress reaches (not chrome://new-tab-page, about:blank, a PDF viewer).
+    const host = /^https?:\/\//i.test(v.url) ? hostOf(v.url) : '';
+    if (!host || v.challenge) { t.judged = nav; return false; }
+    const on = t.navAt >= this.changedAt ? this.egress : this.prevEgress;
+    if (!v.signal) {
+      // Loaded: complete, or interactive with no block 4 s after it committed (a store whose
+      // requests never end stays interactive: walmart.com and bestbuy.com from the exit).
+      if (v.ready !== 'complete' && !(v.ready === 'interactive' && Date.now() - t.navAt >= EMPTY_AFTER_MS)) return false;
+      t.judged = nav;
+      if (on === 'direct') { this.directOk.delete(host); this.directOk.add(host); if (this.directOk.size > DIRECT_OK_MAX) this.directOk.delete(this.directOk.values().next().value); }
+      const was = this.changed.get(host);
+      if (was !== undefined) {
+        this.changed.delete(host);
+        this.reportWorked({ url: v.url, ...(was ? { signal: was } : {}) }).catch((e) => this.log('auto: worked not sent:', e.message));
+      } else if (on === 'residential') {
+        // The control plane decides which loads count (a host moved for counts until confirmed).
+        await this.cleanLoad(host);
+      }
+      return false;
+    }
+    if (v.signal === 'empty' && Date.now() - t.navAt < EMPTY_AFTER_MS) return false;
+    t.judged = nav;
+    const key = `${host}|${on}`;
+    if (!this.reportBlock || (this.asked.get(key) || 0) >= REPORTS_PER_HOST || (t.changes || 0) >= CHANGES_PER_TAB) return false;
+    this.asked.set(key, (this.asked.get(key) || 0) + 1);
+    this.directOk.delete(host);
+    if (on === 'direct') this.blockedDirect.add(host);
+    const ans = await this.reportBlock({ url: v.url, signal: v.signal, status: v.status, egress: on, direct_ok: [...this.directOk] })
+      .catch((e) => ({ action: 'none', code: 'egress_unreachable', error: e.message }));
+    this.log(`auto: ${host} ${v.signal} on ${on}:`, ans && ans.action === 'reload' ? `now ${ans.egress}${ans.changed === false ? ' (already)' : ''}` : `kept (${ans && ans.code})`);
+    // The control plane's answer always says the browser's egress now: an agent that missed a change
+    // (it restarted, another tab's report moved it) takes it from there.
+    if (ans && (ans.egress === 'direct' || ans.egress === 'residential')) this.learn(ans.egress);
+    if (!ans || ans.action !== 'reload') return false;
+    if (ans.changed) t.changes = (t.changes || 0) + 1;
+    if (ans.changed && ans.reset) this.changed.set(host, v.signal);
+    if (ans.reset) await this.reset();
+    // The site's anti-bot token for the old address goes with it.
+    const dropped = await dropAntiBotCookies(this.c, sessionId, v.url);
+    if (dropped) this.log(`auto: ${host}: ${dropped} bot-management cookie(s) of the old egress dropped`);
+    const again = retryUrl(v.url);
+    if (again) await this.c.send('Page.navigate', { url: again }, sessionId).catch(() => {});
+    else await this.c.send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+    return true;
+  }
+
+  /** The browser's egress as the control plane says it is now. */
+  learn(egress) {
+    if (egress === this.egress) return;
+    this.prevEgress = this.egress;
+    this.egress = egress;
+    this.changedAt = Date.now();
+    this.cleanOnExit = [];
+  }
+
+  /** On the exit, every STATE_EVERY_MS: the control plane's egress now. A browser past its residential
+   *  budget was taken back to the datacenter address there; its connections are then ended. */
+  async checkEgress() {
+    if (this.egress !== 'residential' || !this.readEgress) return;
+    const now = await this.readEgress().catch(() => null);
+    if (now !== 'direct') return;
+    this.learn('direct');
+    this.log('auto: back on the datacenter address (the control plane says so)');
+    await this.reset();
+  }
+
+  /** Ends Chromium's web connections after a whole-browser move, at most once per RESET_EVERY_MS. */
+  async reset() {
+    if (Date.now() - this.lastReset < RESET_EVERY_MS) { this.log('auto: connection reset skipped (one ran under 15 s ago)'); return; }
+    this.lastReset = Date.now();
+    await this.resetSockets().catch((e) => this.log('auto: connection reset failed:', e.message));
+  }
+
+  /** A clean load on the exit of a host that was never blocked on the datacenter address here: enough
+   *  of them, and the control plane may take the browser back to the datacenter address. */
+  async cleanLoad(host) {
+    if (!this.reportCleanFn) return;
+    this.cleanOnExit.push(host);
+    if (this.cleanOnExit.length < CLEAN_TO_ASK) return;
+    const hosts = this.cleanOnExit.splice(0);
+    const ans = await this.reportCleanFn({ hosts }).catch((e) => ({ action: 'none', code: 'egress_unreachable', error: e.message }));
+    if (ans && (ans.egress === 'direct' || ans.egress === 'residential')) this.learn(ans.egress);
+    if (ans && ans.action === 'reload' && ans.reset) {
+      this.log('auto: back on the datacenter address after', hosts.length, 'clean loads on the exit');
+      await this.reset();
+    }
   }
 
   /** Rung (d), once per site: 'moved' when the control plane moved the browser to another exit,
@@ -596,6 +853,23 @@ function controlPlane(cfg, log) {
       const r = await call('POST', '/v1/browser-captcha/exit', at, 60_000);
       return r.status === 200 ? r.body : { moved: false, code: (r.body && r.body.code) || 'exit_move_failed', error: (r.body && r.body.error) || `answered ${r.status}` };
     },
+    /** Mode "auto": a blocked page; the answer comes once the egress changed (or why it did not). */
+    async egress(body) {
+      const r = await call('POST', '/v1/browser-captcha/egress', body, 45_000);
+      return r.status === 200 ? r.body : { action: 'none', code: (r.body && r.body.code) || 'egress_failed', error: (r.body && r.body.error) || `answered ${r.status}` };
+    },
+    /** Mode "auto": the page after a change passed. */
+    async worked(body) { await call('POST', '/v1/browser-captcha/egress/worked', body, 10_000); },
+    /** Mode "auto": clean loads on the exit; the answer may take the browser back to direct. */
+    async clean(body) {
+      const r = await call('POST', '/v1/browser-captcha/egress/clean', body, 30_000);
+      return r.status === 200 ? r.body : { action: 'none', code: (r.body && r.body.code) || 'egress_failed' };
+    },
+    /** Mode "auto": the browser's egress now (an agent that restarted reads it, not its config's). */
+    async state() {
+      const r = await call('GET', '/v1/browser-captcha/egress', null, 10_000);
+      return r.status === 200 && r.body && (r.body.egress === 'direct' || r.body.egress === 'residential') ? r.body.egress : null;
+    },
     report(ev) {
       // Only what the control plane does not see itself: the free passes and what the agent found.
       // The exit move's own event comes from the control plane.
@@ -618,6 +892,20 @@ async function browserWsUrl(port) {
   }
 }
 
+/**
+ * Ends every web connection in the guest (TCP to :80 and :443), so Chromium dials again under the
+ * egress just applied: the host decides a connection's egress when it is made, and one made before
+ * a change to the residential exit was left hanging (Dev 2026-12-05: a load on a pooled connection
+ * timed out at 20 s; after this reset it loaded through the exit in 1.3 s). Chromium retries an
+ * idempotent request whose pooled connection died. Root's (the agent runs as root): ss -K needs
+ * CAP_NET_ADMIN. This agent's own connection to the control plane is one of them; its next call dials again.
+ */
+function resetChromiumSockets() {
+  return new Promise((resolve, reject) => {
+    execFile('ss', ['-K', 'dport', '=', ':443', 'or', 'dport', '=', ':80'], { timeout: 5000 }, (e) => (e ? reject(e) : resolve()));
+  });
+}
+
 async function main(argv) {
   const log = (...a) => console.log('[pt-captcha]', ...a);
   const cfg = JSON.parse(fs.readFileSync(argv[0], 'utf8'));
@@ -625,26 +913,34 @@ async function main(argv) {
   const port = Number(cfg.port || process.env.PT_CHROMIUM_PORT || 9222);
   const cp = controlPlane(cfg, log);
   const once = argv[1] === '--once';
-  if (!once && cfg.mode !== 'auto') {
+  let egress = !once && (cfg.egress === 'direct' || cfg.egress === 'residential') ? cfg.egress : null;
+  // The config names the egress at create; after a change and a restart, the control plane's is the one.
+  if (egress) egress = (await cp.state().catch(() => null)) || egress;
+  if (!once && cfg.mode !== 'auto' && !egress) {
     log('manual mode: solving only when asked');
     setInterval(() => {}, 1 << 30);
     return;
   }
   const opts = once && argv[2] ? JSON.parse(argv[2]) : {};
   const agent = new Agent({ url: await browserWsUrl(port), solve: (ch) => cp.solve(ch, once), moveExit: once ? null : (at) => cp.moveExit(at),
-    report: (e) => cp.report(e), log, wait: cfg.wait, auto: !once, onlyType: opts.type, action: opts.action });
+    report: (e) => cp.report(e), log, wait: cfg.wait, auto: !once, onlyType: opts.type, action: opts.action,
+    // The reset only where the control plane said so (the guest's config): it ends every web
+    // connection of the machine it runs on.
+    solving: once || cfg.mode === 'auto', egress, reportBlock: (b) => cp.egress(b), reportWorked: (b) => cp.worked(b), reportClean: (b) => cp.clean(b),
+    readEgress: () => cp.state(), resetSockets: cfg.reset_sockets === true ? resetChromiumSockets : null });
   await agent.start();
+  if (!once && egress) setInterval(() => { agent.checkEgress().catch((e) => log('auto: egress check:', e.message)); }, STATE_EVERY_MS);
   if (once) {
     const out = await agent.once().catch((e) => [{ outcome: 'failed', code: 'agent_error', error: e.message }]);
     process.stdout.write(JSON.stringify({ captchas: out }) + '\n');
     agent.stop();
     process.exit(0);
   }
-  log('watching for CAPTCHAs');
+  log(egress ? `watching pages (egress ${egress}${cfg.mode === 'auto' ? ', solving CAPTCHAs' : ''})` : 'watching for CAPTCHAs');
   await new Promise((r) => { const t = setInterval(() => { if (agent.closed) { clearInterval(t); r(); } }, 1000); });
   log('the CDP connection closed; exiting (the supervisor starts it again)');
   process.exit(0);
 }
 
-module.exports = { DETECT, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
+module.exports = { DETECT, VERDICT, ANTI_BOT_COOKIE, retryUrl, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, MOVE_AFTER, injectRecaptcha, injectTurnstile };
 if (require.main === module) main(process.argv.slice(2)).catch((e) => { console.log('[pt-captcha]', e.message); process.exit(1); });

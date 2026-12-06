@@ -63,6 +63,9 @@ export const WEBHOOK_EVENTS = [
   // another exit (or kept its own) because a site kept challenging it.
   'browser.captcha_detected', 'browser.captcha_solved', 'browser.captcha_failed', 'browser.captcha_limit_reached',
   'browser.captcha_exit_moved',
+  // An auto browser (browsers/auto.ts) changed egress because a site blocked it: moved to the
+  // residential exit, or put one host back on the datacenter address.
+  'browser.egress_changed',
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',

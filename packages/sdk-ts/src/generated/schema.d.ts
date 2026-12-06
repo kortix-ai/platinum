@@ -52,6 +52,22 @@ export interface paths {
         patch: operations["patchV1BrowsersProfilesId"];
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesIdLease"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys/{id}": {
         parameters: {
             query?: never;
@@ -1444,6 +1460,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/load-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLoadprofile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/login": {
         parameters: {
             query?: never;
@@ -2170,6 +2202,12 @@ export interface components {
             /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
             screen_url: string | null;
             expires_at: string;
+            /** @description Only on a link limited to origins: the origins as you named them, each written as its origin. */
+            allowed_origins?: string[];
+            /** @description Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+            allow_subdomains?: boolean;
+            /** @description Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it). */
+            origin_rules?: string[];
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
@@ -2212,7 +2250,29 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            /** @description The saved profile the browser was created from; null without one. load-profile does not change it. */
+            profile_id?: string | null;
+            /** @description Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted. */
+            persist?: boolean;
+            /** @description When the last save at a stop succeeded; null before the first. */
+            last_persist_at?: string | null;
+            /** @description Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found. */
+            last_persist_error?: {
+                code: string;
+                message: string;
+                at: string;
+            } | null;
             captcha?: components["schemas"]["BrowserCaptcha"];
+            /** @description "auto" for a browser created with mode auto (docs/browsers-auto.md), else null. */
+            mode?: string | null;
+            /** @description mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made. */
+            auto?: {
+                /** @enum {string} */
+                egress?: "direct" | "residential" | "fixed";
+                country?: string;
+                direct?: string[];
+                changes?: number;
+            } | null;
             /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
             solve_captchas: boolean;
             /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
@@ -2355,8 +2415,32 @@ export interface components {
             timezone: string | null;
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
+            /** @description Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA. */
+            state?: string | null;
+            /** @description Managed proxy with targeting only: the city asked for. */
+            city?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number asked for. */
+            asn?: number | null;
+            /**
+             * @description Managed proxy with targeting only: the exit pool.
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say. */
+            exit_city?: string | null;
+            /**
+             * @description Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+             * @enum {boolean}
+             */
+            strict_target?: true;
+            /** @description Managed proxy with targeting only: the region (state) the lookup placed the exit in. */
+            exit_region?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say. */
+            exit_asn?: number | null;
+            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target). */
+            exit_in_target?: boolean | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -2373,8 +2457,21 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "managed";
-            /** @description Exit country, e.g. US. Omitted: any. */
+            /** @description Exit country, e.g. US. Omitted: any (or the state's country). */
             country?: string;
+            /** @description ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU). */
+            state?: string;
+            /** @description City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds. */
+            city?: string;
+            /** @description Autonomous system number of the exit's network, e.g. 7922 or "AS7922". */
+            asn?: number | string;
+            /**
+             * @description Exit pool: residential (the default) or mobile (exits on mobile carriers).
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city. */
+            strict_target?: boolean;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
@@ -2404,7 +2501,7 @@ export interface components {
             format: "state" | "full";
             /** @description A full profile's current version; null for a state profile or before the first save. */
             archive: components["schemas"]["BrowserProfileArchive"] | null;
-            /** @description Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed. */
+            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped. */
             chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
@@ -2423,7 +2520,7 @@ export interface components {
             };
             /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
             external_id: string | null;
-            /** @description The browser that holds this profile (created with exclusive: true) until it is deleted; null when none. */
+            /** @description The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back. */
             exclusive_browser_id: string | null;
             /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
             created?: boolean;
@@ -4242,6 +4339,35 @@ export interface operations {
             };
         };
     };
+    deleteV1BrowsersProfilesIdLease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersSigningkeysId: {
         parameters: {
             query?: never;
@@ -6021,11 +6147,16 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
+                    /**
+                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser's save-profile into it, answers 409 profile_in_use with the holder's browser_id.
+                     * @default false
+                     */
+                    persist?: boolean;
                     /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 502 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
                     extensions?: string[];
-                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant. */
                     exclusive?: boolean;
                     /**
                      * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
@@ -6091,6 +6222,11 @@ export interface operations {
                          */
                         share_custom_proxy?: boolean;
                     };
+                    /**
+                     * @description auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it (a bot manager's block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. 403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).
+                     * @enum {string}
+                     */
+                    mode?: "auto";
                     /**
                      * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 502 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
                      * @default false
@@ -7084,9 +7220,22 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                         residential_proxy?: boolean | {
                             country?: string;
+                            /** @description ISO 3166-2, e.g. US-CA. */
+                            state?: string;
+                            /** @description City name; needs a country or a state. */
+                            city?: string;
+                            /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                            asn?: number | string;
+                            /**
+                             * @description Exit pool; residential is the default.
+                             * @enum {string}
+                             */
+                            network?: "residential" | "mobile";
+                            /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                            strict_target?: boolean;
                             bypass?: string[];
                         };
                     };
@@ -9303,6 +9452,13 @@ export interface operations {
                      * @default 3600
                      */
                     ttl_seconds?: number;
+                    /** @description control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit. */
+                    allowed_origins?: string[];
+                    /**
+                     * @description With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.
+                     * @default false
+                     */
+                    allow_subdomains?: boolean;
                 };
             };
         };
@@ -9314,6 +9470,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserLiveUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLoadprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to load (bpf_…). */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
                 };
             };
             /** @description Unauthorized */
@@ -9774,9 +9966,22 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                     residential_proxy?: boolean | {
                         country?: string;
+                        /** @description ISO 3166-2, e.g. US-CA. */
+                        state?: string;
+                        /** @description City name; needs a country or a state. */
+                        city?: string;
+                        /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                        asn?: number | string;
+                        /**
+                         * @description Exit pool; residential is the default.
+                         * @enum {string}
+                         */
+                        network?: "residential" | "mobile";
+                        /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                        strict_target?: boolean;
                         bypass?: string[];
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */

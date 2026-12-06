@@ -167,6 +167,9 @@ export const COMPONENTS: Record<string, JSON> = {
           + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
       },
       expires_at: { type: 'string' },
+      allowed_origins: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: the origins as you named them, each written as its origin.' },
+      allow_subdomains: { type: 'boolean', description: 'Only on a link limited to origins: whether each origin\'s site and its subdomains are allowed.' },
+      origin_rules: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).' },
     },
     required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
   },
@@ -217,7 +220,25 @@ export const COMPONENTS: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
       web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser was created from; null without one. load-profile does not change it.' },
+      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.' },
+      last_persist_at: { type: ['string', 'null'], description: 'When the last save at a stop succeeded; null before the first.' },
+      last_persist_error: {
+        description: 'Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.',
+        oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
+      },
       captcha: ref('BrowserCaptcha'),
+      mode: { type: ['string', 'null'], description: '"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.' },
+      auto: {
+        type: ['object', 'null'],
+        description: 'mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.',
+        properties: {
+          egress: { type: 'string', enum: ['direct', 'residential', 'fixed'] },
+          country: { type: 'string' },
+          direct: { type: 'array', items: { type: 'string' } },
+          changes: { type: 'integer', minimum: 0 },
+        },
+      },
       solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
       credential_ids: {
         type: 'array', items: { type: 'string' },
@@ -348,6 +369,15 @@ export const COMPONENTS: Record<string, JSON> = {
       country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
       timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
       locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+      state: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.' },
+      city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city asked for.' },
+      asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number asked for.' },
+      network: { type: 'string', enum: ['residential', 'mobile'], description: 'Managed proxy with targeting only: the exit pool.' },
+      exit_city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.' },
+      strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
+      exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
+      exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (502 proxy_exit_asn_mismatch); a state or city outside only with strict_target (502 proxy_exit_outside_target).' },
     },
     required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
   },
@@ -368,7 +398,12 @@ export const COMPONENTS: Record<string, JSON> = {
         type: 'object', title: 'BrowserManagedProxy', additionalProperties: false,
         properties: {
           type: { type: 'string', enum: ['managed'] },
-          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any (or the state\'s country).' },
+          state: { type: 'string', maxLength: 16, description: 'ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser\'s timezone where the state names one (US, CA, AU).' },
+          city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
+          asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
+          network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (502 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
         },
         required: ['type'],
       },
@@ -380,7 +415,10 @@ export const COMPONENTS: Record<string, JSON> = {
       + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
       + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
       + 'up to three exits, then the create fails with 502 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
-      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null.',
+      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. '
+      + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 502 proxy_exit_asn_mismatch when none matches; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 502 proxy_exit_outside_target.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -412,7 +450,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
       },
       archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
-      chromium_restarted: { type: 'boolean', description: 'Only in the answer to a full save-profile: true, Chromium was closed and started again, so open tabs closed.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.' },
       cookie_count: { type: 'integer' },
       origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
       state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
@@ -430,7 +468,7 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
           + 'GET /v1/browsers/profiles?external_id= finds it.',
       },
-      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with exclusive: true) until it is deleted; null when none.' },
+      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.' },
       created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
       fingerprint: {
         oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
@@ -1917,10 +1955,22 @@ const NetworkSpec: JSON = {
       },
     },
     residential_proxy: {
-      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit.',
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 502 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 502 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
       oneOf: [
         { type: 'boolean' },
-        { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            country: { type: 'string', maxLength: 8 },
+            state: { type: 'string', maxLength: 16, description: 'ISO 3166-2, e.g. US-CA.' },
+            city: { type: 'string', maxLength: 200, description: 'City name; needs a country or a state.' },
+            asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number, e.g. 7922 or "AS7922".' },
+            network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool; residential is the default.' },
+            strict_target: { type: 'boolean', description: 'true: refuse an exit the lookup places outside the state or city. Needs a state or a city.' },
+            bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } },
+          },
+        },
       ],
     },
   },
@@ -2024,7 +2074,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
       },
       on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
-      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      persist: {
+        type: 'boolean', default: false,
+        description: 'Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile\'s format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. '
+          + 'The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser\'s save-profile into it, answers 409 profile_in_use with the holder\'s browser_id.',
+      },
       extensions: {
         type: 'array', maxItems: 5, items: { type: 'string' },
         description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
@@ -2034,7 +2089,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       exclusive: {
         type: 'boolean',
         description: 'true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the '
-          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant.',
       },
       cdp_access: {
         type: 'string', enum: ['full', 'restricted'], default: 'full',
@@ -2094,6 +2149,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           share_custom_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. Default false. A managed proxy\'s exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).' },
         },
         required: ['solve'],
+      },
+      mode: {
+        type: 'string', enum: ['auto'],
+        description: 'auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it '
+          + '(a bot manager\'s block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. '
+          + 'It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, '
+          + 'and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. '
+          + '403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).',
       },
       record: {
         type: 'boolean', default: false,
@@ -2218,6 +2281,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['profile_id'],
   },
+  'POST /v1/browsers/{id}/load-profile': {
+    type: 'object',
+    description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
+      + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
+    properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
+    required: ['profile_id'],
+  },
   'POST /v1/browsers/{id}/uploads': {
     type: 'string', format: 'binary',
     description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
@@ -2229,6 +2300,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+      allowed_origins: {
+        type: 'array', items: { type: 'string', maxLength: 300 }, minItems: 1, maxItems: 20,
+        description: 'control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins '
+          + '(e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link\'s own address bar that would leave them is '
+          + 'stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser\'s guest, not by the page. Frames inside an allowed page '
+          + 'are not limited. The agent\'s own CDP connection is not limited. Omitted: no limit.',
+      },
+      allow_subdomains: { type: 'boolean', default: false, description: 'With allowed_origins: allow each origin\'s site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.' },
     },
   },
   'POST /v1/browsers/{id}/handoff': {
@@ -2827,6 +2906,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       },
     },
   },
+  'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}/lease': { '200': ref('BrowserProfile') },
   'POST /v1/browsers/profiles': {
     '201': ref('BrowserProfile'),
     '200': { ...ref('BrowserProfile'), description: 'The external_id named a profile the organization already has: that profile, as it is, with `created: false`.' },

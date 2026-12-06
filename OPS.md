@@ -696,6 +696,64 @@ setting; hosts do not change.
 | `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
 | `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
 
+**Targeting beyond the country** (`state`, `city`, `asn`, `network: mobile`;
+`apps/api/src/residentialTargeting.ts`). IPRoyal: US state (by name) or city,
+not both; no ASN; no mobile pool. Bright Data residential zone: state, city,
+ASN (ASN not with a state or city); no mobile pool. Massive: state
+(subdivision), city, ASN up to 65536, and the mobile pool (`-type-mobile`).
+A request no listed provider serves is refused with 400
+`residential_targeting_unsupported`; a grant only ever goes to a provider that
+serves its session's targeting, so removing Massive from the list refuses the
+grants of running mobile sessions (fail closed) rather than moving them.
+
+`residential.targeting_enabled` (off by default) gates NEW targeted requests.
+One org's `limits.org_overrides[org].residentialTargeting` (true or false)
+decides for that org alone: `PATCH /internal/admin/org-overrides/<org>`
+`{"set":{"residentialTargeting":true}}`, and `{"unset":["residentialTargeting"]}`
+to hand it back to the flag. Turn the flag on only after the deploy that ships
+targeting has reached every control-plane node (an older node builds a grant
+from the country alone, so a targeted sandbox it served would leave
+untargeted), AND after the giga check `browsers.proxy_targeting` has passed on
+that deployment: it turns targeting on for its own org through the override,
+never the flag, and asserts `exit_in_target` per provider for a city, a state
+and an ASN. Not before.
+
+Rolling back past that release: turn the flag off first (and unset any org's
+`residentialTargeting`), then keep every targeted sandbox off the older
+release, STOPPED ONES INCLUDED: a browser's sandbox has `auto_resume` on, so a
+stopped one resumes on the older release with an untargeted exit at its next
+request. Take `auto_resume` away from all of them, which lists them:
+
+    UPDATE sandboxes SET auto_resume = false
+     WHERE deleted_at IS NULL
+       AND metadata->'network'->'residential' ?| array['state','city','asn','network']
+    RETURNING id, org_id, state;
+
+then stop the ones it lists as running. A resume asked for by hand on the older
+release still leaves untargeted: where that is not acceptable, delete the listed
+sandboxes through the API instead (`DELETE /v1/sandboxes/<id>`; a browser's
+through `DELETE /v1/browsers/<id>`). `residentialTargeting.int.test.ts` runs
+this statement against Postgres with a stopped targeted sandbox.
+Sandboxes created while the flag was on keep their targeting on this release
+whatever the flag says.
+
+**Exit checks.** A managed browser looks its exit up in its guest; a sandbox's
+targeted `network.residential_proxy` is looked up by the control plane, through
+the sandbox's own session, before the create or `POST /network` applies it
+(`apps/api/src/residentialExit.ts`: one ~2 KB request to ipinfo.io through the
+platform's provider account, not metered to the org; up to 8 s on a targeted
+create). An exit in another AS than asked is refused with 502
+`proxy_exit_asn_mismatch`; with `strict_target`, one placed outside the state or
+city with 502 `proxy_exit_outside_target`; otherwise a city or state is
+reported (`exit_in_target`, `residential_exit`), not enforced.
+Unverified: IPRoyal's city names of more than one word. Its docs give
+single-word examples only (`_city-berlin`), and the panel and API send the
+name with spaces and punctuation removed (`_city-newyork`); the giga check's
+IPRoyal city case uses a one-word city. Until a multi-word city is seen to land
+there (`exit_in_target: true` for, say, New York through IPRoyal alone), treat
+IPRoyal multi-word cities as unverified; Bright Data and Massive document
+multi-word names.
+
 Bright Data residential is for KYC-verified companies only. Port 44445 goes
 with Bright Data's current certificate; 22225 and 33335 went with the
 certificates that expired on 2026-09-25. Sources and the username grammar of

@@ -25,6 +25,10 @@ import { __resetPolicyGateForTest, withPolicyApplySlot } from './policyApplyGate
 import { residentialSessionId, residentialSessionKey } from './residentialProxy';
 import { sandboxesRoute } from './api/sandboxes';
 import { internalRequest } from './compat/core/dispatch';
+import { targetOf } from './residentialTargeting';
+
+/** A profile's exit record is per target (browsers/exitSession.ts); these tests ask for a country alone. */
+const T = (country: string) => targetOf({ country: country.toLowerCase() });
 
 const env = { u: process.env.IPROYAL_PROXY_USERNAME, p: process.env.IPROYAL_PROXY_PASSWORD };
 let pg: ReturnType<typeof postgres> | null = null;
@@ -207,31 +211,31 @@ dbTest('a sandbox moved to its session\'s next exit is granted that exit, and on
 
 dbTest('a profile\'s exit in a country is recorded only forward, under a key that names neither the profile nor the org', async () => {
   const OTHER = 'bpf_01KZ0000000000000000000PR2';
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(0);
-  await recordProfileExitSession(ORG, OTHER, 'US', 2);
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(2);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(0);
+  await recordProfileExitSession(ORG, OTHER, T('US'), 2);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(2);
   // The country is the profile's own session's, in any case the caller gave it.
-  expect(await profileExitSession(ORG, OTHER, 'us')).toBe(2);
+  expect(await profileExitSession(ORG, OTHER, T('us'))).toBe(2);
   // Two browsers of one profile that moved on at once agree on the higher number.
-  await recordProfileExitSession(ORG, OTHER, 'US', 1);
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(2);
-  await recordProfileExitSession(ORG, OTHER, 'US', 3);
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(3);
-  await recordProfileExitSession(ORG, OTHER, 'US', 0);
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(3);
+  await recordProfileExitSession(ORG, OTHER, T('US'), 1);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(2);
+  await recordProfileExitSession(ORG, OTHER, T('US'), 3);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(3);
+  await recordProfileExitSession(ORG, OTHER, T('US'), 0);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(3);
   // Another country, profile or org is its own.
-  expect(await profileExitSession(ORG, OTHER, 'DE')).toBe(0);
-  expect(await profileExitSession(ORG, PROFILE, 'US')).toBe(0);
-  expect(await profileExitSession('org_someone_else', OTHER, 'US')).toBe(0);
-  const key = profileExitStateKey(ORG, OTHER, 'US');
+  expect(await profileExitSession(ORG, OTHER, T('DE'))).toBe(0);
+  expect(await profileExitSession(ORG, PROFILE, T('US'))).toBe(0);
+  expect(await profileExitSession('org_someone_else', OTHER, T('US'))).toBe(0);
+  const key = profileExitStateKey(ORG, OTHER, T('US'));
   expect(key).toBe(`residential.exit.${residentialSessionKey('', { country: 'us', profile: { orgId: ORG, profileId: OTHER } })}`);
   expect(key).not.toContain(OTHER);
   expect(key).not.toContain(ORG);
   // A value that is not a session number reads as the first exit.
   await pg!`UPDATE region_state SET value = ${pg!.json({ n: 'x' })} WHERE key = ${key}`;
-  expect(await profileExitSession(ORG, OTHER, 'US')).toBe(0);
+  expect(await profileExitSession(ORG, OTHER, T('US'))).toBe(0);
   // Pruned with the session records once nobody has written it for RECORD_TTL_DAYS.
-  await recordProfileExitSession(ORG, OTHER, 'US', 4);
+  await recordProfileExitSession(ORG, OTHER, T('US'), 4);
   await pg!`UPDATE region_state SET updated_at = now() - interval '31 days' WHERE key = ${key}`;
   await pruneResidentialSessions();
   expect((await pg!`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(0);
@@ -241,35 +245,35 @@ dbTest('a profile\'s exit in a country is recorded only forward, under a key tha
 // will ever place must not refuse the profile for as long as the provider keeps it.
 dbTest('unplaced refusals count against the profile\'s exit, and two in a row move it on; an accepted exit clears them', async () => {
   const P = 'bpf_01KZ0000000000000000000PR3';
-  const state = () => profileExitState(ORG, P, 'US');
+  const state = () => profileExitState(ORG, P, T('US'));
   expect(EXIT_UNVERIFIED_MOVE_AFTER).toBe(2);
   expect(await state()).toEqual({ n: 0, unverified: 0 });
-  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  await recordProfileExitUnverified(ORG, P, T('US'), 0);
   expect(await state()).toEqual({ n: 0, unverified: 1 });
-  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  await recordProfileExitUnverified(ORG, P, T('US'), 0);
   expect(await state()).toEqual({ n: 1, unverified: 0 });
   // One behind the record changes nothing.
-  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  await recordProfileExitUnverified(ORG, P, T('US'), 0);
   expect(await state()).toEqual({ n: 1, unverified: 0 });
   // One past the record (a browser that moved first) records the exit it reached, counted once.
-  await recordProfileExitUnverified(ORG, P, 'US', 3);
+  await recordProfileExitUnverified(ORG, P, T('US'), 3);
   expect(await state()).toEqual({ n: 3, unverified: 1 });
   // An accepted exit on that number clears the count; the next unplaced refusal starts again.
-  await recordProfileExitSession(ORG, P, 'US', 3);
+  await recordProfileExitSession(ORG, P, T('US'), 3);
   expect(await state()).toEqual({ n: 3, unverified: 0 });
-  await recordProfileExitUnverified(ORG, P, 'US', 3);
+  await recordProfileExitUnverified(ORG, P, T('US'), 3);
   expect(await state()).toEqual({ n: 3, unverified: 1 });
   // A country refusal past it (n + 1) drops the count too.
-  await recordProfileExitSession(ORG, P, 'US', 4);
+  await recordProfileExitSession(ORG, P, T('US'), 4);
   expect(await state()).toEqual({ n: 4, unverified: 0 });
   // The first exit of a profile (0) can carry a count, and be cleared by an accepted exit on it.
   const Q = 'bpf_01KZ0000000000000000000PR4';
-  await recordProfileExitUnverified(ORG, Q, 'US', 0);
-  await recordProfileExitSession(ORG, Q, 'US', 0);
-  expect(await profileExitState(ORG, Q, 'US')).toEqual({ n: 0, unverified: 0 });
+  await recordProfileExitUnverified(ORG, Q, T('US'), 0);
+  await recordProfileExitSession(ORG, Q, T('US'), 0);
+  expect(await profileExitState(ORG, Q, T('US'))).toEqual({ n: 0, unverified: 0 });
   // A stored value that is not a number reads as 0 and is moved past, never an error.
-  await pg!`UPDATE region_state SET value = ${pg!.json({ n: 'x', u: 'y' })} WHERE key = ${profileExitStateKey(ORG, P, 'US')}`;
-  await recordProfileExitUnverified(ORG, P, 'US', 0);
+  await pg!`UPDATE region_state SET value = ${pg!.json({ n: 'x', u: 'y' })} WHERE key = ${profileExitStateKey(ORG, P, T('US'))}`;
+  await recordProfileExitUnverified(ORG, P, T('US'), 0);
   expect(await state()).toEqual({ n: 0, unverified: 1 });
-  await pg!`DELETE FROM region_state WHERE key IN (${profileExitStateKey(ORG, P, 'US')}, ${profileExitStateKey(ORG, Q, 'US')})`;
+  await pg!`DELETE FROM region_state WHERE key IN (${profileExitStateKey(ORG, P, T('US'))}, ${profileExitStateKey(ORG, Q, T('US'))})`;
 }, 60_000);

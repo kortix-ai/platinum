@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import Mock
 
-from checks_template import boot_candidates
+from checks_template import boot_candidates, every_ready
+from core import Fail
 
 
 class BootCandidates(unittest.TestCase):
@@ -14,6 +16,31 @@ class BootCandidates(unittest.TestCase):
                 {"state": "ready"}]
         self.assertEqual([t["name"] for t in boot_candidates(rows)],
                          ["headful-browser-de0a4992", "giga-deep-20261205t19542"])
+
+    def test_a_reserved_template_is_skipped_with_a_note_not_failed(self):
+        # 2026-12-06 preprod gate: live-browser-us-en-bare-6cc77772-202612052339 -> 403 template_reserved.
+        ctx = Mock()
+        ctx.t.shape = (1, 1024, 4)
+        ctx.req.return_value = (200, [{"name": "live-browser-us-en-bare-x", "state": "ready"}, {"name": "plain", "state": "ready"}], {})
+
+        def create(template=None, **_):
+            if template == "live-browser-us-en-bare-x":
+                raise Fail("create live-browser-us-en-bare-x 4c/8192MB -> HTTP 403: {'error': 'this template is reserved"
+                           " for Platinum Browsers; create a browser with POST /v1/browsers', 'code': 'template_reserved'}")
+            return ("sbx-plain", {})
+        ctx.create.side_effect = create
+        ctx.exec.return_value = ["boot-ok\n"]
+        every_ready(ctx)
+        self.assertIn("live-browser-us-en-bare-x is reserved for Platinum Browsers", ctx.note.call_args.args[0])
+        self.assertEqual([c.kwargs.get("template") for c in ctx.create.call_args_list], ["live-browser-us-en-bare-x", "plain"])
+
+    def test_any_other_refusal_still_fails(self):
+        ctx = Mock()
+        ctx.t.shape = (1, 1024, 4)
+        ctx.req.return_value = (200, [{"name": "plain", "state": "ready"}], {})
+        ctx.create.side_effect = Fail("create plain -> HTTP 403: {'code': 'forbidden'}")
+        with self.assertRaises(Fail):
+            every_ready(ctx)
 
     def test_caps_at_six(self):
         self.assertEqual(len(boot_candidates([{"name": f"t{i}", "state": "ready"} for i in range(9)])), 6)

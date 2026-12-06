@@ -44,6 +44,12 @@ const FILTER_ONLY = join(scratch(), 'filter-only.cjs');
 writeFileSync(FILTER_ONLY, `const f = require(${JSON.stringify(FILTER)});
 module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: async () => true }) };
 `);
+/** The filter with its real policy proof, all but the network step: this machine has none of the
+ *  guest's network rules (restricted-net.e2e.test.ts runs them, with that step). */
+const FILTER_NO_NET = join(scratch(), 'filter-no-net.cjs');
+writeFileSync(FILTER_NO_NET, `const f = require(${JSON.stringify(FILTER)});
+module.exports = { ...f, relay: (c, u, h, log, o) => f.relay(c, u, h, log, { ...o, prove: (port) => f.policyProven(port, { net: false }) }) };
+`);
 /** The test site's name in Chromium (mapped to 127.0.0.1): a page on the web, as far as the filter can tell. */
 const SITE_HOST = 'pt-site.test';
 /** Each guest's profile and download directory, by its client URL. */
@@ -237,12 +243,12 @@ test.skipIf(!chrome)('restricted: no credential-export call returns a credential
   const leaked = (r: Record<string, boolean>) => Object.entries(r).filter(([, v]) => v).map(([k]) => k);
   // Where the managed policy directory is writable (PT_TEST_POLICY_DIR): the real thing, the
   // policy written for this guest's port before its Chromium starts (Chromium reads it only then,
-  // so the other guests here never see it) and the filter's real proof.
+  // so the other guests here never see it) and the filter's real proof (but its network step).
   const dir = process.env.PT_TEST_POLICY_DIR;
   const policyFile = dir ? join(dir, 'pt-restricted-cdp.json') : '';
   const both = dir ? await (async () => {
     try {
-      return await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER, PT_BROWSER_CDP_ACCESS: 'restricted' }, 'about:blank',
+      return await exportAttempts(await guest({ PT_CDP_FILTER_FILE: FILTER_NO_NET, PT_BROWSER_CDP_ACCESS: 'restricted' }, 'about:blank',
         (devtools) => writeFileSync(policyFile, JSON.stringify(restrictedPolicy(devtools)))));
     } finally { rmSync(policyFile, { force: true }); }
   })() : null;
@@ -341,7 +347,7 @@ async function upgradeStatus(url: string): Promise<string> {
 }
 /** The create's in-guest proof (image.ts restrictedCdpProbeCmd), pointed at a test guest's ports. */
 async function proofExit(url: string, waitS: number) {
-  const [, , , , js] = restrictedCdpProbeCmd(waitS);
+  const [, , , , js] = restrictedCdpProbeCmd(waitS, false);
   const { port } = new URL(url);
   const p = Bun.spawn(['node', '-e', js.replace(`const P=${BROWSER_PORT},C=9222;`, `const P=${port},C=${guests.get(url)!.devtools};`)], { stdout: 'pipe', stderr: 'ignore' });
   const code = await p.exited;

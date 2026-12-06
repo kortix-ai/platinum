@@ -25,7 +25,7 @@ import { Alert } from '@/components/ui/feedback';
 import { Field, Input, InputGroup, NativeSelect } from '@/components/ui/field';
 import { API_ORIGIN, SITE_ORIGIN } from '@/lib/site';
 import {
-  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, MAX_EXTENSIONS, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, TIMEOUT_PRESETS, VIEWPORT_LIMITS,
+  DEFAULT_FORM, IDLE_MAX, IDLE_PRESETS, MAX_DURATION_MAX, MAX_EXTENSIONS, PASSWORD_ENV, PLATFORMS, PROXY_COUNTRIES, PROXY_STATES, TIMEOUT_PRESETS, VIEWPORT_LIMITS,
   apiHas, buildCreateBody, costLine, countriesByName, countryLabel, countryName, durationLabel, flagOf, regionChoices,
   noLocaleNote, residentialCostLine, residentialNote, startSeconds, timeoutMinutes,
 } from './browser-create';
@@ -208,6 +208,7 @@ const ADVANCED = new Set(['name', 'startUrl', 'idle', 'idleCustom', 'onExpire', 
 const API_FIELD = {
   residential_proxy_requires_payment: 'location', residential_proxy_unavailable: 'location', residential_proxy_budget_exhausted: 'location',
   proxy_exit_unreachable: 'location', proxy_auth_failed: 'proxyUsername', proxy_unreachable: 'proxyServer', proxy_invalid: 'proxyServer',
+  residential_targeting_unsupported: 'location', proxy_exit_asn_mismatch: 'location', proxy_exit_outside_target: 'location',
   browser_profile_load_failed: 'profileId', profile_in_use: 'persist', persist_profile_mismatch: 'persist', web_bot_auth_unavailable: 'webBotAuth',
   start_url_failed: 'startUrl',
   captcha_solving_not_enabled: 'captchaAuto', captcha_solving_unavailable: 'captchaAuto',
@@ -220,6 +221,7 @@ const PAYMENT = 'residential_proxy_requires_payment';
 /** The fields that show their own refusal next to them. Any other refusal shows above the footer, so none is lost;
  *  the exit countries belong to Location. */
 const INLINE = new Set(['location', 'name', 'startUrl', 'profileId', 'persist', 'timeoutCustom', 'idleCustom', 'proxyServer', 'proxyUsername', 'proxyPassword',
+  'managedState', 'managedCity', 'managedAsn', 'managedNetwork', 'managedStrict',
   'fpCountry', 'fpPlatform', 'fpTimezone', 'fpLocale', 'viewportWidth', 'viewportHeight', 'metadata', 'cdpRestricted', 'consoleEvents', 'webBotAuth',
   'solveCaptchas', 'captchaAuto', 'record', 'extensions', 'credentials']);
 const shownAt = (field) => (field === 'managedCountry' || field === 'proxyCountry' ? 'location' : field);
@@ -234,6 +236,9 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   const regions = useGet(api, '/v1/regions', (r) => (Array.isArray(r) ? r : []), []);
   const prices = useGet(api, '/v1/browsers/limits', (r) => r?.prices ?? null, null);
   const residential = me?.features?.residentialProxyEnabled !== false;
+  // me.features.residentialTargetingEnabled: the state, city, ASN, pool and strict controls show only then, so the
+  // panel never offers what the create refuses (and buildCreateBody sends none of them otherwise).
+  const targeting = !!me?.features?.residentialTargetingEnabled;
 
   const [form, setForm] = useState(() => ({ ...DEFAULT_FORM, metadata: [] }));
   const [busy, setBusy] = useState(false);
@@ -260,10 +265,14 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const clearErr = () => { setErr(''); setBad(''); setBadRow(-1); setCode(''); };
-  const set = (patch) => { setForm((f) => ({ ...f, ...patch })); if (err && !busy) clearErr(); };
+  // A state belongs to one country: another exit country clears it.
+  const set = (patch) => {
+    setForm((f) => ({ ...f, ...patch, ...('managedCountry' in patch && patch.managedCountry !== f.managedCountry ? { managedState: '' } : {}) }));
+    if (err && !busy) clearErr();
+  };
   const fieldErr = (key) => (bad === key ? err : undefined);
 
-  const built = buildCreateBody(form);
+  const built = buildCreateBody(form, { targeting });
   const lastGood = useRef(built.body ?? {});
   if (built.body) lastGood.current = built.body;
   const minutes = timeoutMinutes(form);
@@ -282,7 +291,7 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
     if (busy) return;
     const f = next && typeof next === 'object' && 'network' in next ? next : form;
     if (f !== form) setForm(f);
-    const out = buildCreateBody(f);
+    const out = buildCreateBody(f, { targeting });
     if (out.error) return refuse(out);
     const t0 = Date.now();
     setStartedAt(t0); setElapsed(0); setBusy(true); clearErr();
@@ -360,6 +369,32 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
   const noTable = noLocaleNote(form);
   const locErr = bad === 'location' && code !== PAYMENT ? err : '';
 
+  // A managed exit narrowed beyond its country (residentialTargeting.ts): a state of the country, a city, an ASN, the
+  // mobile pool, and whether an exit a lookup places outside the state or city fails the create.
+  const states = PROXY_STATES[form.managedCountry];
+  const target = h('div', { className: 'nb-sub nb-grid' },
+    states && field('managedState', 'State', h(NativeSelect, { id: fid('managedState'), className: 'w-full', value: form.managedState, onChange: (e) => set({ managedState: e.target.value }) },
+      [['', 'Any state'], ...states.map(([c, n]) => [c, `${n} (${c})`])].map(([v, l]) => h('option', { key: v, value: v }, l))),
+    'With a city too, the timezone follows the exit; a state alone sets its own.', { optional: true }),
+    field('managedCity', 'City', text('managedCity', { maxLength: 64, placeholder: form.managedCountry ? 'New York' : 'Pick a country first', disabled: !form.managedCountry }), undefined, { optional: true }),
+    field('managedAsn', 'ASN', text('managedAsn', { maxLength: 12, placeholder: 'AS7922' }), 'The exit network. Checked at start: an exit in another one fails the create.', { optional: true }),
+    h('div', { className: 'nb-field nb-span' },
+      h('div', { className: 'ui-label' }, 'Exit pool'),
+      h(Segmented, {
+        name: fid('managedNetwork'), label: 'Exit pool', value: form.managedNetwork, onChange: (v) => set({ managedNetwork: v }), className: 'nb-seg',
+        options: [{ value: 'residential', label: 'Residential' }, { value: 'mobile', label: 'Mobile' }],
+      }),
+      h(FieldError, { msg: fieldErr('managedNetwork') })),
+    (form.managedState || form.managedCity) && h('div', { className: 'nb-switch nb-span' },
+      h(Switch, {
+        id: fid('managedStrict'), label: 'Refuse an exit outside the state or city', checked: form.managedStrict,
+        onChange: (e) => set({ managedStrict: !!e.target.checked }),
+        help: 'The exit is looked up at start. Off, a city or state it misses is reported; on, the create fails instead.',
+      }),
+      h(FieldError, { msg: fieldErr('managedStrict') })),
+    h('p', { className: 'ui-help nb-help nb-span' }, 'A combination the deployment’s providers do not serve is refused when you launch. '
+      + 'The country and the ASN are checked at start; a city or state is reported, best effort.'));
+
   const location = h('section', { className: 'nb-loc', 'aria-labelledby': `${uid}-loc` },
     h('div', { className: 'nb-loc-main' },
       h('h3', { id: `${uid}-loc`, className: 'ui-label' }, custom ? 'Location · your proxy' : 'Location'),
@@ -369,7 +404,8 @@ export function NewBrowserPanel({ api, ui, me, onClose, onCreated, onLaunch }) {
       }),
       h('p', { id: `${uid}-locline`, className: 'nb-loc-line' }, locLine, noTable && h('span', { className: 'nb-loc-warn' }, ' ', noTable)),
       !residential && !custom && h('p', { className: 'nb-loc-line' }, 'The residential proxy is not available on this deployment. Turn on a custom proxy to exit from a country.'),
-      locErr && h(FieldError, { msg: locErr })),
+      locErr && h(FieldError, { msg: locErr }),
+      targeting && form.network === 'managed' && target),
     h('div', { className: 'nb-loc-globe' }, h(Globe, { code: lit, dim: form.network === 'direct', size: 148 })),
     // A 402 from the create: the rest of the form stays as it was, and either fix is one click.
     code === PAYMENT && h(Alert, { variant: 'warning', className: 'nb-credits', title: 'Residential IPs need credits' },
