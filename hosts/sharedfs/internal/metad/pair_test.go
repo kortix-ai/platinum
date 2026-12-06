@@ -32,7 +32,7 @@ type pairOpts struct {
 	s3         [2]string
 	prefix     [2]string
 	slowDir    time.Duration
-	slowDir1   time.Duration // node 1 only
+	slowDir1   time.Duration            // node 1 only
 	proxy0     func(next string) string // node 0's peer URL, given node 1's
 }
 
