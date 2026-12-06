@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-put-width",
+  "pr": 4140,
+  "commit": "b369579b2e5d5c063d86f8e8ec7afee0a948fb8a",
+  "claim": "Shared-volume clients keep 128 chunk PUTs in flight, not 64: with 100 ms S3 PUTs the durable store acks 560 MB/s instead of 409 MB/s.",
+  "metrics": [
+    {
+      "name": "durable (-durability s3) 1 MiB chunk PUT throughput, 100 ms S3 PUTs",
+      "unit": "MB/s",
+      "before": 409,
+      "after": 560,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: SFS_TPUT=1 SFS_S3_LAT=100ms SFS_WIDTH=64|128 ./metad.test -test.run TestS3DurablePutThroughput -test.v (hosts/sharedfs/internal/metad/s3tput_test.go)"
+    },
+    {
+      "name": "durable (-durability s3) 1 MiB chunk PUT throughput, 30 ms S3 PUTs",
+      "unit": "MB/s",
+      "before": 788,
+      "after": 917,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal: SFS_TPUT=1 SFS_S3_LAT=30ms SFS_WIDTH=64|128 ./metad.test -test.run TestS3DurablePutThroughput -test.v"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.throughput",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py --only volume.shared.throughput",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/s3tput_test.go: TestS3DurablePutThroughput",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_TPUT=1 SFS_WIDTH=128 SFS_S3_LAT=100ms go test ./internal/metad -run TestS3DurablePutThroughput -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at the old width (SFS_WIDTH=64) the same store acked 409 MB/s, against 560 MB/s at 128"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b369579b2e5d5c063d86f8e8ec7afee0a948fb8a",
+      "detail": "TestS3DurablePutThroughput at 30 and 100 ms S3 latency, widths 64/128/256 (PR body table)",
+      "source": "allen-metal rig",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check volume.shared.throughput on the lane with this change",
+      "why": "the lane's hosts have no PT_SHAREDFS_METAD (the check skips there); it runs where shared volumes are served"
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    }
+  ],
+  "rollback": "Revert the PR: putWidth returns to 64."
+}

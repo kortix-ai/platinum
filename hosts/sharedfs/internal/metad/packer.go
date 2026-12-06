@@ -32,7 +32,11 @@ import (
 // the batch's unfinished chunks back after a backoff (uploadFailed).
 
 const (
-	packWorkers = 8
+	// packWorkers: batches stored at once. With -durability s3 a batch is
+	// what arrived within batchFillAck (a few chunks), and a client's ack
+	// waits for its batch's PUTs: 8 workers held a 128-wide client to 8
+	// batches per S3 round trip (585 MB/s at 100 ms PUTs; 32: 860)
+	packWorkers = 32
 	// maxReusePacks: a chunk reuses stored pieces from at most this many
 	// packs (beyond, it is stored whole again in the new one). Each is one
 	// more GET, in parallel, on a cold read; five versions of a file each 1%
@@ -370,7 +374,8 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 	for _, p := range packs {
 		newPack[p.sha] = p
 	}
-	sem := make(chan struct{}, recipePutPar)
+	// every recipe of the batch at once (s3PutSlots bounds the process):
+	// 16 at a time made a batch of n chunks n/16 S3 round trips
 	stored := make([]bool, len(todo))
 	var needs [][]*built
 	for i, c := range todo {
@@ -388,10 +393,8 @@ func (s *ChunkStore) packChunks(todo []*upChunk) error {
 		}
 		needs = append(needs, mine)
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int, c *upChunk, raw []byte) {
 			defer wg.Done()
-			defer func() { <-sem }()
 			if err := s.recipePut(c.h, raw); err != nil {
 				c.err = fmt.Errorf("recipe put: %w", err)
 				return
@@ -513,7 +516,9 @@ func (s *ChunkStore) putRetry(key string, body net.Buffers, bodySha string, crea
 		hedge = &s3HedgeAck
 	}
 	for i := 0; ; i++ {
+		s3PutSlot <- struct{}{}
 		_, err := s.s3.putObjectH(key, body, bodySha, createOnly, hedge)
+		<-s3PutSlot
 		if err == nil {
 			return nil
 		}

@@ -42,11 +42,19 @@ const freshMax = 256 << 20
 
 var freshTotal atomic.Int64
 
+// freshFull counts chunks not kept because freshMax was reached (their
+// upload reads them back).
+var freshFull atomic.Int64
+
 func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := int64(len(fc.raw))
-	if s.fresh[sha] != nil || freshTotal.Load()+n > freshMax {
+	if s.fresh[sha] != nil {
+		return
+	}
+	if freshTotal.Load()+n > freshMax {
+		freshFull.Add(1)
 		return
 	}
 	if s.fresh == nil {

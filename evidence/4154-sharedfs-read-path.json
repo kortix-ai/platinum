@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-read-path",
+  "pr": 4154,
+  "commit": "12e7072b69de",
+  "claim": "Shared-volume cold 4 KiB random reads at qd16 on a fresh mount go from 92.8k to 127.2k IOPS, and warm sequential reads from 4.3 to 4.7 GiB/s.",
+  "metrics": [
+    {
+      "name": "4 KiB randread qd16 libaio O_DIRECT, fresh mount (rig)",
+      "unit": "IOPS",
+      "before": 92811,
+      "after": 127176,
+      "n": 3,
+      "where": "bench",
+      "source": "verify/sfs-perf run.sh --only seqread,rand --runs 3; client allen-metal, metad on jang :7760; before = #4140 client on the same metad (run.sh --only seqwrite,seqread,rand,fsync,small --runs 3)"
+    },
+    {
+      "name": "sequential read from the client cache, page cache dropped (rig)",
+      "unit": "MiB/s",
+      "before": 4311,
+      "after": 4708,
+      "n": 3,
+      "where": "bench",
+      "source": "same runs, seqread.warm_mib_s"
+    },
+    {
+      "name": "bytes allocated per 1 MiB chunk GET",
+      "unit": "bytes",
+      "before": 2240313,
+      "after": 1058652,
+      "n": 20,
+      "where": "local",
+      "source": "go test ./internal/client2 -run TestGetBodyOneBuffer -v (before: the sized read disabled)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/httpget_test.go: TestGetBodyOneBuffer",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -race ./internal/client2 -run TestGetBodyOneBuffer -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "httpget_test.go:43: 2240313 bytes allocated per 1 MiB GET, want about one body (1048576)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "12e7072b69de",
+      "detail": "rig run.sh seqread+rand 3 reps; local 2 GiB cold read through a fresh mount at read_ahead_kb 128/1024/4096",
+      "source": "allen-metal + em-trusting-jang rig",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a giga check for shared-volume read throughput on the lane",
+      "why": "the lane's hosts serve no shared volumes (no PT_SHAREDFS_METAD), so a shared-volume read check skips there"
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "to be run when the PR is queued"
+    }
+  ],
+  "rollback": "Revert the PR: kernel default readahead, io.ReadAll bodies, splice attempted for every READ reply."
+}
