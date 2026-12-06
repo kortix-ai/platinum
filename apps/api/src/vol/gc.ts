@@ -13,7 +13,7 @@
 import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog, drainDriveLog } from './driveLog';
 import { HOST_LOSABLE_STATES } from './volumeMountState';
-import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -27,7 +27,8 @@ import { runInLane } from '../db/lane';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, K, platformSweepMode, retiredNumber, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
 import { historyPolicy, rpoPolicy } from './policy';
-import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { retentionOpts, sameRetention, type RetentionOpts, type VolumeRetention } from './retention';
+import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, isNotFound, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
@@ -53,19 +54,33 @@ import { sharedfsFilesConfigured, sharedfsFilesReachable } from './sharedfsFiles
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const BUCKET_MS = 10 * 60_000;
-const NEVER_THINNED = new Set(['api', 'restore', 'fork']);
+const NEVER_THINNED = ['api', 'restore', 'fork'] as const;
+const NEVER_THINNED_KINDS = new Set<string>(NEVER_THINNED);
 
 // ── retention (pure) ──────────────────────────────────────────────────────
 
-export type RetentionCommit = { id: string; seq: number | null; onHead: boolean; kind: string; createdAt: number };
+/**
+ * `named`: the commit carries on_behalf_of or message (the volume_commits
+ * columns of 0220). A named commit is never thinned, as a write that landed
+ * straight on the head (kind api) is not: a named write that lost the race to
+ * the head lands as a side commit plus a merge commit carrying its pair, and
+ * thinning that merge took the pair out of the head's history while its side
+ * commit stayed.
+ */
+export type RetentionCommit = { id: string; seq: number | null; onHead: boolean; kind: string; createdAt: number; named?: boolean };
 
 /**
  * Which commits of ONE volume stay retained. `pinned` carries every id held by
  * something outside the chain: tags, live mounts' base/mounted commits, merge
  * jobs' side commits (and what an unresolved one is diffed against), live
- * sub_path images' sources, active intents.
+ * sub_path images' sources, active intents. `opts` is the volume's own
+ * retention (vol/retention.ts retentionOpts): `neverExpire` keeps every
+ * commit; otherwise the newest `keepLast` head commits, and every commit of
+ * the last `days` days, the head's thinned to one per 10 minutes once older
+ * than an hour unless its kind is never thinned or it is named.
  */
-export function computeRetained(commits: RetentionCommit[], pinned: Set<string>, now: number, opts: { keepLast: number; days: number }): Set<string> {
+export function computeRetained(commits: RetentionCommit[], pinned: Set<string>, now: number, opts: RetentionOpts): Set<string> {
+  if (opts.neverExpire) return new Set(commits.map((c) => c.id));
   const keep = new Set<string>();
   const horizon = now - opts.days * DAY;
   const head = commits.filter((c) => c.onHead && c.seq !== null).sort((a, b) => Number(b.seq) - Number(a.seq));
@@ -73,7 +88,7 @@ export function computeRetained(commits: RetentionCommit[], pinned: Set<string>,
   const bucketTaken = new Set<number>();
   for (const c of head) {
     if (c.createdAt < horizon) continue;
-    if (now - c.createdAt <= HOUR || NEVER_THINNED.has(c.kind)) { keep.add(c.id); continue; }
+    if (now - c.createdAt <= HOUR || NEVER_THINNED_KINDS.has(c.kind) || c.named) { keep.add(c.id); continue; }
     // Newest per 10-minute bucket: `head` is newest-first, so the first seen wins.
     const bucket = Math.floor(c.createdAt / BUCKET_MS);
     if (!bucketTaken.has(bucket)) { bucketTaken.add(bucket); keep.add(c.id); }
@@ -186,6 +201,22 @@ export async function pinnedCommitIds(volumeId: string, opts: { subimages?: bool
   return pins;
 }
 
+/**
+ * The rows namedCommitIds reads: unpurged, named, of a kind that is thinned.
+ * Literal text, the predicate of volume_commits_named_idx
+ * (migrations/2026-12-02-volume-commits-named-idx.sql), so the planner reads
+ * that small partial index instead of every unpurged row of the volume (the
+ * retention read's index, volume_commits_retention_idx, does not carry the
+ * two columns).
+ */
+export const NAMED_THINNABLE_SQL = `purged_at IS NULL AND (on_behalf_of IS NOT NULL OR message IS NOT NULL) AND kind NOT IN (${NEVER_THINNED.map((k) => `'${k}'`).join(', ')})`;
+
+/** The ids of a volume's commits computeRetained must not thin for their pair alone (RetentionCommit.named). */
+export async function namedCommitIds(volumeId: string, ex: typeof db = db): Promise<Set<string>> {
+  const rows = await ex.execute(sql`SELECT id FROM volume_commits WHERE volume_id = ${volumeId} AND ${sql.raw(NAMED_THINNABLE_SQL)}`) as unknown as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
 /** How long a derived sub_path image pins its source commit after its last use (pinnedCommitIds). */
 export const SUBIMAGE_PIN_DAYS = 7;
 
@@ -217,12 +248,15 @@ export async function mountImagePins(volumeId: string, now = Date.now()): Promis
     .from(volumeSubimages)
     .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > ${new Date(now - SUBIMAGE_PIN_DAYS * DAY).toISOString()}::timestamptz`));
   if (!subs.length) return null;
-  const { retentionCommits: keepLast, retentionDays: days } = historyPolicy();
+  // The volume's own retention: a never_expire volume has no commit beyond it.
+  const [v] = await db.select({ retention: volumes.retention }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  const opts = retentionOpts(v?.retention, historyPolicy());
   const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
     createdAt: volumeCommits.createdAt, logical: volumeCommits.logicalBytes })
     .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
-  const without = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-    await pinnedCommitIds(volumeId, { subimages: false }), now, { keepLast, days });
+  const named = await namedCommitIds(volumeId);
+  const without = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime(), named: named.has(r.id) })),
+    await pinnedCommitIds(volumeId, { subimages: false }), now, opts);
   const logical = new Map(rows.map((r) => [r.id, Number(r.logical ?? 0)]));
   const byCommit = new Map<string, { paths: string[]; used: number }>();
   for (const s of subs) {
@@ -249,6 +283,9 @@ export async function mountImagePins(volumeId: string, now = Date.now()): Promis
 
 /** Ids one retention UPDATE names: a busy volume holds tens of thousands of commits, and a statement binds at most 65,535 parameters. */
 const RETENTION_UPDATE_BATCH = 5000;
+let retentionUpdateBatch = RETENTION_UPDATE_BATCH;
+/** Test seam: fewer ids per retention UPDATE, so one visit writes several batches (null: RETENTION_UPDATE_BATCH). */
+export function __setRetentionUpdateBatch(n: number | null): void { retentionUpdateBatch = n ?? RETENTION_UPDATE_BATCH; }
 
 /**
  * The statement timeout of a volume's retention read (milliseconds), in place
@@ -263,7 +300,7 @@ const RETENTION_UPDATE_BATCH = 5000;
  */
 export const RETENTION_READ_TIMEOUT_MS = 90_000;
 
-/** The longest a volume with nothing due goes unread: a removed pin or a lowered retention setting is noticed within this. */
+/** The longest a volume with nothing due goes unread: a removed pin is noticed within this. A changed retention setting is read at the next pass (updateVolume drops the volume's mark). */
 export const RETENTION_REVISIT_MS = DAY;
 
 /**
@@ -271,7 +308,9 @@ export const RETENTION_REVISIT_MS = DAY;
  * sits expired and unpurged (a new pin must revive it before the purge, and
  * the purge does not look at pins), otherwise the first moment a commit
  * crosses an age computeRetained judges (the hour its thinning starts, the
- * horizon), and at the latest RETENTION_REVISIT_MS on.
+ * horizon), and at the latest RETENTION_REVISIT_MS on. (A never_expire
+ * volume has no such age: markNeverExpire marks it RETENTION_REVISIT_MS on,
+ * or at once while a commit of it is still expired.)
  */
 export function nextRetentionVisit(createdAts: number[], inTrash: boolean, now: number, days: number): number {
   if (inTrash) return now;
@@ -282,52 +321,173 @@ export function nextRetentionVisit(createdAts: number[], inTrash: boolean, now: 
   return next;
 }
 
-/** ONE volume's retention: expire what fell out of it, revive what a new pin holds. Returns how many it expired. */
-export async function retainVolume(volumeId: string, now: number, opts: { keepLast: number; days: number }): Promise<number> {
+/** The default policy's numbers, which a volume with no setting of its own (volumes.retention null) is kept by. */
+export type RetentionDefaults = { keepLast: number; days: number };
+export const retentionDefaults = (h = historyPolicy()): RetentionDefaults => ({ keepLast: h.retentionCommits, days: h.retentionDays });
+
+/**
+ * The condition every expire and revive of a visit carries, and every mark
+ * write that creates or rewrites a mark: the volume still has the setting the
+ * visit read (`applied`, the stored jsonb; null: the default). FOR SHARE: a
+ * PATCH that holds the row (an open transaction that changed the setting) is
+ * waited for, and under READ COMMITTED the row is read again after it
+ * commits, so the condition then fails. The lock lasts one statement. (A
+ * steady never_expire visit only moves a mark that holds the setting, which a
+ * PATCH deletes: markNeverExpire.)
+ */
+const stillApplied = (volumeId: string, applied: VolumeRetention | null) =>
+  sql`EXISTS (SELECT 1 FROM volumes v WHERE v.id = ${volumeId}
+                AND v.retention IS NOT DISTINCT FROM ${applied === null ? null : JSON.stringify(applied)}::jsonb FOR SHARE OF v)`;
+
+/**
+ * Test seam: called after a visit's read, before its first write, with what
+ * the visit read. rowsRead: the commit rows its read returned (a never_expire
+ * visit: the ids of its expired commits, none once its mark holds the setting).
+ */
+let afterRetentionRead: ((e: { volumeId: string; applied: VolumeRetention | null; rowsRead: number }) => Promise<void> | void) | null = null;
+export function __onRetentionRead(fn: typeof afterRetentionRead): void { afterRetentionRead = fn; }
+/** Test seam: called after each expire or revive statement of a visit, with the rows it wrote. */
+let afterRetentionBatch: ((e: { volumeId: string; step: 'expire' | 'revive'; rows: number }) => Promise<void> | void) | null = null;
+export function __onRetentionBatch(fn: typeof afterRetentionBatch): void { afterRetentionBatch = fn; }
+
+/**
+ * ONE volume's retention: expire what fell out of it, revive what a new pin
+ * holds. Returns how many it expired.
+ *
+ * The visit reads the volume's own setting (volumes.retention) itself, in the
+ * transaction that reads its commits; `defaults` are the default policy's
+ * numbers, for a volume with none. A visit never applies, and never marks as
+ * done, a setting that is no longer the volume's: every expire, revive and
+ * mark write carries stillApplied, so a PATCH that commits after the read
+ * leaves the volume without a mark, and the next pass reads it again
+ * (retentionDueVolumes). The writes go by id in batches of
+ * RETENTION_UPDATE_BATCH, one statement each, so the volume row's FOR SHARE
+ * lock lasts one batch, and a PATCH that commits between two stops the rest.
+ *
+ * A never_expire volume reads no commit list: nothing of it can expire. Its
+ * first visit after the setting became never_expire reads the ids of what is
+ * expired and not yet purged, revives them, and writes a mark that holds the
+ * setting (markNeverExpire). Each later visit finds that mark and reads no
+ * commit at all: it only moves the mark a day on (RETENTION_REVISIT_MS).
+ * That is safe because only a retention visit expires a commit (the expire
+ * below; the purge writes expired_at only with purged_at, and a purge whose
+ * delete failed takes both back together), and it does so
+ * only under another setting: a PATCH that changes the setting deletes the
+ * mark in its own transaction (service.ts updateVolume).
+ */
+export async function retainVolume(volumeId: string, now: number, defaults: RetentionDefaults = retentionDefaults()): Promise<number> {
   // Which statement failed and how long in, on the error: runRetention names
   // both, as a skipped volume's warn line used to name neither.
   let step = 'read';
   const t0 = Date.now();
   const sdb = sweepDb();
   try {
-    // volume_commits_retention_idx covers this read (index-only). Its own
-    // transaction: the SET LOCAL is sent first and the read pipelined behind
-    // it, so it costs no round trip of its own. Never a top-level read either,
-    // which the hedge (db/readOnlyRetry.ts) re-sent at 5 s, so the slowest
-    // volume's read ran twice, each copy slowing the other.
-    const rows = await sdb.transaction(async (tx) => {
+    // volume_commits_retention_idx covers the commit read (index-only). Its own
+    // transaction: the SET LOCAL is sent first and the setting's read pipelined
+    // behind it. Never a top-level read either, which the hedge
+    // (db/readOnlyRetry.ts) re-sent at 5 s, so the slowest volume's read ran
+    // twice, each copy slowing the other.
+    const read = await sdb.transaction(async (tx) => {
       const set = tx.execute(sql`SET LOCAL statement_timeout = ${sql.raw(String(RETENTION_READ_TIMEOUT_MS))}`).then(() => undefined);
-      const read = tx.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
+      const setting = tx.select({ retention: volumes.retention, marked: volumeRetentionMarks.retention }).from(volumes)
+        .leftJoin(volumeRetentionMarks, eq(volumeRetentionMarks.volumeId, volumes.id))
+        .where(and(eq(volumes.id, volumeId), isNull(volumes.deletedAt))).limit(1);
+      const [v] = (await Promise.all([set, setting]))[1];
+      if (!v) return null;
+      const applied = (v.retention ?? null) as VolumeRetention | null;
+      const opts = retentionOpts(applied, { retentionCommits: defaults.keepLast, retentionDays: defaults.days });
+      if (opts.neverExpire) {
+        // The mark holds this setting: nothing of the volume is expired.
+        if (v.marked != null && sameRetention(v.marked as VolumeRetention, applied)) return { applied, opts, rows: null, revive: null };
+        const expired = await tx.select({ id: volumeCommits.id }).from(volumeCommits)
+          .where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt), isNotNull(volumeCommits.expiredAt)));
+        return { applied, opts, rows: null, revive: expired.map((r) => r.id) };
+      }
+      const rows = await tx.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
         createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
         .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
-      return (await Promise.all([set, read]))[1];
+      return { applied, opts, rows, revive: null };
     });
-    step = 'pins';
-    const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-      await pinnedCommitIds(volumeId, { ex: sdb }), now, opts);
-    const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
-    const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
-    step = 'expire';
-    for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
-      await sdb.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
-    }
-    step = 'revive';
-    for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
-      await sdb.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
-    }
+    if (!read) return 0;
+    const { applied, opts, rows, revive } = read;
+    if (afterRetentionRead) await afterRetentionRead({ volumeId, applied, rowsRead: rows?.length ?? revive?.length ?? 0 });
+    const guard = stillApplied(volumeId, applied);
+    const setting = applied === null ? null : JSON.stringify(applied);
     // visitedAt is when this read began, so a commit that lands during it
     // still reads as new. An unwritten mark costs one more visit, nothing else.
-    const visitedAt = new Date(t0);
+    const visitedAt = new Date(t0).toISOString();
+    const markFailed = (e: any) => console.warn(`[vol] retention mark ${volumeId}: ${e?.message ?? e}`);
+    const ids = (xs: string[]) => sql.join(xs.map((x) => sql`${x}`), sql`, `);
+    // One statement per batch, each under the guard. A revive leaves a row
+    // purged since the read as the purge wrote it.
+    const write = async (s: 'expire' | 'revive', xs: string[]): Promise<number> => {
+      step = s;
+      let n = 0;
+      for (let i = 0; i < xs.length; i += retentionUpdateBatch) {
+        const batch = ids(xs.slice(i, i + retentionUpdateBatch));
+        const r = await sdb.execute(s === 'expire'
+          ? sql`UPDATE volume_commits SET expired_at = ${new Date(now).toISOString()}::timestamptz WHERE id IN (${batch}) AND ${guard} RETURNING id`
+          : sql`UPDATE volume_commits SET expired_at = NULL WHERE id IN (${batch}) AND purged_at IS NULL AND ${guard} RETURNING id`) as unknown as unknown[];
+        n += r.length;
+        if (afterRetentionBatch) await afterRetentionBatch({ volumeId, step: s, rows: r.length });
+      }
+      return n;
+    };
+    if (!rows) {
+      if (revive) await write('revive', revive);
+      step = 'mark';
+      await markNeverExpire(sdb, volumeId, setting!, visitedAt, now, revive === null).catch(markFailed);
+      return 0;
+    }
+    step = 'pins';
+    const [pins, named] = await Promise.all([pinnedCommitIds(volumeId, { ex: sdb }), namedCommitIds(volumeId, sdb)]);
+    const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime(), named: named.has(r.id) })),
+      pins, now, opts);
+    const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
+    const expired = await write('expire', toExpire);
+    await write('revive', rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id));
+    step = 'mark';
     const nextAt = new Date(nextRetentionVisit(rows.map((r) => new Date(r.createdAt).getTime()),
-      toExpire.length > 0 || rows.some((r) => r.expiredAt && !keep.has(r.id)), now, opts.days));
-    await sdb.insert(volumeRetentionMarks).values({ volumeId, visitedAt, nextAt })
-      .onConflictDoUpdate({ target: volumeRetentionMarks.volumeId, set: { visitedAt, nextAt } })
-      .catch((e: any) => console.warn(`[vol] retention mark ${volumeId}: ${e?.message ?? e}`));
-    return toExpire.length;
+      toExpire.length > 0 || rows.some((r) => r.expiredAt && !keep.has(r.id)), now, opts.days)).toISOString();
+    await sdb.execute(sql`
+      INSERT INTO volume_retention_marks (volume_id, visited_at, next_at, retention)
+      SELECT ${volumeId}, ${visitedAt}::timestamptz, ${nextAt}::timestamptz, ${setting}::jsonb WHERE ${guard}
+      ON CONFLICT (volume_id) DO UPDATE SET visited_at = EXCLUDED.visited_at, next_at = EXCLUDED.next_at, retention = EXCLUDED.retention`).catch(markFailed);
+    return expired;
   } catch (e) {
     if (e && typeof e === 'object') Object.assign(e, { retentionStep: step, retentionMs: Date.now() - t0 });
     throw e;
   }
+}
+
+/**
+ * The mark of a never_expire visit. `steady` (the visit found a mark that
+ * holds the setting): move that mark a day on, and nothing else; a PATCH
+ * deleted it if the setting changed. Otherwise, under the volume row's FOR
+ * SHARE lock and only while the volume still has the setting: a mark that
+ * holds the setting when no commit of the volume is expired and unpurged,
+ * read after the lock; else one that holds none and is due at once, so the
+ * next pass revives what a window visit expired while the setting went to a
+ * window and back during this visit.
+ */
+async function markNeverExpire(sdb: ReturnType<typeof sweepDb>, volumeId: string, setting: string, visitedAt: string, now: number, steady: boolean): Promise<void> {
+  const day = new Date(now + RETENTION_REVISIT_MS).toISOString();
+  if (steady) {
+    await sdb.execute(sql`UPDATE volume_retention_marks SET visited_at = ${visitedAt}::timestamptz, next_at = ${day}::timestamptz
+      WHERE volume_id = ${volumeId} AND retention IS NOT DISTINCT FROM ${setting}::jsonb`);
+    return;
+  }
+  await sdb.transaction(async (tx) => {
+    const held = await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} AND retention IS NOT DISTINCT FROM ${setting}::jsonb FOR SHARE`) as unknown as unknown[];
+    if (!held.length) return;
+    const [left] = await tx.execute(sql`SELECT EXISTS (SELECT 1 FROM volume_commits
+      WHERE volume_id = ${volumeId} AND expired_at IS NOT NULL AND purged_at IS NULL) AS expired`) as unknown as Array<{ expired: boolean }>;
+    const clean = !left?.expired;
+    await tx.execute(sql`
+      INSERT INTO volume_retention_marks (volume_id, visited_at, next_at, retention)
+      VALUES (${volumeId}, ${visitedAt}::timestamptz, ${clean ? day : new Date(now).toISOString()}::timestamptz, ${clean ? setting : null}::jsonb)
+      ON CONFLICT (volume_id) DO UPDATE SET visited_at = EXCLUDED.visited_at, next_at = EXCLUDED.next_at, retention = EXCLUDED.retention`);
+  });
 }
 
 /** One skipped volume, for the pass's warn line: which, at which step, how long in, and why. */
@@ -370,8 +530,7 @@ async function retentionDueVolumes(now: number, all: boolean, only?: string): Pr
 export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Promise<{ volumes: number; expired: number }> {
   const due = await retentionDueVolumes(now, false, volumeId);
   if (!due.length) return { volumes: 0, expired: 0 };
-  const h = historyPolicy();
-  const expired = await retainVolume(volumeId, now, { keepLast: h.retentionCommits, days: h.retentionDays });
+  const expired = await retainVolume(volumeId, now, retentionDefaults());
   return { volumes: 1, expired };
 }
 
@@ -380,8 +539,9 @@ export async function retainVolumeIfDue(volumeId: string, now = Date.now()): Pro
  * expired 48 h ago. Reads only the volumes something can have changed on;
  * `all` reads every one, for an operator's run.
  */
-export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume, opts: { all?: boolean } = {}): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
-  const { retentionCommits: keepLast, retentionDays: days, trashMs } = historyPolicy();
+export async function runRetention(now = Date.now(), retain: (volumeId: string, now: number, defaults: RetentionDefaults) => Promise<number> = retainVolume, opts: { all?: boolean } = {}): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
+  const h = historyPolicy();
+  const { retentionDays: days, trashMs } = h;
   const vols = await retentionDueVolumes(now, opts.all === true);
   let expired = 0;
   const failed: string[] = [];
@@ -392,7 +552,8 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   // before the purge, and on prod 2026-10-26..28 one 41k-commit volume timed
   // out on every attempt, so nothing anywhere was purged for 2.3 days.
   await eachLimit(vols, 8, async (v) => {
-    try { expired += await retain(v.id, now, { keepLast, days }); }
+    // retainVolume reads each volume's own setting (volumes.retention) itself.
+    try { expired += await retain(v.id, now, retentionDefaults(h)); }
     catch (e: any) {
       failed.push(v.id);
       if (named.length < RETENTION_FAILURES_NAMED) named.push(retentionFailureLine(v.id, e));
@@ -739,17 +900,54 @@ async function reapEndedRows(): Promise<number> {
     // A mark says when to read a live volume again; a deleted one is never read.
     sql`DELETE FROM volume_retention_marks WHERE volume_id IN (SELECT m.volume_id FROM volume_retention_marks m
           LEFT JOIN volumes v ON v.id = m.volume_id WHERE v.id IS NULL OR v.deleted_at IS NOT NULL LIMIT 5000)`,
-    // A purged commit may still be named by a live merge job or tag only if
-    // something is badly wrong; those rows stay, the rest go.
-    sql`DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
-          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000)
-          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
-          AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`,
   ];
   let n = lapsed.length;
   for (const q of batches) {
     const rows = await sdb.execute(sql`WITH d AS (${q} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
     n += Number(rows[0]?.n ?? 0);
+  }
+  return n + await reapPurgedCommits(cutoff);
+}
+
+/**
+ * Purged commit rows past the cutoff: their files are deleted again, then the
+ * rows. A purge claims a commit (purged_at) before it deletes its files, so a
+ * crash between the two, or a take-back that failed, leaves a purged row
+ * whose files are still there, and no purge pass reads a purged row again:
+ * this delete, idempotent, is what frees them. A row goes only once every
+ * one of its files is gone (a failed delete keeps it for the next pass). A
+ * purged commit may still be named by a live merge job or tag only if
+ * something is badly wrong; those rows stay, the rest go.
+ */
+async function reapPurgedCommits(cutoff: ReturnType<typeof sql>): Promise<number> {
+  const sdb = sweepDb();
+  const kept = sql`NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id)
+          AND NOT EXISTS (SELECT 1 FROM volume_tags t WHERE t.commit_id = c.id)`;
+  const s3 = volS3();
+  if (!s3) {
+    const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
+          WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept} RETURNING 1) SELECT count(*)::int AS n FROM d`) as any[];
+    return Number(r?.n ?? 0);
+  }
+  const rows = await sdb.execute(sql`SELECT c.id, c.org_id, c.volume_id FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits
+        WHERE purged_at IS NOT NULL AND purged_at < ${cutoff} LIMIT 5000) AND ${kept}`) as Array<{ id: string; org_id: string; volume_id: string }>;
+  const gone: string[] = [];
+  await eachLimit(rows, 16, async (r) => {
+    const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
+    try {
+      await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteCommitFile(s3, `${dir}${f}`)));
+      gone.push(r.id);
+    } catch (e: any) {
+      console.warn(`[vol-gc] reap purged commit ${r.id}: its files: ${e?.message ?? e}`);
+    }
+  });
+  let n = 0;
+  for (let i = 0; i < gone.length; i += 1000) {
+    const ids = gone.slice(i, i + 1000);
+    const [r] = await sdb.execute(sql`WITH d AS (DELETE FROM volume_commits c
+        WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND c.purged_at IS NOT NULL AND ${kept} RETURNING 1)
+      SELECT count(*)::int AS n FROM d`) as any[];
+    n += Number(r?.n ?? 0);
   }
   return n;
 }
@@ -783,13 +981,31 @@ export async function dropIdleSubimages(before: number): Promise<void> {
 }
 
 /**
- * Delete the commit dirs of commits expired before `before`, and of deleted
- * volumes' commits, then mark them purged. Pages of 2000, 16 commits at a
+ * Purge commits expired before `before`, and deleted volumes' commits: mark
+ * each purged by a claim that holds only while it is still what the read
+ * found, then delete its commit dir (a failed delete takes the mark back).
+ * Pages of 2000, 16 commits at a
  * time, until nothing is left or the pass has run PURGE_BUDGET_MS: at a few
  * hundred commits a second fleet-wide a fixed cap per hour fell behind for
  * good.
  */
 const PURGE_BUDGET_MS = 20 * 60_000;
+/** Test seam: called after each purge read, before its claims, with the ids it read. */
+let afterPurgeRead: ((ids: string[]) => Promise<void> | void) | null = null;
+export function __onPurgeRead(fn: typeof afterPurgeRead): void { afterPurgeRead = fn; }
+/** Test seam: faults in a purge, after a commit's claim and before the take-back of a failed delete (each may throw). */
+type PurgeFaults = { afterClaim?: (id: string) => Promise<void> | void; takeBack?: (id: string) => Promise<void> | void };
+let purgeFaults: PurgeFaults | null = null;
+export function __purgeFaults(f: PurgeFaults | null): void { purgeFaults = f; }
+/** A commit's own files in its dir (commitDir): what a purge deletes, and the reaper again before the row. */
+const PURGED_COMMIT_FILES = ['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE];
+/**
+ * Delete one of a purged commit's files. A key that is not there is deleted:
+ * many commits have no boot trace, and the reaper deletes again what the
+ * purge already deleted. AWS and MinIO answer 204 for a missing key; a store
+ * that answers 404 kept the reaper's row for good.
+ */
+const deleteCommitFile = (s3: VolS3, key: string) => deleteObject(s3, key).catch((e) => { if (!isNotFound(e)) throw e; });
 async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
@@ -825,11 +1041,42 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
+    if (afterPurgeRead) await afterPurgeRead(todo.map((r) => r.id));
     await eachLimit(todo, 16, async (r) => {
       const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
       try {
-        await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
-        await sdb.update(volumeCommits).set({ purgedAt: new Date(), expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())` }).where(eq(volumeCommits.id, r.id));
+        // Claim the commit before its files go: purged_at is written only
+        // while the commit is still what the read found (expired before the
+        // cut, or of a volume deleted before it). A revive since the read
+        // (a never_expire visit, a new pin, a new tag: expired_at NULL where
+        // purged_at is NULL) makes the claim write nothing, and the files
+        // stay. Once claimed, no revive touches the row: each one writes only
+        // where purged_at is NULL (gc.ts retainVolume and claimCommitObjects,
+        // service.ts putTag).
+        const [claimed] = await sdb.execute(sql`
+          UPDATE volume_commits c SET purged_at = now(), expired_at = COALESCE(c.expired_at, now())
+           WHERE c.id = ${r.id} AND c.purged_at IS NULL AND c.meta_flushed
+             AND ((c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz)
+                  OR EXISTS (SELECT 1 FROM volumes v WHERE v.id = c.volume_id AND v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz))
+          RETURNING c.purged_at::text AS at`) as unknown as Array<{ at: string }>;
+        if (!claimed) return;
+        // A crash from here to the end of the deletes, or a take-back that
+        // fails, leaves a claimed commit with files: the reaper deletes a
+        // purged commit's files before its row (reapPurgedCommits).
+        if (purgeFaults?.afterClaim) await purgeFaults.afterClaim(r.id);
+        try {
+          await Promise.all(PURGED_COMMIT_FILES.map((f) => deleteCommitFile(s3, `${dir}${f}`)));
+        } catch (e) {
+          // As before the claim: a failed delete leaves the commit unpurged
+          // and as expired as the read found it (an expired_at the claim
+          // wrote, from the same now() as purged_at, is taken back too), for
+          // the next pass to try again.
+          if (purgeFaults?.takeBack) await purgeFaults.takeBack(r.id);
+          await sdb.execute(sql`UPDATE volume_commits
+            SET purged_at = NULL, expired_at = CASE WHEN expired_at = purged_at THEN NULL ELSE expired_at END
+            WHERE id = ${r.id} AND purged_at = ${claimed.at}::timestamptz`);
+          throw e;
+        }
         n++;
       } catch (e: any) {
         failed.add(r.id);

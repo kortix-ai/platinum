@@ -11,7 +11,7 @@ import { rename, writeFile } from 'node:fs/promises';
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
-import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
+import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeTags } from '../db/schema';
 import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, volLimits, volStoredBytesFactor } from '../config';
 import { maxTags } from './policy';
 import { publicRegionForDatacenter } from '../regions';
@@ -22,7 +22,8 @@ import { volS3, volStorageFingerprint, commitDir, objKey, platformObjKey, trashK
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage, growTarget } from './grow';
-import { volumeSizeCap } from './limits';
+import { volumeSizeCap, volumeStoredBudget } from './limits';
+import { canonical, neverExpireStoredCeiling, neverExpires, parseRetention, sameRetention, type VolumeRetention } from './retention';
 import { appendHead, commitById, indexPending, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 import { scheduleDriveSync, scheduleDriveSyncSameTree } from './driveSync';
@@ -103,6 +104,8 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
     sync_mode: (v.syncMode ?? 'git') as SyncMode,
     durability: (v.durability ?? 'async') as 'async' | 'fsync',
+    // The volume's own history retention (vol/retention.ts); null: the default policy.
+    retention: canonical(v.retention),
     forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
     created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
     live_mounts: liveMounts,
@@ -424,13 +427,19 @@ export async function createVolume(orgId: string, opts: {
   fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
   legacyHandoff?: LegacyHandoff;
+  /** The volume's own history retention (vol/retention.ts parseRetention); absent or null: the default policy. Block only. */
+  retention?: VolumeRetention | null;
 }): Promise<VolumeRecord> {
   const t0 = Date.now();
   const temporary = opts.temporary === true;
   const name = temporary ? tempVolumeName() : opts.name;
   const nameProblem = temporary ? null : volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
-  if (opts.fsType === 'sharedfs') return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
+  if (opts.fsType === 'sharedfs') {
+    // Its history is the metadata service's, kept on the default policy (vol/sharedfsHistory.ts).
+    if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+    return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
+  }
   const s3 = requireS3();
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
@@ -471,7 +480,7 @@ export async function createVolume(orgId: string, opts: {
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: newVolumeSyncMode(orgId, opts.syncMode),
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
-        createMs: Date.now() - t0,
+        createMs: Date.now() - t0, retention: canonical(opts.retention),
       }).returning();
       init = await appendHead(tx, v, {
         id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
@@ -794,14 +803,27 @@ export function restored(row: CommitRecord): void {
 }
 
 /**
- * PATCH: a rename, a sync_mode change and a durability change as one update.
- * Every field is validated before anything is written, so a request that is
- * refused (a bad or taken name, a temporary volume) changes nothing, not half
- * of itself. With one sync mode (oneSyncMode) sync_mode is ignored: a volume
- * moves to the one mode only through the converter (vol/convertSyncMode.ts),
- * which checks it is safe to.
+ * PATCH: a rename, a sync_mode change, a durability change and a retention
+ * change as one update. Every field is validated before anything is written,
+ * so a request that is refused (a bad or taken name, a temporary volume, a bad
+ * retention) changes nothing, not half of itself. With one sync mode
+ * (oneSyncMode) sync_mode is ignored: a volume moves to the one mode only
+ * through the converter (vol/convertSyncMode.ts), which checks it is safe to.
+ *
+ * A retention change is never refused for what it drops: from never_expire to
+ * a window (or the default), the next retention run expires the history
+ * outside the new rule. The same transaction drops the volume's retention
+ * mark (vol/gc.ts nextRetentionVisit), so that next run reads it.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
+  const retention = parseRetention(patch.retention);
+  // null (the default) is accepted on a shared volume: it is what one has. No shared volume
+  // carries a setting: create and PATCH refuse one, and the drive-to-shared move skips a
+  // volume that has one (vol/driveToShared.ts driveBlocker).
+  if (retention && fsTypeOf(vol) === 'sharedfs') {
+    throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+  }
+  const retentionChanged = retention !== undefined && !sameRetention(retention, vol.retention);
   // What an acknowledged fsync survives (milestone A). It applies from each
   // mount's next start: a running mount keeps the level it opened with.
   let durability: 'async' | 'fsync' | undefined;
@@ -823,14 +845,25 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     name = patch.name as string;
   }
   const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged && !durabilityChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false };
+  if (name === undefined && !syncModeChanged && !durabilityChanged && !retentionChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false, retentionChanged: false };
   try {
-    const [row] = await db.update(volumes).set({
-      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}), updatedAt: new Date(),
-    }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
-    if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    const row = await db.transaction(async (tx: Tx) => {
+      const [r] = await tx.update(volumes).set({
+        ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}),
+        ...(retentionChanged ? { retention: canonical(retention) } : {}), updatedAt: new Date(),
+        // A setting only on a block volume, also against a drive-to-shared move that
+        // flipped it after this request read it (vol/driveToShared.ts).
+      }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt), retentionChanged && retention ? eq(volumes.fsType, 'block') : undefined)).returning();
+      if (!r && retentionChanged && retention) {
+        const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).limit(1);
+        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+      }
+      if (!r) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+      if (retentionChanged) await tx.delete(volumeRetentionMarks).where(eq(volumeRetentionMarks.volumeId, vol.id));
+      return r as VolumeRecord;
+    });
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged };
+    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged, retentionChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
@@ -1030,8 +1063,11 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
       .returning();
     return r;
   });
-  // A tag retains its commit; one that had expired but not yet been purged comes back.
-  if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, commit.id));
+  // A tag retains its commit; one that had expired but not yet been purged
+  // comes back. Only while it is still unpurged: a purge that claimed it
+  // since the read deletes its files (gc.ts purgeExpired), and a revived
+  // row without them must never exist.
+  if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(and(eq(volumeCommits.id, commit.id), isNull(volumeCommits.purgedAt)));
   await rewriteTagsJson(vol);
   return row;
 }
@@ -1629,7 +1665,8 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
 
 /**
  * Refuse a file-API write or upload plan that would take a volume past its
- * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
+ * stored-bytes budget (vol/limits.ts volumeStoredBudget: vol.stored_bytes_factor
+ * x its size cap, or a never_expire volume's own budget), or its org
  * past its stored-bytes budget (volLimits().volMaxStoredGiB). Both count by
  * the bill's measure (storedBytesEstimate): history, tags, pending uploads and
  * every commit since the sweep, a mount's included, which is what keeps a
@@ -1643,12 +1680,34 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
  */
 export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
   const factor = volStoredBytesFactor();
-  const cap = Number(vol.maxBytes ?? vol.sizeGb * GIB) * factor;
+  const cap = volumeStoredBudget(vol, factor);
   const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {
-    throw new VolConflict(403, 'quota_exceeded',
-      `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
-      { limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding) });
+    // A never_expire volume keeps every commit: waiting expires nothing. Its
+    // way out is the one that raises the budget: a PATCH of max_stored_bytes
+    // when that value is what holds the budget down (withoutMax, the budget
+    // without it, is higher) and the budget without it takes this write
+    // (a mount commit is never refused, so what is stored can already be past
+    // withoutMax), else a retention that expires, or the operator. A PATCH
+    // may raise the value only up to the platform limit (parseRetention); one
+    // at or past it can only be removed.
+    const r = vol.retention;
+    const withoutMax = r?.mode === 'never_expire' && r.max_stored_bytes != null ? volumeStoredBudget({ ...vol, retention: { mode: 'never_expire' } }, factor) : cap;
+    const patchHelps = withoutMax > cap && est + Math.max(0, adding) <= withoutMax;
+    const ceiling = neverExpireStoredCeiling();
+    const patch = r?.mode === 'never_expire' && Number(r.max_stored_bytes) < ceiling
+      ? `Raise retention.max_stored_bytes (at most ${ceiling}) or remove it with PATCH`
+      : 'Remove retention.max_stored_bytes with PATCH';
+    const keeps = `volume ${vol.name} keeps every commit (retention never_expire) and stores about ${est} bytes including history and pending uploads; its budget is ${cap}`;
+    const why = !neverExpires(r)
+      ? `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`
+      : patchHelps
+        ? `${keeps}, its retention.max_stored_bytes. ${patch} (without it the budget is ${withoutMax})`
+        : `${keeps}. Set a window retention (the next retention run expires the commits outside it), or ask the operator (limits.vol_never_expire_stored_bytes)`;
+    throw new VolConflict(403, 'quota_exceeded', why, {
+      limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding),
+      ...(neverExpires(r) ? { retention: 'never_expire' } : {}), ...(patchHelps ? { max_without_max_stored_bytes: withoutMax } : {}),
+    });
   }
   const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
   if (storedGiB === null) return;

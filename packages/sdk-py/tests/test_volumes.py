@@ -675,6 +675,44 @@ def test_create_type():
     assert bodies == [{"name": "data"}, {"name": "data", "type": "sharedfs"}, {"name": "data", "type": "block", "sync_mode": "git"}]
 
 
+def test_retention():
+    """retention goes on the wire for create and open only when given, set_retention PATCHes it (None too), and it reads back."""
+    seen = []
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content or b"{}")
+        seen.append((req.method, req.url.path, body))
+        return httpx.Response(201, json={**VOL, "retention": body.get("retention")})
+
+    forever = {"mode": "never_expire", "max_stored_bytes": 2 * 1024 ** 3}
+    window = {"mode": "window", "days": 30, "keep_last": 200}
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert dn.volumes.create("data", retention=forever).retention == forever
+    assert dn.volumes.create("data").retention is None
+    assert dn.volumes.open("cfg", retention=window).retention == window
+    dn.volumes.open("cfg")
+    assert dn.volumes.set_retention("cfg", None).retention is None
+    dn.volumes.set_retention("cfg", {"mode": "never_expire"})
+
+    async def run():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
+            assert (await an.volumes.create("data", retention=window)).retention == window
+            await an.volumes.open("cfg", retention=forever)
+            assert (await an.volumes.set_retention("cfg", None)).retention is None
+    asyncio.run(run())
+    assert seen == [
+        ("POST", "/v1/volumes", {"name": "data", "retention": forever}),
+        ("POST", "/v1/volumes", {"name": "data"}),
+        ("PUT", "/v1/volumes/cfg", {"retention": window}),
+        ("PUT", "/v1/volumes/cfg", {}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": None}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": {"mode": "never_expire"}}),
+        ("POST", "/v1/volumes", {"name": "data", "retention": window}),
+        ("PUT", "/v1/volumes/cfg", {"retention": forever}),
+        ("PATCH", "/v1/volumes/cfg", {"retention": None}),
+    ]
+
+
 def test_open_type():
     """open sends type in the PUT body as create does, only when given; sync and async alike."""
     seen = []

@@ -106,6 +106,47 @@ curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&at=before-migr
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## How long versions are kept
+
+By default, history keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. A write through the API, a restore, a fork and any commit that names `on_behalf_of` or `message` are never thinned. A merge commit that carries a pair is not thinned either; one without a pair is thinned like a sandbox's commits. Tags are kept until you remove them, so tag anything you want to keep longer. A block volume can keep every commit, or keep a window of its own: see [Keep every version](#keep-every-version).
+
+### Keep every version
+
+A block volume takes its own `retention`, at create or by `PATCH`:
+
+| `retention` | What history keeps |
+|---|---|
+| absent or `null` | The default: the newest 50 commits and every commit of the last 7 days, thinned after an hour. |
+| `{"mode": "never_expire"}` | Every commit, for the life of the volume. Nothing expires and nothing is thinned. |
+| `{"mode": "window", "days": D, "keep_last": K}` | The default rule with your numbers: the newest `K` commits and every commit of the last `D` days. `D` is 1 to 3,650, `K` is 1 to 100,000. |
+
+```ts
+const cfg = await client.volumes.create("config", { retention: { mode: "never_expire" } });
+await client.volumes.setRetention("config", { mode: "window", days: 90, keep_last: 1000 });
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "config", "type": "block", "retention": {"mode": "never_expire"}}'
+curl -X PATCH "$PT_API_URL/v1/volumes/config" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"retention": {"mode": "window", "days": 90, "keep_last": 1000}}'
+```
+
+- **Reads.** Every volume read returns `retention`: the create, `GET`, the list, an open and `PATCH`. `null` is the default.
+- **Open by name.** `PUT /v1/volumes/{name}` with `retention` creates a missing volume with it. An open never changes an existing volume's setting. It compares the mode and, for a window, `days` and `keep_last`; it compares `max_stored_bytes` only when the open names it. So `{"mode": "never_expire"}` opens a `never_expire` volume whatever its budget. A different setting is a `409 retention_mismatch`, as a different `sync_mode` is. Leave it out, or send `null`, to open whatever exists. An open of an existing shared volume that names a `retention` is a `400 bad_request`.
+- **A bad value** (another mode, a number out of bounds, a key the mode does not take) is a `400 bad_request` that names the rule, and nothing is created or changed.
+- **Stored-bytes budget.** A volume that keeps history stores more than its size. A default or window volume may store 4 times its size, history included. A `never_expire` volume may store the larger of the platform limit (400 GiB unless your operator changed it) and 4 times its size. With `{"mode": "never_expire", "max_stored_bytes": N}` (N from 1 GiB up to the platform limit), its budget is the smaller of N and that amount: your value only lowers your own volume's budget. When the operator lowers the platform limit, every `never_expire` volume whose budget comes from it drops at once, never below 4 times its size. `GET /v1/volumes/{v}` returns the budget in `limits.stored_bytes`. Every save is a new version, a save of identical bytes too, so the budget is what bounds a never-ending history:
+  - Past it, a file API change (a file write, a copy, a move, a removal, a new folder) and an upload plan are a `403 quota_exceeded` with `limit: "stored_bytes"`, `max` (the budget) and `retention: "never_expire"`. The commit of an upload already planned is not checked again.
+  - The refusal names the way out. When `max_stored_bytes` holds the budget below what it is without it, and the budget without it takes the refused write, the message says to remove `max_stored_bytes` with `PATCH`, or to raise it while it is below the platform limit, and `max_without_max_stored_bytes` is the budget without it. Otherwise the message says to set a window retention (the next retention run expires the commits outside it) or to ask the operator (`limits.vol_never_expire_stored_bytes`), and the refusal has no `max_without_max_stored_bytes`. That is also the answer when a sandbox mount's commits took what the volume stores past the budget without `max_stored_bytes`: no `PATCH` of the value lets the write pass then.
+  - A sandbox mount's commits count toward the budget but are never refused: the host already made those writes. They make the next file API write of the volume refuse.
+  - Your organization's stored-bytes budget applies on top, unchanged.
+- **Billing.** A `never_expire` volume is billed for everything it stores, all of its history included.
+- **Changing it.** A `PATCH` takes effect at the next retention run, which runs hourly. The `PATCH` clears the volume's visit schedule, so that run reads the volume. A visit applies the setting the volume has when the visit reads it. A visit that read the old setting before your `PATCH` committed makes no further change and leaves the volume due, so the run after it applies the new one.
+  - When the new setting keeps less (from `never_expire` to a window or `null`, or a shorter window), the run expires the commits outside it, and their data is deleted 48 hours later. The `PATCH` is never refused for that, so tag every commit you want to keep first.
+  - Back to `never_expire`, the run brings back every commit whose data is still stored, which includes a commit expired in the last 48 hours.
+  - Each change writes a `volume.update` audit event with the old and the new setting before the `PATCH` answers. If that write fails, the change stands and the failure is logged.
+- **Unchanged by it.** Tags, the 48-hour wait before an expired commit's data is deleted, the folder images that keep a mounted `sub_path`'s commit for 7 days after its last use, and the daily storage sweep work the same on every volume. A fork starts with the default `retention`.
+- **Shared volumes** keep their history on the default policy: their metadata service keeps it, not the retention run above. A create with `"type": "sharedfs"` and a `retention`, an open of a shared volume that names one, or a `PATCH` that sets one on a shared volume, is a `400 bad_request`. A create that names `retention` and no type makes a block volume. `PATCH` with `"retention": null` is accepted on a shared volume. A block volume with its own `retention` is never moved to a shared volume.
+
 ## Record who a change is for, and why
 
 On a block volume, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
